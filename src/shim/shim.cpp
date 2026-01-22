@@ -5,6 +5,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <cstdint>
+#include <algorithm>
 
 // 宏开关
 #ifdef TACHYON_BUILD_SHIM
@@ -103,23 +104,32 @@ static cookie_io_functions_t shim_funcs = {
     .close = shim_fclose
 };
 
+// 从环境变量获取拦截前缀，默认为 /tachyon/
+static const char* g_intercept_prefix = "/tachyon/";
+static size_t g_prefix_len = 9;
+using fopen_t = FILE* (*)(const char*, const char*);
+static fopen_t g_real_fopen = nullptr;
+
+__attribute__((constructor))
+static void initialize_shim_context() {
+    const char* env_prefix = getenv("TACHYON_PREFIX");
+    if (env_prefix) {
+        g_intercept_prefix = env_prefix;
+    }
+    g_prefix_len = strlen(g_intercept_prefix);
+    g_real_fopen = (fopen_t)dlsym(RTLD_NEXT, "fopen");
+}
+
 // ==========================================
 // 拦截入口
 // ==========================================
+
 FILE* fopen(const char* path, const char* mode) {
-    // 简单后缀判断
-    if (std::string(path).find(".fits") != std::string::npos) {
-        printf("[Tachyon] 🚀 Hooked: Creating RamBlock for %s\n", path);
-        
+    if (path && strncmp(path, g_intercept_prefix, g_prefix_len) == 0) {
         RamBlock* block = new RamBlock(path);
-        
-        // 绑定 shim_X 函数
         return fopencookie(block, mode, shim_funcs);
     }
-
-    using fopen_t = FILE* (*)(const char*, const char*);
-    static fopen_t real_fopen = (fopen_t)dlsym(RTLD_NEXT, "fopen");
-    return real_fopen(path, mode);
+    return g_real_fopen(path, mode);
 }
 
 } // extern "C"
