@@ -5,6 +5,16 @@
 
 constexpr uint32_t TACHYON_MAGIC = 0x54414348;
 
+// 这是一个简单的定长结构，用于在共享内存中记录“在这个池子里打开过哪些文件”
+struct FileMeta {
+    uint32_t id;             // 文件唯一ID (可以用 slot index)
+    uint32_t first_page_offset; // 文件内容的第一页
+    uint32_t last_page_offset;  // 文件的最后一页 (方便追加写入)
+    uint64_t file_size;      // 逻辑文件大小
+    char filename[128];      // 文件名 (定长，简化设计)
+    bool is_valid;           // 该槽位是否有效
+};
+
 // 1. 内存页描述符 (Page Descriptor)
 // 注意：现在这是一个定长的小结构体，大约几十字节
 struct Page {
@@ -33,7 +43,9 @@ struct SuperBlock {
     uint32_t used_pages;     // <--- 【新增】已用页数计数器
 
     SpinLock allocator_lock;
+
+    uint32_t meta_area_offset; 
+    uint32_t max_files;        // 支持的最大并发文件数 (例如 1024)
     
-    // 调整 padding (100 - 4 - 4 = 92)
-    uint8_t _padding[92];
+    uint8_t _padding[84];
 };

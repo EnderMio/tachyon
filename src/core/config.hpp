@@ -6,11 +6,13 @@ struct TachyonConfig {
     // 默认常量
     static constexpr size_t DEFAULT_PAGE_SIZE = 4 * 1024 * 1024;
     static constexpr size_t DEFAULT_POOL_SIZE = 1024 * 1024 * 1024;
+    static constexpr uint32_t DEFAULT_MAX_FILES = 1024;
     static constexpr uint32_t NULL_OFFSET = 0xFFFFFFFF;
     
     // 成员变量
     size_t page_size;
     size_t pool_size;
+    uint32_t max_files;
     const char* intercept_prefix;
     
     // 获取单例的静态方法

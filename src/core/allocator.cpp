@@ -1,56 +1,93 @@
-#include <new>
+#include <cstring>
 #include <mutex>
+#include <new>
 #include <iostream>
+#include <string>
+#include <stdexcept>
 
 #include "core/allocator.hpp"
 #include "core/layout.hpp"
+#include "core/config.hpp"
 
 void format_shared_memory(void* base_ptr) {
     auto& config = TachyonConfig::Get();
+    
+    // 1. 获取基础配置
     size_t pool_size = config.pool_size;
     size_t page_size = config.page_size;
+    uint32_t max_files = config.max_files;
 
-    // 1. 计算能放多少页
-    // 每个单元消耗 = sizeof(Page) + page_size
-    // 这里为了简化，假设 Page 结构体数组和数据区是紧凑排列的
+    // 2. 计算静态元数据区域大小
+    size_t sb_size = sizeof(SuperBlock);
+    size_t meta_region_size = max_files * sizeof(FileMeta);
+    
+    // 检查：如果元数据都放不下，抛出异常
+    size_t static_overhead = sb_size + meta_region_size;
+    
+    if (static_overhead >= pool_size) {
+        throw std::runtime_error(
+            "[Tachyon] FATAL: Pool size too small for metadata! (Required: " + 
+            std::to_string(static_overhead) + ", Given: " + std::to_string(pool_size) + ")"
+        );
+    }
+
+    // 3. 计算动态区域 (Page 和 Data)
+    size_t usable_size = pool_size - static_overhead;
     size_t unit_size = sizeof(Page) + page_size;
-    size_t usable_size = pool_size - sizeof(SuperBlock);
     size_t total_pages = usable_size / unit_size;
 
+    if (total_pages == 0) {
+        throw std::runtime_error(
+            "[Tachyon] FATAL: Pool size too small to hold even one page! (Unit Size: " + 
+            std::to_string(unit_size) + ", Usable: " + std::to_string(usable_size) + ")"
+        );
+    }
+
+    // 4. 计算各区域的物理起始偏移量
+    uint32_t offset_meta_start = sb_size;
+    uint32_t offset_page_desc_start = offset_meta_start + meta_region_size;
+    uint32_t offset_data_start = offset_page_desc_start + (total_pages * sizeof(Page));
+
+    // 5. 初始化 SuperBlock
     auto* sb = new (base_ptr) SuperBlock();
     sb->magic = TACHYON_MAGIC;
-    sb->page_size = page_size; // 记录下来，供恢复工具使用
+    sb->version = 1;
+    sb->page_size = page_size;
+    sb->pool_size = pool_size;
+    sb->max_files = max_files;
     sb->total_pages = total_pages;
-
     sb->used_pages = 0;
     
-    // 2. 计算区域边界
-    // Page 数组起始地址 = SuperBlock 之后
-    char* page_array_start = (char*)base_ptr + sizeof(SuperBlock);
-    // Data 区域起始地址 = Page 数组之后
-    char* data_region_start = page_array_start + (total_pages * sizeof(Page));
+    sb->meta_area_offset = offset_meta_start;
+    sb->free_list_head = offset_page_desc_start;
+    sb->dirty_list_head = TachyonConfig::NULL_OFFSET;
 
-    // 3. 初始化链表 (Free List)
-    sb->free_list_head = sizeof(SuperBlock); // 指向第0个Page
+    // 6. 初始化 FileMeta 区域 (清零)
+    char* base_char = static_cast<char*>(base_ptr);
+    std::memset(base_char + offset_meta_start, 0, meta_region_size);
+
+    // 7. 初始化 Page 描述符链表
+    Page* pages = reinterpret_cast<Page*>(base_char + offset_page_desc_start);
     
-    Page* pages = (Page*)page_array_start;
     for (size_t i = 0; i < total_pages; ++i) {
-        // 计算当前 Page 对象的偏移量
-        uint32_t current_offset = sizeof(SuperBlock) + i * sizeof(Page);
+        uint32_t current_obj_offset = offset_page_desc_start + i * sizeof(Page);
         
-        // 计算其对应的数据块偏移量 (绝对物理分离)
-        pages[i].data_offset = (data_region_start - (char*)base_ptr) + (i * page_size);
-        
+        pages[i].data_offset = offset_data_start + (i * page_size);
         pages[i].data_len = 0;
         pages[i].is_dirty = false;
         
-        // 链接 Free List
         if (i < total_pages - 1) {
-            pages[i].next_offset = current_offset + sizeof(Page);
+            pages[i].next_offset = current_obj_offset + sizeof(Page);
         } else {
-            pages[i].next_offset = TachyonConfig::NULL_OFFSET; // 结尾
+            pages[i].next_offset = TachyonConfig::NULL_OFFSET;
         }
     }
+
+    std::cout << "[Tachyon] Layout Formatted:" << std::endl;
+    std::cout << "  - Max Files : " << max_files << std::endl;
+    std::cout << "  - Total Pages: " << total_pages << std::endl;
+    std::cout << "  - Meta Offset: " << sb->meta_area_offset << std::endl;
+    std::cout << "  - Data Offset: " << offset_data_start << std::endl;
 }
 
 // ==========================================
@@ -98,7 +135,7 @@ uint32_t PageAllocator::allocate() {
 
 void PageAllocator::deallocate(uint32_t page_offset) {
     std::lock_guard<SpinLock> guard(sb_->allocator_lock);
-    
+
     Page* page = get_page_ptr(page_offset);
 
     // 1. 简单的 Double-Free 检查 (可选)

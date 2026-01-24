@@ -22,6 +22,10 @@ TachyonConfig::TachyonConfig() {
 
     const char* prefix = getenv("TACHYON_PREFIX");
     intercept_prefix = prefix ? prefix : "/tachyon/";
+
+    // 解析 TACHYON_MAX_FILES，如果没设置则使用默认 1024
+    size_t files = parse_size_env("TACHYON_MAX_FILES", DEFAULT_MAX_FILES);
+    max_files = static_cast<uint32_t>(files);
 }
 
 // Meyers Singleton 实现
