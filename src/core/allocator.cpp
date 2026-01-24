@@ -1,4 +1,5 @@
 #include <new>
+#include <iostream>
 
 #include "core/allocator.hpp"
 #include "core/layout.hpp"
@@ -19,6 +20,8 @@ void format_shared_memory(void* base_ptr) {
     sb->magic = TACHYON_MAGIC;
     sb->page_size = page_size; // 记录下来，供恢复工具使用
     sb->total_pages = total_pages;
+
+    sb->used_pages = 0;
     
     // 2. 计算区域边界
     // Page 数组起始地址 = SuperBlock 之后
@@ -47,4 +50,74 @@ void format_shared_memory(void* base_ptr) {
             pages[i].next_offset = TachyonConfig::NULL_OFFSET; // 结尾
         }
     }
+}
+
+// ==========================================
+// PageAllocator 实现
+// ==========================================
+
+PageAllocator::PageAllocator(void* base_ptr) : base_ptr_(base_ptr) {
+    sb_ = static_cast<SuperBlock*>(base_ptr_);
+    // 简单的完整性检查
+    if (sb_->magic != TACHYON_MAGIC) {
+        std::cerr << "[Tachyon] FATAL: SuperBlock magic mismatch!" << std::endl;
+        // 在生产代码中这里应该抛异常
+    }
+}
+
+Page* PageAllocator::get_page_ptr(uint32_t offset) const {
+    return reinterpret_cast<Page*>(static_cast<char*>(base_ptr_) + offset);
+}
+
+uint32_t PageAllocator::allocate() {
+    // 1. 检查是否还有空闲页
+    if (sb_->free_list_head == TachyonConfig::NULL_OFFSET) {
+        return TachyonConfig::NULL_OFFSET; // OOM (Out Of Memory)
+    }
+
+    // 2. 取出头节点 (Pop from Free List)
+    uint32_t allocated_offset = sb_->free_list_head;
+    Page* page = get_page_ptr(allocated_offset);
+
+    // 3. 更新头节点指向下一个
+    sb_->free_list_head = page->next_offset;
+
+    // 4. 初始化分配出的页
+    page->next_offset = TachyonConfig::NULL_OFFSET; // 断开连接
+    page->data_len = 0;
+    page->is_dirty = true; // 刚分配出来通常是为了写入，标记为 Dirty
+
+    // 5. 更新计数
+    sb_->used_pages++;
+    
+    return allocated_offset;
+}
+
+void PageAllocator::deallocate(uint32_t page_offset) {
+    Page* page = get_page_ptr(page_offset);
+
+    // 1. 简单的 Double-Free 检查 (可选)
+    // 实际生产中可能需要更复杂的位图来防止 double free
+
+    // 2. 插入回 Free List 头部 (Push to Head)
+    // 这样刚释放的热缓存 (Hot Cache) 能被立即复用
+    page->next_offset = sb_->free_list_head;
+    sb_->free_list_head = page_offset;
+    
+    // 3. 重置状态
+    page->is_dirty = false;
+    page->data_len = 0;
+
+    // 4. 更新计数
+    if (sb_->used_pages > 0) {
+        sb_->used_pages--;
+    }
+}
+
+uint32_t PageAllocator::get_used_count() const {
+    return sb_->used_pages;
+}
+
+uint32_t PageAllocator::get_total_count() const {
+    return sb_->total_pages;
 }

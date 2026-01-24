@@ -1,43 +1,44 @@
 #include "core/config.hpp"
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <algorithm>
-#include <iostream>
+#include <mutex> // 用于 Reload 的安全性
 
-// 单例访问点
-TachyonConfig& TachyonConfig::Get() {
-    static TachyonConfig config;
-    return config;
-}
-
-// 解析环境变量的辅助函数
+// 辅助解析函数 (保持不变)
 static size_t parse_size_env(const char* env_name, size_t default_val) {
     const char* val = getenv(env_name);
     if (val) {
-        // 简单处理，生产环境可以支持 "1G", "500M" 等后缀解析
         size_t s = std::strtoull(val, nullptr, 10);
         if (s > 0) return s;
     }
     return default_val;
 }
 
-// 【关键】构造函数：在 main() 之前执行
-__attribute__((constructor))
-static void initialize_tachyon_config() {
-    auto& config = TachyonConfig::Get();
+// 构造函数：真正的初始化逻辑
+TachyonConfig::TachyonConfig() {
+    page_size = parse_size_env("TACHYON_PAGE_SIZE", DEFAULT_PAGE_SIZE);
+    pool_size = parse_size_env("TACHYON_POOL_SIZE", DEFAULT_POOL_SIZE);
 
-    // 1. 读取 PAGE_SIZE
-    config.page_size = parse_size_env("TACHYON_PAGE_SIZE", TachyonConfig::DEFAULT_PAGE_SIZE);
-    
-    // 2. 读取 POOL_SIZE
-    config.pool_size = parse_size_env("TACHYON_POOL_SIZE", TachyonConfig::DEFAULT_POOL_SIZE);
-
-    // 3. 读取拦截前缀
     const char* prefix = getenv("TACHYON_PREFIX");
-    config.intercept_prefix = prefix ? prefix : "/tachyon/";
+    intercept_prefix = prefix ? prefix : "/tachyon/";
+}
 
-    // 调试日志 (可选，确认配置生效)
-    // std::cerr << "[Tachyon] Config Loaded: Page=" << config.page_size 
-    //           << ", Pool=" << config.pool_size 
-    //           << ", Prefix=" << config.intercept_prefix << std::endl;
+// Meyers Singleton 实现
+const TachyonConfig& TachyonConfig::Get() {
+    // C++11 保证这里的初始化是线程安全的，且只会执行一次
+    // 只有当第一次有人调用 Get() 时，构造函数才会运行
+    // 这意味着 main() 函数里的 setenv 有机会生效了！
+    static TachyonConfig instance;
+    return instance;
+}
+
+// 【新增】重置功能 (仅用于测试)
+// 这是一个“脏”操作，但对于单测非常必要
+void TachyonConfig::Reload() {
+    //通过显式调用析构和placement new来重建单例
+    //注意：这在多线程环境下不安全，仅限单线程测试 setup 阶段使用
+    const TachyonConfig& ref = Get();
+    const_cast<TachyonConfig&>(ref).~TachyonConfig();
+    new (const_cast<TachyonConfig*>(&ref)) TachyonConfig();
 }

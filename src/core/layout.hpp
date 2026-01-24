@@ -22,14 +22,15 @@ struct SuperBlock {
     uint32_t magic;
     uint32_t version;
     
-    uint32_t page_size;      // 【关键】记录创建时的页大小
-    uint32_t pool_size;      // 【关键】记录创建时的池大小
+    uint32_t page_size;
+    uint32_t pool_size;
     
     uint32_t free_list_head;
     uint32_t dirty_list_head;
     
     uint32_t total_pages;
+    uint32_t used_pages;     // <--- 【新增】已用页数计数器
     
-    // 这里的 padding 后面紧接着就是 Page 数组
-    uint8_t _padding[100];
+    // 调整 padding (100 - 4 = 96)
+    uint8_t _padding[96];
 };
