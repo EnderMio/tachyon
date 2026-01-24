@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <algorithm>
 
+#include "core/config.hpp"
+
 // 宏开关
 #ifdef TACHYON_BUILD_SHIM
 extern "C" {
@@ -104,32 +106,30 @@ static cookie_io_functions_t shim_funcs = {
     .close = shim_fclose
 };
 
-// 从环境变量获取拦截前缀，默认为 /tachyon/
-static const char* g_intercept_prefix = "/tachyon/";
-static size_t g_prefix_len = 9;
-using fopen_t = FILE* (*)(const char*, const char*);
-static fopen_t g_real_fopen = nullptr;
-
-__attribute__((constructor))
-static void initialize_shim_context() {
-    const char* env_prefix = getenv("TACHYON_PREFIX");
-    if (env_prefix) {
-        g_intercept_prefix = env_prefix;
-    }
-    g_prefix_len = strlen(g_intercept_prefix);
-    g_real_fopen = (fopen_t)dlsym(RTLD_NEXT, "fopen");
-}
-
 // ==========================================
-// 拦截入口
+// 拦截入口 (Refactored)
 // ==========================================
-
 FILE* fopen(const char* path, const char* mode) {
-    if (path && strncmp(path, g_intercept_prefix, g_prefix_len) == 0) {
+    // 1. 获取系统原函数 (Lazy Initialization 线程安全且高效)
+    using fopen_t = FILE* (*)(const char*, const char*);
+    static fopen_t real_fopen = (fopen_t)dlsym(RTLD_NEXT, "fopen");
+
+    // 2. 获取全局配置
+    // TachyonConfig::Get() 内部是单例，只会解析一次环境变量
+    const char* prefix = TachyonConfig::Get().intercept_prefix;
+    size_t prefix_len = strlen(prefix);
+
+    // 3. 路径前缀匹配
+    if (path && strncmp(path, prefix, prefix_len) == 0) {
+        // [调试日志] 建议保留，用于 strace 之外的快速排错
+        // printf("[Tachyon] 🚀 Hooked: %s\n", path);
+        
         RamBlock* block = new RamBlock(path);
         return fopencookie(block, mode, shim_funcs);
     }
-    return g_real_fopen(path, mode);
+
+    // 4. 透传
+    return real_fopen(path, mode);
 }
 
 } // extern "C"
