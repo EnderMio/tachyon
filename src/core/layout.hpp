@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include "core/config.hpp"
+#include "core/spinlock.hpp"
 
 constexpr uint32_t TACHYON_MAGIC = 0x54414348;
 
@@ -30,7 +31,9 @@ struct SuperBlock {
     
     uint32_t total_pages;
     uint32_t used_pages;     // <--- 【新增】已用页数计数器
+
+    SpinLock allocator_lock;
     
-    // 调整 padding (100 - 4 = 96)
-    uint8_t _padding[96];
+    // 调整 padding (100 - 4 - 4 = 92)
+    uint8_t _padding[92];
 };

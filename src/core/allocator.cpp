@@ -1,4 +1,5 @@
 #include <new>
+#include <mutex>
 #include <iostream>
 
 #include "core/allocator.hpp"
@@ -70,6 +71,8 @@ Page* PageAllocator::get_page_ptr(uint32_t offset) const {
 }
 
 uint32_t PageAllocator::allocate() {
+    std::lock_guard<SpinLock> guard(sb_->allocator_lock);
+
     // 1. 检查是否还有空闲页
     if (sb_->free_list_head == TachyonConfig::NULL_OFFSET) {
         return TachyonConfig::NULL_OFFSET; // OOM (Out Of Memory)
@@ -94,6 +97,8 @@ uint32_t PageAllocator::allocate() {
 }
 
 void PageAllocator::deallocate(uint32_t page_offset) {
+    std::lock_guard<SpinLock> guard(sb_->allocator_lock);
+    
     Page* page = get_page_ptr(page_offset);
 
     // 1. 简单的 Double-Free 检查 (可选)
