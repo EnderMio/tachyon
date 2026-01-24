@@ -53,3 +53,10 @@ target_include_directories(test_alloc PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # 为这些独立的可执行文件注册测试名称
 add_test(NAME Internal.LayoutCheck COMMAND test_layout)
 add_test(NAME Internal.AllocatorCheck COMMAND test_alloc)
+
+# --- Test 3: 并发压力测试 (test_concurrency) ---
+add_executable(test_concurrency internal/test_concurrency.cpp)
+target_link_libraries(test_concurrency PRIVATE tachyon_core ${CMAKE_DL_LIBS})
+target_include_directories(test_concurrency PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_test(NAME Internal.ConcurrencyCheck COMMAND test_concurrency)
