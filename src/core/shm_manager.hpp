@@ -79,4 +79,6 @@ public:
     void* get_ptr(size_t offset) const {
         return static_cast<char*>(base_ptr_) + offset;
     }
+
+    bool is_creator() const { return is_creator_; }
 };

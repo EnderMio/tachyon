@@ -1,104 +1,306 @@
 #include <cstdio>
 #include <cstdlib>
-#include <vector>
 #include <string>
 #include <cstring>
 #include <dlfcn.h>
 #include <cstdint>
+#include <cerrno>
 #include <algorithm>
+#include <memory>
+#include <mutex>
 
+// 引入核心组件
 #include "core/config.hpp"
+#include "core/shm_manager.hpp"
+#include "core/allocator.hpp"
+#include "core/file_registry.hpp"
+#include "core/layout.hpp"
 
-// 宏开关
+// ==========================================
+// 1. 异常防火墙宏 (Exception Firewall)
+// ==========================================
+#define SHIM_EXCEPTION_GUARD_BEGIN try {
+
+#define SHIM_EXCEPTION_GUARD_END_RETURN(err_return) \
+    } catch (const std::exception& e) { \
+        fprintf(stderr, "[Tachyon] Exception caught in shim: %s\n", e.what()); \
+        errno = EIO; \
+        return (err_return); \
+    } catch (...) { \
+        fprintf(stderr, "[Tachyon] Unknown exception caught in shim.\n"); \
+        errno = EIO; \
+        return (err_return); \
+    }
+
 #ifdef TACHYON_BUILD_SHIM
 extern "C" {
 
-struct RamBlock {
-    std::string filename;
-    // [Day 3] 内部用 std::vector<uint8_t> 暂存数据
-    std::vector<uint8_t> data; 
-    size_t cursor; // 当前读写位置
+// ==========================================
+// 2. 全局上下文 (Singleton)
+// 管理共享内存的生命周期
+// ==========================================
+struct TachyonShimContext {
+    std::unique_ptr<SharedMemoryManager> shm;
+    std::unique_ptr<FileRegistry> registry;
+    std::unique_ptr<PageAllocator> allocator;
+    bool ready = false;
 
-    RamBlock(const char* name) : filename(name), cursor(0) {
-        data.reserve(1024 * 1024); // 预分配 1MB 避免频繁扩容
+    static TachyonShimContext& Get() {
+        static TachyonShimContext ctx;
+        return ctx;
+    }
+
+    TachyonShimContext() {
+        try {
+            auto& config = TachyonConfig::Get();
+            // 使用固定的共享内存名称，确保多进程能连接到同一块区域
+            // 在实际部署时，这里可以改为基于 UserID 或 JobID 的动态名称
+            shm = std::make_unique<SharedMemoryManager>("tachyon_shm_pool", config.pool_size);
+
+            // 如果我是创建者，我必须负责格式化
+            if (shm->is_creator()) {
+                fprintf(stderr, "[Tachyon] Initializing Shared Memory Layout...\n");
+                format_shared_memory(shm->get_base());
+            }
+
+            registry = std::make_unique<FileRegistry>(shm->get_base());
+            allocator = std::make_unique<PageAllocator>(shm->get_base());
+            ready = true;
+            
+            fprintf(stderr, "[Tachyon] Shim Context Ready. Pool Size: %zu\n", config.pool_size);
+
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[Tachyon] Failed to initialize shim context: %s\n", e.what());
+            ready = false;
+        }
+    }
+    
+    // 辅助：将偏移量转为指针
+    void* get_ptr(size_t offset) {
+        if (offset == TachyonConfig::NULL_OFFSET) return nullptr;
+        return shm->get_ptr(offset);
     }
 };
 
-ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
-    auto* block = static_cast<RamBlock*>(cookie);
+// ==========================================
+// 3. 文件句柄 (TachyonHandle)
+// 替代原本的 RamBlock
+// ==========================================
+struct TachyonHandle {
+    FileMeta* meta;      // 指向共享内存中的元数据
+    size_t cursor;       // 当前文件读写指针 (Cursor)
+
+    TachyonHandle(FileMeta* m) : meta(m), cursor(0) {}
+};
+
+// ==========================================
+// 4. I/O 核心逻辑实现
+// ==========================================
+
+// 辅助：获取 Cursor 所在页的各种信息
+// 返回: 当前页的 File Offset
+uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Page** out_page, size_t* out_offset_in_page) {
+    auto& ctx = TachyonShimContext::Get();
+    auto& config = TachyonConfig::Get();
+    size_t page_size = config.page_size;
+
+    size_t target_page_idx = handle->cursor / page_size;
+    *out_offset_in_page = handle->cursor % page_size;
+
+    uint32_t current_page_offset = handle->meta->first_page_offset;
+    uint32_t prev_page_offset = TachyonConfig::NULL_OFFSET;
     
-    // 扩容逻辑：如果写入超过当前容量
-    if (block->cursor + size > block->data.size()) {
-        block->data.resize(block->cursor + size);
+    size_t current_idx = 0;
+
+    // 1. 遍历链表找到目标页
+    while (current_page_offset != TachyonConfig::NULL_OFFSET && current_idx < target_page_idx) {
+        Page* page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+        prev_page_offset = current_page_offset;
+        current_page_offset = page->next_offset;
+        current_idx++;
     }
-    
-    // 注意：将 const char* 转为 uint8_t*
-    std::memcpy(block->data.data() + block->cursor, buf, size);
-    
-    block->cursor += size;
-    
-    // 调试日志
-    printf("[Tachyon] shim_fwrite: Wrote %zu bytes. Cursor now at %zu.\n", size, block->cursor);
-    return size;
+
+    // 2. 如果中间有空洞，或者到了末尾需要追加
+    while (current_idx < target_page_idx || current_page_offset == TachyonConfig::NULL_OFFSET) {
+        if (!allocate_if_missing) return TachyonConfig::NULL_OFFSET; // 读操作不分配
+
+        // 分配新页
+        uint32_t new_page_offset = ctx.allocator->allocate();
+        if (new_page_offset == TachyonConfig::NULL_OFFSET) {
+            errno = ENOSPC; // No space left on device
+            return TachyonConfig::NULL_OFFSET;
+        }
+
+        // 链接到链表
+        if (handle->meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            handle->meta->first_page_offset = new_page_offset;
+        } else {
+            // 链接到上一个页
+            if (prev_page_offset != TachyonConfig::NULL_OFFSET) {
+                Page* prev = static_cast<Page*>(ctx.get_ptr(prev_page_offset));
+                prev->next_offset = new_page_offset;
+            }
+        }
+        
+        // 更新 meta 的 last_page (虽然这里不是 O(1) 更新，但暂且够用)
+        handle->meta->last_page_offset = new_page_offset;
+
+        prev_page_offset = new_page_offset;
+        current_page_offset = new_page_offset; // 继续循环直到达到 target
+        current_idx++;
+    }
+
+    if (out_page) {
+        *out_page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+    }
+    return current_page_offset;
+}
+
+ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    auto* handle = static_cast<TachyonHandle*>(cookie);
+    auto& ctx = TachyonShimContext::Get();
+    if (!ctx.ready) return -1;
+
+    size_t bytes_written = 0;
+    const char* src = buf;
+    size_t remaining = size;
+    size_t page_size = TachyonConfig::Get().page_size;
+
+    while (remaining > 0) {
+        Page* page = nullptr;
+        size_t offset_in_page = 0;
+        
+        // 获取或创建页
+        uint32_t page_addr_offset = get_page_for_cursor(handle, true, &page, &offset_in_page);
+        if (page_addr_offset == TachyonConfig::NULL_OFFSET) {
+            break; // 可能是 OOM
+        }
+
+        // 计算当前页能写多少
+        size_t space_in_page = page_size - offset_in_page;
+        size_t to_write = std::min(remaining, space_in_page);
+
+        // 获取数据区指针
+        char* data_ptr = static_cast<char*>(ctx.get_ptr(page->data_offset));
+        
+        // 执行写入 (Memcpy)
+        std::memcpy(data_ptr + offset_in_page, src, to_write);
+
+        // 更新状态
+        page->data_len = std::max(page->data_len, (uint32_t)(offset_in_page + to_write));
+        page->is_dirty = true; // 标记脏页 (Day 11 关键点)
+
+        src += to_write;
+        handle->cursor += to_write;
+        bytes_written += to_write;
+        remaining -= to_write;
+
+        // 更新文件大小
+        if (handle->cursor > handle->meta->file_size) {
+            handle->meta->file_size = handle->cursor;
+        }
+    }
+
+    return bytes_written;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
 ssize_t shim_fread(void* cookie, char* buf, size_t size) {
-    auto* block = static_cast<RamBlock*>(cookie);
-    
-    if (block->cursor >= block->data.size()) {
-        return 0; // EOF
-    }
-    
-    size_t available = block->data.size() - block->cursor;
-    size_t to_read = (size < available) ? size : available;
+    SHIM_EXCEPTION_GUARD_BEGIN
 
-    std::memcpy(buf, block->data.data() + block->cursor, to_read);
-    
-    // 更新偏移量
-    block->cursor += to_read;
-    
-    printf("[Tachyon] shim_fread: Read %zu bytes. Cursor now at %zu.\n", to_read, block->cursor);
-    return to_read;
+    auto* handle = static_cast<TachyonHandle*>(cookie);
+    auto& ctx = TachyonShimContext::Get();
+    if (!ctx.ready) return -1;
+
+    size_t bytes_read = 0;
+    char* dst = buf;
+    size_t remaining = size;
+    size_t page_size = TachyonConfig::Get().page_size;
+
+    // 此时不能超过文件实际大小
+    if (handle->cursor >= handle->meta->file_size) return 0;
+    if (handle->cursor + remaining > handle->meta->file_size) {
+        remaining = handle->meta->file_size - handle->cursor;
+    }
+
+    while (remaining > 0) {
+        Page* page = nullptr;
+        size_t offset_in_page = 0;
+
+        uint32_t page_addr_offset = get_page_for_cursor(handle, false, &page, &offset_in_page);
+        
+        if (page_addr_offset == TachyonConfig::NULL_OFFSET) {
+            // 稀疏文件空洞：填充 0
+            size_t to_zero = std::min(remaining, page_size - (handle->cursor % page_size));
+            std::memset(dst, 0, to_zero);
+            dst += to_zero;
+            handle->cursor += to_zero;
+            bytes_read += to_zero;
+            remaining -= to_zero;
+            continue;
+        }
+
+        size_t bytes_available_in_page = page->data_len - offset_in_page;
+        // 如果 cursor 在 valid data 之外 (但页存在)，也读 0
+        if (offset_in_page >= page->data_len) bytes_available_in_page = 0;
+
+        size_t to_read = std::min(remaining, page_size - offset_in_page);
+        
+        // 真正的读取逻辑
+        char* data_ptr = static_cast<char*>(ctx.get_ptr(page->data_offset));
+        std::memcpy(dst, data_ptr + offset_in_page, to_read);
+
+        dst += to_read;
+        handle->cursor += to_read;
+        bytes_read += to_read;
+        remaining -= to_read;
+    }
+
+    return bytes_read;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
 int shim_fseek(void* cookie, off64_t *offset, int whence) {
-    auto* block = static_cast<RamBlock*>(cookie);
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    auto* handle = static_cast<TachyonHandle*>(cookie);
     off64_t target_pos = 0;
 
     switch (whence) {
-        case SEEK_SET:
-            target_pos = *offset;
-            break;
-        case SEEK_CUR:
-            target_pos = (off64_t)block->cursor + *offset;
-            break;
-        case SEEK_END:
-            target_pos = (off64_t)block->data.size() + *offset;
-            break;
-        default:
-            return -1;
+        case SEEK_SET: target_pos = *offset; break;
+        case SEEK_CUR: target_pos = (off64_t)handle->cursor + *offset; break;
+        case SEEK_END: target_pos = (off64_t)handle->meta->file_size + *offset; break;
+        default: return -1;
     }
 
-    if (target_pos < 0) return -1;
+    if (target_pos < 0) {
+        errno = EINVAL;
+        return -1;
+    }
 
-    // 更新 RamBlock 的游标
-    block->cursor = (size_t)target_pos;
-    
-    // 将新位置返回给系统
+    handle->cursor = (size_t)target_pos;
     *offset = target_pos;
-    
     return 0;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
 int shim_fclose(void* cookie) {
-    auto* block = static_cast<RamBlock*>(cookie);
-    printf("[Tachyon] shim_fclose: Freeing RamBlock for %s (Final Size: %zu)\n", 
-           block->filename.c_str(), block->data.size());
-    delete block;
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    auto* handle = static_cast<TachyonHandle*>(cookie);
+    // 注意：fclose 不会释放共享内存里的文件，只是关闭当前句柄
+    // 数据持久化由后续的后台线程负责
+    delete handle;
     return 0;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
-// 定义 cookie 回调表
 static cookie_io_functions_t shim_funcs = {
     .read  = shim_fread,
     .write = shim_fwrite,
@@ -107,28 +309,57 @@ static cookie_io_functions_t shim_funcs = {
 };
 
 // ==========================================
-// 拦截入口 (Refactored)
+// 5. 拦截入口 fopen
 // ==========================================
 FILE* fopen(const char* path, const char* mode) {
-    // 1. 获取系统原函数 (Lazy Initialization 线程安全且高效)
     using fopen_t = FILE* (*)(const char*, const char*);
     static fopen_t real_fopen = (fopen_t)dlsym(RTLD_NEXT, "fopen");
+    
+    // 安全检查：防止 dlsym 失败
+    if (!real_fopen) return nullptr;
 
-    // 2. 获取全局配置
-    // TachyonConfig::Get() 内部是单例，只会解析一次环境变量
-    const char* prefix = TachyonConfig::Get().intercept_prefix;
-    size_t prefix_len = strlen(prefix);
-
-    // 3. 路径前缀匹配
-    if (path && strncmp(path, prefix, prefix_len) == 0) {
-        // [调试日志] 建议保留，用于 strace 之外的快速排错
-        // printf("[Tachyon] 🚀 Hooked: %s\n", path);
+    // 异常防火墙 (fopen 不能直接用 SHIM_EXCEPTION_GUARD_END_RETURN 因为返回值类型不同)
+    try {
+        const char* prefix = TachyonConfig::Get().intercept_prefix;
         
-        RamBlock* block = new RamBlock(path);
-        return fopencookie(block, mode, shim_funcs);
+        if (path && strncmp(path, prefix, strlen(prefix)) == 0) {
+            auto& ctx = TachyonShimContext::Get();
+            
+            if (!ctx.ready) {
+                fprintf(stderr, "[Tachyon] Context not ready, falling back to system fopen.\n");
+                return real_fopen(path, mode);
+            }
+
+            // 在 Registry 中创建或查找文件
+            // 注意：这里为了简化，忽略了 mode (r/w/a) 的权限检查
+            // 实际生产中应根据 mode 决定是 create 还是 get
+            FileMeta* meta = ctx.registry->create_or_get(path);
+            
+            if (!meta) {
+                errno = EMFILE; // Too many open files
+                return nullptr;
+            }
+
+            TachyonHandle* handle = new TachyonHandle(meta);
+            
+            // 处理 append 模式
+            if (strchr(mode, 'a')) {
+                handle->cursor = meta->file_size;
+            }
+
+            // 返回伪造的 FILE*
+            FILE* fp = fopencookie(handle, mode, shim_funcs);
+            if (!fp) {
+                delete handle;
+                return nullptr;
+            }
+            return fp;
+        }
+    } catch (...) {
+        errno = EIO;
+        return nullptr;
     }
 
-    // 4. 透传
     return real_fopen(path, mode);
 }
 
