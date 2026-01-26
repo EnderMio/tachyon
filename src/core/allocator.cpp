@@ -62,10 +62,30 @@ void format_shared_memory(void* base_ptr) {
     sb->free_list_head = offset_page_desc_start;
     sb->dirty_list_head = TachyonConfig::NULL_OFFSET;
 
+    sb->file_free_head = 0;
+
     // 6. 初始化 FileMeta 区域 (清零)
     char* base_char = static_cast<char*>(base_ptr);
-    std::memset(base_char + offset_meta_start, 0, meta_region_size);
+    // std::memset(base_char + offset_meta_start, 0, meta_region_size);
+    FileMeta* metas = reinterpret_cast<FileMeta*>(base_char + offset_meta_start);
 
+    for (uint32_t i = 0; i < max_files; ++i) {
+        metas[i].is_valid = false;
+        
+        // 【关键】构建单向链表: [0]->[1]->[2]...->[NULL]
+        if (i < max_files - 1) {
+            metas[i].id = i + 1; // 指向下一个
+        } else {
+            metas[i].id = TachyonConfig::NULL_OFFSET; // 链表末尾
+        }
+        
+        // 安全起见，清空其他字段
+        metas[i].first_page_offset = TachyonConfig::NULL_OFFSET;
+        metas[i].last_page_offset = TachyonConfig::NULL_OFFSET;
+        metas[i].file_size = 0;
+        std::memset(metas[i].filename, 0, sizeof(metas[i].filename));
+    }
+    
     // 7. 初始化 Page 描述符链表
     Page* pages = reinterpret_cast<Page*>(base_char + offset_page_desc_start);
     
@@ -96,10 +116,12 @@ void format_shared_memory(void* base_ptr) {
 
 PageAllocator::PageAllocator(void* base_ptr) : base_ptr_(base_ptr) {
     sb_ = static_cast<SuperBlock*>(base_ptr_);
-    // 简单的完整性检查
     if (sb_->magic != TACHYON_MAGIC) {
-        std::cerr << "[Tachyon] FATAL: SuperBlock magic mismatch!" << std::endl;
-        // 在生产代码中这里应该抛异常
+        // 必须抛出异常，阻止对象创建成功
+        throw std::runtime_error(
+            "[Tachyon] FATAL: SuperBlock magic mismatch! Expected " + 
+            std::to_string(TACHYON_MAGIC) + ", Got " + std::to_string(sb_->magic)
+        );
     }
 }
 
