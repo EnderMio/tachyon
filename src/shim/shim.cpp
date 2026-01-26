@@ -220,7 +220,7 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
     size_t remaining = size;
     size_t page_size = TachyonConfig::Get().page_size;
 
-    // 此时不能超过文件实际大小
+    // 1. 边界检查：不能超过文件逻辑大小
     if (handle->cursor >= handle->meta->file_size) return 0;
     if (handle->cursor + remaining > handle->meta->file_size) {
         remaining = handle->meta->file_size - handle->cursor;
@@ -232,10 +232,11 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
 
         uint32_t page_addr_offset = get_page_for_cursor(handle, false, &page, &offset_in_page);
         
+        // case A: 页完全不存在 (Sparse Hole) -> 填 0
         if (page_addr_offset == TachyonConfig::NULL_OFFSET) {
-            // 稀疏文件空洞：填充 0
             size_t to_zero = std::min(remaining, page_size - (handle->cursor % page_size));
             std::memset(dst, 0, to_zero);
+            
             dst += to_zero;
             handle->cursor += to_zero;
             bytes_read += to_zero;
@@ -243,20 +244,35 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
             continue;
         }
 
-        size_t bytes_available_in_page = page->data_len - offset_in_page;
-        // 如果 cursor 在 valid data 之外 (但页存在)，也读 0
-        if (offset_in_page >= page->data_len) bytes_available_in_page = 0;
+        // case B: 页存在，计算有效数据量
+        size_t bytes_available_in_page = 0;
+        if (offset_in_page < page->data_len) {
+            bytes_available_in_page = page->data_len - offset_in_page;
+        }
 
-        size_t to_read = std::min(remaining, page_size - offset_in_page);
+        // 计划读取的总长度 (受限于页边界)
+        size_t to_read_total = std::min(remaining, page_size - offset_in_page);
         
-        // 真正的读取逻辑
-        char* data_ptr = static_cast<char*>(ctx.get_ptr(page->data_offset));
-        std::memcpy(dst, data_ptr + offset_in_page, to_read);
+        // 分离出 "有效数据" 和 "隐式零"
+        size_t to_read_valid = std::min(to_read_total, bytes_available_in_page);
+        size_t to_read_zero  = to_read_total - to_read_valid;
 
-        dst += to_read;
-        handle->cursor += to_read;
-        bytes_read += to_read;
-        remaining -= to_read;
+        // 1. 读取有效数据
+        if (to_read_valid > 0) {
+            char* data_ptr = static_cast<char*>(ctx.get_ptr(page->data_offset));
+            std::memcpy(dst, data_ptr + offset_in_page, to_read_valid);
+        }
+
+        // 2. 填充未写入区域为 0 (修复点)
+        if (to_read_zero > 0) {
+            std::memset(dst + to_read_valid, 0, to_read_zero);
+        }
+
+        // 更新指针
+        dst += to_read_total;
+        handle->cursor += to_read_total;
+        bytes_read += to_read_total;
+        remaining -= to_read_total;
     }
 
     return bytes_read;
