@@ -37,3 +37,15 @@ FetchContent_MakeAvailable(googletest)
 add_subdirectory(src)
 add_subdirectory(tests)
 # add_subdirectory(benchmarks) # 后续开启
+
+find_program(CLOC_PROGRAM cloc)
+
+if(CLOC_PROGRAM)
+    add_custom_target(stats
+        COMMAND ${CLOC_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR} 
+                --exclude-dir=build,cmake-build-debug
+                --not-match-f="CMakeLists.txt"
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        COMMENT "Counting lines of code..."
+    )
+endif()
