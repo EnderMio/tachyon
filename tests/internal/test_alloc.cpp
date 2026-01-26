@@ -1,74 +1,92 @@
 #include <iostream>
 #include <cassert>
 #include <vector>
+#include <string>
 #include "core/shm_manager.hpp"
+#include "core/layout.hpp"
 #include "core/allocator.hpp"
 #include "core/config.hpp"
 
 int main() {
-    // 1. 强制配置：极小内存池 (只够存 5 个页)
-    // 计算：SuperBlock(256B) + 5 * (PageDesc(64B) + Data(4096B))
-    // 单元大小 = 4160B。总需求 ≈ 256 + 20800 = 21056B
-    setenv("TACHYON_PAGE_SIZE", "4096", 1);
-    setenv("TACHYON_POOL_SIZE", "22000", 1); // 稍微给大一点
+    // --- 1. 环境配置 ---
+    // 设置极小内存池以触发边界条件
+    setenv("TACHYON_MAX_FILES", "10", 1);       // 减少文件元数据占用的空间
+    setenv("TACHYON_PAGE_SIZE", "4096", 1);     // 4KB 每页
+    setenv("TACHYON_POOL_SIZE", "32768", 1);    // 32KB 总池
     
-    TachyonConfig::Get(); // Load config
+    // 强制重载配置并读取
+    TachyonConfig::Reload();
+    auto& config = TachyonConfig::Get();
 
-    shm_unlink("/tachyon_alloc_test");
-    SharedMemoryManager shm("/tachyon_alloc_test", TachyonConfig::Get().pool_size);
-    
-    std::cout << "[Test] Formatting..." << std::endl;
-    format_shared_memory(shm.get_base());
+    std::cout << "[Test] Pool Size: " << config.pool_size << std::endl;
+    std::cout << "[Test] Page Size: " << config.page_size << std::endl;
 
-    PageAllocator allocator(shm.get_base());
-    uint32_t total = allocator.get_total_count();
-    std::cout << "[Test] Total Pages: " << total << std::endl;
+    try {
+        // --- 2. 初始化共享内存与格式化 ---
+        shm_unlink("/tachyon_alloc_test");
+        SharedMemoryManager shm("/tachyon_alloc_test", config.pool_size);
+        
+        std::cout << "[Test] Formatting shared memory..." << std::endl;
+        format_shared_memory(shm.get_base());
 
-    // 2. 测试分配 (Alloc)
-    std::cout << "[Test] Allocating all pages..." << std::endl;
-    std::vector<uint32_t> allocated_offsets;
-    
-    for (uint32_t i = 0; i < total; ++i) {
-        uint32_t offset = allocator.allocate();
-        if (offset == TachyonConfig::NULL_OFFSET) {
-            std::cerr << "FAIL: Premature OOM at index " << i << std::endl;
+        PageAllocator allocator(shm.get_base());
+        uint32_t total = allocator.get_total_count();
+        std::cout << "[Test] Total Available Pages: " << total << std::endl;
+        
+        if (total < 1) {
+            std::cerr << "FAIL: Pool size is too small to contain even one page." << std::endl;
             return 1;
         }
-        allocated_offsets.push_back(offset);
-    }
-    
-    if (allocator.get_used_count() != total) {
-        std::cerr << "FAIL: Used count mismatch." << std::endl;
-        return 1;
-    }
 
-    // 3. 测试 OOM (应该失败)
-    if (allocator.allocate() != TachyonConfig::NULL_OFFSET) {
-        std::cerr << "FAIL: Should be OOM but allocated successfully." << std::endl;
-        return 1;
-    }
-    std::cout << "  -> PASS: OOM handled correctly." << std::endl;
+        // --- 3. 满载分配测试 (Alloc) ---
+        std::cout << "[Test] Allocating all " << total << " pages..." << std::endl;
+        std::vector<uint32_t> allocated_offsets;
+        
+        for (uint32_t i = 0; i < total; ++i) {
+            uint32_t offset = allocator.allocate();
+            if (offset == TachyonConfig::NULL_OFFSET) {
+                std::cerr << "FAIL: Unexpected OOM at index " << i << std::endl;
+                return 1;
+            }
+            allocated_offsets.push_back(offset);
+        }
+        
+        assert(allocator.get_used_count() == total);
+        std::cout << "  -> PASS: Successfully allocated all pages." << std::endl;
 
-    // 4. 测试回收 (Free)
-    std::cout << "[Test] Deallocating..." << std::endl;
-    // 释放最后一个分配的页
-    uint32_t last_offset = allocated_offsets.back();
-    allocator.deallocate(last_offset);
-    
-    if (allocator.get_used_count() != total - 1) {
-        std::cerr << "FAIL: Used count did not decrease." << std::endl;
-        return 1;
-    }
+        // --- 4. 边界测试：内存溢出 (OOM) ---
+        if (allocator.allocate() != TachyonConfig::NULL_OFFSET) {
+            std::cerr << "FAIL: Should have returned NULL_OFFSET (OOM)." << std::endl;
+            return 1;
+        }
+        std::cout << "  -> PASS: OOM handled correctly." << std::endl;
 
-    // 5. 测试复用 (Reuse)
-    // 再次分配，应该拿到刚刚释放的那个页 (LIFO)
-    uint32_t new_offset = allocator.allocate();
-    if (new_offset != last_offset) {
-        std::cout << "WARN: Allocator is not strictly LIFO (Expected " << last_offset << ", got " << new_offset << ")" << std::endl;
-        // 注意：如果你实现了 LIFO，这里应该是相等的。如果是 FIFO，则不同。
-        // 我们现在的实现是 LIFO (Push Head / Pop Head)。
-    } else {
-        std::cout << "  -> PASS: Memory reuse verified (LIFO)." << std::endl;
+        // --- 5. 释放测试 (Free) ---
+        std::cout << "[Test] Deallocating last allocated page..." << std::endl;
+        uint32_t last_offset = allocated_offsets.back();
+        allocator.deallocate(last_offset);
+        
+        if (allocator.get_used_count() != total - 1) {
+            std::cerr << "FAIL: Used count did not decrease after deallocation." << std::endl;
+            return 1;
+        }
+        std::cout << "  -> PASS: Deallocation updated used_count." << std::endl;
+
+        // --- 6. 复用测试 (Reuse & LIFO) ---
+        std::cout << "[Test] Verifying LIFO reuse..." << std::endl;
+        uint32_t new_offset = allocator.allocate();
+        
+        if (new_offset != last_offset) {
+            // 如果你的链表是插入头部、从头部弹出，那么它应该是 LIFO
+            std::cerr << "FAIL: Expected to reuse offset " << last_offset 
+                      << ", but got " << new_offset << std::endl;
+            return 1;
+        }
+        std::cout << "  -> PASS: Memory reuse verified (LIFO behavior)." << std::endl;
+
+    } catch (const std::exception& e) {
+        std::cerr << "FATAL: Exception caught: " << e.what() << std::endl;
+        return 1;
     }
 
     std::cout << "\n>>> ALL ALLOCATION TESTS PASSED <<<" << std::endl;
