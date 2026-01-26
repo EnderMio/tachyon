@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <thread>
+#include <immintrin.h>
 
 // 基于 atomic_flag 的自旋锁
 // 优点：它是 C++ 标准唯一保证 "lock-free" 的原子类型，非常适合共享内存
@@ -10,13 +11,17 @@ struct SpinLock {
     std::atomic_flag flag = ATOMIC_FLAG_INIT;
 
     void lock() {
-        // test_and_set: 将 flag 设为 true，并返回旧值
-        // 如果旧值是 true (有人占着锁)，就一直循环
-        // memory_order_acquire: 保证获得锁之后的读写不会被重排到获得锁之前
         while (flag.test_and_set(std::memory_order_acquire)) {
-            // 优化：在自旋时让出 CPU 时间片
-            // 防止在单核或高负载机器上死锁或空转导致 CPU 100%
-            std::this_thread::yield();
+            // 1. 乐观自旋 (Spin Loop)
+            for (int i = 0; i < 128; ++i) {
+                if (!flag.test(std::memory_order_relaxed)) break;
+                _mm_pause(); // 告诉 CPU 这是一个自旋循环，降低功耗并优化流水线
+            }
+            
+            // 2. 如果还拿不到，再让出 CPU
+            if (flag.test(std::memory_order_relaxed)) {
+                std::this_thread::yield();
+            }
         }
     }
 
