@@ -1,7 +1,13 @@
 #pragma once
 #include <atomic>
 #include <thread>
-#include <immintrin.h>
+
+// 1. 根据架构引入头文件
+#if defined(__x86_64__) || defined(_M_X64)
+    #include <immintrin.h> // Intel SSE2: _mm_pause
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    // ARM64 不需要特殊头文件来使用 asm yield
+#endif
 
 // 基于 atomic_flag 的自旋锁
 // 优点：它是 C++ 标准唯一保证 "lock-free" 的原子类型，非常适合共享内存
@@ -15,7 +21,17 @@ struct SpinLock {
             // 1. 乐观自旋 (Spin Loop)
             for (int i = 0; i < 128; ++i) {
                 if (!flag.test(std::memory_order_relaxed)) break;
-                _mm_pause(); // 告诉 CPU 这是一个自旋循环，降低功耗并优化流水线
+            
+                // 2. 架构特定的 CPU Pause 指令
+                #if defined(__x86_64__) || defined(_M_X64)
+                    _mm_pause(); // Intel: 提示 CPU 这是一个自旋循环，节省功耗
+                #elif defined(__aarch64__) || defined(_M_ARM64)
+                    // ARM64: ISB (Instruction Synchronization Barrier) 或 YIELD
+                    // Linux 内核通常使用 yield 指令提示 CPU 让出流水线
+                    asm volatile("yield" ::: "memory");
+                #else
+                    // 其他架构 (如 RISC-V) 或兜底：什么都不做，纯空转
+                #endif
             }
             
             // 2. 如果还拿不到，再让出 CPU
