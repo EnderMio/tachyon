@@ -57,12 +57,11 @@ void format_shared_memory(void* base_ptr) {
     sb->max_files = max_files;
     sb->total_pages = total_pages;
     sb->used_pages = 0;
-    
     sb->meta_area_offset = offset_meta_start;
     sb->free_list_head = offset_page_desc_start;
     sb->dirty_list_head = TachyonConfig::NULL_OFFSET;
-
     sb->file_free_head = 0;
+    sb->ring_buffer.init();
 
     // 6. 初始化 FileMeta 区域 (清零)
     char* base_char = static_cast<char*>(base_ptr);

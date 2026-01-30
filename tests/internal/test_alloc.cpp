@@ -12,7 +12,7 @@ int main() {
     // 设置极小内存池以触发边界条件
     setenv("TACHYON_MAX_FILES", "10", 1);       // 减少文件元数据占用的空间
     setenv("TACHYON_PAGE_SIZE", "4096", 1);     // 4KB 每页
-    setenv("TACHYON_POOL_SIZE", "32768", 1);    // 32KB 总池
+    setenv("TACHYON_POOL_SIZE", "131072", 1);
     
     // 强制重载配置并读取
     TachyonConfig::Reload();

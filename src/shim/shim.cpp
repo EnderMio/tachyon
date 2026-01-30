@@ -43,6 +43,7 @@ struct TachyonShimContext {
     std::unique_ptr<SharedMemoryManager> shm;
     std::unique_ptr<FileRegistry> registry;
     std::unique_ptr<PageAllocator> allocator;
+    SuperBlock* sb = nullptr;
     bool ready = false;
 
     static TachyonShimContext& Get() {
@@ -62,6 +63,8 @@ struct TachyonShimContext {
                 fprintf(stderr, "[Tachyon] Initializing Shared Memory Layout...\n");
                 format_shared_memory(shm->get_base());
             }
+
+            sb = static_cast<SuperBlock*>(shm->get_base());
 
             registry = std::make_unique<FileRegistry>(shm->get_base());
             allocator = std::make_unique<PageAllocator>(shm->get_base());
@@ -190,7 +193,20 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
 
         // 更新状态
         page->data_len = std::max(page->data_len, (uint32_t)(offset_in_page + to_write));
-        page->is_dirty = true; // 标记脏页 (Day 11 关键点)
+        
+        // 【关键修改】脏页追踪逻辑
+        if (!page->is_dirty) {
+            page->is_dirty = true;
+            
+            // 推送事件到 Ring Buffer
+            // 我们只需要通知 "这个页脏了"，后台 Worker 会去处理
+            // 如果队列满了，目前策略是：忙等待 (Backpressure) 或者 丢弃(不可取)
+            // 简单的自旋重试：
+            int retries = 0;
+            while (!ctx.sb->ring_buffer.push(EventType::WRITE_PAGE, page_addr_offset)) {
+                if (++retries % 100 == 0) std::this_thread::yield(); // 满了就让出 CPU
+            }
+        }
 
         src += to_write;
         handle->cursor += to_write;
