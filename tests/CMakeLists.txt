@@ -2,12 +2,13 @@
 # Tachyon 测试子项目配置
 # =========================================================
 
-# 引入 GoogleTest 发现功能
+# 开启测试功能
+enable_testing()
 include(GoogleTest)
 
 # =========================================================
-# 1. 标准单元测试 (Unit Tests)
-#    针对外部接口，整合多个测试文件到一个二进制程序中
+# 1. 标准单元测试 (Unit Tests - 使用 GoogleTest)
+#    这些测试文件里包含 TEST() 宏，没有 main 函数
 # =========================================================
 add_executable(unit_tests 
     unit/test_memory_pool.cpp 
@@ -19,54 +20,51 @@ target_link_libraries(unit_tests PRIVATE
     GTest::gtest_main
 )
 
-# 单元测试也应该能看到 src，以便某些内联工具类的使用
 target_include_directories(unit_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
-# 自动扫描并注册测试用例
+# GTest 专属命令：自动发现测试用例
 gtest_discover_tests(unit_tests)
 
 
 # =========================================================
-# 2. 内部白盒测试 (Internal Tests) 助手宏
-#    用于快速创建针对 src/core/ 私有实现的测试
+# 2. 内部白盒测试 (Internal Tests - 独立可执行程序)
+#    这些是你手写的带 main() 的程序，使用 assert 验证
 # =========================================================
-function(tachyon_add_internal_test target_name source_file)
+
+# 定义一个宏来简化 standalone 测试的添加
+# 参数：target_name (可执行文件名), source_file (源文件)
+function(tachyon_add_standalone_test target_name source_file)
     add_executable(${target_name} ${source_file})
     
-    # 链接逻辑：核心库 + GTest + 系统动态链接库
+    # 链接核心库 + 系统库 (dl/rt)
+    # 注意：这里不需要链接 GTest::gtest_main，因为它们有自己的 main()
     target_link_libraries(${target_name} PRIVATE 
         tachyon_core 
-        GTest::gtest_main 
         ${CMAKE_DL_LIBS}
     )
     
     # 赋予访问 src/ 私有头文件的权限
     target_include_directories(${target_name} PRIVATE ${CMAKE_SOURCE_DIR}/src)
     
-    # 自动注册到 CTest
-    gtest_discover_tests(${target_name})
+    # 【关键修改】使用 add_test 而不是 gtest_discover_tests
+    # 这只是告诉 CTest："运行这个命令，如果返回 0 就算 Pass"
+    add_test(NAME ${target_name} COMMAND ${target_name})
 endfunction()
 
-
-# =========================================================
-# 3. 注册各个内部测试用例
-# =========================================================
+# ---------------------------------------------------------
+# 注册独立测试用例
+# ---------------------------------------------------------
 
 # 内存布局验证
-tachyon_add_internal_test(test_layout internal/test_layout.cpp)
+tachyon_add_standalone_test(test_layout internal/test_layout.cpp)
 
 # 分配器逻辑验证
-tachyon_add_internal_test(test_alloc internal/test_alloc.cpp)
+tachyon_add_standalone_test(test_alloc internal/test_alloc.cpp)
 
 # 并发压力测试
-tachyon_add_internal_test(test_concurrency internal/test_concurrency.cpp)
+tachyon_add_standalone_test(test_concurrency internal/test_concurrency.cpp)
 
-# 共享内存基础验证 (补齐你 tests/internal 目录下的文件)
+# 共享内存基础验证 (如果有的话)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/internal/test_shm.cpp")
-    tachyon_add_internal_test(test_shm internal/test_shm.cpp)
+    tachyon_add_standalone_test(test_shm internal/test_shm.cpp)
 endif()
-
-# =========================================================
-# 4. 集成测试 (Integration Tests) - 预留
-# =========================================================
-# 如果以后有跨进程的集成测试，可以在这里添加
