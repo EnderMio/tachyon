@@ -31,3 +31,17 @@ target_link_libraries(tachyon_shim PRIVATE tachyon_core ${CMAKE_DL_LIBS})
 
 # 这里的定义是为了确保 shim 知道它正在被编译
 target_compile_definitions(tachyon_shim PRIVATE TACHYON_BUILD_SHIM)
+
+# ------------------------------------------
+# 3. 模拟消费者 (Mock Worker)
+#    用于调试 IPC 和 RingBuffer 消费逻辑
+# ------------------------------------------
+add_executable(tachyon_worker worker/mock_worker.cpp core/config.cpp)
+
+target_link_libraries(tachyon_worker PRIVATE 
+    tachyon_core 
+    ${CMAKE_DL_LIBS}
+)
+
+# 确保能找到头文件
+target_include_directories(tachyon_worker PRIVATE ${CMAKE_SOURCE_DIR}/src)
