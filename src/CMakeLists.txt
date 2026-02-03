@@ -1,24 +1,40 @@
+# [src/CMakeLists.txt]
+
+# ==========================================
+# 0. 全局依赖查找 (提到最前面)
+# ==========================================
+# 查找 Zstd 库 (OpenSSL 静态库的底层依赖)
+find_library(ZSTD_LIB zstd)
+if(NOT ZSTD_LIB)
+    message(STATUS "Zstd library not found via find_library, using manual flag")
+    set(ZSTD_LIB -lzstd)
+else()
+    message(STATUS "Found Zstd: ${ZSTD_LIB}")
+endif()
+
 # ------------------------------------------
 # 1. 核心逻辑库 (Static Library)
-#    包含：内存池、S3客户端、环形队列
 # ------------------------------------------
 file(GLOB_RECURSE CORE_SOURCES "core/*.cpp")
 
 add_library(tachyon_core STATIC ${CORE_SOURCES})
 
-# 包含路径配置
 target_include_directories(tachyon_core PUBLIC 
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src>
     $<INSTALL_INTERFACE:include>
 )
 
-# 链接 AWS SDK
-#target_link_libraries(tachyon_core PUBLIC AWS::aws-cpp-sdk-s3 AWS::aws-cpp-sdk-transfer)
+# 【关键修改】将 Zstd 作为 PUBLIC 依赖加入这里
+# 这样任何链接 tachyon_core 的目标 (Worker, Shim, Test) 都会自动获得 Zstd
+target_link_libraries(tachyon_core PUBLIC 
+    aws-cpp-sdk-s3 
+    aws-cpp-sdk-transfer
+    ${ZSTD_LIB} 
+)
 
 # ------------------------------------------
 # 2. 拦截层库 (Shared Library / LD_PRELOAD)
-#    包含：dlsym 钩子, fopencookie
 # ------------------------------------------
 add_library(tachyon_shim SHARED shim/shim.cpp core/config.cpp)
 
@@ -26,22 +42,18 @@ target_include_directories(tachyon_shim PRIVATE
     ${CMAKE_SOURCE_DIR}/src
 )
 
-# 链接核心库与动态链接库 (dl)
 target_link_libraries(tachyon_shim PRIVATE tachyon_core ${CMAKE_DL_LIBS})
 
-# 这里的定义是为了确保 shim 知道它正在被编译
 target_compile_definitions(tachyon_shim PRIVATE TACHYON_BUILD_SHIM)
 
-# ------------------------------------------
-# 3. 模拟消费者 (Mock Worker)
-#    用于调试 IPC 和 RingBuffer 消费逻辑
-# ------------------------------------------
-add_executable(tachyon_worker worker/mock_worker.cpp core/config.cpp)
+# ==========================================
+# 3. S3 异步上传 Worker
+# ==========================================
+add_executable(tachyon_worker worker/s3_worker.cpp core/config.cpp)
 
 target_link_libraries(tachyon_worker PRIVATE 
     tachyon_core 
     ${CMAKE_DL_LIBS}
 )
 
-# 确保能找到头文件
 target_include_directories(tachyon_worker PRIVATE ${CMAKE_SOURCE_DIR}/src)

@@ -19,7 +19,9 @@ endif()
 # 2. 依赖管理
 # ==========================================
 # 寻找 AWS SDK
-#find_package(AWSSDK REQUIRED COMPONENTS s3 transfer)
+find_package(ZLIB REQUIRED)
+find_package(AWSSDK REQUIRED COMPONENTS s3 transfer)
+
 # 引入 GTest (建议使用 FetchContent 自动下载，保持环境一致性)
 include(FetchContent)
 FetchContent_Declare(
