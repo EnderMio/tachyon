@@ -68,3 +68,6 @@ tachyon_add_standalone_test(test_concurrency internal/test_concurrency.cpp)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/internal/test_shm.cpp")
     tachyon_add_standalone_test(test_shm internal/test_shm.cpp)
 endif()
+
+# 注册集成测试 demo
+tachyon_add_standalone_test(demo_main integration/demo_main.cpp)

@@ -325,8 +325,31 @@ int shim_fclose(void* cookie) {
     SHIM_EXCEPTION_GUARD_BEGIN
 
     auto* handle = static_cast<TachyonHandle*>(cookie);
-    // 注意：fclose 不会释放共享内存里的文件，只是关闭当前句柄
-    // 数据持久化由后续的后台线程负责
+    
+    // 1. 获取上下文以访问 RingBuffer 和 SHM 管理器
+    auto& ctx = TachyonShimContext::Get();
+
+    // 仅当上下文就绪且 Handle 有效时才推送事件
+    if (ctx.ready && handle && handle->meta) {
+        // 【关键】计算 FileMeta 在共享内存中的偏移量
+        // Worker 接收到此 Offset 后，可以反向解析出 FileMeta 指针，读取文件名和大小
+        size_t meta_offset_raw = ctx.shm->get_offset(handle->meta);
+        uint32_t meta_offset = static_cast<uint32_t>(meta_offset_raw);
+
+        // 2. 推送 FILE_CLOSE 事件到 Ring Buffer
+        // 这是一个“同步屏障”事件，绝不能丢失。
+        // 如果队列满，必须自旋等待 (Backpressure)，直到推入成功。
+        int retries = 0;
+        while (!ctx.sb->ring_buffer.push(EventType::FILE_CLOSE, meta_offset)) {
+            // 简单的指数退避或让出 CPU，避免死锁整个核心
+            if (++retries % 100 == 0) {
+                std::this_thread::yield();
+            }
+        }
+    }
+
+    // 3. 原有逻辑：清理进程内的句柄对象
+    // 注意：不要在这里释放 shared memory 里的 FileMeta，那是由 Worker 处理完上传后负责的
     delete handle;
     return 0;
 
@@ -377,6 +400,33 @@ FILE* fopen(const char* path, const char* mode) {
             // 处理 append 模式
             if (strchr(mode, 'a')) {
                 handle->cursor = meta->file_size;
+            } else if (strchr(mode, 'w')) { // 2. [完整实现] 处理覆盖写模式 'w' (Truncate)
+                // --- 核心逻辑：回收旧页链表 (Deallocate Chain) ---
+                uint32_t current_offset = meta->first_page_offset;
+
+                // 遍历链表直到末尾
+                while (current_offset != TachyonConfig::NULL_OFFSET) {
+                    // 1. 获取当前页的内存指针
+                    // 注意：必须先通过 offset 拿到 Page* 才能读取 next_offset
+                    Page* page = static_cast<Page*>(ctx.get_ptr(current_offset));
+                    
+                    // 2. 保存下一页的偏移量 
+                    // (重要：一旦调用 deallocate，当前 page 的内容可能被分配器覆写或修改，所以要先存下来)
+                    uint32_t next_offset = page->next_offset;
+
+                    // 3. 将当前页归还给空闲链表 (Free List)
+                    ctx.allocator->deallocate(current_offset);
+
+                    // 4. 移动到下一页
+                    current_offset = next_offset;
+                }
+
+                // --- 重置元数据状态 ---
+                // 现在文件已不占用任何数据页
+                meta->first_page_offset = TachyonConfig::NULL_OFFSET;
+                meta->last_page_offset = TachyonConfig::NULL_OFFSET; // 修正：同时也重置 last_page
+                meta->file_size = 0;
+                handle->cursor = 0;
             }
 
             // 返回伪造的 FILE*
