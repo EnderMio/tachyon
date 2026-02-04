@@ -71,3 +71,7 @@ endif()
 
 # 注册集成测试 demo
 tachyon_add_standalone_test(demo_main integration/demo_main.cpp)
+
+tachyon_add_standalone_test(demo_main_large integration/demo_main_large.cpp)
+
+tachyon_add_standalone_test(bench_throughput benchmarks/bench_throughput.cpp)
