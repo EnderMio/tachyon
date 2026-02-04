@@ -4,6 +4,7 @@
 #include <atomic>
 #include <csignal>
 #include <sstream>
+#include <streambuf> // 必须包含
 
 // AWS SDK Headers
 #include <aws/core/Aws.h>
@@ -16,138 +17,157 @@
 #include "core/layout.hpp"
 #include "core/ring_buffer.hpp"
 #include "core/config.hpp"
-#include "core/allocator.hpp" // 如果需要 Page 定义
+#include "core/allocator.hpp" 
 
-// 全局运行标记
 std::atomic<bool> g_running{true};
 
 void signal_handler(int) {
     g_running = false;
 }
 
-// 简单的 S3 上传封装
-bool upload_to_s3(const Aws::S3::S3Client& s3_client, 
-                  const std::string& bucket, 
-                  const std::string& key, 
-                  const char* data, 
-                  size_t size) {
-    Aws::S3::Model::PutObjectRequest request;
-    request.SetBucket(bucket.c_str());
-    request.SetKey(key.c_str());
-
-    // 零拷贝流封装 (使用 AWS StringStream)
-    auto input_data = Aws::MakeShared<Aws::StringStream>("PutObjectInputStream");
-    input_data->write(data, size);
-    request.SetBody(input_data);
-
-    auto outcome = s3_client.PutObject(request);
-    if (!outcome.IsSuccess()) {
-        std::cerr << "[S3] Error: " << outcome.GetError().GetMessage() << std::endl;
-        return false;
+// ---------------------------------------------------------
+// 自定义 Streambuf：实现零拷贝链表读取
+// ---------------------------------------------------------
+class TachyonPageStreambuf : public std::streambuf {
+public:
+    TachyonPageStreambuf(SharedMemoryManager& shm, uint32_t first_page_offset, size_t total_size)
+        : shm_(shm), current_page_offset_(first_page_offset), bytes_remaining_(total_size) {
+        load_current_page();
     }
-    return true;
-}
 
+private:
+    int_type underflow() override {
+        if (bytes_remaining_ == 0) return traits_type::eof();
+
+        // 移动到下一页
+        if (current_page_ptr_) {
+            current_page_offset_ = current_page_ptr_->next_offset;
+        }
+
+        if (current_page_offset_ == TachyonConfig::NULL_OFFSET) return traits_type::eof();
+
+        load_current_page();
+
+        if (this->gptr() == this->egptr()) return traits_type::eof();
+
+        return traits_type::to_int_type(*this->gptr());
+    }
+
+    void load_current_page() {
+        if (current_page_offset_ == TachyonConfig::NULL_OFFSET || bytes_remaining_ == 0) {
+            setg(nullptr, nullptr, nullptr);
+            return;
+        }
+
+        current_page_ptr_ = reinterpret_cast<Page*>(shm_.get_ptr(current_page_offset_));
+        char* data_start = static_cast<char*>(shm_.get_ptr(current_page_ptr_->data_offset));
+        
+        // 计算当前页有效读取长度
+        size_t bytes_in_page = std::min((size_t)current_page_ptr_->data_len, bytes_remaining_);
+        
+        setg(data_start, data_start, data_start + bytes_in_page);
+        bytes_remaining_ -= bytes_in_page;
+    }
+
+    SharedMemoryManager& shm_;
+    uint32_t current_page_offset_;
+    Page* current_page_ptr_ = nullptr;
+    size_t bytes_remaining_;
+};
+
+// ---------------------------------------------------------
+// 辅助类：绑定 Streambuf 和 IOStream 的生命周期
+// ---------------------------------------------------------
+class TachyonStream : public Aws::IOStream {
+public:
+    TachyonStream(SharedMemoryManager& shm, uint32_t first_page_offset, size_t total_size)
+        : Aws::IOStream(&buffer_), 
+          buffer_(shm, first_page_offset, total_size) {}
+
+private:
+    TachyonPageStreambuf buffer_;
+};
+
+// ---------------------------------------------------------
+// Main Worker Loop
+// ---------------------------------------------------------
 int main() {
-    // 1. 初始化 AWS SDK
     Aws::SDKOptions options;
     Aws::InitAPI(options);
-
-    // 捕获 Ctrl+C
     std::signal(SIGINT, signal_handler);
 
     try {
-        // 2. 加载配置并连接共享内存
-        TachyonConfig::Get(); // Load env
+        TachyonConfig::Get(); 
         
         std::cout << "[Worker] Connecting to Shared Memory..." << std::endl;
         SharedMemoryManager shm("tachyon_shm_pool", TachyonConfig::Get().pool_size);
 
-        // 如果是 Worker 意外创建了共享内存（通常应由 Shim 创建），则格式化它
         if (shm.is_creator()) {
             std::cout << "[Worker] Initializing Shared Memory Layout..." << std::endl;
             format_shared_memory(shm.get_base());
         }
         
         auto* sb = static_cast<SuperBlock*>(shm.get_base());
-        
-        // 校验 Magic Number
         if (sb->magic != TACHYON_MAGIC) {
-            std::cerr << "[Worker] Error: Invalid Magic Number! Is Shim running?" << std::endl;
+            std::cerr << "[Worker] Error: Invalid Magic Number!" << std::endl;
             Aws::ShutdownAPI(options);
             return 1;
         }
 
-        // 2. 配置 S3 Client
-        // [修正 1] 使用 S3 专用配置类 (S3ClientConfiguration)
         Aws::S3::S3ClientConfiguration clientConfig;
         clientConfig.endpointOverride = "http://host.orb.internal:9000"; 
         clientConfig.scheme = Aws::Http::Scheme::HTTP; 
-        
-        // [修正 2] 关键：MinIO 本地调试必须关闭虚拟主机寻址 (Virtual Addressing)
-        // 开启 (True): http://bucket-name.127.0.0.1:9000/key (本地无法解析子域名)
-        // 关闭 (False): http://127.0.0.1:9000/bucket-name/key (Path Style)
         clientConfig.useVirtualAddressing = false;
 
         std::cout << "[Worker] Configuring S3 Client..." << std::endl;
 
-        // [修正 3] 适配 SDK 1.11+ 构造函数签名
-        // 签名: S3Client(Credentials, EndpointProvider, S3ClientConfiguration)
         Aws::S3::S3Client s3_client(
             Aws::Auth::AWSCredentials("minioadmin", "minioadmin"), 
-            nullptr, // 传入 nullptr 以使用默认 Endpoint Provider
+            nullptr, 
             clientConfig
         );
 
         const std::string bucket_name = "tachyon-data";
+        std::cout << "[Worker] S3 Client Ready. Watching RingBuffer..." << std::endl;
 
-        std::cout << "[Worker] S3 Client Ready. Endpoint: " << clientConfig.endpointOverride << std::endl;
-        std::cout << "[Worker] Watching RingBuffer..." << std::endl;
-
-        // 4. 消费循环
         while (g_running) {
             BufferEvent evt;
-            
             if (sb->ring_buffer.pop(evt)) {
                 if (evt.type == EventType::FILE_CLOSE) {
-                    // 计算 FileMeta 的地址
                     FileMeta* meta = reinterpret_cast<FileMeta*>(
                         static_cast<char*>(shm.get_base()) + evt.page_offset
                     );
-                    
-                    if (meta->file_size > 0) {
+
+                    if (meta->file_size > 0 && meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
                         std::cout << "[Upload] Syncing " << meta->filename << " (" << meta->file_size << " bytes)..." << std::endl;
-                        
-                        // TODO: 完整实现需要遍历 meta->first_page_offset 的链表并拼接数据
-                        // 当前原型仅处理单个 Page 的情况 (小文件)
-                        
-                        if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
-                            // 计算 Page 结构体的地址
-                            // 注意：这里假设 shm.get_base() + offset 是准确的
-                            // 如果 SharedMemoryManager 提供了 get_ptr(offset) 方法更好，这里使用基础指针运算以确保兼容性
-                            Page* page = reinterpret_cast<Page*>(
-                                static_cast<char*>(shm.get_base()) + meta->first_page_offset
-                            );
 
-                            // 计算实际数据区的地址
-                            char* data_ptr = static_cast<char*>(shm.get_base()) + page->data_offset;
-                            
-                            // 上传
-                            // filename + 1 是为了去掉路径开头的 '/' (例如 /abc.txt -> abc.txt)
-                            // 否则 S3 可能会创建一个空的根目录文件夹
-                            const char* s3_key = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
+                        Aws::S3::Model::PutObjectRequest request;
+                        request.SetBucket(bucket_name.c_str());
+                        const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
+                        request.SetKey(key_name);
 
-                            if (upload_to_s3(s3_client, bucket_name, s3_key, data_ptr, meta->file_size)) { 
-                                std::cout << "[Upload] Success: " << s3_key << std::endl;
-                            }
+                        // 【关键修改】使用 TachyonStream
+                        auto stream_ptr = Aws::MakeShared<TachyonStream>(
+                            "PutObjectInputStream", 
+                            shm, 
+                            meta->first_page_offset, 
+                            meta->file_size
+                        );
+
+                        request.SetBody(stream_ptr);
+
+                        request.SetContentLength(static_cast<long long>(meta->file_size));
+
+                        auto outcome = s3_client.PutObject(request);
+                        
+                        if (outcome.IsSuccess()) {
+                            std::cout << "[Upload] Success: " << key_name << std::endl;
+                        } else {
+                            std::cerr << "[Upload] Failed: " << outcome.GetError().GetMessage() << std::endl;
                         }
-                    } else {
-                        std::cout << "[Upload] Skipped empty file: " << meta->filename << std::endl;
                     }
                 }
-                // 这里可以扩展处理其他事件，如 WRITE_PAGE
             } else {
-                // 队列为空，自适应休眠
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
@@ -158,8 +178,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "[Worker] Exiting." << std::endl;
-    // 5. 清理 AWS SDK
     Aws::ShutdownAPI(options);
     return 0;
 }
