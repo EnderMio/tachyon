@@ -57,3 +57,15 @@ target_link_libraries(tachyon_worker PRIVATE
 )
 
 target_include_directories(tachyon_worker PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# ==========================================
+# 4. 运维工具
+# ==========================================
+add_executable(tachyon_recover tools/tachyon_recover.cpp core/config.cpp)
+
+target_link_libraries(tachyon_recover PRIVATE 
+    tachyon_core 
+    ${CMAKE_DL_LIBS}
+)
+
+target_include_directories(tachyon_recover PRIVATE ${CMAKE_SOURCE_DIR}/src)

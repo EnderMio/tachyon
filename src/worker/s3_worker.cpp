@@ -18,6 +18,7 @@
 #include "core/ring_buffer.hpp"
 #include "core/config.hpp"
 #include "core/allocator.hpp" 
+#include "core/file_registry.hpp"
 
 std::atomic<bool> g_running{true};
 
@@ -116,6 +117,7 @@ int main() {
 
         // 实例化 Allocator 用于回收内存
         PageAllocator allocator(shm.get_base());
+        FileRegistry registry(shm.get_base());
 
         Aws::S3::S3ClientConfiguration clientConfig;
         clientConfig.endpointOverride = "http://host.orb.internal:9000"; 
@@ -169,11 +171,7 @@ int main() {
                             // [核心修改] 触发内存回收
                             // S3 已经存好了，内存里的这一串 Page 可以归还给系统了
                             allocator.deallocate_chain(meta->first_page_offset);
-                            
-                            // [清理元数据] 
-                            meta->first_page_offset = TachyonConfig::NULL_OFFSET;
-                            meta->last_page_offset = TachyonConfig::NULL_OFFSET;
-                            meta->file_size = 0;
+                            registry.release_file(meta);
 
                             // [监控] 打印资源水位
                             std::cout << "[Resource] Memory Pool: " << allocator.get_free_count() 
