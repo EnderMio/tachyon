@@ -18,11 +18,21 @@ public:
     // 释放一个页 (传入偏移量)
     void deallocate(uint32_t page_offset);
 
+    // 批量回收整条链表
+    // 参数 head_offset: 文件元数据中的 first_page_offset
+    // 效率优化：只获取一次锁即可回收整个文件占用的所有页面
+    void deallocate_chain(uint32_t head_offset);
+
     // 获取当前已用页数 (用于监控)
     uint32_t get_used_count() const;
     
     // 获取总页数
     uint32_t get_total_count() const;
+
+    // 获取当前空闲页数量 (用于监控)
+    uint32_t get_free_count() const {
+        return sb_->total_pages - sb_->used_pages;
+    }
 
 private:
     void* base_ptr_;

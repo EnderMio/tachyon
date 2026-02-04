@@ -127,11 +127,27 @@ uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Pa
     while (current_idx < target_page_idx || current_page_offset == TachyonConfig::NULL_OFFSET) {
         if (!allocate_if_missing) return TachyonConfig::NULL_OFFSET; // 读操作不分配
 
-        // 分配新页
-        uint32_t new_page_offset = ctx.allocator->allocate();
-        if (new_page_offset == TachyonConfig::NULL_OFFSET) {
-            errno = ENOSPC; // No space left on device
-            return TachyonConfig::NULL_OFFSET;
+        // [核心修改] 循环请求分配，直到成功
+        uint32_t new_page_offset = TachyonConfig::NULL_OFFSET;
+        int retry_count = 0;
+
+        while (true) {
+            new_page_offset = ctx.allocator->allocate();
+            
+            // 分配成功，跳出等待
+            if (new_page_offset != TachyonConfig::NULL_OFFSET) {
+                break;
+            }
+
+            // 分配失败 (OOM)，说明 Worker 还没来得及回收
+            // 策略：指数退避或固定睡眠，等待 Worker 释放内存
+            if (retry_count % 200 == 0) {
+                // 每等待 2秒 (200 * 10ms) 打印一次告警，方便观察背压生效
+                fprintf(stderr, "[Tachyon-Shim] Memory Pool Full! Blocking application to wait for reclaim...\n");
+            }
+            
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            retry_count++;
         }
 
         // 链接到链表
@@ -401,24 +417,10 @@ FILE* fopen(const char* path, const char* mode) {
             if (strchr(mode, 'a')) {
                 handle->cursor = meta->file_size;
             } else if (strchr(mode, 'w')) { // 2. [完整实现] 处理覆盖写模式 'w' (Truncate)
-                // --- 核心逻辑：回收旧页链表 (Deallocate Chain) ---
-                uint32_t current_offset = meta->first_page_offset;
-
-                // 遍历链表直到末尾
-                while (current_offset != TachyonConfig::NULL_OFFSET) {
-                    // 1. 获取当前页的内存指针
-                    // 注意：必须先通过 offset 拿到 Page* 才能读取 next_offset
-                    Page* page = static_cast<Page*>(ctx.get_ptr(current_offset));
-                    
-                    // 2. 保存下一页的偏移量 
-                    // (重要：一旦调用 deallocate，当前 page 的内容可能被分配器覆写或修改，所以要先存下来)
-                    uint32_t next_offset = page->next_offset;
-
-                    // 3. 将当前页归还给空闲链表 (Free List)
-                    ctx.allocator->deallocate(current_offset);
-
-                    // 4. 移动到下一页
-                    current_offset = next_offset;
+                // 使用批量回收接口，一次锁操作回收整条链表
+                // 相比原本的逐页回收，性能提升巨大且减少锁竞争
+                if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
+                    ctx.allocator->deallocate_chain(meta->first_page_offset);
                 }
 
                 // --- 重置元数据状态 ---

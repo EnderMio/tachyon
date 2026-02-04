@@ -177,6 +177,49 @@ void PageAllocator::deallocate(uint32_t page_offset) {
     }
 }
 
+// 批量回收实现
+void PageAllocator::deallocate_chain(uint32_t head_offset) {
+    if (head_offset == TachyonConfig::NULL_OFFSET) return;
+
+    // 1. 加全局锁 (这是唯一的锁开销)
+    std::lock_guard<SpinLock> guard(sb_->allocator_lock);
+
+    uint32_t current = head_offset;
+    uint32_t tail = head_offset; // 记录链表末尾
+    uint32_t count = 0;
+
+    // 2. 遍历链表：重置状态并寻找尾节点
+    // 虽然这里有循环，但这是纯内存访问，没有锁竞争，速度极快
+    while (current != TachyonConfig::NULL_OFFSET) {
+        Page* page = get_page_ptr(current);
+        
+        // [关键] 清除脏标记和长度，防止复用时被误认为是新数据
+        page->is_dirty = false;
+        page->data_len = 0; 
+        
+        tail = current;
+        current = page->next_offset;
+        count++;
+    }
+
+    // 3. 链表拼接 (O(1) 操作)
+    // 将整条回收链表挂载到 Free List 的头部
+    if (count > 0) {
+        Page* tail_page = get_page_ptr(tail);
+        
+        // 旧的 Free List 头变成了这串回收链表的下一个节点
+        tail_page->next_offset = sb_->free_list_head;
+        
+        // Free List 头指向这串回收链表的头
+        sb_->free_list_head = head_offset;
+
+        // 4. 更新全局计数
+        if (sb_->used_pages >= count) {
+            sb_->used_pages -= count;
+        }
+    }
+}
+
 uint32_t PageAllocator::get_used_count() const {
     return sb_->used_pages;
 }
