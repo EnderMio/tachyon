@@ -1,0 +1,15 @@
+#!/bin/bash
+
+# 1. 加载环境变量 (确保脚本在项目根目录运行，或者使用绝对路径)
+if [ -f "tachyon.env" ]; then
+    source tachyon.env
+else
+    echo "Error: 'tachyon.env' not found. Please run from project root."
+    exit 1
+fi
+
+# 2. 启动 Worker
+echo "[Script] Starting Tachyon Worker..."
+echo "[Script] S3 Target: $S3_BUCKET @ $S3_ENDPOINT"
+
+exec ${TACHYON_BUILD_DIR}/src/tachyon_worker "$@"

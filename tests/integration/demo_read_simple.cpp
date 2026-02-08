@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    printf("[Demo] fopen success! File handle: %p\n", fp);
+    printf("[Demo] fopen success! File handle: %p\n", reinterpret_cast<void*>(fp));
 
     // 2. 测试 fread (验证读取路径)
     // 目前预期：读取成功，但内容全为 0 (因为还没实现 S3 下载)
