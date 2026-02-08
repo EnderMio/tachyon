@@ -4,8 +4,9 @@
 #include <new>
 #include <algorithm>
 #include <mutex> // 用于 Reload 的安全性
+#include <iostream>
 
-// 辅助解析函数 (保持不变)
+// 辅助解析函数
 static size_t parse_size_env(const char* env_name, size_t default_val) {
     const char* val = getenv(env_name);
     if (val) {
@@ -15,17 +16,48 @@ static size_t parse_size_env(const char* env_name, size_t default_val) {
     return default_val;
 }
 
+// 辅助解析函数: 解析字符串
+static std::string get_env_string(const char* env_name, const char* default_val) {
+    const char* val = std::getenv(env_name);
+    return val ? std::string(val) : std::string(default_val);
+}
+
+// 辅助解析函数: 解析布尔值
+static bool get_env_bool(const char* env_name, bool default_val) {
+    const char* val = std::getenv(env_name);
+    if (!val) return default_val;
+    std::string s(val);
+    // 简单的真值判断
+    return s == "true" || s == "True" || s == "1" || s == "yes";
+}
+
 // 构造函数：真正的初始化逻辑
 TachyonConfig::TachyonConfig() {
+    // 1. 基础配置
     page_size = parse_size_env("TACHYON_PAGE_SIZE", DEFAULT_PAGE_SIZE);
     pool_size = parse_size_env("TACHYON_POOL_SIZE", DEFAULT_POOL_SIZE);
+    max_files = static_cast<uint32_t>(
+        parse_size_env("TACHYON_MAX_FILES", DEFAULT_MAX_FILES)
+    );
 
-    const char* prefix = getenv("TACHYON_PREFIX");
-    intercept_prefix = prefix ? prefix : "/tachyon/";
+    intercept_prefix = get_env_string("TACHYON_PREFIX", "/tachyon/");
 
-    // 解析 TACHYON_MAX_FILES，如果没设置则使用默认 1024
-    size_t files = parse_size_env("TACHYON_MAX_FILES", DEFAULT_MAX_FILES);
-    max_files = static_cast<uint32_t>(files);
+    // 2. S3 配置
+    // 默认值适配本地 minioadmin 环境
+    s3_endpoint = get_env_string("S3_ENDPOINT", "http://127.0.0.1:9000");
+    s3_bucket = get_env_string("S3_BUCKET", "tachyon-data");
+    s3_region = get_env_string("S3_REGION", "us-east-1");
+    
+    s3_access_key = get_env_string("S3_ACCESS_KEY", "minioadmin");
+    s3_secret_key = get_env_string("S3_SECRET_KEY", "minioadmin");
+    
+    s3_use_virtual_addressing = get_env_bool("S3_VIRTUAL_HOST", false);
+
+    // 打印配置以便调试 (仅在非 Release 模式下或通过环境变量控制)
+    if (std::getenv("TACHYON_DEBUG")) {
+        std::cout << "[Config] Pool: " << pool_size << ", Page: " << page_size 
+                  << ", S3 Endpoint: " << s3_endpoint << std::endl;
+    }
 }
 
 // Meyers Singleton 实现
@@ -37,7 +69,7 @@ const TachyonConfig& TachyonConfig::Get() {
     return instance;
 }
 
-// 【新增】重置功能 (仅用于测试)
+// 重置功能 (仅用于测试)
 // 这是一个“脏”操作，但对于单测非常必要
 void TachyonConfig::Reload() {
     //通过显式调用析构和placement new来重建单例

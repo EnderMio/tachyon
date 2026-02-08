@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 struct TachyonConfig {
     // 默认常量
@@ -13,7 +14,15 @@ struct TachyonConfig {
     size_t page_size;
     size_t pool_size;
     uint32_t max_files;
-    const char* intercept_prefix;
+    std::string intercept_prefix;
+
+    // S3 配置成员变量
+    std::string s3_endpoint;
+    std::string s3_bucket;
+    std::string s3_region;
+    std::string s3_access_key;
+    std::string s3_secret_key;
+    bool s3_use_virtual_addressing;
     
     // 获取单例的静态方法
     static const TachyonConfig& Get();
