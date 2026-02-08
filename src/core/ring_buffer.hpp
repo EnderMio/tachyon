@@ -15,6 +15,8 @@ struct BufferEvent {
     EventType type;
     uint32_t page_offset; // 涉及的页偏移量
     uint64_t timestamp;   // 预留：时间戳
+
+    std::atomic<uint64_t> sequence;
 };
 
 // 共享内存中的无锁环形队列
@@ -27,10 +29,19 @@ struct SharedRingBuffer {
     alignas(TACHYON_CACHE_LINE_SIZE) std::atomic<uint32_t> head; // 生产者写的位置
     alignas(TACHYON_CACHE_LINE_SIZE) std::atomic<uint32_t> tail; // 消费者读的位置
 
+    // 实现 MPSC 的关键：多个生产者通过 fetch_add 原子抢占 write_index
+    alignas(TACHYON_CACHE_LINE_SIZE) std::atomic<uint32_t> write_index;
+
     // 初始化
     void init() {
         head.store(0, std::memory_order_release);
         tail.store(0, std::memory_order_release);
+        write_index.store(0, std::memory_order_release);
+
+        // 初始 sequence = index，表示第 0 圈准备就绪
+        for (size_t i = 0; i < CAPACITY; ++i) {
+            buffer[i].sequence.store(i, std::memory_order_relaxed);
+        }
     }
 
     // 生产者：推入事件
@@ -61,8 +72,18 @@ struct SharedRingBuffer {
             return false; // 队列空
         }
 
-        // 读取数据
-        out_event = buffer[current_tail];
+        // 手动逐字段拷贝，atomic 不可拷贝
+        // 注意：这里读取的是 volatile 的共享内存，需要确保读取顺序
+        out_event.type = buffer[current_tail].type;
+        out_event.page_offset = buffer[current_tail].page_offset;
+
+        // 对于 sequence，我们读取它的当前值传递出去
+        // 这里的 memory_order_relaxed 足够了，因为 tail 的 acquire 已经保证了可见性
+        uint64_t seq = buffer[current_tail].sequence.load(std::memory_order_relaxed);
+        out_event.sequence.store(seq, std::memory_order_relaxed);
+
+        // // 读取数据
+        // out_event = buffer[current_tail];
 
         // 提交 tail (Release: 告诉生产者此槽位已空闲)
         uint32_t next_tail = (current_tail + 1) & (CAPACITY - 1);
