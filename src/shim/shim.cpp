@@ -403,14 +403,14 @@ FILE* fopen(const char* path, const char* mode) {
 
             // 基于状态机的无限等待 (Infinite Wait with Heartbeat)
             if (ctx.sb) {
-                uint32_t state = ctx.sb->state.load(std::memory_order_acquire);
+                auto state = ctx.sb->state.load(std::memory_order_acquire);
                 
                 // 只要不是 READY，就必须等
-                if (state != static_cast<uint32_t>(SharedMemoryState::READY)) {
-                    fprintf(stderr, "[Shim] Blocking: System not ready (State Code: %u). Waiting for Worker...\n", state);
+                if (state != SharedMemoryState::READY) {
+                    fprintf(stderr, "[Shim] Blocking: System not ready (State Code: %u). Waiting for Worker...\n", static_cast<uint32_t>(state));
                     
                     int log_interval = 0;
-                    while (state != static_cast<uint32_t>(SharedMemoryState::READY)) {
+                    while (state != SharedMemoryState::READY) {
                         // 1. 让出 CPU
                         std::this_thread::sleep_for(std::chrono::milliseconds(10));
                         
@@ -420,10 +420,10 @@ FILE* fopen(const char* path, const char* mode) {
                         // 3. 心跳日志 (每 2 秒一次)
                         if (++log_interval % 200 == 0) { 
                             const char* state_str = "UNKNOWN";
-                            if (state == 1) state_str = "FORMATTING";
-                            if (state == 2) state_str = "SYNCING";
+                            if (state == SharedMemoryState::FORMATTING) state_str = "FORMATTING";
+                            if (state == SharedMemoryState::SYNCING) state_str = "SYNCING";
                             
-                            fprintf(stderr, "[Shim] Still waiting for Worker... Current State: %s (%u)\n", state_str, state);
+                            fprintf(stderr, "[Shim] Still waiting for Worker... Current State: %s (%u)\n", state_str, static_cast<uint32_t>(state));
                         }
                     }
                     fprintf(stderr, "[Shim] System READY. Resuming execution.\n");

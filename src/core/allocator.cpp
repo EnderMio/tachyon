@@ -58,7 +58,7 @@ void format_shared_memory(void* base_ptr) {
     auto* sb = new (base_ptr) SuperBlock();
     // 初始化状态为 FORMATTING
     // 注意：不要在这里设为 SYNCING，因为 Allocator 不负责 S3 同步，那是 Worker 的事
-    sb->state.store(static_cast<uint32_t>(SharedMemoryState::FORMATTING), std::memory_order_relaxed);
+    sb->state.store(SharedMemoryState::FORMATTING, std::memory_order_relaxed);
 
     sb->magic = TACHYON_MAGIC;
     sb->version = 1;

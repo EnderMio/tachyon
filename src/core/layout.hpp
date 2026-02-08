@@ -17,6 +17,24 @@ enum class SharedMemoryState : uint32_t {
     CORRUPTED = 0xFF  // 损坏状态 (需人工干预)
 };
 
+// 页面状态枚举
+enum class PageState : uint32_t {
+    FREE = 0,       // 未分配，在 FreeList 中
+    ALLOCATED = 1,  // 已分配给某个文件，但数据尚未写入
+    FETCHING = 2,   // [新增] 缺页中断处理中：Worker 正在从 S3 下载数据
+    READY = 3       // 数据已就绪 (包含脏数据或已同步数据)
+};
+
+// 详细错误码定义
+enum class TachyonError : uint32_t {
+    NONE = 0,
+    S3_AUTH_FAILED = 1001,
+    S3_BUCKET_NOT_FOUND = 1002,
+    S3_NETWORK_ERROR = 1003,
+    WORKER_CRASHED = 2001,
+    VERSION_MISMATCH = 3001
+};
+
 // 这是一个简单的定长结构，用于在共享内存中记录“在这个池子里打开过哪些文件”
 struct alignas(TACHYON_CACHE_LINE_SIZE) FileMeta {
     uint32_t id;             // 文件唯一ID (可以用 slot index)
@@ -35,6 +53,12 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
     
     uint32_t data_len;       // 有效数据长度
     bool is_dirty;           // 脏标记
+
+    // 状态位 (0: FREE, 1: ALLOCATED, 2: FETCHING, 3: READY)
+    std::atomic<PageState> state; 
+
+    // 文件逻辑偏移量 (用于 S3 Range Get)
+    uint64_t file_offset;
     
     // // 填充对齐 (保持 32 或 64 字节对齐)
     // uint8_t _padding[48]; 
@@ -42,6 +66,7 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
 
 // 编译期断言，防止意外修改导致布局破坏
 static_assert(sizeof(Page) == TACHYON_CACHE_LINE_SIZE, "Page descriptor size must be 64 bytes");
+static_assert(sizeof(std::atomic<PageState>) == 4, "Atomic PageState must be 4 bytes");
 
 // 2. 超级块 (SuperBlock)
 struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
@@ -65,7 +90,7 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
     uint32_t file_free_head;
 
     // 元数据状态 (用于协调格式化、同步等阶段)
-    std::atomic<uint32_t> state;
+    std::atomic<SharedMemoryState> state;
 
     // 哈希索引区偏移量 (为 O(1) 查找预留)
     uint32_t file_index_offset; 
@@ -77,3 +102,4 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
 };
 
 static_assert(sizeof(SuperBlock) % TACHYON_CACHE_LINE_SIZE == 0, "SuperBlock descriptor size must be 128 bytes");
+static_assert(sizeof(std::atomic<SharedMemoryState>) == 4, "Atomic SharedMemoryState must be 4 bytes");

@@ -13,15 +13,15 @@
 #include "core/allocator.hpp" // 需要引用分配器来统计信息
 
 // 辅助函数：将状态枚举转换为字符串
-std::string get_state_string(uint32_t state_val) {
+std::string get_state_string(SharedMemoryState state_val) {
     switch (state_val) {
-        case 0: return "UNKNOWN";
-        case 1: return "FORMATTING";
-        case 2: return "SYNCING";
-        case 3: return "READY";
-        case 4: return "DRAINING";
-        case 0xFF: return "CORRUPTED";
-        default: return "INVALID(" + std::to_string(state_val) + ")";
+        case SharedMemoryState::UNKNOWN: return "UNKNOWN";
+        case SharedMemoryState::FORMATTING: return "FORMATTING";
+        case SharedMemoryState::SYNCING: return "SYNCING";
+        case SharedMemoryState::READY: return "READY";
+        case SharedMemoryState::DRAINING: return "DRAINING";
+        case SharedMemoryState::CORRUPTED: return "CORRUPTED";
+        default: return "INVALID(" + std::to_string(static_cast<int>(state_val)) + ")";
     }
 }
 
@@ -109,14 +109,14 @@ void show_stats(SharedMemoryManager& shm) {
     uint32_t free = total - used;
 
     // 获取当前状态机状态
-    uint32_t current_state = sb->state.load(std::memory_order_acquire);
+    auto current_state = sb->state.load(std::memory_order_acquire);
     std::string state_str = get_state_string(current_state);
 
     // 根据状态设置颜色 (简单的 ANSI Color)
     std::string color_code = "\033[0m"; // Reset
-    if (current_state == (uint32_t)SharedMemoryState::READY) color_code = "\033[1;32m"; // Green
-    else if (current_state == (uint32_t)SharedMemoryState::SYNCING) color_code = "\033[1;33m"; // Yellow
-    else if (current_state == (uint32_t)SharedMemoryState::CORRUPTED) color_code = "\033[1;31m"; // Red
+    if (current_state == SharedMemoryState::READY) color_code = "\033[1;32m"; // Green
+    else if (current_state == SharedMemoryState::SYNCING) color_code = "\033[1;33m"; // Yellow
+    else if (current_state == SharedMemoryState::CORRUPTED) color_code = "\033[1;31m"; // Red
 
     
     std::cout << "[Stats] System State: " << color_code << state_str << "\033[0m" << std::endl;

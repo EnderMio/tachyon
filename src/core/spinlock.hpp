@@ -46,4 +46,10 @@ struct SpinLock {
         // memory_order_release: 保证释放锁之前的读写不会被重排到释放锁之后
         flag.clear(std::memory_order_release);
     }
+
+    // 强制解锁 (仅用于 Crash Recovery)
+    // 警告：仅限单线程初始化/恢复阶段使用，绝对禁止并发调用
+    void force_unlock() {
+        flag.clear(std::memory_order_release);
+    }
 };

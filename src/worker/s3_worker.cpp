@@ -203,22 +203,22 @@ int main() {
             format_shared_memory(shm.get_base());
 
             // 格式化完成，进入同步阶段
-            sb->state.store(static_cast<uint32_t>(SharedMemoryState::SYNCING), std::memory_order_release);
+            sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
         } 
         else {
             // 检查当前状态
-            uint32_t current_state = sb->state.load(std::memory_order_acquire);
+            auto current_state = sb->state.load(std::memory_order_acquire);
 
             // 如果之前是 READY，说明我们要重新 Sync S3，必须把状态拉回 SYNCING
             // 这是一个 "Stop-the-World" 操作，会暂时阻塞 Shim
-            if (current_state == static_cast<uint32_t>(SharedMemoryState::READY)) {
+            if (current_state == SharedMemoryState::READY) {
                 std::cout << "[Worker] Restart detected. Resetting state to SYNCING..." << std::endl;
-                sb->state.store(static_cast<uint32_t>(SharedMemoryState::SYNCING), std::memory_order_release);
+                sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
             }
             // 如果之前是 FORMATTING 或 SYNCING，说明之前的 Worker 挂在了半路，我们接着干
-            else if (current_state != static_cast<uint32_t>(SharedMemoryState::SYNCING)) {
+            else if (current_state != SharedMemoryState::SYNCING) {
                 // 防御性编程：强制设为 SYNCING
-                sb->state.store(static_cast<uint32_t>(SharedMemoryState::SYNCING), std::memory_order_release);
+                sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
             }
         }
 
@@ -256,7 +256,7 @@ int main() {
         sync_s3_to_registry(s3_client, config.s3_bucket, registry);
 
         // 3. 发布同步屏障
-        sb->state.store(static_cast<uint32_t>(SharedMemoryState::READY), std::memory_order_release);
+        sb->state.store(SharedMemoryState::READY, std::memory_order_release);
         std::cout << "[Worker] State transitioned to READY. System fully operational." << std::endl;
         std::cout << "[Worker] S3 Client Ready. Watching RingBuffer..." << std::endl;
         
