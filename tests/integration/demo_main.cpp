@@ -3,9 +3,16 @@
 #include <iostream>
 #include <vector>
 
-// 一个标准的写文件、读文件流程
-int main() {
-    const char* filename = "/tachyon/test_data.dat"; // 注意：前缀匹配 /tachyon/
+// 修改 main 函数签名以接收命令行参数
+int main(int argc, char* argv[]) {
+    // 校验是否传入了文件名参数
+    if (argc < 2) {
+        std::cerr << "Usage: " << argv[0] << " <filename>" << std::endl;
+        return 1;
+    }
+
+    //直接使用第一个命令行参数作为文件名
+    const char* filename = argv[1]; 
     
     std::cout << "[App] Starting IO Demo..." << std::endl;
 
