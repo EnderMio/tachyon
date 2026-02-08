@@ -391,14 +391,43 @@ FILE* fopen(const char* path, const char* mode) {
 
     // 异常防火墙 (fopen 不能直接用 SHIM_EXCEPTION_GUARD_END_RETURN 因为返回值类型不同)
     try {
-        const char* prefix = TachyonConfig::Get().intercept_prefix;
+        const std::string& prefix = TachyonConfig::Get().intercept_prefix;
         
-        if (path && strncmp(path, prefix, strlen(prefix)) == 0) {
+        if (path && strncmp(path, prefix.c_str(), prefix.length()) == 0) {
             auto& ctx = TachyonShimContext::Get();
             
             if (!ctx.ready) {
                 fprintf(stderr, "[Tachyon] Context not ready, falling back to system fopen.\n");
                 return real_fopen(path, mode);
+            }
+
+            // 基于状态机的无限等待 (Infinite Wait with Heartbeat)
+            if (ctx.sb) {
+                uint32_t state = ctx.sb->state.load(std::memory_order_acquire);
+                
+                // 只要不是 READY，就必须等
+                if (state != static_cast<uint32_t>(SharedMemoryState::READY)) {
+                    fprintf(stderr, "[Shim] Blocking: System not ready (State Code: %u). Waiting for Worker...\n", state);
+                    
+                    int log_interval = 0;
+                    while (state != static_cast<uint32_t>(SharedMemoryState::READY)) {
+                        // 1. 让出 CPU
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        
+                        // 2. 刷新状态
+                        state = ctx.sb->state.load(std::memory_order_acquire);
+
+                        // 3. 心跳日志 (每 2 秒一次)
+                        if (++log_interval % 200 == 0) { 
+                            const char* state_str = "UNKNOWN";
+                            if (state == 1) state_str = "FORMATTING";
+                            if (state == 2) state_str = "SYNCING";
+                            
+                            fprintf(stderr, "[Shim] Still waiting for Worker... Current State: %s (%u)\n", state_str, state);
+                        }
+                    }
+                    fprintf(stderr, "[Shim] System READY. Resuming execution.\n");
+                }
             }
 
             // 在 Registry 中创建或查找文件

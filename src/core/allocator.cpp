@@ -20,9 +20,14 @@ void format_shared_memory(void* base_ptr) {
     // 2. 计算静态元数据区域大小
     size_t sb_size = sizeof(SuperBlock);
     size_t meta_region_size = max_files * sizeof(FileMeta);
+
+    // 计算哈希索引区域大小
+    // 容量设为 max_files 的 2 倍，以降低开放寻址法的冲突率
+    uint32_t index_capacity = max_files * 2;
+    size_t index_region_size = index_capacity * sizeof(uint32_t); // 存储 id
     
     // 检查：如果元数据都放不下，抛出异常
-    size_t static_overhead = sb_size + meta_region_size;
+    size_t static_overhead = sb_size + meta_region_size + index_region_size;
     
     if (static_overhead >= pool_size) {
         throw std::runtime_error(
@@ -45,11 +50,16 @@ void format_shared_memory(void* base_ptr) {
 
     // 4. 计算各区域的物理起始偏移量
     uint32_t offset_meta_start = sb_size;
-    uint32_t offset_page_desc_start = offset_meta_start + meta_region_size;
+    uint32_t offset_index_start = offset_meta_start + meta_region_size;
+    uint32_t offset_page_desc_start = offset_index_start + index_region_size;
     uint32_t offset_data_start = offset_page_desc_start + (total_pages * sizeof(Page));
 
     // 5. 初始化 SuperBlock
     auto* sb = new (base_ptr) SuperBlock();
+    // 初始化状态为 FORMATTING
+    // 注意：不要在这里设为 SYNCING，因为 Allocator 不负责 S3 同步，那是 Worker 的事
+    sb->state.store(static_cast<uint32_t>(SharedMemoryState::FORMATTING), std::memory_order_relaxed);
+
     sb->magic = TACHYON_MAGIC;
     sb->version = 1;
     sb->page_size = page_size;
@@ -58,6 +68,8 @@ void format_shared_memory(void* base_ptr) {
     sb->total_pages = total_pages;
     sb->used_pages = 0;
     sb->meta_area_offset = offset_meta_start;
+    sb->file_index_offset = offset_index_start;
+    sb->file_index_capacity = index_capacity;
     sb->free_list_head = offset_page_desc_start;
     sb->dirty_list_head = TachyonConfig::NULL_OFFSET;
     sb->file_free_head = 0;
@@ -71,21 +83,25 @@ void format_shared_memory(void* base_ptr) {
     for (uint32_t i = 0; i < max_files; ++i) {
         metas[i].is_valid = false;
         
-        // 【关键】构建单向链表: [0]->[1]->[2]...->[NULL]
+        // 构建空闲链表: [0]->[1]->[2]...->[NULL]
         if (i < max_files - 1) {
             metas[i].id = i + 1; // 指向下一个
         } else {
             metas[i].id = TachyonConfig::NULL_OFFSET; // 链表末尾
         }
         
-        // 安全起见，清空其他字段
+        // 清空其他字段
         metas[i].first_page_offset = TachyonConfig::NULL_OFFSET;
         metas[i].last_page_offset = TachyonConfig::NULL_OFFSET;
         metas[i].file_size = 0;
         std::memset(metas[i].filename, 0, sizeof(metas[i].filename));
     }
+
+    // 7. 初始化 Hash Index 区域 (全部置为 NULL_OFFSET 0xFFFFFFFF)
+    // 0xFF 表示该哈希槽位为空
+    std::memset(base_char + offset_index_start, 0xFF, index_region_size);
     
-    // 7. 初始化 Page 描述符链表
+    // 8. 初始化 Page 描述符链表
     Page* pages = reinterpret_cast<Page*>(base_char + offset_page_desc_start);
     
     for (size_t i = 0; i < total_pages; ++i) {
@@ -102,10 +118,12 @@ void format_shared_memory(void* base_ptr) {
         }
     }
 
-    std::cout << "[Tachyon] Layout Formatted:" << std::endl;
+    std::cout << "[Tachyon] Layout Formatted (v2):" << std::endl;
     std::cout << "  - Max Files : " << max_files << std::endl;
+    std::cout << "  - Index Cap : " << index_capacity << " slots" << std::endl;
     std::cout << "  - Total Pages: " << total_pages << std::endl;
     std::cout << "  - Meta Offset: " << sb->meta_area_offset << std::endl;
+    std::cout << "  - Index Offset: " << sb->file_index_offset << std::endl;
     std::cout << "  - Data Offset: " << offset_data_start << std::endl;
 }
 
