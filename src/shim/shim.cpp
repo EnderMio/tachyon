@@ -92,8 +92,9 @@ struct TachyonShimContext {
 struct TachyonHandle {
     FileMeta* meta;      // 指向共享内存中的元数据
     size_t cursor;       // 当前文件读写指针 (Cursor)
+    uint64_t session_id; // 绑定的 Epoch
 
-    TachyonHandle(FileMeta* m) : meta(m), cursor(0) {}
+    TachyonHandle(FileMeta* m, uint64_t sid) : meta(m), cursor(0), session_id(sid) {}
 };
 
 // ==========================================
@@ -180,7 +181,15 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
 
     auto* handle = static_cast<TachyonHandle*>(cookie);
     auto& ctx = TachyonShimContext::Get();
+
     if (!ctx.ready) return -1;
+
+    // Check 1: 入口检查僵尸写入
+    if (handle->session_id != ctx.sb->session_id.load(std::memory_order_relaxed)) {
+        fprintf(stderr, "[Shim] Error: Stale file handle (Epoch mismatch)!\n");
+        errno = EIO; 
+        return -1;
+    }
 
     size_t bytes_written = 0;
     const char* src = buf;
@@ -197,6 +206,13 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
             break; // 可能是 OOM
         }
 
+        // Check 2: 分配后双重检查 (TOCTOU 防护)
+        // 防止在 allocate() 阻塞期间 Worker 重启了
+        if (ctx.sb->session_id.load(std::memory_order_relaxed) != handle->session_id) {
+             errno = EIO;
+             return -1;
+        }
+
         // 计算当前页能写多少
         size_t space_in_page = page_size - offset_in_page;
         size_t to_write = std::min(remaining, space_in_page);
@@ -209,18 +225,23 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
 
         // 更新状态
         page->data_len = std::max(page->data_len, (uint32_t)(offset_in_page + to_write));
+
+        // 获取当前状态
+        PageState old_state = page->state.load(std::memory_order_relaxed);
         
-        // 【关键修改】脏页追踪逻辑
-        if (!page->is_dirty) {
-            page->is_dirty = true;
-            
-            // 推送事件到 Ring Buffer
-            // 我们只需要通知 "这个页脏了"，后台 Worker 会去处理
-            // 如果队列满了，目前策略是：忙等待 (Backpressure) 或者 丢弃(不可取)
-            // 简单的自旋重试：
-            int retries = 0;
-            while (!ctx.sb->ring_buffer.push(EventType::WRITE_PAGE, page_addr_offset)) {
-                if (++retries % 100 == 0) std::this_thread::yield(); // 满了就让出 CPU
+        // 如果状态不是 READY，说明这是第一次写入（或者刚从 ALLOCATED 变过来）
+        // 我们需要将其标记为 READY，并通知 Worker
+        if (old_state != PageState::READY) {
+            // 尝试原子地将状态改为 READY
+            // 使用 compare_exchange_strong 确保只有一个线程（在多线程写同一个页时）能触发事件推送
+            // 虽然 shim 是单线程模型（针对单个 FILE*），但为了严谨性还是用 CAS
+            if (page->state.compare_exchange_strong(old_state, PageState::READY, std::memory_order_acquire)) {
+                
+                // 推送事件到 Ring Buffer
+                int retries = 0;
+                while (!ctx.sb->ring_buffer.push(EventType::WRITE_PAGE, page_addr_offset)) {
+                    if (++retries % 100 == 0) std::this_thread::yield(); 
+                }
             }
         }
 
@@ -405,30 +426,23 @@ FILE* fopen(const char* path, const char* mode) {
             if (ctx.sb) {
                 auto state = ctx.sb->state.load(std::memory_order_acquire);
                 
-                // 只要不是 READY，就必须等
-                if (state != SharedMemoryState::READY) {
-                    fprintf(stderr, "[Shim] Blocking: System not ready (State Code: %u). Waiting for Worker...\n", static_cast<uint32_t>(state));
-                    
-                    int log_interval = 0;
-                    while (state != SharedMemoryState::READY) {
-                        // 1. 让出 CPU
-                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                        
-                        // 2. 刷新状态
-                        state = ctx.sb->state.load(std::memory_order_acquire);
-
-                        // 3. 心跳日志 (每 2 秒一次)
-                        if (++log_interval % 200 == 0) { 
-                            const char* state_str = "UNKNOWN";
-                            if (state == SharedMemoryState::FORMATTING) state_str = "FORMATTING";
-                            if (state == SharedMemoryState::SYNCING) state_str = "SYNCING";
-                            
-                            fprintf(stderr, "[Shim] Still waiting for Worker... Current State: %s (%u)\n", state_str, static_cast<uint32_t>(state));
-                        }
+                // 循环等待 READY，增加熔断检查
+                while (state != SharedMemoryState::READY) {
+                    // 熔断机制：如果后端挂了，直接报错返回
+                    if (state == SharedMemoryState::CORRUPTED) {
+                        uint32_t err = ctx.sb->last_error.load(std::memory_order_relaxed);
+                        fprintf(stderr, "[Shim] FATAL: System Corrupted! Error Code: %u\n", err);
+                        errno = ECONNREFUSED; 
+                        return nullptr;
                     }
-                    fprintf(stderr, "[Shim] System READY. Resuming execution.\n");
+                    
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    state = ctx.sb->state.load(std::memory_order_acquire);
                 }
             }
+
+            // 获取当前的 Session ID
+            uint64_t current_sid = ctx.sb->session_id.load(std::memory_order_acquire);
 
             // 在 Registry 中创建或查找文件
             // 注意：这里为了简化，忽略了 mode (r/w/a) 的权限检查
@@ -440,7 +454,8 @@ FILE* fopen(const char* path, const char* mode) {
                 return nullptr;
             }
 
-            TachyonHandle* handle = new TachyonHandle(meta);
+            // 绑定 Epoch 到 Handle
+            TachyonHandle* handle = new TachyonHandle(meta, current_sid);
             
             // 处理 append 模式
             if (strchr(mode, 'a')) {

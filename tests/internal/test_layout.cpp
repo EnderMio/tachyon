@@ -69,9 +69,12 @@ int main() {
             char* ptr = (char*)shm.get_base() + current_offset;
             Page* page = (Page*)ptr;
             
-            // 验证状态
-            if (page->is_dirty) {
-                std::cerr << "  -> FAIL: Found dirty page at index " << count << " offset " << current_offset << std::endl;
+            PageState state = page->state.load(std::memory_order_relaxed);
+            
+            // 在 Free List 中的页，状态必须是 FREE
+            if (state != PageState::FREE) {
+                std::cerr << "  -> FAIL: Found non-FREE page (State: " << (int)state 
+                          << ") at index " << count << " offset " << current_offset << std::endl;
                 return 1;
             }
 

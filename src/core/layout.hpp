@@ -52,7 +52,7 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
     uint32_t data_offset;    // 【新增】指向实际数据区的偏移量
     
     uint32_t data_len;       // 有效数据长度
-    bool is_dirty;           // 脏标记
+    // bool is_dirty;           // 脏标记
 
     // 状态位 (0: FREE, 1: ALLOCATED, 2: FETCHING, 3: READY)
     std::atomic<PageState> state; 
@@ -92,9 +92,20 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
     // 元数据状态 (用于协调格式化、同步等阶段)
     std::atomic<SharedMemoryState> state;
 
+    // 错误信道 (存储 TachyonError 的值)
+    std::atomic<uint32_t> last_error;     
+
+    // 会话世代 (Epoch)
+    std::atomic<uint64_t> session_id;     
+
     // 哈希索引区偏移量 (为 O(1) 查找预留)
     uint32_t file_index_offset; 
     uint32_t file_index_capacity;
+
+    // 手动填充确保 128 字节对齐
+    // 已用: 14*4 + 1+3 + 4(state)+4(error)+8(session) = 76 bytes. 
+    // 128 - 76 = 52 bytes padding
+    uint8_t _padding_final[52];
 
     SharedRingBuffer<4096> ring_buffer;
     

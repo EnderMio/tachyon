@@ -59,6 +59,7 @@ void format_shared_memory(void* base_ptr) {
     // 初始化状态为 FORMATTING
     // 注意：不要在这里设为 SYNCING，因为 Allocator 不负责 S3 同步，那是 Worker 的事
     sb->state.store(SharedMemoryState::FORMATTING, std::memory_order_relaxed);
+    sb->session_id.store(0, std::memory_order_relaxed); // 初始 Epoch 为 0
 
     sb->magic = TACHYON_MAGIC;
     sb->version = 1;
@@ -67,9 +68,11 @@ void format_shared_memory(void* base_ptr) {
     sb->max_files = max_files;
     sb->total_pages = total_pages;
     sb->used_pages = 0;
+
     sb->meta_area_offset = offset_meta_start;
     sb->file_index_offset = offset_index_start;
     sb->file_index_capacity = index_capacity;
+
     sb->free_list_head = offset_page_desc_start;
     sb->dirty_list_head = TachyonConfig::NULL_OFFSET;
     sb->file_free_head = 0;
@@ -109,7 +112,10 @@ void format_shared_memory(void* base_ptr) {
         
         pages[i].data_offset = offset_data_start + (i * page_size);
         pages[i].data_len = 0;
-        pages[i].is_dirty = false;
+
+        // 初始化状态为 FREE
+        pages[i].state.store(PageState::FREE, std::memory_order_relaxed);
+        pages[i].file_offset = 0;
         
         if (i < total_pages - 1) {
             pages[i].next_offset = current_obj_offset + sizeof(Page);
@@ -164,7 +170,11 @@ uint32_t PageAllocator::allocate() {
     // 4. 初始化分配出的页
     page->next_offset = TachyonConfig::NULL_OFFSET; // 断开连接
     page->data_len = 0;
-    page->is_dirty = true; // 刚分配出来通常是为了写入，标记为 Dirty
+
+    // 标记为 ALLOCATED (此时数据尚未就绪，所以不是 READY)
+    // Shim 写入数据后，应该将其改为 READY
+    // 或者我们在此处默认为 ALLOCATED，表示占坑
+    page->state.store(PageState::ALLOCATED, std::memory_order_relaxed);
 
     // 5. 更新计数
     sb_->used_pages++;
@@ -175,19 +185,34 @@ uint32_t PageAllocator::allocate() {
 void PageAllocator::deallocate(uint32_t page_offset) {
     std::lock_guard<SpinLock> guard(sb_->allocator_lock);
 
+    // 0. 边界检查 (防御性编程)
+    if (page_offset >= sb_->meta_area_offset + sb_->pool_size) { // 简单校验范围
+        std::cerr << "[Allocator] Error: Invalid page offset " << page_offset << std::endl;
+        return;
+    }
+
     Page* page = get_page_ptr(page_offset);
 
-    // 1. 简单的 Double-Free 检查 (可选)
-    // 实际生产中可能需要更复杂的位图来防止 double free
+    // 1. Double-Free 检查
+    // 获取当前状态 (由于持有锁，使用 relaxed 序即可，因为分配状态的变更都在锁内)
+    PageState current_state = page->state.load(std::memory_order_relaxed);
+
+    if (current_state == PageState::FREE) {
+        std::cerr << "[Allocator] CRITICAL: Double-free detected on page " 
+                  << page_offset << "! Ignoring." << std::endl;
+        // 直接返回，绝对不能继续执行，否则会破坏 Free List 链表结构导致死循环
+        return;
+    }
 
     // 2. 插入回 Free List 头部 (Push to Head)
     // 这样刚释放的热缓存 (Hot Cache) 能被立即复用
     page->next_offset = sb_->free_list_head;
     sb_->free_list_head = page_offset;
     
-    // 3. 重置状态
-    page->is_dirty = false;
+    // 3. 重置状态为 FREE
+    page->state.store(PageState::FREE, std::memory_order_relaxed);
     page->data_len = 0;
+    page->file_offset = 0;
 
     // 4. 更新计数
     if (sb_->used_pages > 0) {
@@ -209,11 +234,28 @@ void PageAllocator::deallocate_chain(uint32_t head_offset) {
     // 2. 遍历链表：重置状态并寻找尾节点
     // 虽然这里有循环，但这是纯内存访问，没有锁竞争，速度极快
     while (current != TachyonConfig::NULL_OFFSET) {
+        // 边界检查
+        if (current >= sb_->meta_area_offset + sb_->pool_size) {
+            std::cerr << "[Allocator] Error: Invalid page offset in chain: " << current << std::endl;
+            return; // 立即停止，防止破坏链表
+        }
+
         Page* page = get_page_ptr(current);
         
-        // [关键] 清除脏标记和长度，防止复用时被误认为是新数据
-        page->is_dirty = false;
+        PageState current_state = page->state.load(std::memory_order_relaxed);
+
+        // 如果页面已经是 FREE，说明发生了 Double Free
+        if (current_state == PageState::FREE) {
+            std::cerr << "[Allocator] CRITICAL: Double-free detected in chain at page " 
+                      << current << "! Aborting chain release." << std::endl;
+            // 遇到坏节点，为了保护 Free List 的完整性，必须丢弃整条链表（或至少停止处理）
+            // 这里选择直接返回，因为继续操作可能会导致链表成环
+            return; 
+        }
+
+        page->state.store(PageState::FREE, std::memory_order_relaxed);
         page->data_len = 0; 
+        page->file_offset = 0;
         
         tail = current;
         current = page->next_offset;
@@ -234,6 +276,9 @@ void PageAllocator::deallocate_chain(uint32_t head_offset) {
         // 4. 更新全局计数
         if (sb_->used_pages >= count) {
             sb_->used_pages -= count;
+        } else {
+            // 防御性修正：如果计数器逻辑有误，修正它而不是下溢
+            sb_->used_pages = 0;
         }
     }
 }

@@ -4,7 +4,8 @@
 #include <atomic>
 #include <csignal>
 #include <sstream>
-#include <streambuf> // 必须包含
+#include <streambuf>
+#include <random>
 
 // AWS SDK Headers
 #include <aws/core/Aws.h>
@@ -198,29 +199,61 @@ int main() {
 
         auto* sb = static_cast<SuperBlock*>(shm.get_base());
 
+        // =========================================================
+        // 1. 生成新的 Session ID (Epoch)
+        // =========================================================
+        std::random_device rd;
+        std::mt19937_64 gen(rd());
+        std::uniform_int_distribution<uint64_t> dis;
+        uint64_t new_session_id = dis(gen);
+
+        // =========================================================
+        // 2. 状态与锁的强制重置 (Crash Recovery Logic)
+        // =========================================================
         if (shm.is_creator()) {
             std::cout << "[Worker] Initializing Shared Memory Layout..." << std::endl;
             format_shared_memory(shm.get_base());
 
-            // 格式化完成，进入同步阶段
-            sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
+            // // 格式化完成，进入同步阶段
+            // sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
         } 
         else {
-            // 检查当前状态
-            auto current_state = sb->state.load(std::memory_order_acquire);
+            // 重启恢复逻辑
+            std::cout << "[Worker] Restart detected. Performing Crash Recovery..." << std::endl;
 
-            // 如果之前是 READY，说明我们要重新 Sync S3，必须把状态拉回 SYNCING
-            // 这是一个 "Stop-the-World" 操作，会暂时阻塞 Shim
-            if (current_state == SharedMemoryState::READY) {
-                std::cout << "[Worker] Restart detected. Resetting state to SYNCING..." << std::endl;
-                sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
-            }
-            // 如果之前是 FORMATTING 或 SYNCING，说明之前的 Worker 挂在了半路，我们接着干
-            else if (current_state != SharedMemoryState::SYNCING) {
-                // 防御性编程：强制设为 SYNCING
-                sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
-            }
+            // 强制解锁 allocator_lock
+            // 防止上一个 Worker 崩溃时死锁
+            sb->allocator_lock.force_unlock();
+            std::cout << "[Worker] Allocator lock forced reset." << std::endl;
+
+            // 重置 RingBuffer
+            // 丢弃旧时代的未处理事件，避免数据污染
+            sb->ring_buffer.init();
+            std::cout << "[Worker] RingBuffer reset." << std::endl;
+
+            // // 检查当前状态
+            // auto current_state = sb->state.load(std::memory_order_acquire);
+
+            // // 如果之前是 READY，说明我们要重新 Sync S3，必须把状态拉回 SYNCING
+            // // 这是一个 "Stop-the-World" 操作，会暂时阻塞 Shim
+            // if (current_state == SharedMemoryState::READY) {
+            //     std::cout << "[Worker] Restart detected. Resetting state to SYNCING..." << std::endl;
+            //     sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
+            // }
+            // // 如果之前是 FORMATTING 或 SYNCING，说明之前的 Worker 挂在了半路，我们接着干
+            // else if (current_state != SharedMemoryState::SYNCING) {
+            //     // 防御性编程：强制设为 SYNCING
+            //     sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
+            // }
         }
+
+        // 更新 Epoch (使所有旧 Shim Handle 失效)
+        sb->session_id.store(new_session_id, std::memory_order_release);
+        std::cout << "[Worker] New Session ID: " << new_session_id << std::endl;
+
+        // 重置状态机
+        sb->last_error.store(static_cast<uint32_t>(TachyonError::NONE), std::memory_order_release);
+        sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
 
         if (sb->magic != TACHYON_MAGIC) {
             std::cerr << "[Worker] Error: Invalid Magic Number!" << std::endl;
@@ -245,11 +278,13 @@ int main() {
             clientConfig
         );
 
-        // 1. 启动前检查 Bucket
+        // 1. 启动前检查 Bucket, 在检查 Bucket 失败时，写入错误码
         if (!ensure_bucket_exists(s3_client, config.s3_bucket)) {
-            std::cerr << "[Worker] Aborting start due to S3 bucket error." << std::endl;
-            Aws::ShutdownAPI(options);
-            return 1;
+             sb->last_error.store(static_cast<uint32_t>(TachyonError::S3_BUCKET_NOT_FOUND), std::memory_order_release);
+             sb->state.store(SharedMemoryState::CORRUPTED, std::memory_order_release);
+             std::cerr << "[Worker] FATAL: S3 Error. State set to CORRUPTED." << std::endl;
+             Aws::ShutdownAPI(options);
+             return 1;
         }
 
         // 2. 同步元数据
