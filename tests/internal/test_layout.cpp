@@ -40,10 +40,14 @@ int main() {
         std::cout << "  -> PASS: Magic Number is correct." << std::endl;
 
         // 计算预期页面数量
-        // 布局公式：Pool = SuperBlock + (MaxFiles * FileMeta) + [PageMeta + PageData] * TotalPages
         size_t unit_size = sizeof(Page) + config.page_size;
         size_t meta_region_size = config.max_files * sizeof(FileMeta);
-        size_t static_overhead = sizeof(SuperBlock) + meta_region_size;
+        
+        // 补上漏掉的 Index 区域 (MaxFiles * 2 * 4 bytes)
+        size_t index_region_size = (config.max_files * 2) * sizeof(uint32_t);
+
+        // 更新总开销计算
+        size_t static_overhead = sizeof(SuperBlock) + meta_region_size + index_region_size;
         
         size_t usable_size = config.pool_size - static_overhead;
         size_t expected_pages = usable_size / unit_size;
