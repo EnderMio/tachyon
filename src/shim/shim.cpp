@@ -438,8 +438,8 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         // 执行写入 (Memcpy)
         std::memcpy(data_ptr + offset_in_page, src, to_write);
 
-        // 只要 Shim 执行了写操作，就将该物理页标记为脏
-        page->is_dirty = true;
+        // 每次写入都推进版本号，Worker 通过版本比较判定脏页。
+        page->write_epoch.fetch_add(1, std::memory_order_acq_rel);
 
         // 更新状态
         page->data_len = std::max(page->data_len, (uint32_t)(offset_in_page + to_write));
@@ -610,6 +610,62 @@ int shim_fseek(void* cookie, off64_t *offset, int whence) {
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
+int shim_fsync_handle(TachyonHandle* handle) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    auto& ctx = TachyonShimContext::Get();
+    if (!ctx.ready || !handle || !handle->meta) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (!wait_until_ready(ctx)) {
+        return -1;
+    }
+
+    const uint64_t current_sid = ctx.sb->session_id.load(std::memory_order_acquire);
+    if (handle->session_id != current_sid) {
+        errno = EIO;
+        return -1;
+    }
+
+    const uint32_t req_seq =
+        handle->meta->sync_request_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const uint32_t meta_offset = static_cast<uint32_t>(ctx.shm->get_offset(handle->meta));
+
+    int retries = 0;
+    while (!ctx.sb->ring_buffer.push(EventType::FSYNC, meta_offset, req_seq)) {
+        if (++retries % 100 == 0) {
+            std::this_thread::yield();
+        }
+    }
+
+    while (true) {
+        const uint32_t ack_seq = handle->meta->sync_ack_seq.load(std::memory_order_acquire);
+        if (ack_seq >= req_seq) {
+            break;
+        }
+
+        if (ctx.sb->state.load(std::memory_order_acquire) == SharedMemoryState::CORRUPTED ||
+            ctx.sb->session_id.load(std::memory_order_acquire) != handle->session_id) {
+            errno = ECONNRESET;
+            return -1;
+        }
+
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
+    const int sync_errno = handle->meta->sync_ack_errno.load(std::memory_order_acquire);
+    if (sync_errno != 0) {
+        errno = sync_errno;
+        return -1;
+    }
+
+    return 0;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
 int shim_fclose(void* cookie) {
     SHIM_EXCEPTION_GUARD_BEGIN
 
@@ -617,6 +673,10 @@ int shim_fclose(void* cookie) {
     
     // 1. 获取上下文以访问 RingBuffer 和 SHM 管理器
     auto& ctx = TachyonShimContext::Get();
+    int sync_rc = 0;
+    if (ctx.ready && handle) {
+        sync_rc = shim_fsync_handle(handle);
+    }
 
     // 仅当上下文就绪且 Handle 有效时才推送事件
     if (ctx.ready && handle && handle->meta) {
@@ -640,7 +700,7 @@ int shim_fclose(void* cookie) {
     // 3. 原有逻辑：清理进程内的句柄对象
     // 注意：不要在这里释放 shared memory 里的 FileMeta，那是由 Worker 处理完上传后负责的
     delete handle;
-    return 0;
+    return sync_rc;
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
@@ -898,6 +958,36 @@ int close(int fd) {
 
     return shim_fclose(handle);
 
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+int fsync(int fd) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using fsync_t = int (*)(int);
+    static fsync_t real_fsync = reinterpret_cast<fsync_t>(dlsym(RTLD_NEXT, "fsync"));
+    if (!real_fsync) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (fd < kVirtualFdStart) {
+        return real_fsync(fd);
+    }
+
+    TachyonHandle* handle = VirtualFDPool::Get().get(fd);
+    if (!handle) {
+        errno = EBADF;
+        return -1;
+    }
+    return shim_fsync_handle(handle);
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+int fdatasync(int fd) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+    return fsync(fd);
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 

@@ -9,7 +9,8 @@ enum class EventType : uint32_t {
     UNKNOWN = 0,    // 用于标记槽位为空/未提交
     FILE_CLOSE = 1,
     WRITE_PAGE = 2,
-    READ_MISS = 3
+    READ_MISS = 3,
+    FSYNC = 4
 };
 
 // 队列中的元素 (16 Bytes aligned)

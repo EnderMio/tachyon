@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include "core/config.hpp"
 #include "core/spinlock.hpp"
@@ -48,6 +49,11 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) FileMeta {
     uint32_t last_page_idx;      // 上一次请求的页索引
     int32_t last_stride;         // 上一次检测到的步长
     uint32_t stride_confidence;  // 连续重复步长的置信度计数
+
+    // 同步屏障序列 (用于 fsync/fclose ACK)
+    std::atomic<uint32_t> sync_request_seq;
+    std::atomic<uint32_t> sync_ack_seq;
+    std::atomic<int32_t> sync_ack_errno;
 };
 
 // 1. 内存页描述符 (Page Descriptor)
@@ -57,7 +63,10 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
     uint32_t data_offset;    // 【新增】指向实际数据区的偏移量
     
     uint32_t data_len;       // 有效数据长度
-    bool is_dirty;           // 脏标记
+    // 每次写入都递增；脏页判定: write_epoch != committed_epoch
+    std::atomic<uint32_t> write_epoch;
+    // 已经成功提交到 S3 的最新写入版本
+    std::atomic<uint32_t> committed_epoch;
 
     // 状态位 (0: FREE, 1: ALLOCATED, 2: FETCHING, 3: READY)
     std::atomic<PageState> state; 

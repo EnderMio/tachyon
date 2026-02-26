@@ -100,6 +100,9 @@ void format_shared_memory(void* base_ptr) {
         metas[i].last_page_idx = TachyonConfig::NULL_OFFSET;
         metas[i].last_stride = 0;
         metas[i].stride_confidence = 0;
+        metas[i].sync_request_seq.store(0, std::memory_order_relaxed);
+        metas[i].sync_ack_seq.store(0, std::memory_order_relaxed);
+        metas[i].sync_ack_errno.store(0, std::memory_order_relaxed);
         std::memset(metas[i].filename, 0, sizeof(metas[i].filename));
     }
 
@@ -115,7 +118,8 @@ void format_shared_memory(void* base_ptr) {
         
         pages[i].data_offset = offset_data_start + (i * page_size);
         pages[i].data_len = 0;
-        pages[i].is_dirty = false;
+        pages[i].write_epoch.store(0, std::memory_order_relaxed);
+        pages[i].committed_epoch.store(0, std::memory_order_relaxed);
 
         // 初始化状态为 FREE
         pages[i].state.store(PageState::FREE, std::memory_order_relaxed);
@@ -178,7 +182,8 @@ uint32_t PageAllocator::allocate_under_lock() {
     // 4. 初始化分配出的页
     page->next_offset = TachyonConfig::NULL_OFFSET; // 断开连接
     page->data_len = 0;
-    page->is_dirty = false;
+    page->write_epoch.store(0, std::memory_order_relaxed);
+    page->committed_epoch.store(0, std::memory_order_relaxed);
     page->pin_count.store(0, std::memory_order_relaxed);
     page->file_offset = 0;
 
@@ -236,7 +241,8 @@ void PageAllocator::deallocate_under_lock(uint32_t page_offset) {
     // 3. 重置状态为 FREE
     page->state.store(PageState::FREE, std::memory_order_relaxed);
     page->data_len = 0;
-    page->is_dirty = false;
+    page->write_epoch.store(0, std::memory_order_relaxed);
+    page->committed_epoch.store(0, std::memory_order_relaxed);
     page->pin_count.store(0, std::memory_order_relaxed);
     page->file_offset = 0;
 

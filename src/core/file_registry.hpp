@@ -60,6 +60,9 @@ public:
         slot->last_page_idx = TachyonConfig::NULL_OFFSET;
         slot->last_stride = 0;
         slot->stride_confidence = 0;
+        slot->sync_request_seq.store(0, std::memory_order_relaxed);
+        slot->sync_ack_seq.store(0, std::memory_order_relaxed);
+        slot->sync_ack_errno.store(0, std::memory_order_relaxed);
         
         // 安全拷贝文件名
         std::strncpy(slot->filename, filename, sizeof(slot->filename) - 1);
@@ -91,6 +94,9 @@ public:
         meta->last_page_idx = TachyonConfig::NULL_OFFSET;
         meta->last_stride = 0;
         meta->stride_confidence = 0;
+        meta->sync_request_seq.store(0, std::memory_order_relaxed);
+        meta->sync_ack_seq.store(0, std::memory_order_relaxed);
+        meta->sync_ack_errno.store(0, std::memory_order_relaxed);
         std::memset(meta->filename, 0, sizeof(meta->filename));
 
         // 5. 【核心逻辑】头插法归还到 Free List

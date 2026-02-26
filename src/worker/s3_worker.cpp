@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cerrno>
 #include <cstdlib>
 #include <functional>
 #include <cstring>
@@ -93,6 +94,11 @@ struct MPUState {
     std::condition_variable cv;
 };
 
+struct DirtyPageCommitInfo {
+    uint32_t page_offset = TachyonConfig::NULL_OFFSET;
+    uint32_t write_epoch = 0;
+};
+
 enum class FlushTaskKind : uint8_t {
     DEFAULT = 0,
     MPU_UPLOAD_PART = 1
@@ -107,7 +113,7 @@ struct PageFlushTask {
     uint32_t part_number = 0;
     uint64_t part_offset = 0;
     uint64_t part_size = 0;
-    std::vector<uint32_t> dirty_pages_for_commit;
+    std::vector<DirtyPageCommitInfo> dirty_pages_for_commit;
 };
 
 struct MPURuntimeContext {
@@ -410,6 +416,34 @@ uint32_t find_meta_offset_for_page(SharedMemoryManager& shm, const SuperBlock* s
     return TachyonConfig::NULL_OFFSET;
 }
 
+inline bool page_has_unflushed_writes(const Page* page) {
+    const uint32_t write_epoch = page->write_epoch.load(std::memory_order_acquire);
+    const uint32_t committed_epoch = page->committed_epoch.load(std::memory_order_acquire);
+    return write_epoch != committed_epoch;
+}
+
+void acknowledge_sync_request(FileMeta* meta, uint32_t req_seq, int ack_errno) {
+    if (!meta || req_seq == 0) {
+        return;
+    }
+
+    uint32_t observed = meta->sync_ack_seq.load(std::memory_order_acquire);
+    while (observed < req_seq) {
+        if (meta->sync_ack_seq.compare_exchange_weak(
+                observed,
+                req_seq,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            meta->sync_ack_errno.store(static_cast<int32_t>(ack_errno), std::memory_order_release);
+            return;
+        }
+    }
+
+    if (observed == req_seq) {
+        meta->sync_ack_errno.store(static_cast<int32_t>(ack_errno), std::memory_order_release);
+    }
+}
+
 bool file_has_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
     uint32_t current = meta->first_page_offset;
     size_t hop_count = 0;
@@ -432,7 +466,7 @@ bool file_has_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMe
         }
 
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
-        if (page->is_dirty) {
+        if (page_has_unflushed_writes(page)) {
             return true;
         }
         current = page->next_offset;
@@ -838,7 +872,7 @@ struct DirtyPartPlan {
     uint32_t part_number = 0;
     uint64_t part_offset = 0;
     uint64_t part_size = 0;
-    std::vector<uint32_t> dirty_pages;
+    std::vector<DirtyPageCommitInfo> dirty_pages;
 };
 
 uint32_t compute_part_count_for_file(uint64_t file_size, uint64_t part_size, std::string* err_msg) {
@@ -992,7 +1026,7 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
         current = page->next_offset;
 
-        if (!page->is_dirty) {
+        if (!page_has_unflushed_writes(page)) {
             continue;
         }
         if (page->state.load(std::memory_order_acquire) != PageState::READY) {
@@ -1033,7 +1067,10 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
         } else {
             plan_idx = it->second;
         }
-        out_plans[plan_idx].dirty_pages.push_back(static_cast<uint32_t>(shm.get_offset(page)));
+        out_plans[plan_idx].dirty_pages.push_back(DirtyPageCommitInfo{
+            .page_offset = static_cast<uint32_t>(shm.get_offset(page)),
+            .write_epoch = page->write_epoch.load(std::memory_order_acquire)
+        });
     }
 
     std::sort(
@@ -1048,14 +1085,15 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
 
 void mark_uploaded_pages_clean(SharedMemoryManager& shm,
                                const SuperBlock* sb,
-                               const std::vector<uint32_t>& dirty_pages) {
+                               const std::vector<DirtyPageCommitInfo>& dirty_pages) {
     if (dirty_pages.empty()) {
         return;
     }
 
     SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
     std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
-    for (const uint32_t page_offset : dirty_pages) {
+    for (const DirtyPageCommitInfo& info : dirty_pages) {
+        const uint32_t page_offset = info.page_offset;
         if (!is_valid_page_offset(sb, page_offset)) {
             std::cerr << "[Worker] CRITICAL: Invalid page offset while marking uploaded pages clean: "
                       << page_offset << std::endl;
@@ -1065,7 +1103,25 @@ void mark_uploaded_pages_clean(SharedMemoryManager& shm,
             continue;
         }
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
-        page->is_dirty = false;
+        uint32_t expected = info.write_epoch;
+        if (!page->write_epoch.compare_exchange_strong(
+                expected,
+                expected,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            continue;
+        }
+
+        uint32_t committed = page->committed_epoch.load(std::memory_order_acquire);
+        while (committed < info.write_epoch) {
+            if (page->committed_epoch.compare_exchange_weak(
+                    committed,
+                    info.write_epoch,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                break;
+            }
+        }
     }
 }
 
@@ -1618,7 +1674,8 @@ uint32_t ensure_page_for_index(SharedMemoryManager& shm,
         Page* new_page = reinterpret_cast<Page*>(shm.get_ptr(new_page_offset));
         new_page->next_offset = TachyonConfig::NULL_OFFSET;
         new_page->data_len = 0;
-        new_page->is_dirty = false;
+        new_page->write_epoch.store(0, std::memory_order_relaxed);
+        new_page->committed_epoch.store(0, std::memory_order_relaxed);
         new_page->pin_count.store(0, std::memory_order_relaxed);
         new_page->file_offset = static_cast<uint64_t>(idx) * page_size;
 
@@ -1831,7 +1888,7 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
             const uint32_t page_idx = static_cast<uint32_t>(page->file_offset / page_size);
 
             const bool can_evict = (state == PageState::READY) &&
-                                   !page->is_dirty &&
+                                   !page_has_unflushed_writes(page) &&
                                    (pin_count == 0) &&
                                    is_low_value_page_for_eviction(meta, page_idx);
 
@@ -1896,7 +1953,7 @@ std::vector<uint32_t> clear_dirty_bits_for_emergency_flush(SharedMemoryManager& 
         }
 
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
-        if (page->is_dirty) {
+        if (page_has_unflushed_writes(page)) {
             dirty_pages.push_back(current);
         }
         current = page->next_offset;
@@ -1909,18 +1966,10 @@ void restore_dirty_bits_after_failed_flush(SharedMemoryManager& shm,
                                            const SuperBlock* sb,
                                            FileMeta* meta,
                                            const std::vector<uint32_t>& dirty_pages) {
-    if (dirty_pages.empty()) {
-        return;
-    }
-    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
-    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
-    for (const uint32_t page_offset : dirty_pages) {
-        Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
-        if (!page || !file_contains_page(shm, sb, meta, page_offset)) {
-            continue;
-        }
-        page->is_dirty = true;
-    }
+    (void)shm;
+    (void)sb;
+    (void)meta;
+    (void)dirty_pages;
 }
 
 uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
@@ -2241,9 +2290,8 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
         stream.read(data_ptr, config.page_size);
         size_t bytes_read = stream.gcount();
         page->data_len = bytes_read;
-
-        // 标记为 Clean (因为是从 S3 拉取的最原始数据)
-        page->is_dirty = false;
+        const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
+        page->committed_epoch.store(current_epoch, std::memory_order_release);
         
         // 标记为 READY，唤醒 Shim
         page->state.store(PageState::READY, std::memory_order_release);
@@ -2412,7 +2460,7 @@ int main() {
 
                 Page* page = reinterpret_cast<Page*>(shm.get_ptr(task.page_offset));
                 const PageState page_state = page->state.load(std::memory_order_acquire);
-                if (page_state != PageState::READY || !page->is_dirty) {
+                if (page_state != PageState::READY || !page_has_unflushed_writes(page)) {
                     return;
                 }
 
@@ -2469,7 +2517,50 @@ int main() {
             if (sb->ring_buffer.pop(evt)) {
                 const EventType type = evt.type.load(std::memory_order_relaxed);
 
-                if (type == EventType::FILE_CLOSE) {
+                if (type == EventType::FSYNC) {
+                    const uint32_t meta_offset = evt.arg1;
+                    const uint32_t req_seq = evt.arg2;
+                    FileMeta* meta = meta_from_offset(shm, sb, meta_offset);
+                    if (!meta || !meta->is_valid) {
+                        std::cerr << "[Worker] Warning: FSYNC received invalid meta offset: "
+                                  << meta_offset << std::endl;
+                        if (meta) {
+                            acknowledge_sync_request(meta, req_seq, ENOENT);
+                        }
+                        continue;
+                    }
+
+                    flush_pool.wait_for_file(meta_offset);
+                    prefetch_pool.wait_for_file(meta_offset);
+                    mpu_part_pool.wait_for_file(meta_offset);
+
+                    bool success = true;
+                    const bool has_active_upload =
+                        static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
+                    const bool is_file_dirty =
+                        (meta->file_size > 0 && meta->first_page_offset != TachyonConfig::NULL_OFFSET) &&
+                        file_has_dirty_pages(shm, sb, meta);
+                    if (is_file_dirty || has_active_upload) {
+                        success = upload_file_to_s3(
+                            s3_client,
+                            shm,
+                            sb,
+                            config.s3_bucket,
+                            meta,
+                            mpu_part_pool_ptr,
+                            mpu_ctx,
+                            "FSYNC",
+                            true
+                        );
+                    }
+
+                    acknowledge_sync_request(meta, req_seq, success ? 0 : EIO);
+                    if (!success) {
+                        std::cerr << "[Upload][FSYNC] Failed for " << meta->filename
+                                  << " (seq=" << req_seq << ")" << std::endl;
+                    }
+                }
+                else if (type == EventType::FILE_CLOSE) {
                     const uint32_t meta_offset = evt.arg1;
                     FileMeta* meta = meta_from_offset(shm, sb, meta_offset);
                     if (!meta) {
