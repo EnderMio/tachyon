@@ -5,6 +5,8 @@
 # 开启测试功能
 enable_testing()
 include(GoogleTest)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(CFITSIO REQUIRED IMPORTED_TARGET cfitsio)
 
 # =========================================================
 # 1. 标准单元测试 (Unit Tests - 使用 GoogleTest)
@@ -73,6 +75,14 @@ endif()
 tachyon_add_standalone_test(demo_main integration/demo_main.cpp)
 tachyon_add_standalone_test(demo_main_large integration/demo_main_large.cpp)
 tachyon_add_standalone_test(demo_large_file integration/demo_large_file.cpp)
+add_executable(demo_cfitsio integration/demo_cfitsio.cpp)
+target_link_libraries(demo_cfitsio PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+    PkgConfig::CFITSIO
+)
+target_include_directories(demo_cfitsio PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME demo_cfitsio COMMAND demo_cfitsio)
 tachyon_add_standalone_test(demo_read_simple integration/demo_read_simple.cpp)
 tachyon_add_standalone_test(demo_write_simple integration/demo_write_simple.cpp)
 tachyon_add_standalone_test(demo_crash integration/demo_crash.cpp)

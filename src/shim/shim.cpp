@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <string>
 #include <cstring>
+#include <cstdarg>
 #include <dlfcn.h>
 #include <cstdint>
 #include <cerrno>
@@ -9,6 +10,10 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
 
 // 引入核心组件
 #include "core/config.hpp"
@@ -97,6 +102,152 @@ struct TachyonHandle {
 
     TachyonHandle(FileMeta* m, uint64_t sid) : meta(m), cursor(0), session_id(sid) {}
 };
+
+bool is_tachyon_intercept_path(const char* path) {
+    if (!path) return false;
+
+    const char* normalized = path;
+    if (normalized[0] == '!') {
+        ++normalized;
+    }
+
+    static constexpr const char* kFileScheme = "file://";
+    if (std::strncmp(normalized, kFileScheme, std::strlen(kFileScheme)) == 0) {
+        normalized += std::strlen(kFileScheme);
+        if (std::strncmp(normalized, "localhost", 9) == 0 && normalized[9] == '/') {
+            normalized += 9;
+        }
+    }
+
+    const std::string& prefix = TachyonConfig::Get().intercept_prefix;
+    return std::strncmp(normalized, prefix.c_str(), prefix.length()) == 0;
+}
+
+const char* canonical_tachyon_path(const char* path) {
+    const char* normalized = path;
+    if (normalized[0] == '!') {
+        ++normalized;
+    }
+
+    static constexpr const char* kFileScheme = "file://";
+    if (std::strncmp(normalized, kFileScheme, std::strlen(kFileScheme)) == 0) {
+        normalized += std::strlen(kFileScheme);
+        if (std::strncmp(normalized, "localhost", 9) == 0 && normalized[9] == '/') {
+            normalized += 9;
+        }
+    }
+
+    return normalized;
+}
+
+constexpr int kVirtualFdStart = 10000;
+
+class VirtualFDPool {
+public:
+    static VirtualFDPool& Get() {
+        static VirtualFDPool pool;
+        return pool;
+    }
+
+    int allocate(TachyonHandle* handle) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        int fd = next_fd_++;
+        table_[fd] = handle;
+        return fd;
+    }
+
+    TachyonHandle* get(int fd) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        auto it = table_.find(fd);
+        if (it == table_.end()) return nullptr;
+        return it->second;
+    }
+
+    TachyonHandle* remove(int fd) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        auto it = table_.find(fd);
+        if (it == table_.end()) return nullptr;
+        TachyonHandle* handle = it->second;
+        table_.erase(it);
+        return handle;
+    }
+
+private:
+    std::mutex mutex_;
+    std::unordered_map<int, TachyonHandle*> table_;
+    int next_fd_ = kVirtualFdStart;
+};
+
+bool wait_until_ready(TachyonShimContext& ctx) {
+    if (!ctx.sb) return true;
+
+    auto state = ctx.sb->state.load(std::memory_order_acquire);
+    while (state != SharedMemoryState::READY) {
+        if (state == SharedMemoryState::CORRUPTED) {
+            uint32_t err = ctx.sb->last_error.load(std::memory_order_relaxed);
+            fprintf(stderr, "[Shim] FATAL: System Corrupted! Error Code: %u\n", err);
+            errno = ECONNREFUSED;
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        state = ctx.sb->state.load(std::memory_order_acquire);
+    }
+
+    return true;
+}
+
+TachyonHandle* open_tachyon_handle(const char* path,
+                                   bool create_or_write_mode,
+                                   bool append_mode,
+                                   bool truncate_mode) {
+    auto& ctx = TachyonShimContext::Get();
+    if (!ctx.ready) {
+        errno = EIO;
+        return nullptr;
+    }
+
+    if (!wait_until_ready(ctx)) {
+        return nullptr;
+    }
+
+    const uint64_t current_sid = ctx.sb->session_id.load(std::memory_order_acquire);
+    const char* normalized_path = canonical_tachyon_path(path);
+
+    FileMeta* meta = create_or_write_mode
+        ? ctx.registry->create_or_get(normalized_path)
+        : ctx.registry->find(normalized_path);
+
+    if (!meta) {
+        errno = create_or_write_mode ? EMFILE : ENOENT;
+        return nullptr;
+    }
+
+    TachyonHandle* handle = new TachyonHandle(meta, current_sid);
+
+    if (append_mode) {
+        handle->cursor = meta->file_size;
+    }
+
+    if (truncate_mode) {
+        if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
+            ctx.allocator->deallocate_chain(meta->first_page_offset);
+        }
+        meta->first_page_offset = TachyonConfig::NULL_OFFSET;
+        meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+        meta->file_size = 0;
+        handle->cursor = 0;
+    }
+
+    return handle;
+}
+
+bool open_flags_need_mode_arg(int flags) {
+    if (flags & O_CREAT) return true;
+#ifdef O_TMPFILE
+    if ((flags & O_TMPFILE) == O_TMPFILE) return true;
+#endif
+    return false;
+}
 
 // ==========================================
 // 4. I/O 核心逻辑实现
@@ -478,68 +629,23 @@ FILE* fopen(const char* path, const char* mode) {
 
     // 异常防火墙 (fopen 不能直接用 SHIM_EXCEPTION_GUARD_END_RETURN 因为返回值类型不同)
     try {
-        const std::string& prefix = TachyonConfig::Get().intercept_prefix;
-        
-        if (path && strncmp(path, prefix.c_str(), prefix.length()) == 0) {
-            auto& ctx = TachyonShimContext::Get();
-            
-            if (!ctx.ready) {
-                fprintf(stderr, "[Tachyon] Context not ready, falling back to system fopen.\n");
-                return real_fopen(path, mode);
-            }
-
-            // 基于状态机的无限等待 (Infinite Wait with Heartbeat)
-            if (ctx.sb) {
-                auto state = ctx.sb->state.load(std::memory_order_acquire);
-                
-                // 循环等待 READY，增加熔断检查
-                while (state != SharedMemoryState::READY) {
-                    // 熔断机制：如果后端挂了，直接报错返回
-                    if (state == SharedMemoryState::CORRUPTED) {
-                        uint32_t err = ctx.sb->last_error.load(std::memory_order_relaxed);
-                        fprintf(stderr, "[Shim] FATAL: System Corrupted! Error Code: %u\n", err);
-                        errno = ECONNREFUSED; 
-                        return nullptr;
-                    }
-                    
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                    state = ctx.sb->state.load(std::memory_order_acquire);
-                }
-            }
-
-            // 获取当前的 Session ID
-            uint64_t current_sid = ctx.sb->session_id.load(std::memory_order_acquire);
-
-            // 在 Registry 中创建或查找文件
-            // 注意：这里为了简化，忽略了 mode (r/w/a) 的权限检查
-            // 实际生产中应根据 mode 决定是 create 还是 get
-            FileMeta* meta = ctx.registry->create_or_get(path);
-            
-            if (!meta) {
-                errno = EMFILE; // Too many open files
+        if (is_tachyon_intercept_path(path)) {
+            if (!mode) {
+                errno = EINVAL;
                 return nullptr;
             }
 
-            // 绑定 Epoch 到 Handle
-            TachyonHandle* handle = new TachyonHandle(meta, current_sid);
-            
-            // 处理 append 模式
-            if (strchr(mode, 'a')) {
-                handle->cursor = meta->file_size;
-            } else if (strchr(mode, 'w')) { // 2. [完整实现] 处理覆盖写模式 'w' (Truncate)
-                // 使用批量回收接口，一次锁操作回收整条链表
-                // 相比原本的逐页回收，性能提升巨大且减少锁竞争
-                if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
-                    ctx.allocator->deallocate_chain(meta->first_page_offset);
-                }
-
-                // --- 重置元数据状态 ---
-                // 现在文件已不占用任何数据页
-                meta->first_page_offset = TachyonConfig::NULL_OFFSET;
-                meta->last_page_offset = TachyonConfig::NULL_OFFSET; // 修正：同时也重置 last_page
-                meta->file_size = 0;
-                handle->cursor = 0;
-            }
+            const bool create_or_write_mode = (std::strchr(mode, 'w') != nullptr) ||
+                                              (std::strchr(mode, 'a') != nullptr) ||
+                                              (std::strchr(mode, '+') != nullptr) ||
+                                              (std::strchr(mode, 'x') != nullptr);
+            TachyonHandle* handle = open_tachyon_handle(
+                path,
+                create_or_write_mode,
+                (std::strchr(mode, 'a') != nullptr),
+                (std::strchr(mode, 'w') != nullptr)
+            );
+            if (!handle) return nullptr;
 
             // 返回伪造的 FILE*
             FILE* fp = fopencookie(handle, mode, shim_funcs);
@@ -555,6 +661,279 @@ FILE* fopen(const char* path, const char* mode) {
     }
 
     return real_fopen(path, mode);
+}
+
+FILE* fopen64(const char* pathname, const char* mode) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+    return fopen(pathname, mode);
+    SHIM_EXCEPTION_GUARD_END_RETURN(nullptr)
+}
+
+int open(const char* pathname, int flags, ...) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using open_t = int (*)(const char*, int, ...);
+    static open_t real_open = reinterpret_cast<open_t>(dlsym(RTLD_NEXT, "open"));
+    if (!real_open) {
+        errno = EIO;
+        return -1;
+    }
+
+    mode_t create_mode = 0;
+    const bool need_mode_arg = open_flags_need_mode_arg(flags);
+    if (need_mode_arg) {
+        va_list args;
+        va_start(args, flags);
+        create_mode = static_cast<mode_t>(va_arg(args, int));
+        va_end(args);
+    }
+
+    if (!is_tachyon_intercept_path(pathname)) {
+        return need_mode_arg ? real_open(pathname, flags, create_mode)
+                             : real_open(pathname, flags);
+    }
+
+    const int access_mode = flags & O_ACCMODE;
+    const bool write_access = (access_mode == O_WRONLY) || (access_mode == O_RDWR);
+    const bool create_or_write_mode = write_access ||
+                                      ((flags & O_CREAT) != 0) ||
+                                      ((flags & O_TRUNC) != 0) ||
+                                      ((flags & O_APPEND) != 0);
+
+    TachyonHandle* handle = open_tachyon_handle(
+        pathname,
+        create_or_write_mode,
+        ((flags & O_APPEND) != 0),
+        ((flags & O_TRUNC) != 0)
+    );
+    if (!handle) return -1;
+
+    return VirtualFDPool::Get().allocate(handle);
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+int open64(const char* pathname, int flags, ...) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    mode_t create_mode = 0;
+    const bool need_mode_arg = open_flags_need_mode_arg(flags);
+    if (need_mode_arg) {
+        va_list args;
+        va_start(args, flags);
+        create_mode = static_cast<mode_t>(va_arg(args, int));
+        va_end(args);
+    }
+
+    return need_mode_arg ? open(pathname, flags, create_mode)
+                         : open(pathname, flags);
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+ssize_t read(int fd, void* buf, size_t count) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using read_t = ssize_t (*)(int, void*, size_t);
+    static read_t real_read = reinterpret_cast<read_t>(dlsym(RTLD_NEXT, "read"));
+    if (!real_read) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (fd < kVirtualFdStart) {
+        return real_read(fd, buf, count);
+    }
+
+    TachyonHandle* handle = VirtualFDPool::Get().get(fd);
+    if (!handle) {
+        errno = EBADF;
+        return -1;
+    }
+
+    return shim_fread(handle, static_cast<char*>(buf), count);
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+ssize_t write(int fd, const void* buf, size_t count) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using write_t = ssize_t (*)(int, const void*, size_t);
+    static write_t real_write = reinterpret_cast<write_t>(dlsym(RTLD_NEXT, "write"));
+    if (!real_write) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (fd < kVirtualFdStart) {
+        return real_write(fd, buf, count);
+    }
+
+    TachyonHandle* handle = VirtualFDPool::Get().get(fd);
+    if (!handle) {
+        errno = EBADF;
+        return -1;
+    }
+
+    return shim_fwrite(handle, static_cast<const char*>(buf), count);
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+off_t lseek(int fd, off_t offset, int whence) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using lseek_t = off_t (*)(int, off_t, int);
+    static lseek_t real_lseek = reinterpret_cast<lseek_t>(dlsym(RTLD_NEXT, "lseek"));
+    if (!real_lseek) {
+        errno = EIO;
+        return static_cast<off_t>(-1);
+    }
+
+    if (fd < kVirtualFdStart) {
+        return real_lseek(fd, offset, whence);
+    }
+
+    TachyonHandle* handle = VirtualFDPool::Get().get(fd);
+    if (!handle) {
+        errno = EBADF;
+        return static_cast<off_t>(-1);
+    }
+
+    off64_t off64 = static_cast<off64_t>(offset);
+    if (shim_fseek(handle, &off64, whence) != 0) {
+        return static_cast<off_t>(-1);
+    }
+
+    return static_cast<off_t>(off64);
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(static_cast<off_t>(-1))
+}
+
+off64_t lseek64(int fd, off64_t offset, int whence) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using lseek64_t = off64_t (*)(int, off64_t, int);
+    static lseek64_t real_lseek64 = reinterpret_cast<lseek64_t>(dlsym(RTLD_NEXT, "lseek64"));
+    if (!real_lseek64) {
+        errno = EIO;
+        return static_cast<off64_t>(-1);
+    }
+
+    if (fd < kVirtualFdStart) {
+        return real_lseek64(fd, offset, whence);
+    }
+
+    TachyonHandle* handle = VirtualFDPool::Get().get(fd);
+    if (!handle) {
+        errno = EBADF;
+        return static_cast<off64_t>(-1);
+    }
+
+    off64_t off64 = offset;
+    if (shim_fseek(handle, &off64, whence) != 0) {
+        return static_cast<off64_t>(-1);
+    }
+
+    return off64;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(static_cast<off64_t>(-1))
+}
+
+int close(int fd) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using close_t = int (*)(int);
+    static close_t real_close = reinterpret_cast<close_t>(dlsym(RTLD_NEXT, "close"));
+    if (!real_close) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (fd < kVirtualFdStart) {
+        return real_close(fd);
+    }
+
+    TachyonHandle* handle = VirtualFDPool::Get().remove(fd);
+    if (!handle) {
+        errno = EBADF;
+        return -1;
+    }
+
+    return shim_fclose(handle);
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+int access(const char* pathname, int mode) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using access_t = int (*)(const char*, int);
+    static access_t real_access = reinterpret_cast<access_t>(dlsym(RTLD_NEXT, "access"));
+    if (!real_access) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (!is_tachyon_intercept_path(pathname)) {
+        return real_access(pathname, mode);
+    }
+
+    auto& ctx = TachyonShimContext::Get();
+    if (!ctx.ready) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    const char* normalized_path = canonical_tachyon_path(pathname);
+    FileMeta* meta = ctx.registry->find(normalized_path);
+    if (!meta) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    return 0;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+int stat(const char* pathname, struct stat* statbuf) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using stat_t = int (*)(const char*, struct stat*);
+    static stat_t real_stat = reinterpret_cast<stat_t>(dlsym(RTLD_NEXT, "stat"));
+    if (!real_stat) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (!is_tachyon_intercept_path(pathname)) {
+        return real_stat(pathname, statbuf);
+    }
+
+    auto& ctx = TachyonShimContext::Get();
+    if (!ctx.ready) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    const char* normalized_path = canonical_tachyon_path(pathname);
+    FileMeta* meta = ctx.registry->find(normalized_path);
+    if (!meta) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    std::memset(statbuf, 0, sizeof(*statbuf));
+    statbuf->st_mode = static_cast<mode_t>(S_IFREG | 0644);
+    statbuf->st_nlink = 1;
+    statbuf->st_size = static_cast<off_t>(meta->file_size);
+    statbuf->st_blksize = static_cast<blksize_t>(TachyonConfig::Get().page_size);
+    statbuf->st_blocks = static_cast<blkcnt_t>((meta->file_size + 511) / 512);
+    return 0;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
 } // extern "C"

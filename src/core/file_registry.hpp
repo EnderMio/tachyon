@@ -13,6 +13,19 @@ public:
         );
     }
 
+    // 只查找，不创建。用于严格只读路径探测语义（例如 fopen("r") / stat / access）。
+    FileMeta* find(const char* filename) {
+        std::lock_guard<SpinLock> guard(sb_->allocator_lock);
+
+        for (uint32_t i = 0; i < sb_->max_files; ++i) {
+            if (metas_[i].is_valid && std::strcmp(metas_[i].filename, filename) == 0) {
+                return &metas_[i];
+            }
+        }
+
+        return nullptr;
+    }
+
     // 在共享内存中注册一个新文件 (或者查找已存在的)
     FileMeta* create_or_get(const char* filename) {
         std::lock_guard<SpinLock> guard(sb_->allocator_lock); // 复用大锁，简化同步
