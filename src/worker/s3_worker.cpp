@@ -53,6 +53,13 @@ constexpr int kBackgroundFlushDebounceMs = 200;
 constexpr uint32_t kSpearMinConfidence = 2;
 constexpr uint32_t kSpearPrefetchPages = 4;
 constexpr double kSpearMinFreeHeadroomRatio = 0.30;
+constexpr double kEvictionTriggerFreeRatio = 0.15;
+constexpr double kEvictionTargetFreeRatio = 0.35;
+constexpr uint32_t kEvictionBatchPages = 128;
+constexpr uint32_t kSpearKeepWindowPages = 8;
+constexpr uint32_t kFallbackKeepWindowPages = 2;
+constexpr int kEvictionTickMs = 100;
+constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
 
 struct PageFlushTask {
     uint32_t page_offset = TachyonConfig::NULL_OFFSET;
@@ -109,6 +116,12 @@ public:
             return get_count_unlocked(pending_by_meta_, meta_offset) == 0 &&
                    get_count_unlocked(inflight_by_meta_, meta_offset) == 0;
         });
+    }
+
+    bool has_pending_or_inflight(uint32_t meta_offset) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return get_count_unlocked(pending_by_meta_, meta_offset) > 0 ||
+               get_count_unlocked(inflight_by_meta_, meta_offset) > 0;
     }
 
     void stop() {
@@ -425,6 +438,9 @@ uint32_t ensure_page_for_index(SharedMemoryManager& shm,
                                FileMeta* meta,
                                uint32_t target_idx,
                                size_t page_size) {
+    SuperBlock* sb = static_cast<SuperBlock*>(shm.get_base());
+    std::lock_guard<SpinLock> guard(sb->allocator_lock);
+
     uint32_t current = meta->first_page_offset;
     uint32_t prev = TachyonConfig::NULL_OFFSET;
     uint32_t idx = 0;
@@ -443,7 +459,7 @@ uint32_t ensure_page_for_index(SharedMemoryManager& shm,
     }
 
     while (idx <= target_idx) {
-        const uint32_t new_page_offset = allocator.allocate();
+        const uint32_t new_page_offset = allocator.allocate_under_lock();
         if (new_page_offset == TachyonConfig::NULL_OFFSET) {
             return TachyonConfig::NULL_OFFSET;
         }
@@ -452,6 +468,7 @@ uint32_t ensure_page_for_index(SharedMemoryManager& shm,
         new_page->next_offset = TachyonConfig::NULL_OFFSET;
         new_page->data_len = 0;
         new_page->is_dirty = false;
+        new_page->pin_count.store(0, std::memory_order_relaxed);
         new_page->file_offset = static_cast<uint64_t>(idx) * page_size;
 
         if (meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
@@ -574,6 +591,324 @@ void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
                   << ": stride=" << current_stride
                   << ", confidence=" << meta->stride_confidence
                   << ", prefetching " << issued << " pages" << std::endl;
+    }
+}
+
+bool is_low_value_page_for_eviction(const FileMeta* meta, uint32_t page_idx) {
+    if (!meta) {
+        return false;
+    }
+
+    if (meta->last_page_idx == TachyonConfig::NULL_OFFSET) {
+        return true;
+    }
+
+    const int64_t delta =
+        static_cast<int64_t>(page_idx) - static_cast<int64_t>(meta->last_page_idx);
+    const uint64_t abs_delta = (delta >= 0)
+        ? static_cast<uint64_t>(delta)
+        : static_cast<uint64_t>(-delta);
+
+    if (meta->stride_confidence >= kSpearMinConfidence) {
+        if (meta->last_stride > 0) {
+            return static_cast<int64_t>(page_idx) + static_cast<int64_t>(kSpearKeepWindowPages) <
+                   static_cast<int64_t>(meta->last_page_idx);
+        }
+        if (meta->last_stride < 0) {
+            return static_cast<int64_t>(page_idx) >
+                   static_cast<int64_t>(meta->last_page_idx) + static_cast<int64_t>(kSpearKeepWindowPages);
+        }
+        return abs_delta > kSpearKeepWindowPages;
+    }
+
+    return abs_delta > kFallbackKeepWindowPages;
+}
+
+uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
+                                     SuperBlock* sb,
+                                     PageAllocator& allocator,
+                                     BackgroundFlushPool* flush_pool,
+                                     BackgroundFlushPool* prefetch_pool,
+                                     uint32_t target_reclaim_pages,
+                                     size_t page_size) {
+    if (target_reclaim_pages == 0) {
+        return 0;
+    }
+
+    auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+    uint32_t reclaimed = 0;
+
+    std::lock_guard<SpinLock> guard(sb->allocator_lock);
+    for (uint32_t i = 0; i < sb->max_files && reclaimed < target_reclaim_pages; ++i) {
+        FileMeta* meta = &metas[i];
+        if (!meta->is_valid || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            continue;
+        }
+
+        const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
+        if ((flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) ||
+            (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset))) {
+            continue;
+        }
+
+        uint32_t prev = TachyonConfig::NULL_OFFSET;
+        uint32_t current = meta->first_page_offset;
+        size_t hop_count = 0;
+        while (current != TachyonConfig::NULL_OFFSET && reclaimed < target_reclaim_pages) {
+            if (++hop_count > sb->total_pages + 1) {
+                std::cerr << "[Worker] CRITICAL: Page chain loop detected during adaptive eviction." << std::endl;
+#ifndef NDEBUG
+                std::abort();
+#endif
+                break;
+            }
+            if (!is_valid_page_offset(sb, current)) {
+                std::cerr << "[Worker] CRITICAL: Invalid page offset during adaptive eviction: " << current << std::endl;
+#ifndef NDEBUG
+                std::abort();
+#endif
+                break;
+            }
+
+            Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+            const uint32_t next = page->next_offset;
+
+            const PageState state = page->state.load(std::memory_order_acquire);
+            const uint32_t pin_count = page->pin_count.load(std::memory_order_acquire);
+            const uint32_t page_idx = static_cast<uint32_t>(page->file_offset / page_size);
+
+            const bool can_evict = (state == PageState::READY) &&
+                                   !page->is_dirty &&
+                                   (pin_count == 0) &&
+                                   is_low_value_page_for_eviction(meta, page_idx);
+
+            if (can_evict) {
+                if (prev == TachyonConfig::NULL_OFFSET) {
+                    meta->first_page_offset = next;
+                } else {
+                    Page* prev_page = reinterpret_cast<Page*>(shm.get_ptr(prev));
+                    prev_page->next_offset = next;
+                }
+                if (meta->last_page_offset == current) {
+                    meta->last_page_offset = prev;
+                }
+                allocator.deallocate_under_lock(current);
+                reclaimed++;
+                current = next;
+                continue;
+            }
+
+            prev = current;
+            current = next;
+        }
+
+        if (meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+        }
+    }
+
+    return reclaimed;
+}
+
+std::vector<uint32_t> clear_dirty_bits_for_emergency_flush(SharedMemoryManager& shm,
+                                                           const SuperBlock* sb,
+                                                           FileMeta* meta) {
+    std::vector<uint32_t> dirty_pages;
+    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return dirty_pages;
+    }
+
+    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
+    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected while preparing emergency flush." << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            dirty_pages.clear();
+            return dirty_pages;
+        }
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset while preparing emergency flush: "
+                      << current << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            dirty_pages.clear();
+            return dirty_pages;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page->is_dirty) {
+            page->is_dirty = false;
+            dirty_pages.push_back(current);
+        }
+        current = page->next_offset;
+    }
+
+    return dirty_pages;
+}
+
+void restore_dirty_bits_after_failed_flush(SharedMemoryManager& shm,
+                                           const SuperBlock* sb,
+                                           FileMeta* meta,
+                                           const std::vector<uint32_t>& dirty_pages) {
+    if (dirty_pages.empty()) {
+        return;
+    }
+    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
+    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+    for (const uint32_t page_offset : dirty_pages) {
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
+        if (!page || !file_contains_page(shm, sb, meta, page_offset)) {
+            continue;
+        }
+        page->is_dirty = true;
+    }
+}
+
+uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
+                                     SharedMemoryManager& shm,
+                                     const SuperBlock* sb,
+                                     const std::string& bucket_name,
+                                     BackgroundFlushPool* flush_pool,
+                                     BackgroundFlushPool* prefetch_pool) {
+    auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+    uint32_t flushed_files = 0;
+
+    for (uint32_t i = 0; i < sb->max_files && flushed_files < kEmergencyFlushMaxFilesPerPass; ++i) {
+        FileMeta* meta = &metas[i];
+        if (!meta->is_valid || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            continue;
+        }
+
+        if (!file_has_dirty_pages(shm, sb, meta)) {
+            continue;
+        }
+
+        const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
+        if (flush_pool) {
+            flush_pool->wait_for_file(meta_offset);
+        }
+        if (prefetch_pool) {
+            prefetch_pool->wait_for_file(meta_offset);
+        }
+
+        std::vector<uint32_t> flushed_dirty_pages =
+            clear_dirty_bits_for_emergency_flush(shm, sb, meta);
+        if (flushed_dirty_pages.empty()) {
+            continue;
+        }
+
+        std::cout << "[SPEAR][Evict] Emergency flush for dirty file: "
+                  << meta->filename << std::endl;
+
+        const bool success = upload_file_to_s3(
+            s3_client,
+            shm,
+            bucket_name,
+            meta,
+            "EMERGENCY_FLUSH"
+        );
+        if (!success) {
+            std::cerr << "[SPEAR][Evict] Emergency flush failed for " << meta->filename << std::endl;
+            restore_dirty_bits_after_failed_flush(shm, sb, meta, flushed_dirty_pages);
+            continue;
+        }
+
+        flushed_files++;
+    }
+
+    return flushed_files;
+}
+
+void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
+                                 SharedMemoryManager& shm,
+                                 SuperBlock* sb,
+                                 PageAllocator& allocator,
+                                 const std::string& bucket_name,
+                                 BackgroundFlushPool* flush_pool,
+                                 BackgroundFlushPool* prefetch_pool) {
+    const uint32_t total_pages = allocator.get_total_count();
+    if (total_pages == 0) {
+        return;
+    }
+
+    const uint32_t free_pages = allocator.get_free_count();
+    const double free_ratio = static_cast<double>(free_pages) / static_cast<double>(total_pages);
+    if (free_ratio > kEvictionTriggerFreeRatio) {
+        return;
+    }
+
+    const uint32_t target_free_pages = std::max<uint32_t>(
+        1,
+        static_cast<uint32_t>(static_cast<double>(total_pages) * kEvictionTargetFreeRatio)
+    );
+    uint32_t need_reclaim = (free_pages < target_free_pages) ? (target_free_pages - free_pages) : 0;
+    if (need_reclaim == 0) {
+        return;
+    }
+    need_reclaim = std::min<uint32_t>(need_reclaim, kEvictionBatchPages);
+
+    const uint32_t reclaimed_clean = evict_low_value_clean_pages(
+        shm,
+        sb,
+        allocator,
+        flush_pool,
+        prefetch_pool,
+        need_reclaim,
+        TachyonConfig::Get().page_size
+    );
+
+    if (reclaimed_clean > 0) {
+        std::cout << "[SPEAR][Evict] Reclaimed " << reclaimed_clean
+                  << " clean pages. Free pool: " << allocator.get_free_count()
+                  << "/" << total_pages << std::endl;
+    }
+
+    if (allocator.get_free_count() >= target_free_pages) {
+        return;
+    }
+
+    const uint32_t flushed_files = emergency_flush_dirty_files(
+        s3_client,
+        shm,
+        sb,
+        bucket_name,
+        flush_pool,
+        prefetch_pool
+    );
+    if (flushed_files == 0) {
+        std::cout << "[SPEAR][Evict] Low-memory pressure persists; no dirty file could be flushed now." << std::endl;
+        return;
+    }
+
+    const uint32_t free_after_flush = allocator.get_free_count();
+    uint32_t reclaim_after_flush =
+        (free_after_flush < target_free_pages) ? (target_free_pages - free_after_flush) : 0;
+    if (reclaim_after_flush == 0) {
+        return;
+    }
+    reclaim_after_flush = std::min<uint32_t>(reclaim_after_flush, kEvictionBatchPages);
+
+    const uint32_t reclaimed_after_flush = evict_low_value_clean_pages(
+        shm,
+        sb,
+        allocator,
+        flush_pool,
+        prefetch_pool,
+        reclaim_after_flush,
+        TachyonConfig::Get().page_size
+    );
+
+    if (reclaimed_after_flush > 0) {
+        std::cout << "[SPEAR][Evict] Reclaimed " << reclaimed_after_flush
+                  << " pages after emergency flush. Free pool: " << allocator.get_free_count()
+                  << "/" << total_pages << std::endl;
     }
 }
 
@@ -939,6 +1274,7 @@ int main() {
             }
         );
         prefetch_pool_ptr = &prefetch_pool;
+        auto last_eviction_tick = std::chrono::steady_clock::now();
         
         while (g_running.load(std::memory_order_relaxed)) {
             BufferEvent evt;
@@ -1015,6 +1351,20 @@ int main() {
                 }
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            if ((now - last_eviction_tick) >= std::chrono::milliseconds(kEvictionTickMs)) {
+                maybe_run_adaptive_eviction(
+                    s3_client,
+                    shm,
+                    sb,
+                    allocator,
+                    config.s3_bucket,
+                    &flush_pool,
+                    &prefetch_pool
+                );
+                last_eviction_tick = now;
             }
         }
 

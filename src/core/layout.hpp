@@ -62,6 +62,9 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
     // 状态位 (0: FREE, 1: ALLOCATED, 2: FETCHING, 3: READY)
     std::atomic<PageState> state; 
 
+    // 活跃 I/O 引用计数 (Shim 读写期间 pin，Worker 回收时必须为 0)
+    std::atomic<uint32_t> pin_count;
+
     // 文件逻辑偏移量 (用于 S3 Range Get)
     uint64_t file_offset;
     

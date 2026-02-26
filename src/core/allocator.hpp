@@ -23,6 +23,10 @@ public:
     // 效率优化：只获取一次锁即可回收整个文件占用的所有页面
     void deallocate_chain(uint32_t head_offset);
 
+    // 仅当调用方已经持有 sb_->allocator_lock 时可使用
+    uint32_t allocate_under_lock();
+    void deallocate_under_lock(uint32_t page_offset);
+
     // 获取当前已用页数 (用于监控)
     uint32_t get_used_count() const;
     

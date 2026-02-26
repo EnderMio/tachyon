@@ -253,8 +253,24 @@ bool open_flags_need_mode_arg(int flags) {
 // 4. I/O 核心逻辑实现
 // ==========================================
 
+inline void pin_page_for_io(Page* page) {
+    page->pin_count.fetch_add(1, std::memory_order_acq_rel);
+}
+
+inline void unpin_page_for_io(Page* page) {
+    const uint32_t prev = page->pin_count.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev == 0) {
+        fprintf(stderr, "[Shim] CRITICAL: page pin_count underflow detected.\n");
+#ifndef NDEBUG
+        std::abort();
+#endif
+        page->pin_count.store(0, std::memory_order_relaxed);
+    }
+}
+
 // 辅助：获取 Cursor 所在页的各种信息
 // 返回: 当前页的 File Offset
+// 注意：返回的 Page 已经被 pin，调用方必须在使用完成后 unpin。
 uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Page** out_page, size_t* out_offset_in_page) {
     auto& ctx = TachyonShimContext::Get();
     auto& config = TachyonConfig::Get();
@@ -263,69 +279,79 @@ uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Pa
     size_t target_page_idx = handle->cursor / page_size;
     *out_offset_in_page = handle->cursor % page_size;
 
-    uint32_t current_page_offset = handle->meta->first_page_offset;
-    uint32_t prev_page_offset = TachyonConfig::NULL_OFFSET;
-    
-    size_t current_idx = 0;
+    int retry_count = 0;
+    while (true) {
+        bool allocation_failed = false;
+        uint32_t current_page_offset = TachyonConfig::NULL_OFFSET;
+        Page* page_ptr = nullptr;
 
-    // 1. 遍历链表找到目标页
-    while (current_page_offset != TachyonConfig::NULL_OFFSET && current_idx < target_page_idx) {
-        Page* page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
-        prev_page_offset = current_page_offset;
-        current_page_offset = page->next_offset;
-        current_idx++;
-    }
+        {
+            std::lock_guard<SpinLock> guard(ctx.sb->allocator_lock);
 
-    // 2. 如果中间有空洞，或者到了末尾需要追加
-    while (current_idx < target_page_idx || current_page_offset == TachyonConfig::NULL_OFFSET) {
-        if (!allocate_if_missing) return TachyonConfig::NULL_OFFSET; // 读操作不分配
+            current_page_offset = handle->meta->first_page_offset;
+            uint32_t prev_page_offset = TachyonConfig::NULL_OFFSET;
+            size_t current_idx = 0;
 
-        // [核心修改] 循环请求分配，直到成功
-        uint32_t new_page_offset = TachyonConfig::NULL_OFFSET;
-        int retry_count = 0;
-
-        while (true) {
-            new_page_offset = ctx.allocator->allocate();
-            
-            // 分配成功，跳出等待
-            if (new_page_offset != TachyonConfig::NULL_OFFSET) {
-                break;
+            // 1. 遍历链表找到目标页
+            while (current_page_offset != TachyonConfig::NULL_OFFSET && current_idx < target_page_idx) {
+                Page* page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+                prev_page_offset = current_page_offset;
+                current_page_offset = page->next_offset;
+                current_idx++;
             }
 
-            // 分配失败 (OOM)，说明 Worker 还没来得及回收
-            // 策略：指数退避或固定睡眠，等待 Worker 释放内存
-            if (retry_count % 200 == 0) {
-                // 每等待 2秒 (200 * 10ms) 打印一次告警，方便观察背压生效
-                fprintf(stderr, "[Tachyon-Shim] Memory Pool Full! Blocking application to wait for reclaim...\n");
+            // 2. 如果中间有空洞，或者到了末尾需要追加
+            while (current_idx < target_page_idx || current_page_offset == TachyonConfig::NULL_OFFSET) {
+                if (!allocate_if_missing) {
+                    return TachyonConfig::NULL_OFFSET; // 读操作不分配
+                }
+
+                const uint32_t new_page_offset = ctx.allocator->allocate_under_lock();
+                if (new_page_offset == TachyonConfig::NULL_OFFSET) {
+                    allocation_failed = true;
+                    break;
+                }
+
+                // 链接到链表
+                if (handle->meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+                    handle->meta->first_page_offset = new_page_offset;
+                } else if (prev_page_offset != TachyonConfig::NULL_OFFSET) {
+                    Page* prev = static_cast<Page*>(ctx.get_ptr(prev_page_offset));
+                    prev->next_offset = new_page_offset;
+                }
+
+                // 更新 meta 的 last_page
+                handle->meta->last_page_offset = new_page_offset;
+
+                prev_page_offset = new_page_offset;
+                current_page_offset = new_page_offset; // 继续循环直到达到 target
+                current_idx++;
             }
-            
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            retry_count++;
+
+            if (!allocation_failed && current_page_offset != TachyonConfig::NULL_OFFSET) {
+                page_ptr = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+                pin_page_for_io(page_ptr);
+            }
         }
 
-        // 链接到链表
-        if (handle->meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
-            handle->meta->first_page_offset = new_page_offset;
-        } else {
-            // 链接到上一个页
-            if (prev_page_offset != TachyonConfig::NULL_OFFSET) {
-                Page* prev = static_cast<Page*>(ctx.get_ptr(prev_page_offset));
-                prev->next_offset = new_page_offset;
+        if (!allocation_failed && current_page_offset != TachyonConfig::NULL_OFFSET) {
+            if (out_page) {
+                *out_page = page_ptr;
             }
+            return current_page_offset;
         }
-        
-        // 更新 meta 的 last_page (虽然这里不是 O(1) 更新，但暂且够用)
-        handle->meta->last_page_offset = new_page_offset;
 
-        prev_page_offset = new_page_offset;
-        current_page_offset = new_page_offset; // 继续循环直到达到 target
-        current_idx++;
-    }
+        if (!allocate_if_missing) {
+            return TachyonConfig::NULL_OFFSET;
+        }
 
-    if (out_page) {
-        *out_page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+        // 分配失败 (OOM)，说明 Worker 还没来得及回收
+        if (retry_count % 200 == 0) {
+            fprintf(stderr, "[Tachyon-Shim] Memory Pool Full! Blocking application to wait for reclaim...\n");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        retry_count++;
     }
-    return current_page_offset;
 }
 
 // 触发缺页并阻塞等待
@@ -394,6 +420,7 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         // Check 2: 分配后双重检查 (TOCTOU 防护)
         // 防止在 allocate() 阻塞期间 Worker 重启了
         if (ctx.sb->session_id.load(std::memory_order_relaxed) != handle->session_id) {
+             unpin_page_for_io(page);
              errno = EIO;
              return -1;
         }
@@ -443,6 +470,8 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         if (handle->cursor > handle->meta->file_size) {
             handle->meta->file_size = handle->cursor;
         }
+
+        unpin_page_for_io(page);
     }
 
     return bytes_written;
@@ -495,6 +524,7 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
             if (!trigger_read_miss_and_wait(handle, page, page_addr)) {
                 // 下载失败 (可能是 S3 404 或者网络错误)
                 // 此时 errno 已经被 trigger 函数设置了
+                unpin_page_for_io(page);
                 return -1; 
             }
             // 等待回来后，状态必为 READY，重新加载状态以防万一
@@ -543,6 +573,8 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
         handle->cursor += to_process_total;
         bytes_read += to_process_total;
         remaining -= to_process_total;
+
+        unpin_page_for_io(page);
     }
 
     return bytes_read;

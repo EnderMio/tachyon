@@ -115,9 +115,11 @@ void format_shared_memory(void* base_ptr) {
         
         pages[i].data_offset = offset_data_start + (i * page_size);
         pages[i].data_len = 0;
+        pages[i].is_dirty = false;
 
         // 初始化状态为 FREE
         pages[i].state.store(PageState::FREE, std::memory_order_relaxed);
+        pages[i].pin_count.store(0, std::memory_order_relaxed);
         pages[i].file_offset = 0;
         
         if (i < total_pages - 1) {
@@ -157,7 +159,10 @@ Page* PageAllocator::get_page_ptr(uint32_t offset) const {
 
 uint32_t PageAllocator::allocate() {
     std::lock_guard<SpinLock> guard(sb_->allocator_lock);
+    return allocate_under_lock();
+}
 
+uint32_t PageAllocator::allocate_under_lock() {
     // 1. 检查是否还有空闲页
     if (sb_->free_list_head == TachyonConfig::NULL_OFFSET) {
         return TachyonConfig::NULL_OFFSET; // OOM (Out Of Memory)
@@ -173,6 +178,9 @@ uint32_t PageAllocator::allocate() {
     // 4. 初始化分配出的页
     page->next_offset = TachyonConfig::NULL_OFFSET; // 断开连接
     page->data_len = 0;
+    page->is_dirty = false;
+    page->pin_count.store(0, std::memory_order_relaxed);
+    page->file_offset = 0;
 
     // 标记为 ALLOCATED (此时数据尚未就绪，所以不是 READY)
     // Shim 写入数据后，应该将其改为 READY
@@ -187,7 +195,10 @@ uint32_t PageAllocator::allocate() {
 
 void PageAllocator::deallocate(uint32_t page_offset) {
     std::lock_guard<SpinLock> guard(sb_->allocator_lock);
+    deallocate_under_lock(page_offset);
+}
 
+void PageAllocator::deallocate_under_lock(uint32_t page_offset) {
     // 0. 边界检查 (防御性编程)
     if (page_offset >= sb_->meta_area_offset + sb_->pool_size) { // 简单校验范围
         std::cerr << "[Allocator] Error: Invalid page offset " << page_offset << std::endl;
@@ -207,6 +218,16 @@ void PageAllocator::deallocate(uint32_t page_offset) {
         return;
     }
 
+    const uint32_t pin_count = page->pin_count.load(std::memory_order_acquire);
+    if (pin_count != 0) {
+        std::cerr << "[Allocator] CRITICAL: deallocate on pinned page " << page_offset
+                  << " (pin_count=" << pin_count << "). Ignoring." << std::endl;
+#ifndef NDEBUG
+        std::abort();
+#endif
+        return;
+    }
+
     // 2. 插入回 Free List 头部 (Push to Head)
     // 这样刚释放的热缓存 (Hot Cache) 能被立即复用
     page->next_offset = sb_->free_list_head;
@@ -215,6 +236,8 @@ void PageAllocator::deallocate(uint32_t page_offset) {
     // 3. 重置状态为 FREE
     page->state.store(PageState::FREE, std::memory_order_relaxed);
     page->data_len = 0;
+    page->is_dirty = false;
+    page->pin_count.store(0, std::memory_order_relaxed);
     page->file_offset = 0;
 
     // 4. 更新计数
@@ -231,58 +254,16 @@ void PageAllocator::deallocate_chain(uint32_t head_offset) {
     std::lock_guard<SpinLock> guard(sb_->allocator_lock);
 
     uint32_t current = head_offset;
-    uint32_t tail = head_offset; // 记录链表末尾
-    uint32_t count = 0;
-
-    // 2. 遍历链表：重置状态并寻找尾节点
-    // 虽然这里有循环，但这是纯内存访问，没有锁竞争，速度极快
     while (current != TachyonConfig::NULL_OFFSET) {
-        // 边界检查
         if (current >= sb_->meta_area_offset + sb_->pool_size) {
             std::cerr << "[Allocator] Error: Invalid page offset in chain: " << current << std::endl;
-            return; // 立即停止，防止破坏链表
+            return;
         }
 
         Page* page = get_page_ptr(current);
-        
-        PageState current_state = page->state.load(std::memory_order_relaxed);
-
-        // 如果页面已经是 FREE，说明发生了 Double Free
-        if (current_state == PageState::FREE) {
-            std::cerr << "[Allocator] CRITICAL: Double-free detected in chain at page " 
-                      << current << "! Aborting chain release." << std::endl;
-            // 遇到坏节点，为了保护 Free List 的完整性，必须丢弃整条链表（或至少停止处理）
-            // 这里选择直接返回，因为继续操作可能会导致链表成环
-            return; 
-        }
-
-        page->state.store(PageState::FREE, std::memory_order_relaxed);
-        page->data_len = 0; 
-        page->file_offset = 0;
-        
-        tail = current;
-        current = page->next_offset;
-        count++;
-    }
-
-    // 3. 链表拼接 (O(1) 操作)
-    // 将整条回收链表挂载到 Free List 的头部
-    if (count > 0) {
-        Page* tail_page = get_page_ptr(tail);
-        
-        // 旧的 Free List 头变成了这串回收链表的下一个节点
-        tail_page->next_offset = sb_->free_list_head;
-        
-        // Free List 头指向这串回收链表的头
-        sb_->free_list_head = head_offset;
-
-        // 4. 更新全局计数
-        if (sb_->used_pages >= count) {
-            sb_->used_pages -= count;
-        } else {
-            // 防御性修正：如果计数器逻辑有误，修正它而不是下溢
-            sb_->used_pages = 0;
-        }
+        const uint32_t next = page->next_offset;
+        deallocate_under_lock(current);
+        current = next;
     }
 }
 
