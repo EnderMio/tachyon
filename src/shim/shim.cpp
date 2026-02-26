@@ -429,6 +429,9 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         size_t space_in_page = page_size - offset_in_page;
         size_t to_write = std::min(remaining, space_in_page);
 
+        // 维护页的逻辑偏移，供 Worker 的范围上传/回收逻辑精确定位。
+        page->file_offset = (handle->cursor / page_size) * page_size;
+
         // 获取数据区指针
         char* data_ptr = static_cast<char*>(ctx.get_ptr(page->data_offset));
         

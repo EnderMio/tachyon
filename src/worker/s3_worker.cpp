@@ -6,6 +6,7 @@
 #include <sstream>
 #include <streambuf>
 #include <random>
+#include <array>
 #include <algorithm>
 #include <cassert>
 #include <climits>
@@ -14,11 +15,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <cstring>
 #include <mutex>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <memory>
 
 // AWS SDK Headers
 #include <aws/core/Aws.h>
@@ -30,6 +33,12 @@
 #include <aws/s3/model/CreateBucketRequest.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/s3/model/GetObjectRequest.h>
+#include <aws/s3/model/CreateMultipartUploadRequest.h>
+#include <aws/s3/model/UploadPartRequest.h>
+#include <aws/s3/model/CompleteMultipartUploadRequest.h>
+#include <aws/s3/model/CompletedMultipartUpload.h>
+#include <aws/s3/model/CompletedPart.h>
+#include <aws/s3/model/AbortMultipartUploadRequest.h>
 
 // Core Headers
 #include "core/shm_manager.hpp"
@@ -47,9 +56,10 @@ void signal_handler(int) {
 
 constexpr int kUploadRetryCount = 3;
 constexpr int kUploadRetryBaseDelayMs = 200;
-constexpr size_t kBackgroundFlushMinThreads = 2;
-constexpr size_t kBackgroundFlushMaxThreads = 4;
+constexpr size_t kBackgroundFlushMinThreads = 10;
+constexpr size_t kBackgroundFlushMaxThreads = 16;
 constexpr int kBackgroundFlushDebounceMs = 200;
+constexpr unsigned kS3ClientMaxConnections = 64;
 constexpr uint32_t kSpearMinConfidence = 2;
 constexpr uint32_t kSpearPrefetchPages = 4;
 constexpr double kSpearMinFreeHeadroomRatio = 0.30;
@@ -60,11 +70,52 @@ constexpr uint32_t kSpearKeepWindowPages = 8;
 constexpr uint32_t kFallbackKeepWindowPages = 2;
 constexpr int kEvictionTickMs = 100;
 constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
+constexpr uint64_t kS3MultipartMinPartSize = 5ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
+
+struct MPUState {
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    Aws::String key;
+    Aws::String upload_id;
+    uint64_t file_size = 0;
+    uint64_t part_size = 0;
+    uint32_t expected_parts = 0;
+    uint32_t pending_parts = 0;
+    bool failed = false;
+    std::string error_message;
+    std::vector<Aws::String> etags_by_part;
+    std::vector<bool> committed_parts;
+    std::vector<bool> inflight_parts;
+    std::vector<uint64_t> uploaded_part_sizes;
+    uint64_t successful_upload_parts = 0;
+    uint64_t successful_upload_bytes = 0;
+    std::mutex mutex;
+    std::condition_variable cv;
+};
+
+enum class FlushTaskKind : uint8_t {
+    DEFAULT = 0,
+    MPU_UPLOAD_PART = 1
+};
 
 struct PageFlushTask {
+    FlushTaskKind kind = FlushTaskKind::DEFAULT;
     uint32_t page_offset = TachyonConfig::NULL_OFFSET;
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
     bool is_speculative = false;
+    std::shared_ptr<MPUState> mpu_state;
+    uint32_t part_number = 0;
+    uint64_t part_offset = 0;
+    uint64_t part_size = 0;
+    std::vector<uint32_t> dirty_pages_for_commit;
+};
+
+struct MPURuntimeContext {
+    std::unordered_map<uint32_t, std::shared_ptr<MPUState>> active_states;
+    std::mutex active_states_mutex;
+
+    std::unordered_map<uint32_t, std::shared_ptr<std::mutex>> file_upload_locks;
+    std::mutex file_upload_locks_mutex;
 };
 
 class BackgroundFlushPool {
@@ -84,26 +135,27 @@ public:
         stop();
     }
 
-    void submit(const PageFlushTask& task) {
+    bool submit(const PageFlushTask& task) {
         if (task.page_offset == TachyonConfig::NULL_OFFSET || task.meta_offset == TachyonConfig::NULL_OFFSET) {
-            return;
+            return false;
         }
 
         std::lock_guard<std::mutex> guard(mutex_);
         if (stopping_) {
-            return;
+            return false;
         }
 
         const uint64_t dedupe_key =
             (static_cast<uint64_t>(task.meta_offset) << 32) | static_cast<uint64_t>(task.page_offset);
         if (dedupe_keys_.find(dedupe_key) != dedupe_keys_.end()) {
-            return;
+            return false;
         }
 
         queue_.push(task);
         dedupe_keys_.insert(dedupe_key);
         pending_by_meta_[task.meta_offset]++;
         cv_.notify_one();
+        return true;
     }
 
     void wait_for_file(uint32_t meta_offset) {
@@ -389,47 +441,1146 @@ bool file_has_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMe
     return false;
 }
 
-bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
-                       SharedMemoryManager& shm,
-                       const std::string& bucket_name,
-                       FileMeta* meta,
-                       const char* reason_tag) {
-    if (!meta || meta->file_size == 0 || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+Aws::String key_from_meta(const FileMeta* meta) {
+    if (!meta) {
+        return Aws::String();
+    }
+    const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
+    return Aws::String(key_name);
+}
+
+uint64_t compute_mpu_part_size_bytes(size_t page_size) {
+    uint64_t part_size = std::max<uint64_t>(kS3MultipartMinPartSize, static_cast<uint64_t>(page_size));
+    if (part_size < kS3MultipartPreferredPartSize) {
+        const uint64_t aligned_preferred =
+            ((kS3MultipartPreferredPartSize + static_cast<uint64_t>(page_size) - 1) /
+             static_cast<uint64_t>(page_size)) *
+            static_cast<uint64_t>(page_size);
+        part_size = std::max(part_size, aligned_preferred);
+    }
+    return std::max<uint64_t>(part_size, kS3MultipartMinPartSize);
+}
+
+std::shared_ptr<std::mutex> get_or_create_upload_lock(MPURuntimeContext& mpu_ctx, uint32_t meta_offset) {
+    std::lock_guard<std::mutex> guard(mpu_ctx.file_upload_locks_mutex);
+    auto it = mpu_ctx.file_upload_locks.find(meta_offset);
+    if (it != mpu_ctx.file_upload_locks.end()) {
+        return it->second;
+    }
+
+    auto lock_ptr = std::make_shared<std::mutex>();
+    mpu_ctx.file_upload_locks.emplace(meta_offset, lock_ptr);
+    return lock_ptr;
+}
+
+struct PinnedPageSnapshot {
+    uint32_t page_offset = TachyonConfig::NULL_OFFSET;
+    uint32_t data_offset = TachyonConfig::NULL_OFFSET;
+    uint32_t data_len = 0;
+    uint64_t file_offset = 0;
+};
+
+struct ScatterGatherSegment {
+    const char* data = nullptr;
+    size_t len = 0;
+    bool is_zero_fill = false;
+};
+
+class ScatterGatherPageStreamBuf final : public std::streambuf {
+public:
+    explicit ScatterGatherPageStreamBuf(std::vector<ScatterGatherSegment> segments)
+        : segments_(std::move(segments)) {
+        total_len_ = 0;
+        for (const auto& seg : segments_) {
+            total_len_ += seg.len;
+        }
+        setg(nullptr, nullptr, nullptr);
+    }
+
+protected:
+    int_type underflow() override {
+        if (gptr() && gptr() < egptr()) {
+            return traits_type::to_int_type(*gptr());
+        }
+
+        sync_consumed_bytes();
+        if (position_ >= total_len_) {
+            setg(nullptr, nullptr, nullptr);
+            return traits_type::eof();
+        }
+
+        size_t seg_idx = 0;
+        size_t seg_offset = 0;
+        if (!locate(position_, &seg_idx, &seg_offset)) {
+            return traits_type::eof();
+        }
+
+        const ScatterGatherSegment& seg = segments_[seg_idx];
+        if (seg.is_zero_fill) {
+            const size_t chunk_len = std::min(seg.len - seg_offset, zero_chunk_.size());
+            char* z = zero_chunk_.data();
+            std::memset(z, 0, chunk_len);
+            setg(z, z, z + chunk_len);
+        } else {
+            char* p = const_cast<char*>(seg.data + seg_offset);
+            setg(p, p, p + (seg.len - seg_offset));
+        }
+        return traits_type::to_int_type(*gptr());
+    }
+
+    int_type uflow() override {
+        const int_type ch = underflow();
+        if (traits_type::eq_int_type(ch, traits_type::eof())) {
+            return ch;
+        }
+        gbump(1);
+        ++position_;
+        return ch;
+    }
+
+    std::streamsize xsgetn(char* s, std::streamsize n) override {
+        if (!s || n <= 0) {
+            return 0;
+        }
+
+        sync_consumed_bytes();
+        setg(nullptr, nullptr, nullptr);
+
+        const size_t requested = static_cast<size_t>(n);
+        const size_t available_total = total_len_ - position_;
+        const size_t target = std::min(requested, available_total);
+        size_t copied = 0;
+
+        while (copied < target) {
+            size_t seg_idx = 0;
+            size_t seg_offset = 0;
+            if (!locate(position_, &seg_idx, &seg_offset)) {
+                break;
+            }
+
+            const ScatterGatherSegment& seg = segments_[seg_idx];
+            const size_t seg_remaining = seg.len - seg_offset;
+            const size_t take = std::min(seg_remaining, target - copied);
+
+            if (seg.is_zero_fill) {
+                std::memset(s + copied, 0, take);
+            } else {
+                std::memcpy(s + copied, seg.data + seg_offset, take);
+            }
+
+            copied += take;
+            position_ += take;
+        }
+
+        return static_cast<std::streamsize>(copied);
+    }
+
+    pos_type seekoff(off_type off,
+                     std::ios_base::seekdir dir,
+                     std::ios_base::openmode which) override {
+        if ((which & std::ios_base::in) == 0) {
+            return pos_type(off_type(-1));
+        }
+
+        sync_consumed_bytes();
+
+        int64_t base = 0;
+        if (dir == std::ios_base::beg) {
+            base = 0;
+        } else if (dir == std::ios_base::cur) {
+            base = static_cast<int64_t>(position_);
+        } else if (dir == std::ios_base::end) {
+            base = static_cast<int64_t>(total_len_);
+        } else {
+            return pos_type(off_type(-1));
+        }
+
+        const int64_t next = base + static_cast<int64_t>(off);
+        if (next < 0 || static_cast<size_t>(next) > total_len_) {
+            return pos_type(off_type(-1));
+        }
+
+        position_ = static_cast<size_t>(next);
+        setg(nullptr, nullptr, nullptr);
+        return pos_type(static_cast<off_type>(position_));
+    }
+
+    pos_type seekpos(pos_type sp, std::ios_base::openmode which) override {
+        return seekoff(static_cast<off_type>(sp), std::ios_base::beg, which);
+    }
+
+    std::streamsize showmanyc() override {
+        sync_consumed_bytes();
+        return static_cast<std::streamsize>(total_len_ - position_);
+    }
+
+private:
+    void sync_consumed_bytes() {
+        if (!eback() || !gptr()) {
+            return;
+        }
+        const ptrdiff_t consumed = gptr() - eback();
+        if (consumed > 0) {
+            position_ += static_cast<size_t>(consumed);
+        }
+        setg(nullptr, nullptr, nullptr);
+    }
+
+    bool locate(size_t abs_pos, size_t* out_seg_idx, size_t* out_seg_offset) const {
+        size_t consumed = 0;
+        for (size_t i = 0; i < segments_.size(); ++i) {
+            const size_t next = consumed + segments_[i].len;
+            if (abs_pos < next) {
+                *out_seg_idx = i;
+                *out_seg_offset = abs_pos - consumed;
+                return true;
+            }
+            consumed = next;
+        }
+        return false;
+    }
+
+    std::vector<ScatterGatherSegment> segments_;
+    std::array<char, 64 * 1024> zero_chunk_{};
+    size_t total_len_ = 0;
+    size_t position_ = 0;
+};
+
+void release_pinned_pages(SharedMemoryManager& shm,
+                          const SuperBlock* sb,
+                          const std::vector<PinnedPageSnapshot>& pinned_pages) {
+    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
+    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+    for (const auto& snap : pinned_pages) {
+        if (!is_valid_page_offset(sb, snap.page_offset)) {
+            continue;
+        }
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(snap.page_offset));
+        const uint32_t prev = page->pin_count.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev == 0) {
+            std::cerr << "[Worker] CRITICAL: pin_count underflow while releasing pinned page." << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            page->pin_count.store(0, std::memory_order_relaxed);
+        }
+    }
+}
+
+bool collect_pinned_pages_for_range(SharedMemoryManager& shm,
+                                    const SuperBlock* sb,
+                                    FileMeta* meta,
+                                    uint64_t range_start,
+                                    uint64_t range_end,
+                                    std::vector<PinnedPageSnapshot>& out_pages,
+                                    std::string* err_msg) {
+    if (!meta || range_start >= range_end) {
+        if (err_msg) *err_msg = "invalid range while pinning pages";
+        return false;
+    }
+
+    const uint64_t page_size = static_cast<uint64_t>(TachyonConfig::Get().page_size);
+    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
+    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            if (err_msg) *err_msg = "page chain loop detected while pinning upload range";
+            return false;
+        }
+        if (!is_valid_page_offset(sb, current)) {
+            if (err_msg) *err_msg = "invalid page offset while pinning upload range";
+            return false;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        const uint64_t page_start = page->file_offset;
+        const uint64_t page_end = page_start + page_size;
+        if (page_end <= range_start) {
+            current = page->next_offset;
+            continue;
+        }
+        if (page_start >= range_end) {
+            break;
+        }
+
+        page->pin_count.fetch_add(1, std::memory_order_acq_rel);
+        out_pages.push_back(PinnedPageSnapshot{
+            .page_offset = current,
+            .data_offset = page->data_offset,
+            .data_len = page->data_len,
+            .file_offset = page_start
+        });
+        current = page->next_offset;
+    }
+
+    return true;
+}
+
+bool build_upload_part_segments(SharedMemoryManager& shm,
+                                const SuperBlock* sb,
+                                FileMeta* meta,
+                                uint64_t range_start,
+                                uint64_t part_size,
+                                std::vector<PinnedPageSnapshot>& out_pinned_pages,
+                                std::vector<ScatterGatherSegment>& out_segments,
+                                std::string* err_msg) {
+    if (part_size == 0) {
+        if (err_msg) *err_msg = "part size is zero";
+        return false;
+    }
+    if (range_start > (UINT64_MAX - part_size)) {
+        if (err_msg) *err_msg = "range overflow while building MPU part";
+        return false;
+    }
+
+    const uint64_t range_end = range_start + part_size;
+    out_pinned_pages.clear();
+    out_segments.clear();
+
+    if (!collect_pinned_pages_for_range(
+            shm, sb, meta, range_start, range_end, out_pinned_pages, err_msg)) {
+        release_pinned_pages(shm, sb, out_pinned_pages);
+        out_pinned_pages.clear();
+        return false;
+    }
+
+    std::sort(
+        out_pinned_pages.begin(),
+        out_pinned_pages.end(),
+        [](const PinnedPageSnapshot& a, const PinnedPageSnapshot& b) {
+            return a.file_offset < b.file_offset;
+        });
+
+    out_segments.reserve(out_pinned_pages.size() * 2 + 1);
+    const uint64_t page_size = static_cast<uint64_t>(TachyonConfig::Get().page_size);
+    uint64_t cursor = range_start;
+
+    for (const auto& snap : out_pinned_pages) {
+        const uint64_t page_data_end = snap.file_offset + std::min<uint64_t>(snap.data_len, page_size);
+        const uint64_t copy_start = std::max<uint64_t>(range_start, snap.file_offset);
+        const uint64_t copy_end = std::min<uint64_t>(range_end, page_data_end);
+        if (copy_end <= copy_start) {
+            continue;
+        }
+
+        if (copy_start > cursor) {
+            out_segments.push_back(ScatterGatherSegment{
+                .data = nullptr,
+                .len = static_cast<size_t>(copy_start - cursor),
+                .is_zero_fill = true
+            });
+            cursor = copy_start;
+        }
+
+        const size_t src_offset = static_cast<size_t>(copy_start - snap.file_offset);
+        const size_t copy_len = static_cast<size_t>(copy_end - copy_start);
+        const char* src_ptr = static_cast<const char*>(shm.get_ptr(snap.data_offset));
+
+        out_segments.push_back(ScatterGatherSegment{
+            .data = src_ptr + src_offset,
+            .len = copy_len,
+            .is_zero_fill = false
+        });
+        cursor = copy_end;
+    }
+
+    if (cursor < range_end) {
+        out_segments.push_back(ScatterGatherSegment{
+            .data = nullptr,
+            .len = static_cast<size_t>(range_end - cursor),
+            .is_zero_fill = true
+        });
+    }
+
+    return true;
+}
+
+class ScatterGatherUploadStream final : public Aws::IOStream {
+public:
+    ScatterGatherUploadStream(SharedMemoryManager& shm,
+                              const SuperBlock* sb,
+                              std::vector<PinnedPageSnapshot> pinned_pages,
+                              std::vector<ScatterGatherSegment> segments)
+        : Aws::IOStream(nullptr),
+          shm_(shm),
+          sb_(sb),
+          pinned_pages_(std::move(pinned_pages)),
+          buffer_(std::move(segments)) {
+        rdbuf(&buffer_);
+        clear();
+        seekg(0, std::ios::beg);
+    }
+
+    ~ScatterGatherUploadStream() override {
+        release();
+    }
+
+private:
+    void release() {
+        if (released_) {
+            return;
+        }
+        release_pinned_pages(shm_, sb_, pinned_pages_);
+        released_ = true;
+    }
+
+    SharedMemoryManager& shm_;
+    const SuperBlock* sb_;
+    std::vector<PinnedPageSnapshot> pinned_pages_;
+    ScatterGatherPageStreamBuf buffer_;
+    bool released_ = false;
+};
+
+struct DirtyPartPlan {
+    uint32_t part_number = 0;
+    uint64_t part_offset = 0;
+    uint64_t part_size = 0;
+    std::vector<uint32_t> dirty_pages;
+};
+
+uint32_t compute_part_count_for_file(uint64_t file_size, uint64_t part_size, std::string* err_msg) {
+    if (part_size == 0) {
+        if (err_msg) *err_msg = "part size is zero while computing part count";
+        return 0;
+    }
+    if (file_size == 0) {
+        return 0;
+    }
+    const uint64_t part_count64 = (file_size + part_size - 1) / part_size;
+    if (part_count64 == 0 || part_count64 > 10000) {
+        if (err_msg) *err_msg = "invalid MPU part count";
+        return 0;
+    }
+    return static_cast<uint32_t>(part_count64);
+}
+
+bool ensure_part_trackers_unlocked(MPUState& state, uint32_t required_parts, std::string* err_msg) {
+    if (required_parts > 10000) {
+        if (err_msg) *err_msg = "required MPU parts exceed S3 limit";
+        return false;
+    }
+
+    const size_t want = static_cast<size_t>(required_parts);
+    if (state.etags_by_part.size() < want) {
+        state.etags_by_part.resize(want);
+    }
+    if (state.committed_parts.size() < want) {
+        state.committed_parts.resize(want, false);
+    }
+    if (state.inflight_parts.size() < want) {
+        state.inflight_parts.resize(want, false);
+    }
+    if (state.uploaded_part_sizes.size() < want) {
+        state.uploaded_part_sizes.resize(want, 0);
+    }
+    state.expected_parts = std::max<uint32_t>(state.expected_parts, required_parts);
+    return true;
+}
+
+std::shared_ptr<MPUState> find_active_mpu_state(MPURuntimeContext& mpu_ctx, uint32_t meta_offset) {
+    std::lock_guard<std::mutex> guard(mpu_ctx.active_states_mutex);
+    auto it = mpu_ctx.active_states.find(meta_offset);
+    if (it == mpu_ctx.active_states.end()) {
+        return nullptr;
+    }
+    return it->second;
+}
+
+bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
+                             const std::string& bucket_name,
+                             uint32_t meta_offset,
+                             FileMeta* meta,
+                             uint64_t part_size,
+                             MPURuntimeContext& mpu_ctx,
+                             std::shared_ptr<MPUState>* out_state,
+                             std::string* err_msg) {
+    if (!meta || !out_state) {
+        if (err_msg) *err_msg = "invalid args for ensure_active_mpu_state";
+        return false;
+    }
+
+    if (auto existing = find_active_mpu_state(mpu_ctx, meta_offset)) {
+        std::lock_guard<std::mutex> guard(existing->mutex);
+        existing->file_size = std::max<uint64_t>(existing->file_size, meta->file_size);
+        if (!ensure_part_trackers_unlocked(
+                *existing,
+                compute_part_count_for_file(existing->file_size, existing->part_size, err_msg),
+                err_msg)) {
+            existing->failed = true;
+            if (err_msg) existing->error_message = *err_msg;
+            return false;
+        }
+        *out_state = existing;
         return true;
     }
 
-    const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
+    Aws::S3::Model::CreateMultipartUploadRequest create_req;
+    create_req.SetBucket(bucket_name.c_str());
+    const Aws::String key_name = key_from_meta(meta);
+    create_req.SetKey(key_name);
 
-    for (int attempt = 0; attempt < kUploadRetryCount; ++attempt) {
-        if (attempt > 0) {
-            const int backoff_ms = kUploadRetryBaseDelayMs * (1 << attempt);
-            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+    const auto create_outcome = s3_client.CreateMultipartUpload(create_req);
+    if (!create_outcome.IsSuccess()) {
+        if (err_msg) {
+            *err_msg = "CreateMultipartUpload failed: " + create_outcome.GetError().GetMessage();
+        }
+        return false;
+    }
+
+    auto state = std::make_shared<MPUState>();
+    state->meta_offset = meta_offset;
+    state->key = key_name;
+    state->upload_id = create_outcome.GetResult().GetUploadId();
+    state->file_size = meta->file_size;
+    state->part_size = part_size;
+
+    const uint32_t part_count = compute_part_count_for_file(meta->file_size, part_size, err_msg);
+    {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        if (!ensure_part_trackers_unlocked(*state, part_count, err_msg)) {
+            state->failed = true;
+            if (err_msg) state->error_message = *err_msg;
+            return false;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(mpu_ctx.active_states_mutex);
+        mpu_ctx.active_states[meta_offset] = state;
+    }
+
+    *out_state = state;
+    return true;
+}
+
+bool collect_dirty_part_plans(SharedMemoryManager& shm,
+                              const SuperBlock* sb,
+                              FileMeta* meta,
+                              uint64_t part_size,
+                              bool allow_sub_min_tail_part,
+                              std::vector<DirtyPartPlan>& out_plans,
+                              std::string* err_msg) {
+    out_plans.clear();
+    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET || meta->file_size == 0) {
+        return true;
+    }
+    if (part_size == 0) {
+        if (err_msg) *err_msg = "part size is zero while scanning dirty plans";
+        return false;
+    }
+
+    std::unordered_map<uint32_t, size_t> plan_index_by_part;
+
+    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
+    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            if (err_msg) *err_msg = "page chain loop detected while scanning dirty MPU plans";
+            return false;
+        }
+        if (!is_valid_page_offset(sb, current)) {
+            if (err_msg) *err_msg = "invalid page offset while scanning dirty MPU plans";
+            return false;
         }
 
-        Aws::S3::Model::PutObjectRequest request;
-        request.SetBucket(bucket_name.c_str());
-        request.SetKey(key_name);
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        current = page->next_offset;
 
-        auto stream_ptr = Aws::MakeShared<TachyonStream>(
-            "PutObjectInputStream",
+        if (!page->is_dirty) {
+            continue;
+        }
+        if (page->state.load(std::memory_order_acquire) != PageState::READY) {
+            continue;
+        }
+        if (page->file_offset >= meta->file_size) {
+            continue;
+        }
+
+        const uint64_t part_idx64 = page->file_offset / part_size;
+        if (part_idx64 > UINT32_MAX) {
+            if (err_msg) *err_msg = "part index overflow while scanning dirty MPU plans";
+            return false;
+        }
+        const uint32_t part_number = static_cast<uint32_t>(part_idx64 + 1);
+        if (part_number > 10000) {
+            if (err_msg) *err_msg = "part number exceeds S3 MPU limits";
+            return false;
+        }
+
+        size_t plan_idx = 0;
+        auto it = plan_index_by_part.find(part_number);
+        if (it == plan_index_by_part.end()) {
+            const uint64_t part_offset = static_cast<uint64_t>(part_number - 1) * part_size;
+            const uint64_t remain = meta->file_size - part_offset;
+            const uint64_t this_part_size = std::min<uint64_t>(part_size, remain);
+            if (this_part_size < kS3MultipartMinPartSize && !allow_sub_min_tail_part) {
+                continue;
+            }
+            out_plans.push_back(DirtyPartPlan{
+                .part_number = part_number,
+                .part_offset = part_offset,
+                .part_size = this_part_size,
+                .dirty_pages = {}
+            });
+            plan_idx = out_plans.size() - 1;
+            plan_index_by_part.emplace(part_number, plan_idx);
+        } else {
+            plan_idx = it->second;
+        }
+        out_plans[plan_idx].dirty_pages.push_back(static_cast<uint32_t>(shm.get_offset(page)));
+    }
+
+    std::sort(
+        out_plans.begin(),
+        out_plans.end(),
+        [](const DirtyPartPlan& a, const DirtyPartPlan& b) {
+            return a.part_number < b.part_number;
+        });
+
+    return true;
+}
+
+void mark_uploaded_pages_clean(SharedMemoryManager& shm,
+                               const SuperBlock* sb,
+                               const std::vector<uint32_t>& dirty_pages) {
+    if (dirty_pages.empty()) {
+        return;
+    }
+
+    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
+    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+    for (const uint32_t page_offset : dirty_pages) {
+        if (!is_valid_page_offset(sb, page_offset)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset while marking uploaded pages clean: "
+                      << page_offset << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            continue;
+        }
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
+        page->is_dirty = false;
+    }
+}
+
+size_t enqueue_dirty_part_tasks(BackgroundFlushPool* mpu_part_pool,
+                                uint32_t meta_offset,
+                                const std::shared_ptr<MPUState>& state,
+                                const std::vector<DirtyPartPlan>& plans) {
+    if (!mpu_part_pool || !state) {
+        return 0;
+    }
+
+    size_t scheduled = 0;
+    for (const auto& plan : plans) {
+        bool should_submit = false;
+        {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            if (state->failed) {
+                break;
+            }
+            if (plan.part_number == 0 || plan.part_number > state->inflight_parts.size()) {
+                state->failed = true;
+                state->error_message = "invalid part number while scheduling dirty MPU plans";
+                break;
+            }
+
+            const size_t idx = static_cast<size_t>(plan.part_number - 1);
+            if (state->inflight_parts[idx]) {
+                continue;
+            }
+
+            state->inflight_parts[idx] = true;
+            state->pending_parts++;
+            should_submit = true;
+        }
+
+        if (!should_submit) {
+            continue;
+        }
+
+        PageFlushTask task;
+        task.kind = FlushTaskKind::MPU_UPLOAD_PART;
+        task.page_offset = plan.part_number;  // dedupe by part number
+        task.meta_offset = meta_offset;
+        task.mpu_state = state;
+        task.part_number = plan.part_number;
+        task.part_offset = plan.part_offset;
+        task.part_size = plan.part_size;
+        task.dirty_pages_for_commit = plan.dirty_pages;
+
+        if (!mpu_part_pool->submit(task)) {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            const size_t idx = static_cast<size_t>(plan.part_number - 1);
+            state->inflight_parts[idx] = false;
+            if (state->pending_parts == 0) {
+                std::cerr << "[Worker] CRITICAL: pending_parts underflow while reverting unscheduled MPU task."
+                          << std::endl;
+#ifndef NDEBUG
+                std::abort();
+#endif
+            } else {
+                state->pending_parts--;
+            }
+            continue;
+        }
+
+        scheduled++;
+    }
+
+    return scheduled;
+}
+
+void finish_mpu_part_task(const std::shared_ptr<MPUState>& state,
+                          uint32_t part_number,
+                          bool success,
+                          const Aws::String& etag,
+                          uint64_t uploaded_part_size,
+                          const std::string& error_message,
+                          bool fatal_error) {
+    if (!state) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        if (part_number == 0 ||
+            part_number > state->etags_by_part.size() ||
+            part_number > state->inflight_parts.size() ||
+            part_number > state->uploaded_part_sizes.size()) {
+            if (!state->failed) {
+                state->failed = true;
+                state->error_message = "invalid MPU part number while finishing part task";
+            }
+        } else {
+            const size_t idx = static_cast<size_t>(part_number - 1);
+            state->inflight_parts[idx] = false;
+            if (success) {
+                state->etags_by_part[idx] = etag;
+                state->committed_parts[idx] = true;
+                state->uploaded_part_sizes[idx] = uploaded_part_size;
+                state->successful_upload_parts++;
+                state->successful_upload_bytes += uploaded_part_size;
+            } else if (fatal_error && !state->failed) {
+                state->failed = true;
+                state->error_message = error_message;
+            } else if (!error_message.empty() && state->error_message.empty()) {
+                state->error_message = error_message;
+            }
+        }
+
+        if (state->pending_parts == 0) {
+            std::cerr << "[Worker] CRITICAL: pending_parts underflow while finishing MPU part task."
+                      << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+        } else {
+            state->pending_parts--;
+        }
+    }
+    state->cv.notify_all();
+}
+
+void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
+                            SharedMemoryManager& shm,
+                            const SuperBlock* sb,
+                            const std::string& bucket_name,
+                            const PageFlushTask& task) {
+    if (task.kind != FlushTaskKind::MPU_UPLOAD_PART || !task.mpu_state) {
+        return;
+    }
+    auto state = task.mpu_state;
+
+    {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        if (state->failed) {
+            if (task.part_number > 0 && task.part_number <= state->inflight_parts.size()) {
+                state->inflight_parts[task.part_number - 1] = false;
+            }
+            if (state->pending_parts == 0) {
+                std::cerr << "[Worker] CRITICAL: pending_parts underflow while dropping failed MPU task."
+                          << std::endl;
+#ifndef NDEBUG
+                std::abort();
+#endif
+            } else {
+                state->pending_parts--;
+            }
+            state->cv.notify_all();
+            return;
+        }
+    }
+
+    FileMeta* meta = meta_from_offset(shm, sb, task.meta_offset);
+    if (!meta || !meta->is_valid) {
+        finish_mpu_part_task(state, task.part_number, false, Aws::String(),
+                             0,
+                             "invalid file meta while uploading MPU part",
+                             true);
+        return;
+    }
+
+    std::vector<PinnedPageSnapshot> pinned_pages;
+    std::vector<ScatterGatherSegment> segments;
+    std::string payload_err;
+    if (!build_upload_part_segments(
             shm,
-            meta->first_page_offset,
-            meta->file_size
+            sb,
+            meta,
+            task.part_offset,
+            task.part_size,
+            pinned_pages,
+            segments,
+            &payload_err)) {
+        finish_mpu_part_task(state, task.part_number, false, Aws::String(),
+                             0,
+                             "failed to build MPU part scatter-gather segments: " + payload_err,
+                             false);
+        return;
+    }
+
+    Aws::S3::Model::UploadPartRequest request;
+    request.SetBucket(bucket_name.c_str());
+    request.SetKey(state->key);
+    request.SetUploadId(state->upload_id);
+    request.SetPartNumber(static_cast<int>(task.part_number));
+    request.SetContentLength(static_cast<long long>(task.part_size));
+
+    auto body = Aws::MakeShared<ScatterGatherUploadStream>(
+        "TachyonMPUPartBody",
+        shm,
+        sb,
+        std::move(pinned_pages),
+        std::move(segments)
+    );
+    request.SetBody(body);
+
+    auto outcome = s3_client.UploadPart(request);
+    if (!outcome.IsSuccess()) {
+        finish_mpu_part_task(
+            state,
+            task.part_number,
+            false,
+            Aws::String(),
+            0,
+            "UploadPart failed: " + outcome.GetError().GetMessage(),
+            false
         );
+        return;
+    }
 
-        request.SetBody(stream_ptr);
-        request.SetContentLength(static_cast<long long>(meta->file_size));
+    mark_uploaded_pages_clean(shm, sb, task.dirty_pages_for_commit);
 
-        auto outcome = s3_client.PutObject(request);
-        if (outcome.IsSuccess()) {
-            std::cout << "[Upload][" << reason_tag << "] Success: " << key_name << std::endl;
+    finish_mpu_part_task(
+        state,
+        task.part_number,
+        true,
+        outcome.GetResult().GetETag(),
+        task.part_size,
+        std::string(),
+        false
+    );
+}
+
+bool wait_for_all_mpu_parts(const std::shared_ptr<MPUState>& state, std::string* err_msg) {
+    if (!state) {
+        if (err_msg) *err_msg = "null MPU state";
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lock(state->mutex);
+    state->cv.wait(lock, [&state]() { return state->pending_parts == 0; });
+    if (state->failed) {
+        if (err_msg) *err_msg = state->error_message;
+        return false;
+    }
+
+    return true;
+}
+
+void unregister_active_mpu_state(MPURuntimeContext& mpu_ctx, uint32_t meta_offset) {
+    std::lock_guard<std::mutex> guard(mpu_ctx.active_states_mutex);
+    mpu_ctx.active_states.erase(meta_offset);
+}
+
+[[maybe_unused]] bool abort_mpu_upload(Aws::S3::S3Client& s3_client,
+                                       const std::string& bucket_name,
+                                       const std::shared_ptr<MPUState>& state,
+                                       const char* reason_tag) {
+    if (!state || state->upload_id.empty()) {
+        return true;
+    }
+
+    Aws::S3::Model::AbortMultipartUploadRequest abort_req;
+    abort_req.SetBucket(bucket_name.c_str());
+    abort_req.SetKey(state->key);
+    abort_req.SetUploadId(state->upload_id);
+
+    auto abort_outcome = s3_client.AbortMultipartUpload(abort_req);
+    if (!abort_outcome.IsSuccess()) {
+        std::cerr << "[Upload][" << reason_tag << "] AbortMultipartUpload failed for "
+                  << state->key << ": " << abort_outcome.GetError().GetMessage() << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
+                       SharedMemoryManager& shm,
+                       const SuperBlock* sb,
+                       const std::string& bucket_name,
+                       FileMeta* meta,
+                       BackgroundFlushPool* mpu_part_pool,
+                       MPURuntimeContext& mpu_ctx,
+                       const char* reason_tag,
+                       bool finalize_upload) {
+    if (!meta || meta->file_size == 0 || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return true;
+    }
+    if (!mpu_part_pool) {
+        std::cerr << "[Upload][" << reason_tag << "] MPU part pool is not available." << std::endl;
+        return false;
+    }
+
+    const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
+    std::shared_ptr<std::mutex> upload_lock = get_or_create_upload_lock(mpu_ctx, meta_offset);
+    std::lock_guard<std::mutex> upload_guard(*upload_lock);
+
+    const Aws::String key_name = key_from_meta(meta);
+    const uint64_t file_size = meta->file_size;
+    const bool has_active_mpu = static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
+    const bool has_dirty_pages = file_has_dirty_pages(shm, sb, meta);
+    if (!has_dirty_pages && !has_active_mpu) {
+        return true;
+    }
+
+    // 小文件仅在 FILE_CLOSE/EMERGENCY_FLUSH 时同步，避免后台频繁 PutObject。
+    if (file_size < kS3MultipartMinPartSize) {
+        const bool force_small_file_sync =
+            finalize_upload || (reason_tag && std::strcmp(reason_tag, "EMERGENCY_FLUSH") == 0);
+        if (!force_small_file_sync) {
             return true;
         }
 
-        std::cerr << "[Upload][" << reason_tag << "] Attempt " << (attempt + 1)
-                  << " failed: " << outcome.GetError().GetMessage() << std::endl;
+        for (int attempt = 0; attempt < kUploadRetryCount; ++attempt) {
+            if (attempt > 0) {
+                const int backoff_ms = kUploadRetryBaseDelayMs * (1 << attempt);
+                std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+            }
+
+            Aws::S3::Model::PutObjectRequest request;
+            request.SetBucket(bucket_name.c_str());
+            request.SetKey(key_name);
+
+            auto stream_ptr = Aws::MakeShared<TachyonStream>(
+                "PutObjectInputStream",
+                shm,
+                meta->first_page_offset,
+                meta->file_size
+            );
+            request.SetBody(stream_ptr);
+            request.SetContentLength(static_cast<long long>(meta->file_size));
+
+            auto outcome = s3_client.PutObject(request);
+            if (outcome.IsSuccess()) {
+                std::cout << "[Upload][" << reason_tag << "] Success: " << key_name << " (PutObject)" << std::endl;
+                return true;
+            }
+            std::cerr << "[Upload][" << reason_tag << "] Attempt " << (attempt + 1)
+                      << " failed: " << outcome.GetError().GetMessage() << std::endl;
+        }
+        return false;
     }
 
+    const uint64_t part_size = compute_mpu_part_size_bytes(TachyonConfig::Get().page_size);
+    std::shared_ptr<MPUState> state;
+    std::string ensure_state_err;
+    if (!ensure_active_mpu_state(
+            s3_client,
+            bucket_name,
+            meta_offset,
+            meta,
+            part_size,
+            mpu_ctx,
+            &state,
+            &ensure_state_err)) {
+        std::cerr << "[Upload][" << reason_tag << "] " << ensure_state_err
+                  << " for " << key_name << std::endl;
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        state->file_size = std::max<uint64_t>(state->file_size, file_size);
+        std::string part_count_err;
+        const uint32_t part_count =
+            compute_part_count_for_file(state->file_size, state->part_size, &part_count_err);
+        if (!ensure_part_trackers_unlocked(*state, part_count, &part_count_err)) {
+            state->failed = true;
+            state->error_message = part_count_err;
+        }
+        if (state->failed) {
+            std::cerr << "[Upload][" << reason_tag << "] " << state->error_message
+                      << " for " << key_name << std::endl;
+            return false;
+        }
+    }
+
+    auto schedule_dirty_once = [&]() -> bool {
+        std::vector<DirtyPartPlan> plans;
+        std::string scan_err;
+        if (!collect_dirty_part_plans(
+                shm,
+                sb,
+                meta,
+                state->part_size,
+                finalize_upload,
+                plans,
+                &scan_err)) {
+            std::cerr << "[Upload][" << reason_tag << "] Failed to scan dirty MPU parts for "
+                      << key_name << ": " << scan_err << std::endl;
+            return false;
+        }
+        if (plans.empty()) {
+            return true;
+        }
+        enqueue_dirty_part_tasks(mpu_part_pool, meta_offset, state, plans);
+        return true;
+    };
+
+    if (!schedule_dirty_once()) {
+        return false;
+    }
+
+    if (!finalize_upload) {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        return !state->failed;
+    }
+
+    constexpr int kFinalizeRounds = 128;
+    for (int round = 0; round < kFinalizeRounds; ++round) {
+        std::string wait_err;
+        if (!wait_for_all_mpu_parts(state, &wait_err)) {
+            std::cerr << "[Upload][" << reason_tag << "] MPU wait failed for "
+                      << key_name << ": " << wait_err << std::endl;
+            return false;
+        }
+
+        if (!schedule_dirty_once()) {
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            if (state->pending_parts > 0) {
+                continue;
+            }
+            if (state->failed) {
+                std::cerr << "[Upload][" << reason_tag << "] " << state->error_message
+                          << " for " << key_name << std::endl;
+                return false;
+            }
+        }
+
+        if (file_has_dirty_pages(shm, sb, meta)) {
+            continue;
+        }
+
+        std::string part_count_err;
+        const uint32_t required_parts =
+            compute_part_count_for_file(meta->file_size, state->part_size, &part_count_err);
+        if (required_parts == 0) {
+            std::cerr << "[Upload][" << reason_tag << "] " << part_count_err
+                      << " for " << key_name << std::endl;
+            return false;
+        }
+
+        Aws::Vector<Aws::S3::Model::CompletedPart> completed_parts;
+        completed_parts.reserve(required_parts);
+        {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            if (!ensure_part_trackers_unlocked(*state, required_parts, &part_count_err)) {
+                std::cerr << "[Upload][" << reason_tag << "] " << part_count_err
+                          << " for " << key_name << std::endl;
+                return false;
+            }
+
+            for (uint32_t part_number = 1; part_number <= required_parts; ++part_number) {
+                const Aws::String& part_etag = state->etags_by_part[part_number - 1];
+                if (part_etag.empty()) {
+                    std::cerr << "[Upload][" << reason_tag << "] Missing ETag for part "
+                              << part_number << " of " << key_name << std::endl;
+                    return false;
+                }
+                if (part_number < required_parts &&
+                    state->uploaded_part_sizes[part_number - 1] < kS3MultipartMinPartSize) {
+                    std::cerr << "[Upload][" << reason_tag << "] Invalid non-final part size for part "
+                              << part_number << " of " << key_name
+                              << ": uploaded_bytes=" << state->uploaded_part_sizes[part_number - 1]
+                              << " (< " << kS3MultipartMinPartSize << ")" << std::endl;
+                    return false;
+                }
+
+                Aws::S3::Model::CompletedPart part;
+                part.SetPartNumber(static_cast<int>(part_number));
+                part.SetETag(part_etag);
+                completed_parts.push_back(part);
+            }
+        }
+
+        Aws::S3::Model::CompletedMultipartUpload completed_upload;
+        completed_upload.SetParts(completed_parts);
+
+        Aws::S3::Model::CompleteMultipartUploadRequest complete_req;
+        complete_req.SetBucket(bucket_name.c_str());
+        complete_req.SetKey(key_name);
+        complete_req.SetUploadId(state->upload_id);
+        complete_req.SetMultipartUpload(completed_upload);
+
+        const auto complete_outcome = s3_client.CompleteMultipartUpload(complete_req);
+        if (!complete_outcome.IsSuccess()) {
+            std::cerr << "[Upload][" << reason_tag << "] CompleteMultipartUpload failed for "
+                      << key_name << ": " << complete_outcome.GetError().GetMessage() << std::endl;
+            return false;
+        }
+
+        uint64_t successful_upload_parts = 0;
+        uint64_t successful_upload_bytes = 0;
+        {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            successful_upload_parts = state->successful_upload_parts;
+            successful_upload_bytes = state->successful_upload_bytes;
+        }
+
+        unregister_active_mpu_state(mpu_ctx, meta_offset);
+        const double logical_mib = static_cast<double>(meta->file_size) / (1024.0 * 1024.0);
+        const double physical_mib = static_cast<double>(successful_upload_bytes) / (1024.0 * 1024.0);
+        const double write_amplification =
+            (meta->file_size == 0)
+                ? 0.0
+                : (static_cast<double>(successful_upload_bytes) / static_cast<double>(meta->file_size));
+
+        std::cout << "[Upload][" << reason_tag << "] MPU Stats for " << key_name
+                  << ": logical_parts=" << required_parts
+                  << ", successful_upload_parts=" << successful_upload_parts
+                  << ", logical_mib=" << logical_mib
+                  << ", physical_mib=" << physical_mib
+                  << ", write_amp=" << write_amplification
+                  << std::endl;
+        std::cout << "[Upload][" << reason_tag << "] Success: " << key_name
+                  << " (MPU parts=" << required_parts << ")" << std::endl;
+        return true;
+    }
+
+    std::cerr << "[Upload][" << reason_tag << "] Finalization rounds exceeded for "
+              << key_name << std::endl;
     return false;
 }
 
@@ -578,11 +1729,11 @@ void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
             continue;
         }
 
-        prefetch_pool->submit(PageFlushTask{
-            .page_offset = predicted_page_offset,
-            .meta_offset = meta_offset,
-            .is_speculative = true
-        });
+        PageFlushTask prefetch_task;
+        prefetch_task.page_offset = predicted_page_offset;
+        prefetch_task.meta_offset = meta_offset;
+        prefetch_task.is_speculative = true;
+        prefetch_pool->submit(prefetch_task);
         issued++;
     }
 
@@ -629,6 +1780,7 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
                                      PageAllocator& allocator,
                                      BackgroundFlushPool* flush_pool,
                                      BackgroundFlushPool* prefetch_pool,
+                                     BackgroundFlushPool* mpu_part_pool,
                                      uint32_t target_reclaim_pages,
                                      size_t page_size) {
     if (target_reclaim_pages == 0) {
@@ -647,7 +1799,8 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
 
         const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
         if ((flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) ||
-            (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset))) {
+            (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset)) ||
+            (mpu_part_pool && mpu_part_pool->has_pending_or_inflight(meta_offset))) {
             continue;
         }
 
@@ -744,7 +1897,6 @@ std::vector<uint32_t> clear_dirty_bits_for_emergency_flush(SharedMemoryManager& 
 
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
         if (page->is_dirty) {
-            page->is_dirty = false;
             dirty_pages.push_back(current);
         }
         current = page->next_offset;
@@ -776,7 +1928,9 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
                                      const SuperBlock* sb,
                                      const std::string& bucket_name,
                                      BackgroundFlushPool* flush_pool,
-                                     BackgroundFlushPool* prefetch_pool) {
+                                     BackgroundFlushPool* prefetch_pool,
+                                     BackgroundFlushPool* mpu_part_pool,
+                                     MPURuntimeContext& mpu_ctx) {
     auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
     uint32_t flushed_files = 0;
 
@@ -797,6 +1951,9 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
         if (prefetch_pool) {
             prefetch_pool->wait_for_file(meta_offset);
         }
+        if (mpu_part_pool) {
+            mpu_part_pool->wait_for_file(meta_offset);
+        }
 
         std::vector<uint32_t> flushed_dirty_pages =
             clear_dirty_bits_for_emergency_flush(shm, sb, meta);
@@ -810,9 +1967,13 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
         const bool success = upload_file_to_s3(
             s3_client,
             shm,
+            sb,
             bucket_name,
             meta,
-            "EMERGENCY_FLUSH"
+            mpu_part_pool,
+            mpu_ctx,
+            "EMERGENCY_FLUSH",
+            false
         );
         if (!success) {
             std::cerr << "[SPEAR][Evict] Emergency flush failed for " << meta->filename << std::endl;
@@ -832,7 +1993,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                                  PageAllocator& allocator,
                                  const std::string& bucket_name,
                                  BackgroundFlushPool* flush_pool,
-                                 BackgroundFlushPool* prefetch_pool) {
+                                 BackgroundFlushPool* prefetch_pool,
+                                 BackgroundFlushPool* mpu_part_pool,
+                                 MPURuntimeContext& mpu_ctx) {
     const uint32_t total_pages = allocator.get_total_count();
     if (total_pages == 0) {
         return;
@@ -860,6 +2023,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         allocator,
         flush_pool,
         prefetch_pool,
+        mpu_part_pool,
         need_reclaim,
         TachyonConfig::Get().page_size
     );
@@ -880,7 +2044,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         sb,
         bucket_name,
         flush_pool,
-        prefetch_pool
+        prefetch_pool,
+        mpu_part_pool,
+        mpu_ctx
     );
     if (flushed_files == 0) {
         std::cout << "[SPEAR][Evict] Low-memory pressure persists; no dirty file could be flushed now." << std::endl;
@@ -901,6 +2067,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         allocator,
         flush_pool,
         prefetch_pool,
+        mpu_part_pool,
         reclaim_after_flush,
         TachyonConfig::Get().page_size
     );
@@ -1174,6 +2341,7 @@ int main() {
         clientConfig.endpointOverride = config.s3_endpoint.c_str(); 
         clientConfig.scheme = Aws::Http::Scheme::HTTP; 
         clientConfig.useVirtualAddressing = config.s3_use_virtual_addressing;
+        clientConfig.maxConnections = kS3ClientMaxConnections;
 
         std::cout << "[Worker] Configuring S3 Client..." << std::endl;
 
@@ -1209,6 +2377,22 @@ int main() {
 
         std::mutex flush_debounce_mutex;
         std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_flush_time_by_meta;
+        MPURuntimeContext mpu_ctx;
+
+        BackgroundFlushPool* mpu_part_pool_ptr = nullptr;
+        BackgroundFlushPool mpu_part_pool(
+            background_threads,
+            [&](const PageFlushTask& task) {
+                handle_mpu_upload_part(
+                    s3_client,
+                    shm,
+                    sb,
+                    config.s3_bucket,
+                    task
+                );
+            }
+        );
+        mpu_part_pool_ptr = &mpu_part_pool;
 
         BackgroundFlushPool flush_pool(
             background_threads,
@@ -1246,9 +2430,13 @@ int main() {
                 const bool success = upload_file_to_s3(
                     s3_client,
                     shm,
+                    sb,
                     config.s3_bucket,
                     meta,
-                    "BACKGROUND"
+                    mpu_part_pool_ptr,
+                    mpu_ctx,
+                    "BACKGROUND",
+                    false
                 );
                 if (!success) {
                     std::cerr << "[Upload][BACKGROUND] Deferred flush failed for " << meta->filename
@@ -1293,20 +2481,27 @@ int main() {
                     // 确保不会在后台线程仍在读取页面时回收链表，避免 UAF。
                     flush_pool.wait_for_file(meta_offset);
                     prefetch_pool.wait_for_file(meta_offset);
+                    mpu_part_pool.wait_for_file(meta_offset);
 
                     if (meta->file_size > 0 && meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
                         const bool is_file_dirty = file_has_dirty_pages(shm, sb, meta);
+                        const bool has_active_upload =
+                            static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
 
-                        if (is_file_dirty) {
+                        if (is_file_dirty || has_active_upload) {
                             std::cout << "[Upload][FILE_CLOSE] Syncing " << meta->filename
                                       << " (" << meta->file_size << " bytes)..." << std::endl;
 
                             const bool success = upload_file_to_s3(
                                 s3_client,
                                 shm,
+                                sb,
                                 config.s3_bucket,
                                 meta,
-                                "FILE_CLOSE"
+                                mpu_part_pool_ptr,
+                                mpu_ctx,
+                                "FILE_CLOSE",
+                                true
                             );
                             if (!success) {
                                 std::cerr << "[Upload][FILE_CLOSE] CRITICAL FAILED: data remains in RAM (dirty)."
@@ -1328,11 +2523,11 @@ int main() {
                     }
                 }
                 else if (type == EventType::READ_MISS) {
-                    prefetch_pool.submit(PageFlushTask{
-                        .page_offset = evt.arg1,
-                        .meta_offset = evt.arg2,
-                        .is_speculative = false
-                    });
+                    PageFlushTask read_miss_task;
+                    read_miss_task.page_offset = evt.arg1;
+                    read_miss_task.meta_offset = evt.arg2;
+                    read_miss_task.is_speculative = false;
+                    prefetch_pool.submit(read_miss_task);
                 }
                 else if (type == EventType::WRITE_PAGE) {
                     uint32_t resolved_meta_offset = evt.arg2;
@@ -1344,10 +2539,10 @@ int main() {
                         continue;
                     }
 
-                    flush_pool.submit(PageFlushTask{
-                        .page_offset = evt.arg1,
-                        .meta_offset = resolved_meta_offset
-                    });
+                    PageFlushTask write_page_task;
+                    write_page_task.page_offset = evt.arg1;
+                    write_page_task.meta_offset = resolved_meta_offset;
+                    flush_pool.submit(write_page_task);
                 }
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1362,7 +2557,9 @@ int main() {
                     allocator,
                     config.s3_bucket,
                     &flush_pool,
-                    &prefetch_pool
+                    &prefetch_pool,
+                    &mpu_part_pool,
+                    mpu_ctx
                 );
                 last_eviction_tick = now;
             }
@@ -1370,6 +2567,7 @@ int main() {
 
         prefetch_pool.stop();
         flush_pool.stop();
+        mpu_part_pool.stop();
 
     } catch (const std::exception& e) {
         std::cerr << "[Worker] Exception: " << e.what() << std::endl;
