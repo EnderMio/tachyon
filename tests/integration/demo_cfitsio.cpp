@@ -4,14 +4,16 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <chrono>
 #include <unistd.h>
 #include <vector>
 
 namespace {
 
 constexpr const char* kDefaultFilename = "/tachyon/test_image.fits";
-constexpr long kWidth = 512;
-constexpr long kHeight = 512;
+constexpr long kWidth = 4096;
+constexpr long kHeight = 4096;
 
 int32_t expected_value(long x, long y) {
     const int32_t base = static_cast<int32_t>(x * 37 + y * 101);
@@ -71,6 +73,9 @@ int main(int argc, char** argv) {
     if (!report_fits_error("fits_close_file(write)", status)) {
         return 1;
     }
+
+    // 给 Worker 一点时间处理 FILE_CLOSE 上传与回收，确保后续读取走 READ_MISS 路径。
+    std::this_thread::sleep_for(std::chrono::seconds(2));
 
     status = 0;
     fits_open_file(&fptr, filename.c_str(), READONLY, &status);

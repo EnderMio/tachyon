@@ -43,6 +43,11 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) FileMeta {
     uint64_t file_size;      // 逻辑文件大小
     char filename[256];      // 文件名 (定长，简化设计)
     bool is_valid;           // 该槽位是否有效
+
+    // SPEAR 线性步长预测元数据
+    uint32_t last_page_idx;      // 上一次请求的页索引
+    int32_t last_stride;         // 上一次检测到的步长
+    uint32_t stride_confidence;  // 连续重复步长的置信度计数
 };
 
 // 1. 内存页描述符 (Page Descriptor)

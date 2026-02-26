@@ -57,6 +57,9 @@ public:
         slot->first_page_offset = TachyonConfig::NULL_OFFSET;
         slot->last_page_offset = TachyonConfig::NULL_OFFSET;
         slot->file_size = 0;
+        slot->last_page_idx = TachyonConfig::NULL_OFFSET;
+        slot->last_stride = 0;
+        slot->stride_confidence = 0;
         
         // 安全拷贝文件名
         std::strncpy(slot->filename, filename, sizeof(slot->filename) - 1);
@@ -85,6 +88,9 @@ public:
         meta->file_size = 0;
         meta->first_page_offset = TachyonConfig::NULL_OFFSET;
         meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+        meta->last_page_idx = TachyonConfig::NULL_OFFSET;
+        meta->last_stride = 0;
+        meta->stride_confidence = 0;
         std::memset(meta->filename, 0, sizeof(meta->filename));
 
         // 5. 【核心逻辑】头插法归还到 Free List

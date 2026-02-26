@@ -97,6 +97,9 @@ void format_shared_memory(void* base_ptr) {
         metas[i].first_page_offset = TachyonConfig::NULL_OFFSET;
         metas[i].last_page_offset = TachyonConfig::NULL_OFFSET;
         metas[i].file_size = 0;
+        metas[i].last_page_idx = TachyonConfig::NULL_OFFSET;
+        metas[i].last_stride = 0;
+        metas[i].stride_confidence = 0;
         std::memset(metas[i].filename, 0, sizeof(metas[i].filename));
     }
 

@@ -8,6 +8,7 @@
 #include <random>
 #include <algorithm>
 #include <cassert>
+#include <climits>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -49,10 +50,14 @@ constexpr int kUploadRetryBaseDelayMs = 200;
 constexpr size_t kBackgroundFlushMinThreads = 2;
 constexpr size_t kBackgroundFlushMaxThreads = 4;
 constexpr int kBackgroundFlushDebounceMs = 200;
+constexpr uint32_t kSpearMinConfidence = 2;
+constexpr uint32_t kSpearPrefetchPages = 4;
+constexpr double kSpearMinFreeHeadroomRatio = 0.30;
 
 struct PageFlushTask {
     uint32_t page_offset = TachyonConfig::NULL_OFFSET;
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    bool is_speculative = false;
 };
 
 class BackgroundFlushPool {
@@ -415,6 +420,163 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     return false;
 }
 
+uint32_t ensure_page_for_index(SharedMemoryManager& shm,
+                               PageAllocator& allocator,
+                               FileMeta* meta,
+                               uint32_t target_idx,
+                               size_t page_size) {
+    uint32_t current = meta->first_page_offset;
+    uint32_t prev = TachyonConfig::NULL_OFFSET;
+    uint32_t idx = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET && idx < target_idx) {
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        prev = current;
+        current = page->next_offset;
+        idx++;
+    }
+
+    if (current != TachyonConfig::NULL_OFFSET && idx == target_idx) {
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        page->file_offset = static_cast<uint64_t>(target_idx) * page_size;
+        return current;
+    }
+
+    while (idx <= target_idx) {
+        const uint32_t new_page_offset = allocator.allocate();
+        if (new_page_offset == TachyonConfig::NULL_OFFSET) {
+            return TachyonConfig::NULL_OFFSET;
+        }
+
+        Page* new_page = reinterpret_cast<Page*>(shm.get_ptr(new_page_offset));
+        new_page->next_offset = TachyonConfig::NULL_OFFSET;
+        new_page->data_len = 0;
+        new_page->is_dirty = false;
+        new_page->file_offset = static_cast<uint64_t>(idx) * page_size;
+
+        if (meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            meta->first_page_offset = new_page_offset;
+        } else if (prev != TachyonConfig::NULL_OFFSET) {
+            Page* prev_page = reinterpret_cast<Page*>(shm.get_ptr(prev));
+            prev_page->next_offset = new_page_offset;
+        }
+
+        meta->last_page_offset = new_page_offset;
+        prev = new_page_offset;
+        current = new_page_offset;
+
+        if (idx == target_idx) {
+            break;
+        }
+        idx++;
+    }
+
+    return current;
+}
+
+void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
+                                PageAllocator& allocator,
+                                BackgroundFlushPool* prefetch_pool,
+                                FileMeta* meta,
+                                uint32_t meta_offset,
+                                uint32_t current_page_idx,
+                                size_t page_size) {
+    if (!prefetch_pool || !meta) {
+        return;
+    }
+
+    if (meta->last_page_idx == TachyonConfig::NULL_OFFSET) {
+        meta->last_page_idx = current_page_idx;
+        meta->last_stride = 0;
+        meta->stride_confidence = 0;
+        return;
+    }
+
+    int64_t stride64 = static_cast<int64_t>(current_page_idx) - static_cast<int64_t>(meta->last_page_idx);
+    if (stride64 > static_cast<int64_t>(INT32_MAX)) stride64 = INT32_MAX;
+    if (stride64 < static_cast<int64_t>(INT32_MIN)) stride64 = INT32_MIN;
+    const int32_t current_stride = static_cast<int32_t>(stride64);
+
+    if (current_stride == meta->last_stride) {
+        if (meta->stride_confidence < UINT32_MAX) {
+            meta->stride_confidence++;
+        }
+    } else {
+        meta->last_stride = current_stride;
+        meta->stride_confidence = 0;
+    }
+    meta->last_page_idx = current_page_idx;
+
+    if (meta->stride_confidence < kSpearMinConfidence || current_stride == 0) {
+        return;
+    }
+
+    const uint32_t total_pages = allocator.get_total_count();
+    const uint32_t free_pages = allocator.get_free_count();
+    if (total_pages == 0) {
+        return;
+    }
+
+    const double free_ratio = static_cast<double>(free_pages) / static_cast<double>(total_pages);
+    if (free_ratio <= kSpearMinFreeHeadroomRatio) {
+        return;
+    }
+
+    uint32_t issued = 0;
+    for (uint32_t i = 1; i <= kSpearPrefetchPages; ++i) {
+        const int64_t predicted_idx64 =
+            static_cast<int64_t>(current_page_idx) + static_cast<int64_t>(current_stride) * static_cast<int64_t>(i);
+        if (predicted_idx64 < 0 || predicted_idx64 > static_cast<int64_t>(UINT32_MAX)) {
+            continue;
+        }
+
+        const uint32_t predicted_idx = static_cast<uint32_t>(predicted_idx64);
+        const uint64_t predicted_offset = static_cast<uint64_t>(predicted_idx) * page_size;
+        if (predicted_offset >= meta->file_size) {
+            if (current_stride > 0) {
+                break;
+            }
+            continue;
+        }
+
+        const uint32_t predicted_page_offset = ensure_page_for_index(shm, allocator, meta, predicted_idx, page_size);
+        if (predicted_page_offset == TachyonConfig::NULL_OFFSET) {
+            break;
+        }
+
+        Page* predicted_page = reinterpret_cast<Page*>(shm.get_ptr(predicted_page_offset));
+        predicted_page->file_offset = predicted_offset;
+
+        const PageState state = predicted_page->state.load(std::memory_order_acquire);
+        if (state == PageState::READY || state == PageState::FETCHING) {
+            continue;
+        }
+
+        PageState expected = PageState::ALLOCATED;
+        if (!predicted_page->state.compare_exchange_strong(
+                expected,
+                PageState::FETCHING,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            continue;
+        }
+
+        prefetch_pool->submit(PageFlushTask{
+            .page_offset = predicted_page_offset,
+            .meta_offset = meta_offset,
+            .is_speculative = true
+        });
+        issued++;
+    }
+
+    if (issued > 0) {
+        std::cout << "[SPEAR] Pattern detected for " << meta->filename
+                  << ": stride=" << current_stride
+                  << ", confidence=" << meta->stride_confidence
+                  << ", prefetching " << issued << " pages" << std::endl;
+    }
+}
+
 }  // namespace
 
 // =========================================================
@@ -526,11 +688,31 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
                       SharedMemoryManager& shm, 
                       const std::string& bucket_name, 
                       uint32_t page_offset, 
-                      uint32_t meta_offset) {
+                      uint32_t meta_offset,
+                      PageAllocator& allocator,
+                      BackgroundFlushPool* prefetch_pool,
+                      bool enable_spear_prefetch) {
     
     auto& config = TachyonConfig::Get();
     Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
     FileMeta* meta = reinterpret_cast<FileMeta*>(shm.get_ptr(meta_offset));
+    if (!page || !meta) {
+        return;
+    }
+
+    // SPEAR: 线性步长预测 + 投机预取
+    if (enable_spear_prefetch) {
+        const uint32_t current_page_idx = static_cast<uint32_t>(page->file_offset / config.page_size);
+        maybe_issue_spear_prefetch(
+            shm,
+            allocator,
+            prefetch_pool,
+            meta,
+            meta_offset,
+            current_page_idx,
+            config.page_size
+        );
+    }
     
     // 1. 计算 S3 Range
     uint64_t start_byte = page->file_offset;
@@ -739,6 +921,24 @@ int main() {
                 }
             }
         );
+
+        BackgroundFlushPool* prefetch_pool_ptr = nullptr;
+        BackgroundFlushPool prefetch_pool(
+            background_threads,
+            [&](const PageFlushTask& task) {
+                handle_read_miss(
+                    s3_client,
+                    shm,
+                    config.s3_bucket,
+                    task.page_offset,
+                    task.meta_offset,
+                    allocator,
+                    prefetch_pool_ptr,
+                    !task.is_speculative
+                );
+            }
+        );
+        prefetch_pool_ptr = &prefetch_pool;
         
         while (g_running.load(std::memory_order_relaxed)) {
             BufferEvent evt;
@@ -756,6 +956,7 @@ int main() {
 
                     // 确保不会在后台线程仍在读取页面时回收链表，避免 UAF。
                     flush_pool.wait_for_file(meta_offset);
+                    prefetch_pool.wait_for_file(meta_offset);
 
                     if (meta->file_size > 0 && meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
                         const bool is_file_dirty = file_has_dirty_pages(shm, sb, meta);
@@ -791,7 +992,11 @@ int main() {
                     }
                 }
                 else if (type == EventType::READ_MISS) {
-                    handle_read_miss(s3_client, shm, config.s3_bucket, evt.arg1, evt.arg2);
+                    prefetch_pool.submit(PageFlushTask{
+                        .page_offset = evt.arg1,
+                        .meta_offset = evt.arg2,
+                        .is_speculative = false
+                    });
                 }
                 else if (type == EventType::WRITE_PAGE) {
                     uint32_t resolved_meta_offset = evt.arg2;
@@ -813,6 +1018,7 @@ int main() {
             }
         }
 
+        prefetch_pool.stop();
         flush_pool.stop();
 
     } catch (const std::exception& e) {
