@@ -6,6 +6,18 @@
 #include <sstream>
 #include <streambuf>
 #include <random>
+#include <algorithm>
+#include <cassert>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <mutex>
+#include <queue>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 // AWS SDK Headers
 #include <aws/core/Aws.h>
@@ -16,6 +28,7 @@
 #include <aws/s3/model/HeadBucketRequest.h>
 #include <aws/s3/model/CreateBucketRequest.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
+#include <aws/s3/model/GetObjectRequest.h>
 
 // Core Headers
 #include "core/shm_manager.hpp"
@@ -28,8 +41,153 @@
 std::atomic<bool> g_running{true};
 
 void signal_handler(int) {
-    g_running = false;
+    g_running.store(false, std::memory_order_relaxed);
 }
+
+constexpr int kUploadRetryCount = 3;
+constexpr int kUploadRetryBaseDelayMs = 200;
+constexpr size_t kBackgroundFlushMinThreads = 2;
+constexpr size_t kBackgroundFlushMaxThreads = 4;
+constexpr int kBackgroundFlushDebounceMs = 200;
+
+struct PageFlushTask {
+    uint32_t page_offset = TachyonConfig::NULL_OFFSET;
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+};
+
+class BackgroundFlushPool {
+public:
+    using FlushTaskHandler = std::function<void(const PageFlushTask&)>;
+
+    BackgroundFlushPool(size_t thread_count, FlushTaskHandler handler)
+        : handler_(std::move(handler)) {
+        const size_t actual_threads = std::max<size_t>(1, thread_count);
+        workers_.reserve(actual_threads);
+        for (size_t i = 0; i < actual_threads; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~BackgroundFlushPool() {
+        stop();
+    }
+
+    void submit(const PageFlushTask& task) {
+        if (task.page_offset == TachyonConfig::NULL_OFFSET || task.meta_offset == TachyonConfig::NULL_OFFSET) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (stopping_) {
+            return;
+        }
+
+        const uint64_t dedupe_key =
+            (static_cast<uint64_t>(task.meta_offset) << 32) | static_cast<uint64_t>(task.page_offset);
+        if (dedupe_keys_.find(dedupe_key) != dedupe_keys_.end()) {
+            return;
+        }
+
+        queue_.push(task);
+        dedupe_keys_.insert(dedupe_key);
+        pending_by_meta_[task.meta_offset]++;
+        cv_.notify_one();
+    }
+
+    void wait_for_file(uint32_t meta_offset) {
+        if (meta_offset == TachyonConfig::NULL_OFFSET) {
+            return;
+        }
+
+        std::unique_lock<std::mutex> lock(mutex_);
+        idle_cv_.wait(lock, [this, meta_offset]() {
+            return get_count_unlocked(pending_by_meta_, meta_offset) == 0 &&
+                   get_count_unlocked(inflight_by_meta_, meta_offset) == 0;
+        });
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            if (stopping_) {
+                return;
+            }
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        for (auto& worker : workers_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+        workers_.clear();
+    }
+
+private:
+    static size_t get_count_unlocked(const std::unordered_map<uint32_t, size_t>& m, uint32_t key) {
+        auto it = m.find(key);
+        return (it == m.end()) ? 0 : it->second;
+    }
+
+    static void dec_and_cleanup_unlocked(std::unordered_map<uint32_t, size_t>& m, uint32_t key) {
+        auto it = m.find(key);
+        if (it == m.end()) {
+            return;
+        }
+        if (it->second <= 1) {
+            m.erase(it);
+        } else {
+            it->second--;
+        }
+    }
+
+    void worker_loop() {
+        while (true) {
+            PageFlushTask task{};
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this]() { return stopping_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    if (stopping_) {
+                        return;
+                    }
+                    continue;
+                }
+
+                task = queue_.front();
+                queue_.pop();
+
+                const uint64_t dedupe_key =
+                    (static_cast<uint64_t>(task.meta_offset) << 32) | static_cast<uint64_t>(task.page_offset);
+                dedupe_keys_.erase(dedupe_key);
+                dec_and_cleanup_unlocked(pending_by_meta_, task.meta_offset);
+                inflight_by_meta_[task.meta_offset]++;
+            }
+
+            handler_(task);
+
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                dec_and_cleanup_unlocked(inflight_by_meta_, task.meta_offset);
+                if (get_count_unlocked(pending_by_meta_, task.meta_offset) == 0 &&
+                    get_count_unlocked(inflight_by_meta_, task.meta_offset) == 0) {
+                    idle_cv_.notify_all();
+                }
+            }
+        }
+    }
+
+    FlushTaskHandler handler_;
+    std::vector<std::thread> workers_;
+    std::queue<PageFlushTask> queue_;
+    std::unordered_set<uint64_t> dedupe_keys_;
+    std::unordered_map<uint32_t, size_t> pending_by_meta_;
+    std::unordered_map<uint32_t, size_t> inflight_by_meta_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable idle_cv_;
+    bool stopping_ = false;
+};
 
 // ---------------------------------------------------------
 // 自定义 Streambuf：实现零拷贝链表读取
@@ -94,6 +252,171 @@ private:
     TachyonPageStreambuf buffer_;
 };
 
+namespace {
+
+uint32_t page_desc_area_start(const SuperBlock* sb) {
+    return sb->file_index_offset + sb->file_index_capacity * sizeof(uint32_t);
+}
+
+bool is_valid_meta_offset(const SuperBlock* sb, uint32_t meta_offset) {
+    const uint64_t start = sb->meta_area_offset;
+    const uint64_t end = start + static_cast<uint64_t>(sb->max_files) * sizeof(FileMeta);
+    const uint64_t candidate_end = static_cast<uint64_t>(meta_offset) + sizeof(FileMeta);
+
+    if (meta_offset < start || candidate_end > end) {
+        return false;
+    }
+
+    return ((meta_offset - static_cast<uint32_t>(start)) % sizeof(FileMeta)) == 0;
+}
+
+bool is_valid_page_offset(const SuperBlock* sb, uint32_t page_offset) {
+    const uint64_t start = page_desc_area_start(sb);
+    const uint64_t end = start + static_cast<uint64_t>(sb->total_pages) * sizeof(Page);
+    const uint64_t candidate_end = static_cast<uint64_t>(page_offset) + sizeof(Page);
+
+    if (page_offset < start || candidate_end > end) {
+        return false;
+    }
+
+    return ((page_offset - static_cast<uint32_t>(start)) % sizeof(Page)) == 0;
+}
+
+FileMeta* meta_from_offset(SharedMemoryManager& shm, const SuperBlock* sb, uint32_t meta_offset) {
+    if (!is_valid_meta_offset(sb, meta_offset)) {
+        return nullptr;
+    }
+    return reinterpret_cast<FileMeta*>(shm.get_ptr(meta_offset));
+}
+
+bool file_contains_page(SharedMemoryManager& shm, const SuperBlock* sb, const FileMeta* meta, uint32_t page_offset) {
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected while resolving WRITE_PAGE." << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return false;
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset in file chain: " << current << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return false;
+        }
+
+        if (current == page_offset) {
+            return true;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        current = page->next_offset;
+    }
+
+    return false;
+}
+
+uint32_t find_meta_offset_for_page(SharedMemoryManager& shm, const SuperBlock* sb, uint32_t page_offset) {
+    if (!is_valid_page_offset(sb, page_offset)) {
+        return TachyonConfig::NULL_OFFSET;
+    }
+
+    auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+    for (uint32_t i = 0; i < sb->max_files; ++i) {
+        FileMeta* meta = &metas[i];
+        if (!meta->is_valid || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            continue;
+        }
+        if (file_contains_page(shm, sb, meta, page_offset)) {
+            return static_cast<uint32_t>(shm.get_offset(meta));
+        }
+    }
+
+    return TachyonConfig::NULL_OFFSET;
+}
+
+bool file_has_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during dirty scan." << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return false;
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset in dirty scan: " << current << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return false;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page->is_dirty) {
+            return true;
+        }
+        current = page->next_offset;
+    }
+
+    return false;
+}
+
+bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
+                       SharedMemoryManager& shm,
+                       const std::string& bucket_name,
+                       FileMeta* meta,
+                       const char* reason_tag) {
+    if (!meta || meta->file_size == 0 || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return true;
+    }
+
+    const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
+
+    for (int attempt = 0; attempt < kUploadRetryCount; ++attempt) {
+        if (attempt > 0) {
+            const int backoff_ms = kUploadRetryBaseDelayMs * (1 << attempt);
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+        }
+
+        Aws::S3::Model::PutObjectRequest request;
+        request.SetBucket(bucket_name.c_str());
+        request.SetKey(key_name);
+
+        auto stream_ptr = Aws::MakeShared<TachyonStream>(
+            "PutObjectInputStream",
+            shm,
+            meta->first_page_offset,
+            meta->file_size
+        );
+
+        request.SetBody(stream_ptr);
+        request.SetContentLength(static_cast<long long>(meta->file_size));
+
+        auto outcome = s3_client.PutObject(request);
+        if (outcome.IsSuccess()) {
+            std::cout << "[Upload][" << reason_tag << "] Success: " << key_name << std::endl;
+            return true;
+        }
+
+        std::cerr << "[Upload][" << reason_tag << "] Attempt " << (attempt + 1)
+                  << " failed: " << outcome.GetError().GetMessage() << std::endl;
+    }
+
+    return false;
+}
+
+}  // namespace
+
 // =========================================================
 // S3 辅助函数
 // =========================================================
@@ -151,12 +474,25 @@ void sync_s3_to_registry(Aws::S3::S3Client& client, const std::string& bucket, F
         for (const auto& obj : objects) {
             // S3 Key 通常包含路径，我们这里直接作为文件名
             // 注意：如果 Key 很长超过 FileMeta::filename 限制，会被截断 (strncp)
-            const char* filename = obj.GetKey().c_str();
+
+            // const char* filename = obj.GetKey().c_str();
+            // 路径归一化：确保以 / 开头
+            std::string key = obj.GetKey();
+            std::string filename;
+            
+            // 如果 S3 Key 不以 / 开头（S3 标准行为），我们需要补上
+            // 这样才能匹配 Shim 中的绝对路径 /tachyon/...
+            if (!key.empty() && key[0] != '/') {
+                filename = "/" + key;
+            } else {
+                filename = key;
+            }
+
             int64_t size = obj.GetSize();
 
             // 在注册表中创建或获取该文件
             // 注意：create_or_get 内部有锁，是线程安全的
-            FileMeta* meta = registry.create_or_get(filename);
+            FileMeta* meta = registry.create_or_get(filename.c_str());
             
             if (meta) {
                 // 【核心】只同步元数据，不分配数据页
@@ -181,6 +517,58 @@ void sync_s3_to_registry(Aws::S3::S3Client& client, const std::string& bucket, F
     }
     
     std::cout << "[Worker] Synced " << count << " files from S3." << std::endl;
+}
+
+// =========================================================
+// S3 下载处理逻辑 (Read Miss Handler)
+// =========================================================
+void handle_read_miss(Aws::S3::S3Client& s3_client, 
+                      SharedMemoryManager& shm, 
+                      const std::string& bucket_name, 
+                      uint32_t page_offset, 
+                      uint32_t meta_offset) {
+    
+    auto& config = TachyonConfig::Get();
+    Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
+    FileMeta* meta = reinterpret_cast<FileMeta*>(shm.get_ptr(meta_offset));
+    
+    // 1. 计算 S3 Range
+    uint64_t start_byte = page->file_offset;
+    uint64_t end_byte = start_byte + config.page_size - 1;
+    if (end_byte >= meta->file_size) end_byte = meta->file_size - 1;
+    
+    // 2. 构造 S3 请求
+    Aws::S3::Model::GetObjectRequest request;
+    request.SetBucket(bucket_name.c_str());
+    const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
+    request.SetKey(key_name);
+    
+    std::stringstream range_ss;
+    range_ss << "bytes=" << start_byte << "-" << end_byte;
+    request.SetRange(range_ss.str().c_str());
+
+    // 3. 执行下载
+    auto outcome = s3_client.GetObject(request);
+    
+    if (outcome.IsSuccess()) {
+        auto& stream = outcome.GetResult().GetBody();
+        char* data_ptr = static_cast<char*>(shm.get_ptr(page->data_offset));
+        
+        stream.read(data_ptr, config.page_size);
+        size_t bytes_read = stream.gcount();
+        page->data_len = bytes_read;
+
+        // 标记为 Clean (因为是从 S3 拉取的最原始数据)
+        page->is_dirty = false;
+        
+        // 标记为 READY，唤醒 Shim
+        page->state.store(PageState::READY, std::memory_order_release);
+        // std::cout << "[Worker] Read miss resolved for " << key_name << " (" << bytes_read << " bytes)." << std::endl;
+    } else {
+        std::cerr << "[Worker] S3 GetObject Failed: " << outcome.GetError().GetMessage() << std::endl;
+        // 失败回滚
+        page->state.store(PageState::FREE, std::memory_order_release);
+    }
 }
 
 // ---------------------------------------------------------
@@ -294,75 +682,138 @@ int main() {
         sb->state.store(SharedMemoryState::READY, std::memory_order_release);
         std::cout << "[Worker] State transitioned to READY. System fully operational." << std::endl;
         std::cout << "[Worker] S3 Client Ready. Watching RingBuffer..." << std::endl;
+
+        const size_t hw_threads = std::thread::hardware_concurrency();
+        const size_t background_threads = std::clamp<size_t>(
+            (hw_threads == 0 ? kBackgroundFlushMinThreads : hw_threads / 2),
+            kBackgroundFlushMinThreads,
+            kBackgroundFlushMaxThreads
+        );
+
+        std::mutex flush_debounce_mutex;
+        std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_flush_time_by_meta;
+
+        BackgroundFlushPool flush_pool(
+            background_threads,
+            [&](const PageFlushTask& task) {
+                if (!is_valid_page_offset(sb, task.page_offset)) {
+                    return;
+                }
+
+                FileMeta* meta = meta_from_offset(shm, sb, task.meta_offset);
+                if (!meta || !meta->is_valid) {
+                    return;
+                }
+
+                if (!file_contains_page(shm, sb, meta, task.page_offset)) {
+                    return;
+                }
+
+                Page* page = reinterpret_cast<Page*>(shm.get_ptr(task.page_offset));
+                const PageState page_state = page->state.load(std::memory_order_acquire);
+                if (page_state != PageState::READY || !page->is_dirty) {
+                    return;
+                }
+
+                const auto now = std::chrono::steady_clock::now();
+                {
+                    std::lock_guard<std::mutex> guard(flush_debounce_mutex);
+                    auto it = last_flush_time_by_meta.find(task.meta_offset);
+                    if (it != last_flush_time_by_meta.end() &&
+                        (now - it->second) < std::chrono::milliseconds(kBackgroundFlushDebounceMs)) {
+                        return;
+                    }
+                    last_flush_time_by_meta[task.meta_offset] = now;
+                }
+
+                const bool success = upload_file_to_s3(
+                    s3_client,
+                    shm,
+                    config.s3_bucket,
+                    meta,
+                    "BACKGROUND"
+                );
+                if (!success) {
+                    std::cerr << "[Upload][BACKGROUND] Deferred flush failed for " << meta->filename
+                              << ". Dirty data remains in memory." << std::endl;
+                }
+            }
+        );
         
-        while (g_running) {
+        while (g_running.load(std::memory_order_relaxed)) {
             BufferEvent evt;
             if (sb->ring_buffer.pop(evt)) {
-                if (evt.type == EventType::FILE_CLOSE) {
-                    FileMeta* meta = reinterpret_cast<FileMeta*>(
-                        static_cast<char*>(shm.get_base()) + evt.page_offset
-                    );
+                const EventType type = evt.type.load(std::memory_order_relaxed);
+
+                if (type == EventType::FILE_CLOSE) {
+                    const uint32_t meta_offset = evt.arg1;
+                    FileMeta* meta = meta_from_offset(shm, sb, meta_offset);
+                    if (!meta) {
+                        std::cerr << "[Worker] Warning: FILE_CLOSE received invalid meta offset: "
+                                  << meta_offset << std::endl;
+                        continue;
+                    }
+
+                    // 确保不会在后台线程仍在读取页面时回收链表，避免 UAF。
+                    flush_pool.wait_for_file(meta_offset);
 
                     if (meta->file_size > 0 && meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
-                        std::cout << "[Upload] Syncing " << meta->filename << " (" << meta->file_size << " bytes)..." << std::endl;
+                        const bool is_file_dirty = file_has_dirty_pages(shm, sb, meta);
 
-                        Aws::S3::Model::PutObjectRequest request;
-                        request.SetBucket(config.s3_bucket.c_str());
-                        const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
-                        request.SetKey(key_name);
+                        if (is_file_dirty) {
+                            std::cout << "[Upload][FILE_CLOSE] Syncing " << meta->filename
+                                      << " (" << meta->file_size << " bytes)..." << std::endl;
 
-                        // 使用 TachyonStream
-                        auto stream_ptr = Aws::MakeShared<TachyonStream>(
-                            "PutObjectInputStream", 
-                            shm, 
-                            meta->first_page_offset, 
-                            meta->file_size
-                        );
-
-                        request.SetBody(stream_ptr);
-                        request.SetContentLength(static_cast<long long>(meta->file_size));
-
-                        // 增加重试逻辑 (Fail-Safe)
-                        bool success = false;
-                        for(int i=0; i<3; ++i) {
-                             if (i > 0) {
-                                 std::cout << "[Upload] Retry " << i << "/3..." << std::endl;
-                                 std::this_thread::sleep_for(std::chrono::milliseconds(200 * (1 << i)));
-                             }
-                             auto outcome = s3_client.PutObject(request);
-                             if(outcome.IsSuccess()) { 
-                                 success = true; 
-                                 break; 
-                             } else {
-                                 std::cerr << "[Upload] Attempt " << i+1 << " failed: " << outcome.GetError().GetMessage() << std::endl;
-                             }
-                        }
-                        
-                        if (success) {
-                            std::cout << "[Upload] Success: " << key_name << std::endl;
-
-                            // 触发内存回收
-                            // S3 已经存好了，内存里的这一串 Page 可以归还给系统了
-                            allocator.deallocate_chain(meta->first_page_offset);
-                            // registry.release_file(meta);
-
-                            meta->first_page_offset = TachyonConfig::NULL_OFFSET;
-                            meta->last_page_offset = TachyonConfig::NULL_OFFSET;
-
-                            // [监控] 打印资源水位
-                            std::cout << "[Resource] Memory Pool: " << allocator.get_free_count() 
-                                      << "/" << allocator.get_total_count() 
-                                      << " pages free." << std::endl;
-
+                            const bool success = upload_file_to_s3(
+                                s3_client,
+                                shm,
+                                config.s3_bucket,
+                                meta,
+                                "FILE_CLOSE"
+                            );
+                            if (!success) {
+                                std::cerr << "[Upload][FILE_CLOSE] CRITICAL FAILED: data remains in RAM (dirty)."
+                                          << std::endl;
+                                // 上传失败时保持链表不回收，防止数据丢失。
+                                continue;
+                            }
                         } else {
-                            std::cerr << "[Upload] CRITICAL FAILED: Data remains in RAM (Dirty)." << std::endl;
+                            std::cout << "[Evict] Cache evicted for clean file: " << meta->filename << std::endl;
                         }
+
+                        allocator.deallocate_chain(meta->first_page_offset);
+                        meta->first_page_offset = TachyonConfig::NULL_OFFSET;
+                        meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+
+                        std::cout << "[Resource] Memory Pool: " << allocator.get_free_count()
+                                  << "/" << allocator.get_total_count()
+                                  << " pages free." << std::endl;
                     }
+                }
+                else if (type == EventType::READ_MISS) {
+                    handle_read_miss(s3_client, shm, config.s3_bucket, evt.arg1, evt.arg2);
+                }
+                else if (type == EventType::WRITE_PAGE) {
+                    uint32_t resolved_meta_offset = evt.arg2;
+                    if (!is_valid_meta_offset(sb, resolved_meta_offset)) {
+                        resolved_meta_offset = find_meta_offset_for_page(shm, sb, evt.arg1);
+                    }
+
+                    if (resolved_meta_offset == TachyonConfig::NULL_OFFSET) {
+                        continue;
+                    }
+
+                    flush_pool.submit(PageFlushTask{
+                        .page_offset = evt.arg1,
+                        .meta_offset = resolved_meta_offset
+                    });
                 }
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
+
+        flush_pool.stop();
 
     } catch (const std::exception& e) {
         std::cerr << "[Worker] Exception: " << e.what() << std::endl;

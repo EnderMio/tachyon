@@ -52,7 +52,7 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
     uint32_t data_offset;    // 【新增】指向实际数据区的偏移量
     
     uint32_t data_len;       // 有效数据长度
-    // bool is_dirty;           // 脏标记
+    bool is_dirty;           // 脏标记
 
     // 状态位 (0: FREE, 1: ALLOCATED, 2: FETCHING, 3: READY)
     std::atomic<PageState> state; 

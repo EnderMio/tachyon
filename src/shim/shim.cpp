@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 // 引入核心组件
 #include "core/config.hpp"
@@ -176,6 +177,39 @@ uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Pa
     return current_page_offset;
 }
 
+// 触发缺页并阻塞等待
+bool trigger_read_miss_and_wait(TachyonHandle* handle, Page* page, uint32_t page_offset) {
+    auto& ctx = TachyonShimContext::Get();
+    
+    // 1. 设置 Page 元数据 (对齐到页边界)
+    page->file_offset = (handle->cursor / TachyonConfig::Get().page_size) * TachyonConfig::Get().page_size;
+
+    // 2. CAS 修改状态: ALLOCATED -> FETCHING
+    PageState expected = PageState::ALLOCATED;
+    if (page->state.compare_exchange_strong(expected, PageState::FETCHING, std::memory_order_acquire)) {
+        size_t meta_off = ctx.shm->get_offset(handle->meta);
+        // 推送事件: arg1=page, arg2=meta
+        while (!ctx.sb->ring_buffer.push(EventType::READ_MISS, page_offset, static_cast<uint32_t>(meta_off))) {
+             std::this_thread::yield(); // MPSC Full Check
+        }
+        fprintf(stderr, "[Shim] Event READ_MISS pushed to RingBuffer\n");
+    }
+    
+    // 3. 自旋等待
+    while (true) {
+        PageState s = page->state.load(std::memory_order_acquire);
+        if (s == PageState::READY) return true;
+        if (s == PageState::FREE) { errno = EIO; return false; } // Download Failed
+        
+        // 熔断与 Epoch 检查
+        if (ctx.sb->state.load(std::memory_order_relaxed) == SharedMemoryState::CORRUPTED ||
+            ctx.sb->session_id.load(std::memory_order_relaxed) != handle->session_id) {
+            errno = ECONNRESET; return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
 ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
     SHIM_EXCEPTION_GUARD_BEGIN
 
@@ -223,6 +257,9 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         // 执行写入 (Memcpy)
         std::memcpy(data_ptr + offset_in_page, src, to_write);
 
+        // 只要 Shim 执行了写操作，就将该物理页标记为脏
+        page->is_dirty = true;
+
         // 更新状态
         page->data_len = std::max(page->data_len, (uint32_t)(offset_in_page + to_write));
 
@@ -236,10 +273,11 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
             // 使用 compare_exchange_strong 确保只有一个线程（在多线程写同一个页时）能触发事件推送
             // 虽然 shim 是单线程模型（针对单个 FILE*），但为了严谨性还是用 CAS
             if (page->state.compare_exchange_strong(old_state, PageState::READY, std::memory_order_acquire)) {
+                const uint32_t meta_offset = static_cast<uint32_t>(ctx.shm->get_offset(handle->meta));
                 
                 // 推送事件到 Ring Buffer
                 int retries = 0;
-                while (!ctx.sb->ring_buffer.push(EventType::WRITE_PAGE, page_addr_offset)) {
+                while (!ctx.sb->ring_buffer.push(EventType::WRITE_PAGE, page_addr_offset, meta_offset)) {
                     if (++retries % 100 == 0) std::this_thread::yield(); 
                 }
             }
@@ -275,6 +313,8 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
 
     // 1. 边界检查：不能超过文件逻辑大小
     if (handle->cursor >= handle->meta->file_size) return 0;
+    
+    // 如果请求读超过文件末尾，截断 remaining
     if (handle->cursor + remaining > handle->meta->file_size) {
         remaining = handle->meta->file_size - handle->cursor;
     }
@@ -283,49 +323,75 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
         Page* page = nullptr;
         size_t offset_in_page = 0;
 
-        uint32_t page_addr_offset = get_page_for_cursor(handle, false, &page, &offset_in_page);
+        // [关键] 必须 allocate=true，因为我们要用这个 Page 结构体来承载 S3 数据
+        // 即使是读空洞，我们也需要一个 Page 描述符来记录 "这里是空的"
+        uint32_t page_addr = get_page_for_cursor(handle, true, &page, &offset_in_page);
         
-        // case A: 页完全不存在 (Sparse Hole) -> 填 0
-        if (page_addr_offset == TachyonConfig::NULL_OFFSET) {
-            size_t to_zero = std::min(remaining, page_size - (handle->cursor % page_size));
-            std::memset(dst, 0, to_zero);
-            
-            dst += to_zero;
-            handle->cursor += to_zero;
-            bytes_read += to_zero;
-            remaining -= to_zero;
-            continue;
+        // OOM 检查
+        if (page_addr == TachyonConfig::NULL_OFFSET) {
+            fprintf(stderr, "[Shim] OOM in fread, stopping read.\n");
+            break; 
         }
 
-        // case B: 页存在，计算有效数据量
-        size_t bytes_available_in_page = 0;
-        if (offset_in_page < page->data_len) {
-            bytes_available_in_page = page->data_len - offset_in_page;
-        }
-
-        // 计划读取的总长度 (受限于页边界)
-        size_t to_read_total = std::min(remaining, page_size - offset_in_page);
+        // ---------------------------------------------------------
+        // A. 按需下载 (Read Miss Handling)
+        // ---------------------------------------------------------
+        PageState s = page->state.load(std::memory_order_acquire);
         
-        // 分离出 "有效数据" 和 "隐式零"
-        size_t to_read_valid = std::min(to_read_total, bytes_available_in_page);
-        size_t to_read_zero  = to_read_total - to_read_valid;
-
-        // 1. 读取有效数据
-        if (to_read_valid > 0) {
-            char* data_ptr = static_cast<char*>(ctx.get_ptr(page->data_offset));
-            std::memcpy(dst, data_ptr + offset_in_page, to_read_valid);
+        // 如果页还没准备好，触发下载并等待
+        if (s == PageState::ALLOCATED || s == PageState::FETCHING) {
+            fprintf(stderr, "[Shim] Read Miss! Triggering download for page at offset %lu\n", page->file_offset);
+            if (!trigger_read_miss_and_wait(handle, page, page_addr)) {
+                // 下载失败 (可能是 S3 404 或者网络错误)
+                // 此时 errno 已经被 trigger 函数设置了
+                return -1; 
+            }
+            // 等待回来后，状态必为 READY，重新加载状态以防万一
+            // (虽然 trigger 保证了 READY，但防御性编程不嫌多)
+            s = page->state.load(std::memory_order_acquire);
         }
 
-        // 2. 填充未写入区域为 0 (修复点)
-        if (to_read_zero > 0) {
-            std::memset(dst + to_read_valid, 0, to_read_zero);
+        // ---------------------------------------------------------
+        // B. 鲁棒的数据拷贝 (Robust Data Copying)
+        // ---------------------------------------------------------
+        // 此时我们假设状态是 READY。
+        // 但我们不再假设 page->data_len 完美覆盖了我们要读的区域。
+        
+        // 本次循环计划处理的总字节数 (受限于页边界)
+        size_t space_in_page = page_size - offset_in_page;
+        size_t to_process_total = std::min(remaining, space_in_page);
+
+        // 计算物理内存中实际有多少有效数据
+        // 如果 offset_in_page 已经超过了 data_len，说明我们读到了页内的"空洞"区域
+        size_t bytes_actually_available = 0;
+        if (s == PageState::READY && offset_in_page < page->data_len) {
+            bytes_actually_available = page->data_len - offset_in_page;
         }
 
-        // 更新指针
-        dst += to_read_total;
-        handle->cursor += to_read_total;
-        bytes_read += to_read_total;
-        remaining -= to_read_total;
+        // 分离出 "拷贝区" 和 "填零区"
+        // 1. 拷贝区：既在请求范围内，又有实际数据的部分
+        size_t to_copy = std::min(to_process_total, bytes_actually_available);
+        
+        // 2. 填零区：请求范围中，没有实际数据的部分 (Implicit Zeros)
+        size_t to_zero = to_process_total - to_copy;
+
+        // 执行操作
+        if (to_copy > 0) {
+            char* ptr = static_cast<char*>(ctx.get_ptr(page->data_offset));
+            std::memcpy(dst, ptr + offset_in_page, to_copy);
+        }
+
+        if (to_zero > 0) {
+            std::memset(dst + to_copy, 0, to_zero);
+        }
+
+        // ---------------------------------------------------------
+        // C. 更新指针 (推进总量，包含填零的部分)
+        // ---------------------------------------------------------
+        dst += to_process_total;
+        handle->cursor += to_process_total;
+        bytes_read += to_process_total;
+        remaining -= to_process_total;
     }
 
     return bytes_read;
