@@ -43,7 +43,12 @@
 build/
 
 .cache/
+__pycache__/
 
 Testing/
 
 *.csv
+
+WORKER.md
+
+SUPERVISOR.md

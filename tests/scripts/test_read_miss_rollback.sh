@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "${ROOT_DIR}"
+
+if [[ ! -f "tachyon.env" ]]; then
+  echo "[read_miss_rollback] ERROR: tachyon.env not found at project root." >&2
+  exit 1
+fi
+
+# shellcheck disable=SC1091
+source tachyon.env
+
+READ_MISS_MODE="${READ_MISS_MODE:-gating}"
+case "${READ_MISS_MODE}" in
+  gating|diagnostic) ;;
+  *)
+    echo "[read_miss_rollback] ERROR: READ_MISS_MODE must be 'gating' or 'diagnostic'." >&2
+    exit 1
+    ;;
+esac
+
+RUN_TS="$(date +%Y%m%d_%H%M%S)"
+RUN_ID="${READ_MISS_RUN_ID:-${RUN_TS}_$$_${RANDOM}}"
+LOG_ROOT="/tmp/tachyon_read_miss_rollback"
+LOG_DIR="${LOG_ROOT}/${RUN_ID}"
+mkdir -p "${LOG_DIR}"
+echo "__RUN_ID=${RUN_ID}"
+echo "__LOG_DIR=${LOG_DIR}"
+
+require_env() {
+  local name="$1"
+  if [[ -z "${!name:-}" ]]; then
+    echo "[read_miss_rollback] ERROR: required env '${name}' is missing." >&2
+    exit 1
+  fi
+}
+
+require_cmd() {
+  local name="$1"
+  if ! command -v "${name}" >/dev/null 2>&1; then
+    echo "[read_miss_rollback] ERROR: command '${name}' not found." >&2
+    exit 1
+  fi
+}
+
+is_external_text() {
+  local text
+  text="$(printf "%s\n" "$*")"
+  if printf "%s\n" "${text}" | grep -Eiq "(InvalidRange|first_read_expected_fail|cmp_payload|assert|assertion)"; then
+    return 1
+  fi
+  printf "%s\n" "${text}" | grep -Eiq \
+    "(Service[[:space:]]+Unavailable|Gateway[[:space:]]+Timeout|(^|[^0-9])(503|504)([^0-9]|$)|EndpointConnectionError|Could not connect|Connection refused|Connection reset|Connection timed out|Temporary failure in name resolution|Name or service not known|No route to host|Network is unreachable|TLS handshake timeout|i/o timeout|getaddrinfo)"
+}
+
+is_external_log() {
+  local file="$1"
+  [[ -f "${file}" ]] || return 1
+  is_external_text "$(cat "${file}")"
+}
+
+WORKER_LOG="${LOG_DIR}/tachyon_worker_read_miss.log"
+TEMP_DIR="${LOG_DIR}"
+: > "${WORKER_LOG}"
+
+MAX_RETRIES="${READ_MISS_MAX_RETRIES:-5}"
+AWS_TIMEOUT_SEC="${READ_MISS_AWS_TIMEOUT_SEC:-20}"
+SHIM_TIMEOUT_SEC="${READ_MISS_SHIM_TIMEOUT_SEC:-15}"
+READY_TIMEOUT_SEC="${READ_MISS_READY_TIMEOUT_SEC:-30}"
+
+KEY="${READ_MISS_KEY:-tachyon/read_miss_retry.dat}"
+TARGET_PATH="/${KEY}"
+KEY_ID="${KEY//\//_}"
+PAYLOAD="${READ_MISS_PAYLOAD:-read_miss_retry_payload}"
+LEN="${#PAYLOAD}"
+READ_OUT="${LOG_DIR}/read_miss_${KEY_ID}.out"
+PAYLOAD_FILE="${LOG_DIR}/read_miss_${KEY_ID}.payload"
+EMPTY_PAYLOAD_FILE="${LOG_DIR}/read_miss_${KEY_ID}.empty"
+
+AWS_CONFIG_FILE="$(mktemp /tmp/tachyon_aws_config.XXXXXX)"
+WORKER_PID=""
+
+cleanup() {
+  if [[ -n "${WORKER_PID}" ]]; then
+    kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
+    wait "${WORKER_PID}" 2>/dev/null || true
+  fi
+  rm -f "${AWS_CONFIG_FILE}"
+}
+trap cleanup EXIT
+
+print_worker_tail() {
+  echo "__WORKER_LOG_TAIL__"
+  tail -n 120 "${WORKER_LOG}" 2>/dev/null || true
+}
+
+exit_skip_external() {
+  local step="$1"
+  local log_file="$2"
+  echo "__SKIP_EXTERNAL=1"
+  echo "__SKIP_STEP=${step}"
+  if [[ -f "${log_file}" ]]; then
+    tail -n 60 "${log_file}" >&2 || true
+  fi
+  print_worker_tail
+  exit 77
+}
+
+exit_fail() {
+  local step="$1"
+  local log_file="$2"
+  echo "[read_miss_rollback] ERROR: step '${step}' failed." >&2
+  if [[ -f "${log_file}" ]]; then
+    tail -n 60 "${log_file}" >&2 || true
+  fi
+  print_worker_tail
+  exit 1
+}
+
+handle_failed_step() {
+  local step="$1"
+  local log_file="$2"
+  if is_external_log "${log_file}" || is_external_log "${WORKER_LOG}"; then
+    exit_skip_external "${step}" "${log_file}"
+  fi
+  exit_fail "${step}" "${log_file}"
+}
+
+retry_command_raw() {
+  local timeout_sec="$1"
+  local attempts="$2"
+  local log_file="$3"
+  shift 3
+
+  local rc=0
+  local attempt
+  : > "${log_file}"
+  for attempt in $(seq 1 "${attempts}"); do
+    set +e
+    timeout "${timeout_sec}" "$@" >>"${log_file}" 2>&1
+    rc=$?
+    set -e
+    if [[ "${rc}" -eq 0 ]]; then
+      return 0
+    fi
+    if [[ "${attempt}" -lt "${attempts}" ]]; then
+      sleep $((attempt * 2))
+    fi
+  done
+
+  return "${rc}"
+}
+
+retry_command() {
+  local step="$1"
+  local timeout_sec="$2"
+  local attempts="$3"
+  local log_file="$4"
+  shift 4
+
+  if retry_command_raw "${timeout_sec}" "${attempts}" "${log_file}" "$@"; then
+    return 0
+  fi
+  handle_failed_step "${step}" "${log_file}"
+}
+
+wait_worker_ready() {
+  local ready=0
+  local _i
+  for _i in $(seq 1 "${READY_TIMEOUT_SEC}"); do
+    if grep -q "State transitioned to READY" "${WORKER_LOG}" 2>/dev/null; then
+      ready=1
+      break
+    fi
+    if [[ -n "${WORKER_PID}" ]] && ! kill -0 "${WORKER_PID}" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+  done
+
+  if [[ "${ready}" -ne 1 ]]; then
+    if is_external_log "${WORKER_LOG}"; then
+      exit_skip_external "worker_ready" "${WORKER_LOG}"
+    fi
+    echo "__WORKER_READY_TIMEOUT=1"
+    exit_fail "worker_ready" "${WORKER_LOG}"
+  fi
+}
+
+require_env S3_ENDPOINT
+require_env S3_BUCKET
+require_env S3_ACCESS_KEY
+require_env S3_SECRET_KEY
+require_env S3_REGION
+
+require_cmd aws
+require_cmd timeout
+require_cmd grep
+require_cmd cmp
+
+if [[ ! -x "./run_worker.sh" || ! -x "./run_shim.sh" ]]; then
+  echo "[read_miss_rollback] ERROR: run_worker.sh or run_shim.sh missing executable bit." >&2
+  exit 1
+fi
+if [[ ! -x "./build/tests/demo_write_simple" ]]; then
+  echo "[read_miss_rollback] ERROR: missing ./build/tests/demo_write_simple. Build first." >&2
+  exit 1
+fi
+
+export AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}"
+export AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}"
+export AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}"
+export AWS_RETRY_MODE=standard
+export AWS_MAX_ATTEMPTS=3
+export AWS_PAGER=""
+export AWS_CONFIG_FILE
+
+cat > "${AWS_CONFIG_FILE}" <<EOF
+[default]
+region = ${AWS_DEFAULT_REGION}
+s3 =
+  addressing_style = path
+  signature_version = s3v4
+EOF
+
+rm -f /dev/shm/tachyon_shm_pool "${READ_OUT}" "${PAYLOAD_FILE}" "${EMPTY_PAYLOAD_FILE}"
+pkill -9 tachyon_worker >/dev/null 2>&1 || true
+: > "${WORKER_LOG}"
+
+BUCKET_PROBE_LOG="${TEMP_DIR}/aws_bucket_probe.log"
+: > "${BUCKET_PROBE_LOG}"
+BUCKET_PROBE_OK=0
+for attempt in $(seq 1 "${MAX_RETRIES}"); do
+  set +e
+  timeout "${AWS_TIMEOUT_SEC}" aws --endpoint-url "${S3_ENDPOINT}" s3api list-objects-v2 \
+    --bucket "${S3_BUCKET}" --max-items 1 >>"${BUCKET_PROBE_LOG}" 2>&1
+  rc=$?
+  set -e
+  if [[ "${rc}" -eq 0 ]]; then
+    BUCKET_PROBE_OK=1
+    break
+  fi
+  if [[ "${attempt}" -lt "${MAX_RETRIES}" ]]; then
+    sleep $((attempt * 2))
+  fi
+done
+if [[ "${BUCKET_PROBE_OK}" -ne 1 ]]; then
+  if is_external_log "${BUCKET_PROBE_LOG}"; then
+    echo "__PRECHECK_WARN=1"
+  else
+    exit_fail "bucket_probe" "${BUCKET_PROBE_LOG}"
+  fi
+fi
+
+./run_worker.sh >"${WORKER_LOG}" 2>&1 &
+WORKER_PID="$!"
+wait_worker_ready
+
+retry_command "write" "${SHIM_TIMEOUT_SEC}" "${MAX_RETRIES}" \
+  "${TEMP_DIR}/shim_write.log" \
+  ./run_shim.sh ./build/tests/demo_write_simple "${TARGET_PATH}" "${PAYLOAD}"
+sleep 1
+
+MISS_INJECT_METHOD=""
+DELETE_LOG="${TEMP_DIR}/aws_delete.log"
+EMPTY_PUT_LOG="${TEMP_DIR}/aws_empty_put.log"
+if retry_command_raw "${AWS_TIMEOUT_SEC}" "${MAX_RETRIES}" "${DELETE_LOG}" \
+  aws --endpoint-url "${S3_ENDPOINT}" s3api delete-object --bucket "${S3_BUCKET}" --key "${KEY}"; then
+  MISS_INJECT_METHOD="delete"
+else
+  if [[ "${READ_MISS_MODE}" == "diagnostic" ]] && \
+    { is_external_log "${DELETE_LOG}" || is_external_log "${WORKER_LOG}"; }; then
+    : > "${EMPTY_PAYLOAD_FILE}"
+    if retry_command_raw "${AWS_TIMEOUT_SEC}" "${MAX_RETRIES}" "${EMPTY_PUT_LOG}" \
+      aws --endpoint-url "${S3_ENDPOINT}" s3api put-object --bucket "${S3_BUCKET}" --key "${KEY}" --body "${EMPTY_PAYLOAD_FILE}"; then
+      MISS_INJECT_METHOD="empty_put_fallback"
+    else
+      if is_external_log "${EMPTY_PUT_LOG}" || is_external_log "${WORKER_LOG}"; then
+        exit_skip_external "inject_empty_put_fallback" "${EMPTY_PUT_LOG}"
+      fi
+      exit_fail "inject_empty_put_fallback" "${EMPTY_PUT_LOG}"
+    fi
+  else
+    handle_failed_step "delete_object" "${DELETE_LOG}"
+  fi
+fi
+echo "__MISS_INJECT_METHOD=${MISS_INJECT_METHOD}"
+
+FIRST_READ_LOG="${TEMP_DIR}/shim_first_read.log"
+: > "${FIRST_READ_LOG}"
+RC1=0
+READ_FAILED=0
+for attempt in $(seq 1 "${MAX_RETRIES}"); do
+  set +e
+  timeout "${SHIM_TIMEOUT_SEC}" ./run_shim.sh dd if="${TARGET_PATH}" of="${READ_OUT}" bs=1 count="${LEN}" status=none >>"${FIRST_READ_LOG}" 2>&1
+  RC1=$?
+  set -e
+  if [[ "${RC1}" -ne 0 ]]; then
+    READ_FAILED=1
+    break
+  fi
+  if [[ "${attempt}" -lt "${MAX_RETRIES}" ]]; then
+    sleep $((attempt * 2))
+  fi
+done
+echo "__RC1=${RC1}"
+if [[ "${READ_FAILED}" -ne 1 ]]; then
+  exit_fail "first_read_expected_fail" "${FIRST_READ_LOG}"
+fi
+echo "__FIRST_READ_FAILED=1"
+
+if ! grep -q "S3 GetObject Failed" "${WORKER_LOG}"; then
+  handle_failed_step "grep_worker_miss" "${WORKER_LOG}"
+fi
+MISS_LINE="$(grep "S3 GetObject Failed" "${WORKER_LOG}" | tail -n 1 || true)"
+if is_external_text "${MISS_LINE}"; then
+  exit_skip_external "first_read_external_getobject" "${WORKER_LOG}"
+fi
+echo "__GREP_OK=1"
+
+printf "%s" "${PAYLOAD}" >"${PAYLOAD_FILE}"
+retry_command "put_object" "${AWS_TIMEOUT_SEC}" "${MAX_RETRIES}" \
+  "${TEMP_DIR}/aws_put.log" \
+  aws --endpoint-url "${S3_ENDPOINT}" s3api put-object --bucket "${S3_BUCKET}" --key "${KEY}" --body "${PAYLOAD_FILE}"
+
+retry_command "second_read" "${SHIM_TIMEOUT_SEC}" "${MAX_RETRIES}" \
+  "${TEMP_DIR}/shim_second_read.log" \
+  ./run_shim.sh dd if="${TARGET_PATH}" of="${READ_OUT}" bs=1 count="${LEN}" status=none
+
+if ! printf "%s" "${PAYLOAD}" | cmp -s - "${READ_OUT}"; then
+  exit_fail "cmp_payload" "${READ_OUT}"
+fi
+echo "__CMP_OK=1"
+
+echo "READ_MISS rollback validation: PASS"
+print_worker_tail
