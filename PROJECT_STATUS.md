@@ -1,88 +1,65 @@
 # PROJECT_STATUS
 
-更新时间: 2026-02-27
-状态: GREEN (当前主线通过)
+更新时间: 2026-02-28（本地验收时间）
+状态: GREEN（基线稳定，隔离治理完成）
 
-## 1. 项目当前结论
-- `READ_MISS rollback` 相关业务逻辑已通过。
-- 验收体系已完成收口，核心问题从“功能正确性”转为“回归维持与环境稳定性监控”。
-- 当前可将本状态作为后续开发和回归的基线版本。
+## 1. 当前结论
+- `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
+- 并发污染治理已从 SHM/PID 层扩展到对象层，测试可信度显著提升。
+- 当前可将 `main@591456c` 作为“基线之上的稳定推进点”。
 
-## 2. 当前目标
-在不回退现有行为的前提下，维持以下三点长期稳定:
-- 非沙盒正式验收路径固定可复现。
-- `gating` 与 `diagnostic` 验收模式职责清晰且不混用。
-- 单轮证据可追踪 (`RUN_ID`, `LOG_DIR`) 且不受历史日志污染。
+## 2. 基线与版本锚点
+- 不可变基线 Tag: `v0.5.0-read-miss-stable`
+- Tag 指向提交: `cfeb740488df4480d01b9df6cf8c27ce880685de`
+- 当前主线提交: `591456c feat(test-isolation): isolate shm/object lifecycle and harden worker cleanup paths`
 
-## 3. 已完成事项
-### 3.1 业务逻辑修复
-- Worker 在 `READ_MISS` 下载失败时执行安全回退，不再走高风险错误状态流转。
-- Shim 等待逻辑可识别回退状态并返回可重试错误，避免无界等待。
+## 3. 已完成里程碑
+- READ_MISS 测试体系收口：
+  - `gating single` 通过（核心 markers 齐全）。
+  - `gating stress` 通过（`PASS=5, FAIL=0, SKIP=0`）。
+- 并发隔离（测试基础设施）：
+  - SHM 隔离：`TACHYON_SHM_NAME` 按 `RUN_ID` 唯一化。
+  - 进程隔离：移除全局 `pkill`，改为 `WORKER_PID` 精确回收。
+  - 对象隔离：`TARGET_FILE` 按 `RUN_ID` 唯一化，避免并发共享 key。
+- 对象生命周期治理：
+  - `RECOVERY_AUTO_CLEANUP_S3` 开关已落地（`0/1`）。
+  - 在 `RECOVERY_AUTO_CLEANUP_S3=1` 下，对象删除后 `head-object` 返回 404，验证通过。
 
-### 3.2 验收体系修复
-- 已引入 `READ_MISS_MODE`:
-  - `gating`: 正式判定模式。
-  - `diagnostic`: 排障辅助模式。
-- 单轮日志隔离已生效:
-  - 每轮产出唯一 `__RUN_ID` 与 `__LOG_DIR`。
-  - 避免跨轮日志复用造成误判。
-- `SKIP(77)` 语义已收紧:
-  - 仅用于明确外部不可用场景（DNS/连接拒绝/连接超时/503/504）。
-
-### 3.3 文档与流程收口
-- `TASK.md`、`PLAN.md`、`PROJECT_STATUS.md` 口径已对齐。
-- 非沙盒准则已固化为正式验收硬约束。
-
-## 4. 最新验证证据（非沙盒宿主机）
-### 4.1 Gating Single
-- 命令: `READ_MISS_MODE=gating bash tests/scripts/test_read_miss_rollback.sh`
-- 退出码: `RC=0`
-- 关键标记:
-  - `__MISS_INJECT_METHOD=delete`
+## 4. 最新非沙盒验证证据
+- `tests/scripts/test_read_miss_rollback.sh`:
+  - `RC=0`
   - `__FIRST_READ_FAILED=1`
   - `__GREP_OK=1`
   - `__CMP_OK=1`
-- 结果: 通过（无 `__SKIP_*`）
-
-### 4.2 Gating Stress (5 轮)
-- 命令: `READ_MISS_MODE=gating READ_MISS_STRESS_ROUNDS=5 bash tests/scripts/test_read_miss_rollback_stress.sh`
-- 退出码: `RC=0`
-- 汇总标记:
+- `tests/scripts/test_read_miss_rollback_stress.sh`:
+  - `RC=0`
   - `__STRESS_PASS=5`
   - `__STRESS_FAIL=0`
   - `__STRESS_SKIP=0`
-- 结果: 通过
+- `tests/scripts/test_recovery_auto.sh`:
+  - 单次运行 `RC=0`，`[Recovery-Auto] PASS`
+  - 并发 A/B 运行均 `RC=0`，`__SHM_NAME` 不同，`__TARGET_FILE` 不同
+  - 清理开关 `RECOVERY_AUTO_CLEANUP_S3=1`：对象清理成功，`head-object` 404
 
-### 4.3 Diagnostic Single
-- 命令: `READ_MISS_MODE=diagnostic bash tests/scripts/test_read_miss_rollback.sh`
-- 退出码: `RC=0`
-- 关键标记:
-  - `__MISS_INJECT_METHOD=delete`
-  - `__FIRST_READ_FAILED=1`
-  - `__GREP_OK=1`
-  - `__CMP_OK=1`
-- 结果: 通过（本轮未触发 fallback）
+## 5. 当前风险面
+- 外部依赖风险：S3/SeaweedFS 可用性波动仍可能造成测试时延与偶发失败。
+- 覆盖范围风险：并发隔离已覆盖 read_miss/recovery_auto，其他脚本需按同标准继续审计。
+- 流程风险：若非沙盒准则被绕过，结论可信度会下降。
 
-## 5. 正式判定规则（当前基线）
-- 正式验收环境: 非沙盒宿主机（可访问 `host.orb.internal` 且具备真实 `/dev/shm` 权限）。
-- 通过线保持不变:
-  - `gating single`: `RC=0` 且三核心标记齐全。
-  - `gating stress`: `FAIL=0` 且 `PASS>=1`。
-- 否决条件:
-  - 全 `SKIP` 视为未收口。
-  - 任何沙盒结果不得作为最终结论。
+## 6. 正式判定规则
+- 正式验收环境仅限非沙盒宿主机（可访问 `host.orb.internal` 且具备真实 `/dev/shm`）。
+- `gating single` 通过条件：`RC=0` 且三核心 marker 完整。
+- `gating stress` 通过条件：`FAIL=0` 且 `PASS>=1`。
+- 全 `SKIP` 视为未收口，不可判定通过。
 
-## 6. 风险与关注项
-- 外部依赖风险:
-  - S3/SeaweedFS 可用性波动会影响 `SKIP` 比例与验收时延。
-- 流程风险:
-  - 若并发跑多组测试，可能造成日志/进程相互污染。
-- 维护风险:
-  - 后续若修改 `tests/scripts` 逻辑，需防止 `gating` 与 `diagnostic` 语义漂移。
+## 7. 当前工作区状态
+- 已提交最新隔离治理提交：`591456c`
+- 当前工作区未跟踪项：`TASK.md`（本地派工文件）
+- 其余代码状态：干净
 
-## 7. 下一阶段工作
-- 将当前通过结果作为回归基线接入日常验证。
-- 每次重大改动后至少执行:
-  1. `gating single`
-  2. `gating stress (>=5 rounds)`
-- 若出现回归，先定位为“环境问题 or 逻辑问题”，再决定是否进入代码修复流程。
+## 8. 下一阶段工作
+- 将并发隔离标准推广到其余测试脚本（统一 RUN_ID/SHM/对象命名策略）。
+- 在重要合并前固定执行：
+  - `gating single`
+  - `gating stress (>=5 rounds)`
+  - `recovery_auto` 单次 + 并发烟测 + cleanup 开关验证
