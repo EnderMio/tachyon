@@ -15,11 +15,26 @@ source tachyon.env
 WORKER_BIN="./build/src/tachyon_worker"
 RECOVER_BIN="./build/src/tachyon_recover"
 SHIM_LIB="./build/src/libtachyon_shim.so"
-WORKER_LOG="/tmp/tachyon_recovery_auto_worker.log"
-DD_LOG="/tmp/tachyon_recovery_auto_dd.log"
-TARGET_FILE="/tachyon/recovery_auto.dat"
 DD_PID=""
 WORKER_PID=""
+RUN_TS="$(date +%Y%m%d_%H%M%S)"
+RUN_ID="${RECOVERY_AUTO_RUN_ID:-${RUN_TS}_$$_${RANDOM}}"
+TARGET_FILE="${RECOVERY_AUTO_TARGET_FILE:-/tachyon/recovery_auto_${RUN_ID}.dat}"
+RECOVERY_AUTO_CLEANUP_S3="${RECOVERY_AUTO_CLEANUP_S3:-0}"
+LOG_DIR="/tmp/tachyon_recovery_auto/${RUN_ID}"
+mkdir -p "${LOG_DIR}"
+WORKER_LOG="${LOG_DIR}/tachyon_recovery_auto_worker.log"
+DD_LOG="${LOG_DIR}/tachyon_recovery_auto_dd.log"
+TACHYON_SHM_NAME="tachyon_shm_pool_${RUN_ID}"
+export TACHYON_SHM_NAME
+SHM_OBJECT_NAME="${TACHYON_SHM_NAME#/}"
+SHM_OBJECT_PATH="/dev/shm/${SHM_OBJECT_NAME}"
+
+echo "__RUN_ID=${RUN_ID}"
+echo "__LOG_DIR=${LOG_DIR}"
+echo "__SHM_NAME=${TACHYON_SHM_NAME}"
+echo "__TARGET_FILE=${TARGET_FILE}"
+echo "__CLEANUP_S3=${RECOVERY_AUTO_CLEANUP_S3}"
 
 require_env() {
   local name="$1"
@@ -32,11 +47,13 @@ require_env() {
 cleanup() {
   if [[ -n "${DD_PID}" ]]; then
     kill -9 "${DD_PID}" >/dev/null 2>&1 || true
+    wait "${DD_PID}" 2>/dev/null || true
   fi
-  pkill -9 tachyon_worker >/dev/null 2>&1 || true
   if [[ -n "${WORKER_PID}" ]]; then
+    kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
     wait "${WORKER_PID}" 2>/dev/null || true
   fi
+  rm -f "${SHM_OBJECT_PATH}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -83,7 +100,7 @@ wait_for_ready() {
       tail -n 120 "${WORKER_LOG}" >&2 || true
       return 1
     fi
-    if [[ ! -e /dev/shm/tachyon_shm_pool ]]; then
+    if [[ ! -e "${SHM_OBJECT_PATH}" ]]; then
       sleep 0.1
       continue
     fi
@@ -163,6 +180,30 @@ verify_s3_object_exists() {
   return 1
 }
 
+delete_s3_object() {
+  local bucket object_key endpoint
+  bucket="${S3_BUCKET:-tachyon-data}"
+  object_key="${TARGET_FILE#/}"
+  endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
+  if [[ "${endpoint}" != http://* && "${endpoint}" != https://* ]]; then
+    endpoint="http://${endpoint}"
+  fi
+
+  if ! command -v aws >/dev/null 2>&1; then
+    echo "[Recovery-Auto] ERROR: RECOVERY_AUTO_CLEANUP_S3=1 requires awscli for authenticated delete-object." >&2
+    return 1
+  fi
+
+  AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" \
+  AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" \
+  AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" \
+    aws --endpoint-url "${endpoint}" s3api delete-object \
+      --bucket "${bucket}" \
+      --key "${object_key}" >/dev/null
+
+  echo "[Recovery-Auto] Deleted S3 object via awscli: s3://${bucket}/${object_key}"
+}
+
 require_env S3_ENDPOINT
 require_env S3_ACCESS_KEY
 require_env S3_SECRET_KEY
@@ -171,9 +212,8 @@ require_bin "${WORKER_BIN}"
 require_bin "${RECOVER_BIN}"
 require_bin "${SHIM_LIB}"
 
-echo "[Recovery-Auto] Step 1: reset SHM and worker..."
-rm -f /dev/shm/tachyon_shm_pool || true
-pkill -9 tachyon_worker >/dev/null 2>&1 || true
+echo "[Recovery-Auto] Step 1: reset SHM..."
+rm -f "${SHM_OBJECT_PATH}" || true
 
 echo "[Recovery-Auto] Step 2: launch worker..."
 "${WORKER_BIN}" >"${WORKER_LOG}" 2>&1 &
@@ -189,7 +229,9 @@ DD_PID="$!"
 
 echo "[Recovery-Auto] Step 5: wait for SHM usage then kill worker..."
 wait_for_pool_usage_gt_zero
-pkill -9 tachyon_worker >/dev/null 2>&1 || true
+kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
+wait "${WORKER_PID}" 2>/dev/null || true
+WORKER_PID=""
 sleep 0.5
 
 echo "[Recovery-Auto] Step 6: verify dirty orphan, recover, and verify S3..."
@@ -205,5 +247,8 @@ echo "[Recovery-Auto] Dirty orphan files detected: ${dirty_orphans}"
 
 "${RECOVER_BIN}" recover-orphans
 verify_s3_object_exists
+if [[ "${RECOVERY_AUTO_CLEANUP_S3}" == "1" ]]; then
+  delete_s3_object
+fi
 
 echo "[Recovery-Auto] PASS"

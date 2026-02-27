@@ -405,7 +405,7 @@ int main(int argc, char** argv) {
     try {
         const auto& config = TachyonConfig::Get();
 
-        SharedMemoryManager shm("tachyon_shm_pool", config.pool_size);
+        SharedMemoryManager shm(config.shm_name, config.pool_size);
         auto* sb = static_cast<SuperBlock*>(shm.get_base());
         if (sb->magic != TACHYON_MAGIC) {
             std::cerr << "Error: Invalid Shared Memory Magic! (Is it formatted?)" << std::endl;

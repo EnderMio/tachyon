@@ -23,11 +23,16 @@ esac
 
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 RUN_ID="${READ_MISS_RUN_ID:-${RUN_TS}_$$_${RANDOM}}"
+TACHYON_SHM_NAME="tachyon_shm_pool_${RUN_ID}"
+export TACHYON_SHM_NAME
+SHM_OBJECT_NAME="${TACHYON_SHM_NAME#/}"
+SHM_OBJECT_PATH="/dev/shm/${SHM_OBJECT_NAME}"
 LOG_ROOT="/tmp/tachyon_read_miss_rollback"
 LOG_DIR="${LOG_ROOT}/${RUN_ID}"
 mkdir -p "${LOG_DIR}"
 echo "__RUN_ID=${RUN_ID}"
 echo "__LOG_DIR=${LOG_DIR}"
+echo "__SHM_NAME=${TACHYON_SHM_NAME}"
 
 require_env() {
   local name="$1"
@@ -87,6 +92,7 @@ cleanup() {
     kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
     wait "${WORKER_PID}" 2>/dev/null || true
   fi
+  rm -f "${SHM_OBJECT_PATH}" >/dev/null 2>&1 || true
   rm -f "${AWS_CONFIG_FILE}"
 }
 trap cleanup EXIT
@@ -225,8 +231,7 @@ s3 =
   signature_version = s3v4
 EOF
 
-rm -f /dev/shm/tachyon_shm_pool "${READ_OUT}" "${PAYLOAD_FILE}" "${EMPTY_PAYLOAD_FILE}"
-pkill -9 tachyon_worker >/dev/null 2>&1 || true
+rm -f "${SHM_OBJECT_PATH}" "${READ_OUT}" "${PAYLOAD_FILE}" "${EMPTY_PAYLOAD_FILE}"
 : > "${WORKER_LOG}"
 
 BUCKET_PROBE_LOG="${TEMP_DIR}/aws_bucket_probe.log"

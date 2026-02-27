@@ -60,9 +60,7 @@ struct TachyonShimContext {
     TachyonShimContext() {
         try {
             auto& config = TachyonConfig::Get();
-            // 使用固定的共享内存名称，确保多进程能连接到同一块区域
-            // 在实际部署时，这里可以改为基于 UserID 或 JobID 的动态名称
-            shm = std::make_unique<SharedMemoryManager>("tachyon_shm_pool", config.pool_size);
+            shm = std::make_unique<SharedMemoryManager>(config.shm_name, config.pool_size);
 
             // 如果我是创建者，我必须负责格式化
             if (shm->is_creator()) {

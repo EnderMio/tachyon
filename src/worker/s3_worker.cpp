@@ -2374,7 +2374,7 @@ int main() {
         auto& config = TachyonConfig::Get(); 
         
         std::cout << "[Worker] Connecting to Shared Memory..." << std::endl;
-        SharedMemoryManager shm("tachyon_shm_pool", TachyonConfig::Get().pool_size);
+        SharedMemoryManager shm(config.shm_name, config.pool_size);
 
         auto* sb = static_cast<SuperBlock*>(shm.get_base());
 

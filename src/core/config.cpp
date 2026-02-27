@@ -63,6 +63,7 @@ TachyonConfig::TachyonConfig() {
     );
 
     intercept_prefix = get_env_string("TACHYON_PREFIX", "/tachyon/");
+    shm_name = get_env_string("TACHYON_SHM_NAME", "tachyon_shm_pool");
 
     // 2. S3 配置
     s3_endpoint = get_required_env_string("S3_ENDPOINT");

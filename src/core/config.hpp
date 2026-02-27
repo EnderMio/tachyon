@@ -15,6 +15,7 @@ struct TachyonConfig {
     size_t pool_size;
     uint32_t max_files;
     std::string intercept_prefix;
+    std::string shm_name;
 
     // S3 配置成员变量
     std::string s3_endpoint;
