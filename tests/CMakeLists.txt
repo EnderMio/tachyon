@@ -97,3 +97,25 @@ if(UNIX AND NOT APPLE)
     target_link_options(raw_s3_bench PRIVATE -Wl,--no-as-needed)
 endif()
 add_test(NAME raw_s3_bench COMMAND raw_s3_bench)
+
+if(TACHYON_ENABLE_S3_TESTS)
+    add_test(
+        NAME read_miss_rollback
+        COMMAND bash "${CMAKE_SOURCE_DIR}/tests/scripts/test_read_miss_rollback.sh"
+    )
+    set_tests_properties(read_miss_rollback PROPERTIES
+        LABELS "requires_s3;integration;read_miss"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 240
+    )
+
+    add_test(
+        NAME read_miss_rollback_stress
+        COMMAND bash "${CMAKE_SOURCE_DIR}/tests/scripts/test_read_miss_rollback_stress.sh"
+    )
+    set_tests_properties(read_miss_rollback_stress PROPERTIES
+        LABELS "requires_s3;integration;read_miss"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 1800
+    )
+endif()

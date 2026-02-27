@@ -34,6 +34,7 @@ set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
 enable_testing()
+option(TACHYON_ENABLE_S3_TESTS "Enable S3 integration script tests" OFF)
 
 # ==========================================
 # 3. 子目录包含

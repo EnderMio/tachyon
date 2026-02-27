@@ -22,6 +22,7 @@ struct TachyonConfig {
     std::string s3_region;
     std::string s3_access_key;
     std::string s3_secret_key;
+    bool s3_force_http_scheme;
     bool s3_use_virtual_addressing;
     
     // 获取单例的静态方法

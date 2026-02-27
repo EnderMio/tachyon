@@ -2,8 +2,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
-#include <algorithm>
-#include <mutex> // 用于 Reload 的安全性
 #include <iostream>
 
 // 辅助解析函数
@@ -22,6 +20,17 @@ static std::string get_env_string(const char* env_name, const char* default_val)
     return val ? std::string(val) : std::string(default_val);
 }
 
+static std::string get_required_env_string(const char* env_name) {
+    const char* val = std::getenv(env_name);
+    if (!val || val[0] == '\0') {
+        std::cerr
+            << "[Config] FATAL: Missing S3 environment variables! Did you forget to source tachyon.env?"
+            << std::endl;
+        std::abort();
+    }
+    return std::string(val);
+}
+
 // 辅助解析函数: 解析布尔值
 static bool get_env_bool(const char* env_name, bool default_val) {
     const char* val = std::getenv(env_name);
@@ -29,6 +38,19 @@ static bool get_env_bool(const char* env_name, bool default_val) {
     std::string s(val);
     // 简单的真值判断
     return s == "true" || s == "True" || s == "1" || s == "yes";
+}
+
+static void normalize_s3_endpoint(std::string* endpoint, bool* force_http_scheme) {
+    if (!endpoint || !force_http_scheme) {
+        return;
+    }
+
+    const bool has_http_prefix = endpoint->rfind("http://", 0) == 0;
+    *force_http_scheme = endpoint->find("http://") != std::string::npos;
+
+    if (has_http_prefix) {
+        endpoint->erase(0, std::strlen("http://"));
+    }
 }
 
 // 构造函数：真正的初始化逻辑
@@ -43,14 +65,15 @@ TachyonConfig::TachyonConfig() {
     intercept_prefix = get_env_string("TACHYON_PREFIX", "/tachyon/");
 
     // 2. S3 配置
-    // 默认值适配本地 minioadmin 环境
-    s3_endpoint = get_env_string("S3_ENDPOINT", "http://127.0.0.1:9000");
+    s3_endpoint = get_required_env_string("S3_ENDPOINT");
     s3_bucket = get_env_string("S3_BUCKET", "tachyon-data");
     s3_region = get_env_string("S3_REGION", "us-east-1");
-    
-    s3_access_key = get_env_string("S3_ACCESS_KEY", "minioadmin");
-    s3_secret_key = get_env_string("S3_SECRET_KEY", "minioadmin");
-    
+
+    s3_access_key = get_required_env_string("S3_ACCESS_KEY");
+    s3_secret_key = get_required_env_string("S3_SECRET_KEY");
+
+    s3_force_http_scheme = false;
+    normalize_s3_endpoint(&s3_endpoint, &s3_force_http_scheme);
     s3_use_virtual_addressing = get_env_bool("S3_VIRTUAL_HOST", false);
 
     // 打印配置以便调试 (仅在非 Release 模式下或通过环境变量控制)

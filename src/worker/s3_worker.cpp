@@ -33,6 +33,7 @@
 #include <aws/s3/model/HeadBucketRequest.h>
 #include <aws/s3/model/CreateBucketRequest.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
+#include <aws/core/http/HttpTypes.h>
 #include <aws/s3/model/GetObjectRequest.h>
 #include <aws/s3/model/CreateMultipartUploadRequest.h>
 #include <aws/s3/model/UploadPartRequest.h>
@@ -1302,31 +1303,43 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
         return;
     }
 
-    Aws::S3::Model::UploadPartRequest request;
-    request.SetBucket(bucket_name.c_str());
-    request.SetKey(state->key);
-    request.SetUploadId(state->upload_id);
-    request.SetPartNumber(static_cast<int>(task.part_number));
-    request.SetContentLength(static_cast<long long>(task.part_size));
+    bool upload_success = false;
+    Aws::String upload_etag;
+    std::string upload_error_message;
+    {
+        Aws::S3::Model::UploadPartRequest request;
+        request.SetBucket(bucket_name.c_str());
+        request.SetKey(state->key);
+        request.SetUploadId(state->upload_id);
+        request.SetPartNumber(static_cast<int>(task.part_number));
+        request.SetContentLength(static_cast<long long>(task.part_size));
 
-    auto body = Aws::MakeShared<ScatterGatherUploadStream>(
-        "TachyonMPUPartBody",
-        shm,
-        sb,
-        std::move(pinned_pages),
-        std::move(segments)
-    );
-    request.SetBody(body);
+        auto body = Aws::MakeShared<ScatterGatherUploadStream>(
+            "TachyonMPUPartBody",
+            shm,
+            sb,
+            std::move(pinned_pages),
+            std::move(segments)
+        );
+        request.SetBody(body);
 
-    auto outcome = s3_client.UploadPart(request);
-    if (!outcome.IsSuccess()) {
+        const auto outcome = s3_client.UploadPart(request);
+        if (outcome.IsSuccess()) {
+            upload_success = true;
+            upload_etag = outcome.GetResult().GetETag();
+        } else {
+            upload_error_message = "UploadPart failed: " + outcome.GetError().GetMessage();
+        }
+    }
+
+    if (!upload_success) {
         finish_mpu_part_task(
             state,
             task.part_number,
             false,
             Aws::String(),
             0,
-            "UploadPart failed: " + outcome.GetError().GetMessage(),
+            upload_error_message,
             false
         );
         return;
@@ -1338,7 +1351,7 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
         state,
         task.part_number,
         true,
-        outcome.GetResult().GetETag(),
+        upload_etag,
         task.part_size,
         std::string(),
         false
@@ -2134,8 +2147,26 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
 // S3 辅助函数
 // =========================================================
 
+TachyonError map_http_code_to_tachyon_error(Aws::Http::HttpResponseCode code) {
+    switch (code) {
+        case Aws::Http::HttpResponseCode::FORBIDDEN:
+        case Aws::Http::HttpResponseCode::UNAUTHORIZED:
+            return TachyonError::S3_AUTH_FAILED;
+        case Aws::Http::HttpResponseCode::NOT_FOUND:
+            return TachyonError::S3_BUCKET_NOT_FOUND;
+        default:
+            return TachyonError::S3_NETWORK_ERROR;
+    }
+}
+
 // 检查并确保 Bucket 存在
-bool ensure_bucket_exists(Aws::S3::S3Client& client, const std::string& bucket) {
+bool ensure_bucket_exists(Aws::S3::S3Client& client,
+                          const std::string& bucket,
+                          TachyonError* out_error) {
+    if (out_error) {
+        *out_error = TachyonError::S3_NETWORK_ERROR;
+    }
+
     Aws::S3::Model::HeadBucketRequest head_req;
     head_req.SetBucket(bucket.c_str());
 
@@ -2143,7 +2174,21 @@ bool ensure_bucket_exists(Aws::S3::S3Client& client, const std::string& bucket) 
     
     if (head_outcome.IsSuccess()) {
         std::cout << "[Worker] Bucket '" << bucket << "' exists." << std::endl;
+        if (out_error) {
+            *out_error = TachyonError::NONE;
+        }
         return true;
+    }
+
+    const auto& head_error = head_outcome.GetError();
+    std::cerr << "[Worker] HeadBucket failed for '" << bucket << "': "
+              << head_error.GetExceptionName() << " - " << head_error.GetMessage() << std::endl;
+    if (out_error) {
+        *out_error = map_http_code_to_tachyon_error(head_error.GetResponseCode());
+    }
+
+    if (head_error.GetResponseCode() != Aws::Http::HttpResponseCode::NOT_FOUND) {
+        return false;
     }
 
     // 如果不存在 (404 Not Found)，尝试创建
@@ -2155,12 +2200,19 @@ bool ensure_bucket_exists(Aws::S3::S3Client& client, const std::string& bucket) 
     auto create_outcome = client.CreateBucket(create_req);
     if (create_outcome.IsSuccess()) {
         std::cout << "[Worker] Successfully created bucket '" << bucket << "'." << std::endl;
+        if (out_error) {
+            *out_error = TachyonError::NONE;
+        }
         return true;
-    } else {
-        std::cerr << "[Worker] FATAL: Failed to create bucket: " 
-                  << create_outcome.GetError().GetMessage() << std::endl;
-        return false;
     }
+
+    const auto& create_error = create_outcome.GetError();
+    std::cerr << "[Worker] CreateBucket failed for '" << bucket << "': "
+              << create_error.GetExceptionName() << " - " << create_error.GetMessage() << std::endl;
+    if (out_error) {
+        *out_error = map_http_code_to_tachyon_error(create_error.GetResponseCode());
+    }
+    return false;
 }
 
 // 同步 S3 元数据到共享内存
@@ -2298,8 +2350,15 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
         // std::cout << "[Worker] Read miss resolved for " << key_name << " (" << bytes_read << " bytes)." << std::endl;
     } else {
         std::cerr << "[Worker] S3 GetObject Failed: " << outcome.GetError().GetMessage() << std::endl;
-        // 失败回滚
-        page->state.store(PageState::FREE, std::memory_order_release);
+        // 失败回退：仅允许 FETCHING -> ALLOCATED，避免覆盖并发方已经写入的新状态。
+        PageState expected = PageState::FETCHING;
+        if (page->state.compare_exchange_strong(
+                expected,
+                PageState::ALLOCATED,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            page->data_len = 0;
+        }
     }
 }
 
@@ -2386,22 +2445,29 @@ int main() {
         FileRegistry registry(shm.get_base());
 
         Aws::S3::S3ClientConfiguration clientConfig;
-        clientConfig.endpointOverride = config.s3_endpoint.c_str(); 
-        clientConfig.scheme = Aws::Http::Scheme::HTTP; 
+        clientConfig.endpointOverride = config.s3_endpoint.c_str();
+        clientConfig.region = config.s3_region.c_str();
+        if (config.s3_force_http_scheme) {
+            clientConfig.scheme = Aws::Http::Scheme::HTTP;
+        }
         clientConfig.useVirtualAddressing = config.s3_use_virtual_addressing;
         clientConfig.maxConnections = kS3ClientMaxConnections;
 
         std::cout << "[Worker] Configuring S3 Client..." << std::endl;
 
         Aws::S3::S3Client s3_client(
-            Aws::Auth::AWSCredentials("minioadmin", "minioadmin"), 
+            Aws::Auth::AWSCredentials(
+                config.s3_access_key.c_str(),
+                config.s3_secret_key.c_str()
+            ),
             nullptr, 
             clientConfig
         );
 
         // 1. 启动前检查 Bucket, 在检查 Bucket 失败时，写入错误码
-        if (!ensure_bucket_exists(s3_client, config.s3_bucket)) {
-             sb->last_error.store(static_cast<uint32_t>(TachyonError::S3_BUCKET_NOT_FOUND), std::memory_order_release);
+        TachyonError startup_s3_error = TachyonError::NONE;
+        if (!ensure_bucket_exists(s3_client, config.s3_bucket, &startup_s3_error)) {
+             sb->last_error.store(static_cast<uint32_t>(startup_s3_error), std::memory_order_release);
              sb->state.store(SharedMemoryState::CORRUPTED, std::memory_order_release);
              std::cerr << "[Worker] FATAL: S3 Error. State set to CORRUPTED." << std::endl;
              Aws::ShutdownAPI(options);
@@ -2603,6 +2669,11 @@ int main() {
                         } else {
                             std::cout << "[Evict] Cache evicted for clean file: " << meta->filename << std::endl;
                         }
+
+                        // upload_file_to_s3() may return after MPU pending_parts reaches 0.
+                        // Enforce worker-pool quiescence so all part-body destructors have
+                        // released page pins before eviction/deallocation.
+                        mpu_part_pool.wait_for_file(meta_offset);
 
                         allocator.deallocate_chain(meta->first_page_offset);
                         meta->first_page_offset = TachyonConfig::NULL_OFFSET;

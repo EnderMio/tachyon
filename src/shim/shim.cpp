@@ -377,7 +377,8 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle, Page* page, uint32_t page
         PageState s = page->state.load(std::memory_order_acquire);
         if (s == PageState::READY) return true;
         if (s == PageState::FREE) { errno = EIO; return false; } // Download Failed
-        
+        if (s == PageState::ALLOCATED) { errno = EAGAIN; return false; } // Worker rollback
+
         // 熔断与 Epoch 检查
         if (ctx.sb->state.load(std::memory_order_relaxed) == SharedMemoryState::CORRUPTED ||
             ctx.sb->session_id.load(std::memory_order_relaxed) != handle->session_id) {
