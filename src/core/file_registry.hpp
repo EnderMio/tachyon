@@ -1,6 +1,7 @@
 #pragma once
 #include "core/layout.hpp"
 #include "core/spinlock.hpp"
+#include "core/file_crc32.hpp"
 #include <cstring>
 #include <stdexcept>
 
@@ -63,6 +64,7 @@ public:
         slot->sync_request_seq.store(0, std::memory_order_relaxed);
         slot->sync_ack_seq.store(0, std::memory_order_relaxed);
         slot->sync_ack_errno.store(0, std::memory_order_relaxed);
+        reset_file_crc32_metadata(slot);
         
         // 安全拷贝文件名
         std::strncpy(slot->filename, filename, sizeof(slot->filename) - 1);
@@ -97,6 +99,7 @@ public:
         meta->sync_request_seq.store(0, std::memory_order_relaxed);
         meta->sync_ack_seq.store(0, std::memory_order_relaxed);
         meta->sync_ack_errno.store(0, std::memory_order_relaxed);
+        reset_file_crc32_metadata(meta);
         std::memset(meta->filename, 0, sizeof(meta->filename));
 
         // 5. 【核心逻辑】头插法归还到 Free List

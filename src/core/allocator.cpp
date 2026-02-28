@@ -9,6 +9,7 @@
 #include "core/layout.hpp"
 #include "core/config.hpp"
 #include "core/per_file_rwlock.hpp"
+#include "core/file_crc32.hpp"
 
 void format_shared_memory(void* base_ptr) {
     auto& config = TachyonConfig::Get();
@@ -110,6 +111,7 @@ void format_shared_memory(void* base_ptr) {
         metas[i].sync_request_seq.store(0, std::memory_order_relaxed);
         metas[i].sync_ack_seq.store(0, std::memory_order_relaxed);
         metas[i].sync_ack_errno.store(0, std::memory_order_relaxed);
+        reset_file_crc32_metadata(&metas[i]);
         std::memset(metas[i].filename, 0, sizeof(metas[i].filename));
     }
 

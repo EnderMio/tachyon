@@ -54,6 +54,12 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) FileMeta {
     std::atomic<uint32_t> sync_request_seq;
     std::atomic<uint32_t> sync_ack_seq;
     std::atomic<int32_t> sync_ack_errno;
+
+    // 文件级 CRC32 元数据 (E4)
+    // state: 0=UNKNOWN, 1=VALID
+    std::atomic<uint32_t> file_crc32;
+    std::atomic<uint64_t> file_crc32_file_size;
+    std::atomic<uint32_t> file_crc32_state;
 };
 
 // 1. 内存页描述符 (Page Descriptor)

@@ -12,19 +12,36 @@ else
 fi
 
 TEST_BIN="${TACHYON_BUILD_DIR}/tests/demo_cfitsio"
-WORKER_LOG="/tmp/tachyon_worker_cfitsio.log"
+RUN_TS="$(date +%Y%m%d_%H%M%S)"
+RUN_ID="${CFITSIO_RUN_ID:-${RUN_TS}_$$_${RANDOM}}"
+LOG_DIR="/tmp/tachyon_cfitsio/${RUN_ID}"
+WORKER_LOG="${LOG_DIR}/tachyon_worker_cfitsio.log"
+TACHYON_SHM_NAME="tachyon_shm_pool_${RUN_ID}"
+SHM_OBJECT_NAME="${TACHYON_SHM_NAME#/}"
+SHM_OBJECT_PATH="/dev/shm/${SHM_OBJECT_NAME}"
+WORKER_PID=""
+
+mkdir -p "${LOG_DIR}"
+export TACHYON_SHM_NAME
+
+echo "__RUN_ID=${RUN_ID}"
+echo "__SHM_NAME=${TACHYON_SHM_NAME}"
+echo "__LOG_DIR=${LOG_DIR}"
+echo "__WORKER_LOG=${WORKER_LOG}"
 
 echo "[CFITSIO-Test] Cleaning environment..."
-rm -f /dev/shm/tachyon_shm_pool || true
-pkill -9 tachyon_worker >/dev/null 2>&1 || true
+rm -f "${SHM_OBJECT_PATH}" || true
 
 echo "[CFITSIO-Test] Starting worker..."
 ./run_worker.sh >"${WORKER_LOG}" 2>&1 &
 WORKER_PID=$!
 
 cleanup() {
-    kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
-    wait "${WORKER_PID}" 2>/dev/null || true
+    if [[ -n "${WORKER_PID}" ]]; then
+        kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
+        wait "${WORKER_PID}" 2>/dev/null || true
+    fi
+    rm -f "${SHM_OBJECT_PATH}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 

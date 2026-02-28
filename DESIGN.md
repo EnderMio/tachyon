@@ -1,6 +1,6 @@
 # DESIGN
 
-更新时间: 2026-02-28 23:06 CST
+更新时间: 2026-03-01 00:13 CST
 
 ## 1. Per-File RW-Lock 基础设施设计沉淀（来自 E1 验收）
 
@@ -77,3 +77,42 @@
   - 锁顺序违例：`errno=EDEADLK`
   - 锁获取超时：`errno=ETIMEDOUT`
   - 参数/偏移异常：`EIO/EINVAL/EOVERFLOW`（按上下文映射）
+
+## 4. CRC32 一致性闭环设计沉淀（来自 E4 验收）
+
+### 4.1 元数据扩展与状态机
+- 在 `FileMeta` 新增三元组字段：`file_crc32`、`file_crc32_file_size`、`file_crc32_state`，用于表达“校验值 + 对应文件长度 + 有效性状态”。
+- CRC32 状态采用两态机：
+  - `VALID`：存在可比对的稳定快照。
+  - `UNKNOWN`：写入失败或无法计算后进入失效态，避免错误复用旧校验值。
+- 元数据操作接口统一收敛为：`reset` / `invalidate` / `publish` / `load` 四类原语，减少调用方直接操作原子字段。
+
+### 4.2 计算模型与一致性约束
+- 统一使用 `compute_file_crc32_snapshot` 基于页链快照计算整文件 CRC32。
+- 计算前提与防御：
+  - 校验 `page_size`、页偏移合法性与链路 hop 上限，防止环链与越界。
+  - 按 `file_offset` 排序后拼接逻辑内容；洞洞区域以零填充参与 CRC，保证文件语义一致。
+- 空文件 CRC 约定值为 `0`，与 reset 语义一致。
+
+### 4.3 三条关键接入链路
+- Shim 写后刷新：`shim_fwrite` 在 `bytes_written > 0` 后立刻重算并发布 CRC 元数据；计算失败时仅失效元数据并输出诊断日志，不吞掉主写入结果。
+- Worker 上传前复核：`upload_file_to_s3` 在 precheck 锁内执行 CRC32 比对；
+  - 无历史元数据时 seed 并继续（兼容旧数据）。
+  - 失配时统一 `errno=EILSEQ` + `MISMATCH` 日志 + 返回 `false`。
+- Recover 上传前复核：`recover-orphans` 采用与 Worker 同等策略与同类错误语义，避免双实现分叉。
+
+### 4.4 失败语义与兼容策略
+- 统一失败分类：
+  - CRC 计算失败：`errno=EIO`。
+  - CRC 失配：`errno=EILSEQ`。
+- “seed-on-missing” 是兼容过渡策略：旧文件在首次校验时补齐元数据，不阻塞上传；一旦进入 `VALID`，后续严格比对。
+
+### 4.5 测试与可审计性
+- 新增 `tests/scripts/test_crc32_guard.sh`，形成最小端到端护栏：
+  - 正常路径输出 `__CRC_OK`。
+  - 篡改路径输出 `__CRC_MISMATCH_DETECTED` 且 `__CMD_RC=1`。
+- 新增 `tachyon_crc_tamper` 工具用于稳定构造元数据失配，避免依赖随机竞争条件。
+
+### 4.6 已知技术债（进入后续阶段跟踪）
+- 当前写后刷新采用“整文件重算”模型，大文件与高频小写场景存在 O(file_size) 级写放大风险。
+- 后续可评估增量 CRC、批处理刷新或基于脏区间的分段校验，以降低写路径尾延迟。

@@ -69,3 +69,12 @@ target_link_libraries(tachyon_recover PRIVATE
 )
 
 target_include_directories(tachyon_recover PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(tachyon_crc_tamper tools/tachyon_crc_tamper.cpp core/config.cpp)
+
+target_link_libraries(tachyon_crc_tamper PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+
+target_include_directories(tachyon_crc_tamper PRIVATE ${CMAKE_SOURCE_DIR}/src)

@@ -22,6 +22,7 @@
 
 #include "core/allocator.hpp"
 #include "core/config.hpp"
+#include "core/file_crc32.hpp"
 #include "core/layout.hpp"
 #include "core/per_file_rwlock.hpp"
 #include "core/ring_buffer.hpp"
@@ -391,6 +392,54 @@ Aws::S3::S3Client make_s3_client_from_config(const TachyonConfig& config) {
     );
 }
 
+bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
+                                     const SuperBlock* sb,
+                                     FileMeta* meta,
+                                     const char* stage_tag) {
+    if (!sb || !meta) {
+        errno = EIO;
+        return false;
+    }
+
+    uint32_t computed_crc32 = 0;
+    std::string crc_err;
+    if (!compute_file_crc32_snapshot(shm, sb, meta, &computed_crc32, &crc_err)) {
+        errno = EIO;
+        std::cerr << "[Recover][" << stage_tag << "][CRC32] Failed to compute CRC32 for "
+                  << meta->filename << ": " << crc_err << std::endl;
+        return false;
+    }
+
+    uint32_t expected_crc32 = 0;
+    uint64_t expected_size = 0;
+    if (!load_file_crc32_metadata(meta, &expected_crc32, &expected_size)) {
+        publish_file_crc32_metadata(meta, computed_crc32, meta->file_size);
+        std::cout << "[Recover][" << stage_tag << "][CRC32] Seeded CRC32 metadata for "
+                  << meta->filename
+                  << " (crc32=" << computed_crc32
+                  << ", size=" << meta->file_size << ")" << std::endl;
+        return true;
+    }
+
+    if (expected_size != meta->file_size || expected_crc32 != computed_crc32) {
+        errno = EILSEQ;
+        std::cerr << "[Recover][" << stage_tag << "][CRC32] MISMATCH for "
+                  << meta->filename
+                  << " (expected_crc32=" << expected_crc32
+                  << ", expected_size=" << expected_size
+                  << ", actual_crc32=" << computed_crc32
+                  << ", actual_size=" << meta->file_size
+                  << ")" << std::endl;
+        return false;
+    }
+
+    std::cout << "[Recover][" << stage_tag << "][CRC32] verified for "
+              << meta->filename
+              << " (crc32=" << computed_crc32
+              << ", size=" << meta->file_size << ")" << std::endl;
+    return true;
+}
+
 bool upload_orphan_file(Aws::S3::S3Client& s3_client,
                         SharedMemoryManager& shm,
                         const SuperBlock* sb,
@@ -423,6 +472,9 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
     const bool file_dirty = file_has_unflushed_writes(shm, sb, meta);
     if (!file_dirty) {
         return true;
+    }
+    if (!verify_file_crc32_before_upload(shm, sb, meta, "RECOVER_ORPHAN_PRECHECK")) {
+        return false;
     }
 
     const uint64_t file_size = meta->file_size;

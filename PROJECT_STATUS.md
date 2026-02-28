@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-02-28 23:06 CST
-状态: GREEN（基线稳定，Phase E3 已验收，进入 E4 CRC32 挂点）
+更新时间: 2026-03-01 00:13 CST
+状态: GREEN（基线稳定，Phase E 已全量验收，进入 Phase F1 背压工程化）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -14,6 +14,8 @@
 - Phase E 已完成 E1（P1 锁基础设施）：`PerFileRWLock` 结构、RAII guard、超时接口、SHM 初始化均已落地且编译通过，默认回退路径保持开启（未接入业务语义）。
 - Phase E 已完成 E2（P2 Shim 路径接入）：`open/truncate`、`fwrite/fread`、`fsync/fclose` 已接入 Per-File 锁，`meta_offset` 统一解析链路落地，超时与锁顺序保护已加入且编译通过。
 - Phase E 已完成 E3（P3 Worker + Recover 路径接入）：`upload_file_to_s3`、`FSYNC/FILE_CLOSE`、`recover-orphans` 已接入 Per-File 写锁；网络调用前加入 `allocator_lock` 检查，锁失败语义在 Worker/Recover 间统一。
+- Phase E 已完成 E4（P4 CRC32 挂点与回归）：Shim 写后 CRC32 刷新、Worker/Recover 上传前 CRC32 复核、`EILSEQ` 失配语义对齐、`test_crc32_guard.sh` 最小回归脚本均已落地并给出通过证据。
+- Proposal 5.2（文件级并发锁 + CRC32）工程化闭环已完成，下一阶段切换至 Proposal 5.1（自适应背压）工程化。
 
 ## 2. 基线与版本锚点
 - 不可变基线 Tag: `v0.5.0-read-miss-stable`
@@ -59,7 +61,8 @@
 - 覆盖范围风险：并发隔离已覆盖 read_miss/recovery_auto，其他脚本需按同标准继续审计。
 - 流程风险：若非沙盒准则被绕过，结论可信度会下降。
 - 演进风险：已确认“自适应背压”缺口（OOM 后阻塞、RingBuffer busy-retry、flush 队列无水位反馈），若不补齐会持续放大长尾延迟与抖动。
-- 一致性风险：`PROPOSAL` 5.2 已完成 E1~E3 工程化落地，E4（CRC32 挂点与校验回归）尚未合入；端到端一致性闭环仍依赖 E4 验收。
+- 性能风险：当前 Shim 写后采用“整文件 CRC32 快照重算”策略，写放大与大文件延迟风险上升，需要在后续阶段评估增量 CRC 或批处理刷新策略。
+- 回归风险：现有 CRC 回归脚本已覆盖“通过 + 失配快失败”主干场景，但尚未覆盖高并发多文件交叉写入下的 CRC 元数据竞争。
 
 ## 6. 正式判定规则
 - 正式验收环境仅限非沙盒宿主机（可访问 `host.orb.internal` 且具备真实 `/dev/shm`）。
@@ -68,17 +71,18 @@
 - 全 `SKIP` 视为未收口，不可判定通过。
 
 ## 7. 当前工作区状态
-- 已提交最新调度提交：`edf1ad8 feat(supervisor): close phase D and dispatch E1`
-- 当前存在未提交变更：`AGENTS.md`、`PLAN.md`、`PROJECT_STATUS.md`、`run_cfitsio_test.sh`、`src/tools/tachyon_recover.cpp`、`src/worker/s3_worker.cpp`、`TASK.md`，以及未跟踪文件 `PROPOSAL.md`、`file_id`、`run_workflow.py`。
-- 当前处于 Phase E 调度窗口，E3 已验收，优先推进 E4（CRC32 挂点与回归）。
+- 已提交最新调度提交：`b7baec8 feat: accept phase E3 and dispatch E4 crc32 task`
+- 当前存在未提交变更：`AGENTS.md`、`PLAN.md`、`PROJECT_STATUS.md`、`DESIGN.md`、`TASK.md` 与 E4 相关源码/脚本改动（含 `src/core/file_crc32.hpp`、`tests/scripts/test_crc32_guard.sh`、`src/tools/tachyon_crc_tamper.cpp`）。
+- 当前处于 Phase F 调度窗口，优先推进 F1（水位观测与门控元数据）。
 
 ## 8. 下一阶段工作
-- Phase E 优先顺序：推进 E4 CRC32 挂点与回归，完成 Proposal 5.2 工程化收口。
-- 将并发隔离标准推广到其余测试脚本（统一 RUN_ID/SHM/对象命名策略）。
+- Phase F 优先顺序：先做 F1 水位观测与门控元数据，再做 F2/F3 背压阻塞与唤醒链路接入。
+- 为背压阶段补充验证基线：新增“高水位触发阻塞、低水位解除阻塞、超时快失败”三类固定 marker。
 - 在重要合并前固定执行：
   - `gating single`
   - `gating stress (>=5 rounds)`
   - `recovery_auto` 单次 + 并发烟测 + cleanup 开关验证
+  - `test_crc32_guard.sh`（一致性护栏不回退）
 
 ## 9. 本轮 Supervisor 调度记录（2026-02-28）
 - `TASK.md` 尾部为空，未检测到上一轮 Worker 执行报告；本轮无可验收结果。
@@ -178,3 +182,16 @@
 - 判定：
   - `PLAN.md` 中 E3 标记为 `[x]`。
   - Phase E 进入 E4（CRC32 挂点与回归）派工阶段。
+
+## 19. 本轮 Supervisor 验收记录（2026-03-01 00:13 CST）
+- 从 `TASK.md` 尾部读取到 Worker 执行报告（2026-03-01 00:06:01 +0800），结论为 `成功`。
+- E4 验收项满足（静态复核 `src/shim/shim.cpp`、`src/worker/s3_worker.cpp`、`src/tools/tachyon_recover.cpp`、`tests/scripts/test_crc32_guard.sh`）：
+  - Shim 写路径在有效写入后刷新 CRC32 元数据，truncate 路径重置 CRC 元数据。
+  - Worker 与 Recover 上传前均执行 CRC32 复核，失配语义统一为 `errno=EILSEQ` + 可诊断日志 + `false` 返回。
+  - 兼容策略已落地：无历史 CRC 元数据时采用 seed 模式发布后继续执行，兼容旧数据。
+  - 最小回归脚本 `test_crc32_guard.sh` 覆盖“通过 + 失配”双场景，关键 marker（`__CRC_OK`、`__CRC_MISMATCH_DETECTED`、`__CMD_RC`）齐全。
+  - Worker 回报构建与脚本验证均 `RC=0`（其中失配子场景返回 `__CMD_RC=1` 且被脚本正确判定为预期失败）。
+- Proposal 对齐复核：已复核 `PROPOSAL` 5.2，当前实现与目标一致，方向未偏离。
+- 判定：
+  - `PLAN.md` 中 E4 标记为 `[x]`，Phase E 收口完成。
+  - 新增 Phase F（F1~F4）任务树，下一派工切换至 F1（水位观测与门控元数据）。

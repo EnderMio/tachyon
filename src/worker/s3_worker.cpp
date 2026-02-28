@@ -50,6 +50,7 @@
 #include "core/config.hpp"
 #include "core/allocator.hpp" 
 #include "core/file_registry.hpp"
+#include "core/file_crc32.hpp"
 #include "core/per_file_rwlock.hpp"
 
 std::atomic<bool> g_running{true};
@@ -597,6 +598,54 @@ Aws::String key_from_meta(const FileMeta* meta) {
     }
     const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
     return Aws::String(key_name);
+}
+
+bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
+                                     const SuperBlock* sb,
+                                     FileMeta* meta,
+                                     const char* reason_tag,
+                                     const Aws::String& key_name) {
+    if (!sb || !meta) {
+        errno = EIO;
+        return false;
+    }
+
+    uint32_t computed_crc32 = 0;
+    std::string crc_err;
+    if (!compute_file_crc32_snapshot(shm, sb, meta, &computed_crc32, &crc_err)) {
+        errno = EIO;
+        std::cerr << "[Upload][" << reason_tag << "][CRC32] Failed to compute CRC32 for "
+                  << key_name << ": " << crc_err << std::endl;
+        return false;
+    }
+
+    uint32_t expected_crc32 = 0;
+    uint64_t expected_size = 0;
+    if (!load_file_crc32_metadata(meta, &expected_crc32, &expected_size)) {
+        publish_file_crc32_metadata(meta, computed_crc32, meta->file_size);
+        std::cout << "[Upload][" << reason_tag << "][CRC32] Seeded CRC32 metadata for "
+                  << key_name << " (crc32=" << computed_crc32
+                  << ", size=" << meta->file_size << ")" << std::endl;
+        return true;
+    }
+
+    if (expected_size != meta->file_size || expected_crc32 != computed_crc32) {
+        errno = EILSEQ;
+        std::cerr << "[Upload][" << reason_tag << "][CRC32] MISMATCH for "
+                  << key_name
+                  << " (expected_crc32=" << expected_crc32
+                  << ", expected_size=" << expected_size
+                  << ", actual_crc32=" << computed_crc32
+                  << ", actual_size=" << meta->file_size
+                  << ")" << std::endl;
+        return false;
+    }
+
+    std::cout << "[Upload][" << reason_tag << "][CRC32] verified for "
+              << key_name
+              << " (crc32=" << computed_crc32
+              << ", size=" << meta->file_size << ")" << std::endl;
+    return true;
 }
 
 uint64_t compute_mpu_part_size_bytes(size_t page_size) {
@@ -1585,10 +1634,16 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     const uint64_t file_size = meta->file_size;
     const bool has_active_mpu = static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
     const bool has_dirty_pages = file_has_dirty_pages(shm, sb, meta);
-    precheck_guard.release();
     if (!has_dirty_pages && !has_active_mpu) {
+        precheck_guard.release();
         return true;
     }
+
+    if (!verify_file_crc32_before_upload(shm, sb, meta, reason_tag, key_name)) {
+        return false;
+    }
+
+    precheck_guard.release();
 
     // 小文件仅在 FILE_CLOSE/EMERGENCY_FLUSH 时同步，避免后台频繁 PutObject。
     if (file_size < kS3MultipartMinPartSize) {
@@ -2470,6 +2525,7 @@ void sync_s3_to_registry(Aws::S3::S3Client& client, const std::string& bucket, F
                     // 显式确保 offset 为空，表示"数据在云端"
                     meta->first_page_offset = TachyonConfig::NULL_OFFSET; 
                     meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+                    invalidate_file_crc32_metadata(meta);
                     count++;
                 }
             } else {

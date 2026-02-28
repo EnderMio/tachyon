@@ -1,31 +1,28 @@
 # 当前任务 (Task)
 
 ## 任务背景
-`PLAN.md` 中 Phase E 的 E3（Worker + Recover 路径接入）已验收完成，当前进入 **E4（P4：CRC32 挂点与验证任务）**。本任务目标是补齐 `PROPOSAL 5.2` 的端到端一致性闭环：在“写后/上传前”建立 CRC32 校验链路，并落地可复用的最小回归脚本。
+`PLAN.md` 中 Phase E（Proposal 5.2 文件级一致性闭环）已完成验收，当前切换到 **Phase F / F1（Proposal 5.1 自适应背压工程化第一步）**。本任务目标是先落地“水位观测与门控元数据”基础设施，只做可观测能力与状态表达，不在本轮引入真实写阻塞行为。
 
 ## 执行步骤
-1. 先做静态落点确认：梳理当前文件元数据结构与写入/上传关键路径，明确 CRC32 的最小持久化位置与更新时机（写后更新、上传前校验、上传后状态推进）。
-2. 实现 CRC32 元数据与挂点：
-   - 在不破坏现有共享内存布局约束的前提下，为文件级一致性补充 CRC32 相关元数据（或等价校验状态位）；
-   - 在 Shim 写路径接入“写后更新 CRC32”逻辑（覆盖 append/overwrite 的有效写入段）；
-   - 保持 `per_file_locking_enabled=0` 回退语义不变。
-3. 在 Worker/Recover 上传路径接入“上传前 CRC32 校验”：
-   - Worker：`upload_file_to_s3` / MPU 提交前做本地 CRC32 复核并记录可诊断日志；
-   - Recover：`recover-orphans` 上传前执行同等校验策略，保持与 Worker 一致的失败语义（返回码/`errno`/日志风格对齐）。
-4. 新增最小回归脚本（放在 `tests/scripts/`）：
-   - 覆盖“正常路径 CRC32 一致通过”与“篡改/不一致时快速失败”两类场景；
-   - 输出固定 marker（例如 `__CRC_OK` / `__CRC_MISMATCH_DETECTED` / `__CMD_RC`）以便 Supervisor 审计。
-5. 执行最小验证并附原样输出：
+1. 先做静态落点确认：梳理 `SuperBlock`、共享内存初始化、`stats` 输出路径，确定背压元数据的最小存储位置与默认值策略（高水位/低水位/状态位）。
+2. 实现 F1 最小补丁（仅元数据与观测，不改写入语义）：
+   - 在共享内存元数据结构中新增背压相关字段（建议包含高水位阈值、低水位阈值、当前门控状态或等价状态位）；
+   - 在初始化流程中填充默认值，确保旧行为兼容（默认 no-op，不阻塞现有写路径）；
+   - 提供统一读取接口或辅助函数，避免后续 F2/F3 重复计算。
+3. 将背压元数据接入可观测出口：
+   - 在 `tachyon_recover stats` 或等价诊断输出中打印当前水位阈值与状态；
+   - 输出格式保持可 grep（后续脚本可直接复用）。
+4. 做最小防回归验证并附原样输出：
    - `cmake -S . -B build`
    - `cmake --build build -j`
-   - `bash -n tests/scripts/<你的CRC脚本名>.sh`
-   - `bash tests/scripts/<你的CRC脚本名>.sh`
+   - `bash -n tests/scripts/test_crc32_guard.sh`
+   - `source tachyon.env && rm -f /dev/shm/tachyon_shm_pool >/dev/null 2>&1 || true; ./build/src/tachyon_worker >/tmp/tachyon_worker_f1.log 2>&1 & WPID=$!; sleep 2; ./build/src/tachyon_recover stats; RC=$?; kill -9 $WPID >/dev/null 2>&1 || true; wait $WPID 2>/dev/null || true; echo "__CMD_RC=$RC"`
 
 ## 验收标准
-- [ ] 已完成 E4 范围的 CRC32 挂点：至少包含 Shim 写后更新、Worker 上传前校验、Recover 上传前校验三处关键链路，且无越界改动。
-- [ ] Worker/Recover 的 CRC 校验失败语义一致（`errno`/返回码/日志可追踪）。
-- [ ] 已新增并运行最小回归脚本（位于 `tests/scripts/`），输出包含成功与失配两类 marker。
-- [ ] 构建验证通过：`cmake -S . -B build` 与 `cmake --build build -j` 均成功，并在反馈区附关键输出与返回码。
+- [ ] 仅完成 F1 范围：新增“背压水位与门控状态”元数据与观测链路；未引入真实写阻塞逻辑（保持默认 no-op 兼容）。
+- [ ] `tachyon_recover stats`（或等价诊断输出）可见背压阈值/状态字段，且格式可复用为后续脚本 marker。
+- [ ] 构建通过：`cmake -S . -B build` 与 `cmake --build build -j` 均成功。
+- [ ] 最小运行验证完成并附关键输出（包含 `__CMD_RC` 与背压相关 stats 行）。
 
 ---
 ## Worker 反馈区
