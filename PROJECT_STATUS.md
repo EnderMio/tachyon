@@ -65,9 +65,9 @@
 - 全 `SKIP` 视为未收口，不可判定通过。
 
 ## 7. 当前工作区状态
-- 已提交最新隔离治理提交：`591456c`
-- 当前存在未提交变更：`run_cfitsio_test.sh`、`PLAN.md`、`PROJECT_STATUS.md`、`AGENTS.md`（及本地派工文件）。
-- 当前处于 Phase E 调度窗口，优先推进 E1（Per-File RW-Lock 基础设施最小补丁），本轮不触发代码提交。
+- 已提交最新调度提交：`edf1ad8 feat(supervisor): close phase D and dispatch E1`
+- 当前存在未提交变更：`AGENTS.md`、`run_cfitsio_test.sh`，以及未跟踪文件 `PROPOSAL.md`、`file_id`、`run_workflow.py`。
+- 当前处于 Phase E 调度窗口，优先推进 E1（Per-File RW-Lock 基础设施最小补丁）。
 
 ## 8. 下一阶段工作
 - Phase E 优先顺序：先完成 E1 锁基础设施落地，再逐步推进 E2/E3/E4。
