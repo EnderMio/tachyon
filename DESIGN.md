@@ -1,6 +1,6 @@
 # DESIGN
 
-更新时间: 2026-03-01 01:03 CST
+更新时间: 2026-03-01 02:53 CST
 
 ## 1. Per-File RW-Lock 基础设施设计沉淀（来自 E1 验收）
 
@@ -148,3 +148,39 @@
 - `tachyon_recover stats` 新增固定 marker 行：
   - `[Stats][Backpressure] high_pages=... low_pages=... gate_state=... gate_state_code=... no_op=...`
 - 该格式为后续脚本复用的稳定 grep 锚点，`no_op=1` 作为兼容模式判据。
+
+## 6. 自适应背压 F2 设计沉淀（来自 F2 验收）
+
+### 6.1 目标边界
+- 仅改动 `src/shim/shim.cpp` 写路径：在 `shim_fwrite` 主循环接入门控等待，不在本阶段引入 Worker 通知机制。
+- 保持兼容原则：未显式配置背压水位时必须保持 no-op。
+
+### 6.2 状态与配置模型
+- 新增 `ShimBackpressureEnvConfig`，通过环境变量驱动最小实验参数：
+  - `TACHYON_BP_HIGH_PAGES`
+  - `TACHYON_BP_LOW_PAGES`
+  - `TACHYON_BP_WAIT_TIMEOUT_MS`
+- 仅当高/低水位同时存在时启用门控配置；若只提供其一则输出 `event=partial_config_ignored` 并忽略。
+- 低水位若高于高水位会自动 clamp，并输出 `event=clamp_low_watermark` marker。
+
+### 6.3 写路径门控语义
+- 在 `shim_fwrite` 的 `while (remaining > 0)` 循环头部插入 `wait_for_backpressure_gate_open()`：
+  - `OPEN && used_pages >= high` -> 切换为 `THROTTLED`（`event=enter_throttled`）。
+  - `THROTTLED && used_pages < low` -> 切换为 `OPEN`（`event=exit_throttled`）。
+  - 截止时间到达仍为 `THROTTLED` -> `errno=ETIMEDOUT` 并返回失败（`event=timeout`）。
+- 当 `gate_state=DISABLED` 时直接放行，保证默认语义与 F1 基线一致。
+
+### 6.4 锁序与并发纪律
+- 背压判定读取 `used_pages` 时使用短生命周期 `ShimAllocatorLockGuard`，仅做快照读取，不在临界区内 sleep/等待。
+- 保持既有红线：不存在“持 `allocator_lock` 阻塞等待门控/Per-File 锁”的实现路径。
+- F2 等待策略采用 1ms 轮询，仅作为原型；后续由 F3 消费侧通知链路替换为事件驱动唤醒。
+
+### 6.5 可观测性约定
+- Shim 侧固定 marker 集合：
+  - `event=config`
+  - `event=enter_throttled`
+  - `event=exit_throttled`
+  - `event=timeout`
+  - `event=invalid_config`（配置解析失败场景）
+- Recover stats 继续复用 F1 marker：
+  - `[Stats][Backpressure] high_pages=... low_pages=... gate_state=... gate_state_code=... no_op=...`

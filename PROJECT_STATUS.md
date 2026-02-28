@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-01 01:03 CST
-状态: GREEN（基线稳定，Phase F2 进行中；Phase G `s3_worker.cpp` 拆分等待门槛触发）
+更新时间: 2026-03-01 02:53 CST
+状态: GREEN（基线稳定，Phase F3 进行中；Phase G `s3_worker.cpp` 拆分等待门槛触发）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -17,6 +17,7 @@
 - Phase E 已完成 E4（P4 CRC32 挂点与回归）：Shim 写后 CRC32 刷新、Worker/Recover 上传前 CRC32 复核、`EILSEQ` 失配语义对齐、`test_crc32_guard.sh` 最小回归脚本均已落地并给出通过证据。
 - Proposal 5.2（文件级并发锁 + CRC32）工程化闭环已完成，下一阶段切换至 Proposal 5.1（自适应背压）工程化。
 - Phase F 已完成 F1（M1 水位观测与门控元数据）：`SuperBlock` 背压字段、默认 no-op 初始化、统一快照读取接口与 stats marker 均已落地并通过最小验证。
+- Phase F 已完成 F2（M2 Shim 写路径背压原型）：`shim_fwrite` 写循环已接入门控等待与 `ETIMEDOUT` 失败语义，Shim marker 覆盖 `enter_throttled/exit_throttled/timeout/config`，默认 `gate_state=DISABLED` 维持 no-op 兼容。
 - `src/worker/s3_worker.cpp` 当前规模约 `3099` 行（约 `115 KB`），已判定达到可维护性红线；采用“条件触发拆分”策略：先完成 F1~F3 稳定背压语义，再启动 Phase G 分步拆分。
 
 ## 2. 基线与版本锚点
@@ -66,6 +67,7 @@
 - 性能风险：当前 Shim 写后采用“整文件 CRC32 快照重算”策略，写放大与大文件延迟风险上升，需要在后续阶段评估增量 CRC 或批处理刷新策略。
 - 回归风险：现有 CRC 回归脚本已覆盖“通过 + 失配快失败”主干场景，但尚未覆盖高并发多文件交叉写入下的 CRC 元数据竞争。
 - 可维护性风险：`s3_worker.cpp` 职责过载（上传管线/缓存策略/read-miss/主循环耦合于单文件），继续在 F2/F3 期间叠加改动会放大冲突与回归定位成本。
+- 语义完备性风险：F2 当前采用 1ms 轮询等待门控解除，尚未接入消费侧唤醒链路；若 F3 未及时落地，写路径在高压场景会出现可预期的无效轮询开销。
 
 ## 6. 正式判定规则
 - 正式验收环境仅限非沙盒宿主机（可访问 `host.orb.internal` 且具备真实 `/dev/shm`）。
@@ -75,11 +77,11 @@
 
 ## 7. 当前工作区状态
 - 已提交最新调度提交：`b7baec8 feat: accept phase E3 and dispatch E4 crc32 task`
-- 当前存在未提交变更：`AGENTS.md`、`PLAN.md`、`PROJECT_STATUS.md`、`DESIGN.md`、`TASK.md` 及 F1 相关源码改动（`src/core/layout.hpp`、`src/core/backpressure.hpp`、`src/core/allocator.cpp`、`src/tools/tachyon_recover.cpp`）。
-- 当前处于 Phase F 调度窗口，F1 已验收，进入 F2（Shim 写路径背压原型）派工阶段。
+- 当前存在未提交变更：`AGENTS.md`、`PLAN.md`、`PROJECT_STATUS.md`、`DESIGN.md`、`TASK.md` 及 F2 相关源码改动（`src/shim/shim.cpp`）。
+- 当前处于 Phase F 调度窗口，F1/F2 已验收，进入 F3（Worker 消费侧唤醒链路）派工阶段。
 
 ## 8. 下一阶段工作
-- Phase F 优先顺序：F1 已完成，优先推进 F2（Shim 写路径背压阻塞/解除/超时语义），随后进入 F3 消费侧唤醒。
+- Phase F 优先顺序：F1/F2 已完成，优先推进 F3（消费后通知等待写线程），随后进入 F4（背压最小回归脚本）。
 - 为背压阶段补充验证基线：新增“高水位触发阻塞、低水位解除阻塞、超时快失败”三类固定 marker。
 - `s3_worker.cpp` 拆分策略：满足 G0 门槛后启动 Phase G，顺序为 `worker_s3_bootstrap.*` -> `worker_upload_pipeline.*` -> `worker_cache_policy.*`，最后收敛主文件为事件循环壳层。
 - 在重要合并前固定执行：
@@ -222,3 +224,18 @@
 - 判定：
   - `PLAN.md` 中 F1 标记为 `[x]`。
   - Phase F 切换至 F2（Shim 写路径背压原型）派工阶段。
+
+## 22. 本轮 Supervisor 验收记录（2026-03-01 02:53 CST）
+- 从 `TASK.md` 尾部读取到 Worker 执行报告（2026-03-01 02:52:16 +0800），结论为 `成功`。
+- F2 验收项满足（静态复核 `src/shim/shim.cpp`）：
+  - `shim_fwrite` 写主循环已接入 `wait_for_backpressure_gate_open()`，实现高水位进入 `THROTTLED`、低水位恢复 `OPEN` 的门控切换。
+  - 超时失败语义统一：等待截止后返回 `-1` 且 `errno=ETIMEDOUT`，并输出固定 marker `event=timeout`。
+  - 锁序红线保持：背压等待仅通过短临界区读取 `used_pages`，不存在“持 `allocator_lock` 等待门控/Per-File 锁”的路径。
+  - 默认兼容保持：当 `gate_state=DISABLED`（未配置背压水位）时，写路径直接放行，行为与基线一致（no-op）。
+  - Shim marker 已覆盖 `event=enter_throttled`、`event=exit_throttled`、`event=timeout`、`event=config`；`tachyon_recover stats` 保持 `[Stats][Backpressure]` 观测输出。
+- 环境与验证说明：
+  - 任务原命令在 sandbox 下出现 `shm_open failed: Permission denied`，属运行环境限制，不构成代码阻塞。
+  - Worker 在可访问 `/dev/shm` 的等价探测中补齐超时路径证据与 stats marker，满足本轮最小验收口径。
+- 判定：
+  - `PLAN.md` 中 F2 标记为 `[x]`。
+  - Phase F 切换至 F3（Worker 消费侧唤醒链路）派工阶段。
