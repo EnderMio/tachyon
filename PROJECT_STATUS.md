@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-02-28 22:36 CST
-状态: GREEN（基线稳定，Phase E2 已验收，进入 E3 路径接入）
+更新时间: 2026-02-28 23:06 CST
+状态: GREEN（基线稳定，Phase E3 已验收，进入 E4 CRC32 挂点）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -13,6 +13,7 @@
 - Phase D 已完成：D1 缺口诊断 + D2 单一方案定稿均已验收，已形成可执行的 P1~P4 实施切分与验收基线。
 - Phase E 已完成 E1（P1 锁基础设施）：`PerFileRWLock` 结构、RAII guard、超时接口、SHM 初始化均已落地且编译通过，默认回退路径保持开启（未接入业务语义）。
 - Phase E 已完成 E2（P2 Shim 路径接入）：`open/truncate`、`fwrite/fread`、`fsync/fclose` 已接入 Per-File 锁，`meta_offset` 统一解析链路落地，超时与锁顺序保护已加入且编译通过。
+- Phase E 已完成 E3（P3 Worker + Recover 路径接入）：`upload_file_to_s3`、`FSYNC/FILE_CLOSE`、`recover-orphans` 已接入 Per-File 写锁；网络调用前加入 `allocator_lock` 检查，锁失败语义在 Worker/Recover 间统一。
 
 ## 2. 基线与版本锚点
 - 不可变基线 Tag: `v0.5.0-read-miss-stable`
@@ -58,7 +59,7 @@
 - 覆盖范围风险：并发隔离已覆盖 read_miss/recovery_auto，其他脚本需按同标准继续审计。
 - 流程风险：若非沙盒准则被绕过，结论可信度会下降。
 - 演进风险：已确认“自适应背压”缺口（OOM 后阻塞、RingBuffer busy-retry、flush 队列无水位反馈），若不补齐会持续放大长尾延迟与抖动。
-- 一致性风险：`PROPOSAL` 5.2 已完成 E1+E2 工程化落地，但 E3~E4 尚未合入；在 Worker/Recover 侧接入完成前，极端并发写同文件场景仍有一致性暴露面。
+- 一致性风险：`PROPOSAL` 5.2 已完成 E1~E3 工程化落地，E4（CRC32 挂点与校验回归）尚未合入；端到端一致性闭环仍依赖 E4 验收。
 
 ## 6. 正式判定规则
 - 正式验收环境仅限非沙盒宿主机（可访问 `host.orb.internal` 且具备真实 `/dev/shm`）。
@@ -68,11 +69,11 @@
 
 ## 7. 当前工作区状态
 - 已提交最新调度提交：`edf1ad8 feat(supervisor): close phase D and dispatch E1`
-- 当前存在未提交变更：`AGENTS.md`、`PLAN.md`、`PROJECT_STATUS.md`、`run_cfitsio_test.sh`、`src/shim/shim.cpp`、`TASK.md`，以及未跟踪文件 `PROPOSAL.md`、`file_id`、`run_workflow.py`。
-- 当前处于 Phase E 调度窗口，E2 已验收，优先推进 E3（Worker + Recover 路径接入）。
+- 当前存在未提交变更：`AGENTS.md`、`PLAN.md`、`PROJECT_STATUS.md`、`run_cfitsio_test.sh`、`src/tools/tachyon_recover.cpp`、`src/worker/s3_worker.cpp`、`TASK.md`，以及未跟踪文件 `PROPOSAL.md`、`file_id`、`run_workflow.py`。
+- 当前处于 Phase E 调度窗口，E3 已验收，优先推进 E4（CRC32 挂点与回归）。
 
 ## 8. 下一阶段工作
-- Phase E 优先顺序：推进 E3 Worker + Recover 路径接入，再推进 E4 CRC32 挂点与回归。
+- Phase E 优先顺序：推进 E4 CRC32 挂点与回归，完成 Proposal 5.2 工程化收口。
 - 将并发隔离标准推广到其余测试脚本（统一 RUN_ID/SHM/对象命名策略）。
 - 在重要合并前固定执行：
   - `gating single`
@@ -166,3 +167,14 @@
 - 判定：
   - `PLAN.md` 中 E2 标记为 `[x]`。
   - Phase E 进入 E3（Worker + Recover 路径接入）派工阶段。
+
+## 18. 本轮 Supervisor 验收记录（2026-02-28 23:06 CST）
+- 从 `TASK.md` 尾部读取到 Worker 执行报告（2026-02-28 22:58:35 CST），结论为 `成功`。
+- E3 验收项满足（静态复核 `src/worker/s3_worker.cpp`、`src/tools/tachyon_recover.cpp`）：
+  - `upload_file_to_s3` 关键状态段、`FSYNC/FILE_CLOSE` 事件关键段、`recover-orphans` 上传与收敛段均接入 `PerFileWriteGuard`。
+  - 锁顺序约束已加入：等待 Per-File 锁前检查 `allocator_lock` 深度，违例快速失败并置 `errno=EDEADLK`。
+  - 网络调用前检查已落地：`CreateMultipartUpload`/`UploadPart`/`PutObject`/`CompleteMultipartUpload` 路径均有“不得持有 `allocator_lock`”防线。
+  - Worker/Recover 锁获取超时语义一致：`errno=ETIMEDOUT`；报告中提供首次构建报错与修复后构建通过证据。
+- 判定：
+  - `PLAN.md` 中 E3 标记为 `[x]`。
+  - Phase E 进入 E4（CRC32 挂点与回归）派工阶段。

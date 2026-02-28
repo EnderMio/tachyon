@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 #include <memory>
+#include <limits>
 
 // AWS SDK Headers
 #include <aws/core/Aws.h>
@@ -49,6 +50,7 @@
 #include "core/config.hpp"
 #include "core/allocator.hpp" 
 #include "core/file_registry.hpp"
+#include "core/per_file_rwlock.hpp"
 
 std::atomic<bool> g_running{true};
 
@@ -74,6 +76,32 @@ constexpr int kEvictionTickMs = 100;
 constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
 constexpr uint64_t kS3MultipartMinPartSize = 5ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kPerFileLockTimeoutNs = 250ULL * 1000ULL * 1000ULL;
+constexpr uint64_t kPerFileWriteLeaseNs = 500ULL * 1000ULL * 1000ULL;
+constexpr uint64_t kWorkerPerFileOwnerTag = 0x574F524B45520000ULL; // "WORKER"
+
+thread_local uint32_t g_worker_allocator_lock_depth = 0;
+
+class WorkerAllocatorLockGuard {
+public:
+    explicit WorkerAllocatorLockGuard(SpinLock& lock) : lock_(lock) {
+        lock_.lock();
+        ++g_worker_allocator_lock_depth;
+    }
+
+    WorkerAllocatorLockGuard(const WorkerAllocatorLockGuard&) = delete;
+    WorkerAllocatorLockGuard& operator=(const WorkerAllocatorLockGuard&) = delete;
+
+    ~WorkerAllocatorLockGuard() {
+        if (g_worker_allocator_lock_depth > 0) {
+            --g_worker_allocator_lock_depth;
+        }
+        lock_.unlock();
+    }
+
+private:
+    SpinLock& lock_;
+};
 
 struct MPUState {
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
@@ -345,6 +373,93 @@ bool is_valid_meta_offset(const SuperBlock* sb, uint32_t meta_offset) {
     }
 
     return ((meta_offset - static_cast<uint32_t>(start)) % sizeof(FileMeta)) == 0;
+}
+
+uint64_t worker_lock_owner_session_id(const SuperBlock* sb) {
+    if (!sb) {
+        return kWorkerPerFileOwnerTag;
+    }
+    const uint64_t session_id = sb->session_id.load(std::memory_order_acquire);
+    return session_id ^ kWorkerPerFileOwnerTag;
+}
+
+bool verify_per_file_lock_order(const char* reason_tag, uint32_t meta_offset) {
+    if (g_worker_allocator_lock_depth == 0) {
+        return true;
+    }
+
+    errno = EDEADLK;
+    std::cerr << "[Worker][" << (reason_tag ? reason_tag : "UNKNOWN")
+              << "] Lock order violation: attempted to wait per-file lock while allocator_lock held"
+              << " (meta_offset=" << meta_offset << ")." << std::endl;
+    return false;
+}
+
+bool verify_network_call_outside_allocator_lock(const char* reason_tag, const char* op_name) {
+    if (g_worker_allocator_lock_depth == 0) {
+        return true;
+    }
+
+    errno = EDEADLK;
+    std::cerr << "[Worker][" << (reason_tag ? reason_tag : "UNKNOWN")
+              << "] allocator_lock is unexpectedly held before network call "
+              << (op_name ? op_name : "UNKNOWN") << "." << std::endl;
+    return false;
+}
+
+bool resolve_meta_offset(SharedMemoryManager& shm,
+                         const SuperBlock* sb,
+                         FileMeta* meta,
+                         uint32_t* out_meta_offset) {
+    if (!sb || !meta || !out_meta_offset) {
+        errno = EIO;
+        return false;
+    }
+
+    const size_t raw_offset = shm.get_offset(meta);
+    if (raw_offset == TachyonConfig::NULL_OFFSET ||
+        raw_offset > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        errno = EOVERFLOW;
+        return false;
+    }
+
+    const uint32_t meta_offset = static_cast<uint32_t>(raw_offset);
+    if (!is_valid_meta_offset(sb, meta_offset)) {
+        errno = EINVAL;
+        return false;
+    }
+
+    *out_meta_offset = meta_offset;
+    return true;
+}
+
+bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
+                                  const SuperBlock* sb,
+                                  uint32_t meta_offset,
+                                  const char* reason_tag,
+                                  PerFileWriteGuard* out_guard) {
+    if (!lock_table || !sb || !out_guard) {
+        errno = EIO;
+        return false;
+    }
+    if (!is_valid_meta_offset(sb, meta_offset)) {
+        errno = EINVAL;
+        return false;
+    }
+    if (!verify_per_file_lock_order(reason_tag, meta_offset)) {
+        return false;
+    }
+
+    if (lock_table->try_acquire_write(meta_offset,
+                                      worker_lock_owner_session_id(sb),
+                                      kPerFileLockTimeoutNs,
+                                      kPerFileWriteLeaseNs,
+                                      out_guard)) {
+        return true;
+    }
+
+    errno = ETIMEDOUT;
+    return false;
 }
 
 bool is_valid_page_offset(const SuperBlock* sb, uint32_t page_offset) {
@@ -685,7 +800,7 @@ void release_pinned_pages(SharedMemoryManager& shm,
                           const SuperBlock* sb,
                           const std::vector<PinnedPageSnapshot>& pinned_pages) {
     SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
-    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+    WorkerAllocatorLockGuard guard(sb_mut->allocator_lock);
     for (const auto& snap : pinned_pages) {
         if (!is_valid_page_offset(sb, snap.page_offset)) {
             continue;
@@ -716,7 +831,7 @@ bool collect_pinned_pages_for_range(SharedMemoryManager& shm,
 
     const uint64_t page_size = static_cast<uint64_t>(TachyonConfig::Get().page_size);
     SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
-    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+    WorkerAllocatorLockGuard guard(sb_mut->allocator_lock);
 
     uint32_t current = meta->first_page_offset;
     size_t hop_count = 0;
@@ -930,6 +1045,7 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
                              FileMeta* meta,
                              uint64_t part_size,
                              MPURuntimeContext& mpu_ctx,
+                             const char* reason_tag,
                              std::shared_ptr<MPUState>* out_state,
                              std::string* err_msg) {
     if (!meta || !out_state) {
@@ -956,6 +1072,13 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
     create_req.SetBucket(bucket_name.c_str());
     const Aws::String key_name = key_from_meta(meta);
     create_req.SetKey(key_name);
+
+    if (!verify_network_call_outside_allocator_lock(reason_tag, "CreateMultipartUpload")) {
+        if (err_msg) {
+            *err_msg = "CreateMultipartUpload blocked by allocator_lock guard";
+        }
+        return false;
+    }
 
     const auto create_outcome = s3_client.CreateMultipartUpload(create_req);
     if (!create_outcome.IsSuccess()) {
@@ -1010,7 +1133,7 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
     std::unordered_map<uint32_t, size_t> plan_index_by_part;
 
     SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
-    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+    WorkerAllocatorLockGuard guard(sb_mut->allocator_lock);
 
     uint32_t current = meta->first_page_offset;
     size_t hop_count = 0;
@@ -1092,7 +1215,7 @@ void mark_uploaded_pages_clean(SharedMemoryManager& shm,
     }
 
     SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
-    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+    WorkerAllocatorLockGuard guard(sb_mut->allocator_lock);
     for (const DirtyPageCommitInfo& info : dirty_pages) {
         const uint32_t page_offset = info.page_offset;
         if (!is_valid_page_offset(sb, page_offset)) {
@@ -1323,12 +1446,16 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
         );
         request.SetBody(body);
 
-        const auto outcome = s3_client.UploadPart(request);
-        if (outcome.IsSuccess()) {
-            upload_success = true;
-            upload_etag = outcome.GetResult().GetETag();
+        if (!verify_network_call_outside_allocator_lock("MPU_PART", "UploadPart")) {
+            upload_error_message = "UploadPart blocked by allocator_lock guard";
         } else {
-            upload_error_message = "UploadPart failed: " + outcome.GetError().GetMessage();
+            const auto outcome = s3_client.UploadPart(request);
+            if (outcome.IsSuccess()) {
+                upload_success = true;
+                upload_etag = outcome.GetResult().GetETag();
+            } else {
+                upload_error_message = "UploadPart failed: " + outcome.GetError().GetMessage();
+            }
         }
     }
 
@@ -1341,6 +1468,21 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
             0,
             upload_error_message,
             false
+        );
+        return;
+    }
+
+    PerFileRWLockTable lock_table(shm.get_base());
+    PerFileWriteGuard commit_guard;
+    if (!acquire_per_file_write_guard(&lock_table, sb, task.meta_offset, "MPU_COMMIT", &commit_guard)) {
+        finish_mpu_part_task(
+            state,
+            task.part_number,
+            false,
+            Aws::String(),
+            0,
+            std::string("failed to acquire per-file lock for commit: ") + std::strerror(errno),
+            true
         );
         return;
     }
@@ -1410,22 +1552,40 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                        MPURuntimeContext& mpu_ctx,
                        const char* reason_tag,
                        bool finalize_upload) {
+    errno = 0;
+
     if (!meta || meta->file_size == 0 || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
         return true;
     }
     if (!mpu_part_pool) {
+        errno = EIO;
         std::cerr << "[Upload][" << reason_tag << "] MPU part pool is not available." << std::endl;
         return false;
     }
 
-    const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(shm, sb, meta, &meta_offset)) {
+        std::cerr << "[Upload][" << reason_tag << "] Invalid meta offset for file "
+                  << meta->filename << ": " << std::strerror(errno) << std::endl;
+        return false;
+    }
+
     std::shared_ptr<std::mutex> upload_lock = get_or_create_upload_lock(mpu_ctx, meta_offset);
     std::lock_guard<std::mutex> upload_guard(*upload_lock);
+
+    PerFileRWLockTable lock_table(shm.get_base());
+    PerFileWriteGuard precheck_guard;
+    if (!acquire_per_file_write_guard(&lock_table, sb, meta_offset, reason_tag, &precheck_guard)) {
+        std::cerr << "[Upload][" << reason_tag << "] Failed to acquire per-file lock for precheck: "
+                  << std::strerror(errno) << " (meta_offset=" << meta_offset << ")" << std::endl;
+        return false;
+    }
 
     const Aws::String key_name = key_from_meta(meta);
     const uint64_t file_size = meta->file_size;
     const bool has_active_mpu = static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
     const bool has_dirty_pages = file_has_dirty_pages(shm, sb, meta);
+    precheck_guard.release();
     if (!has_dirty_pages && !has_active_mpu) {
         return true;
     }
@@ -1457,14 +1617,22 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             request.SetBody(stream_ptr);
             request.SetContentLength(static_cast<long long>(meta->file_size));
 
+            if (!verify_network_call_outside_allocator_lock(reason_tag, "PutObject")) {
+                std::cerr << "[Upload][" << reason_tag << "] PutObject blocked by lock-order check for "
+                          << key_name << std::endl;
+                return false;
+            }
+
             auto outcome = s3_client.PutObject(request);
             if (outcome.IsSuccess()) {
                 std::cout << "[Upload][" << reason_tag << "] Success: " << key_name << " (PutObject)" << std::endl;
                 return true;
             }
+            errno = EIO;
             std::cerr << "[Upload][" << reason_tag << "] Attempt " << (attempt + 1)
                       << " failed: " << outcome.GetError().GetMessage() << std::endl;
         }
+        errno = EIO;
         return false;
     }
 
@@ -1478,6 +1646,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             meta,
             part_size,
             mpu_ctx,
+            reason_tag,
             &state,
             &ensure_state_err)) {
         std::cerr << "[Upload][" << reason_tag << "] " << ensure_state_err
@@ -1503,6 +1672,13 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     }
 
     auto schedule_dirty_once = [&]() -> bool {
+        PerFileWriteGuard dirty_scan_guard;
+        if (!acquire_per_file_write_guard(&lock_table, sb, meta_offset, reason_tag, &dirty_scan_guard)) {
+            std::cerr << "[Upload][" << reason_tag << "] Failed to acquire per-file lock for dirty scan: "
+                      << std::strerror(errno) << " (meta_offset=" << meta_offset << ")" << std::endl;
+            return false;
+        }
+
         std::vector<DirtyPartPlan> plans;
         std::string scan_err;
         if (!collect_dirty_part_plans(
@@ -1517,6 +1693,8 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                       << key_name << ": " << scan_err << std::endl;
             return false;
         }
+
+        dirty_scan_guard.release();
         if (plans.empty()) {
             return true;
         }
@@ -1558,7 +1736,24 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             }
         }
 
-        if (file_has_dirty_pages(shm, sb, meta)) {
+        bool still_dirty = false;
+        {
+            PerFileWriteGuard finalize_dirty_guard;
+            if (!acquire_per_file_write_guard(
+                    &lock_table,
+                    sb,
+                    meta_offset,
+                    reason_tag,
+                    &finalize_dirty_guard)) {
+                std::cerr << "[Upload][" << reason_tag
+                          << "] Failed to acquire per-file lock for finalize dirty-check: "
+                          << std::strerror(errno) << " (meta_offset=" << meta_offset << ")" << std::endl;
+                return false;
+            }
+            still_dirty = file_has_dirty_pages(shm, sb, meta);
+        }
+
+        if (still_dirty) {
             continue;
         }
 
@@ -1613,8 +1808,15 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         complete_req.SetUploadId(state->upload_id);
         complete_req.SetMultipartUpload(completed_upload);
 
+        if (!verify_network_call_outside_allocator_lock(reason_tag, "CompleteMultipartUpload")) {
+            std::cerr << "[Upload][" << reason_tag << "] CompleteMultipartUpload blocked by lock-order check for "
+                      << key_name << std::endl;
+            return false;
+        }
+
         const auto complete_outcome = s3_client.CompleteMultipartUpload(complete_req);
         if (!complete_outcome.IsSuccess()) {
+            errno = EIO;
             std::cerr << "[Upload][" << reason_tag << "] CompleteMultipartUpload failed for "
                       << key_name << ": " << complete_outcome.GetError().GetMessage() << std::endl;
             return false;
@@ -1659,7 +1861,7 @@ uint32_t ensure_page_for_index(SharedMemoryManager& shm,
                                uint32_t target_idx,
                                size_t page_size) {
     SuperBlock* sb = static_cast<SuperBlock*>(shm.get_base());
-    std::lock_guard<SpinLock> guard(sb->allocator_lock);
+    WorkerAllocatorLockGuard guard(sb->allocator_lock);
 
     uint32_t current = meta->first_page_offset;
     uint32_t prev = TachyonConfig::NULL_OFFSET;
@@ -1860,7 +2062,7 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
     auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
     uint32_t reclaimed = 0;
 
-    std::lock_guard<SpinLock> guard(sb->allocator_lock);
+    WorkerAllocatorLockGuard guard(sb->allocator_lock);
     for (uint32_t i = 0; i < sb->max_files && reclaimed < target_reclaim_pages; ++i) {
         FileMeta* meta = &metas[i];
         if (!meta->is_valid || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
@@ -1942,7 +2144,7 @@ std::vector<uint32_t> clear_dirty_bits_for_emergency_flush(SharedMemoryManager& 
     }
 
     SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
-    std::lock_guard<SpinLock> guard(sb_mut->allocator_lock);
+    WorkerAllocatorLockGuard guard(sb_mut->allocator_lock);
 
     uint32_t current = meta->first_page_offset;
     size_t hop_count = 0;
@@ -2492,6 +2694,7 @@ int main() {
         std::mutex flush_debounce_mutex;
         std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_flush_time_by_meta;
         MPURuntimeContext mpu_ctx;
+        PerFileRWLockTable per_file_lock_table(shm.get_base());
 
         BackgroundFlushPool* mpu_part_pool_ptr = nullptr;
         BackgroundFlushPool mpu_part_pool(
@@ -2601,12 +2804,33 @@ int main() {
                     mpu_part_pool.wait_for_file(meta_offset);
 
                     bool success = true;
-                    const bool has_active_upload =
-                        static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
-                    const bool is_file_dirty =
-                        (meta->file_size > 0 && meta->first_page_offset != TachyonConfig::NULL_OFFSET) &&
-                        file_has_dirty_pages(shm, sb, meta);
-                    if (is_file_dirty || has_active_upload) {
+                    int sync_errno = 0;
+                    bool has_active_upload = false;
+                    bool is_file_dirty = false;
+                    {
+                        PerFileWriteGuard fsync_guard;
+                        if (!acquire_per_file_write_guard(
+                                &per_file_lock_table,
+                                sb,
+                                meta_offset,
+                                "FSYNC",
+                                &fsync_guard)) {
+                            success = false;
+                            sync_errno = errno;
+                            std::cerr << "[Upload][FSYNC] Failed to acquire per-file lock for precheck: "
+                                      << std::strerror(sync_errno)
+                                      << " (meta_offset=" << meta_offset << ")" << std::endl;
+                        } else {
+                            has_active_upload =
+                                static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
+                            is_file_dirty =
+                                (meta->file_size > 0 &&
+                                 meta->first_page_offset != TachyonConfig::NULL_OFFSET) &&
+                                file_has_dirty_pages(shm, sb, meta);
+                        }
+                    }
+
+                    if (success && (is_file_dirty || has_active_upload)) {
                         success = upload_file_to_s3(
                             s3_client,
                             shm,
@@ -2618,12 +2842,35 @@ int main() {
                             "FSYNC",
                             true
                         );
+                        if (!success) {
+                            sync_errno = (errno != 0) ? errno : EIO;
+                        }
+                    } else if (success) {
+                        sync_errno = 0;
                     }
 
-                    acknowledge_sync_request(meta, req_seq, success ? 0 : EIO);
+                    if (success) {
+                        PerFileWriteGuard ack_guard;
+                        if (!acquire_per_file_write_guard(
+                                &per_file_lock_table,
+                                sb,
+                                meta_offset,
+                                "FSYNC_ACK",
+                                &ack_guard)) {
+                            success = false;
+                            sync_errno = errno;
+                            std::cerr << "[Upload][FSYNC] Failed to acquire per-file lock for ack: "
+                                      << std::strerror(sync_errno)
+                                      << " (meta_offset=" << meta_offset << ")" << std::endl;
+                        }
+                    }
+
+                    acknowledge_sync_request(meta, req_seq, success ? 0 : sync_errno);
                     if (!success) {
                         std::cerr << "[Upload][FSYNC] Failed for " << meta->filename
-                                  << " (seq=" << req_seq << ")" << std::endl;
+                                  << " (seq=" << req_seq
+                                  << ", errno=" << (sync_errno ? sync_errno : EIO)
+                                  << ")" << std::endl;
                     }
                 }
                 else if (type == EventType::FILE_CLOSE) {
@@ -2640,11 +2887,34 @@ int main() {
                     prefetch_pool.wait_for_file(meta_offset);
                     mpu_part_pool.wait_for_file(meta_offset);
 
-                    if (meta->file_size > 0 && meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
-                        const bool is_file_dirty = file_has_dirty_pages(shm, sb, meta);
-                        const bool has_active_upload =
-                            static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
+                    bool has_cached_pages = false;
+                    bool is_file_dirty = false;
+                    bool has_active_upload = false;
+                    {
+                        PerFileWriteGuard close_guard;
+                        if (!acquire_per_file_write_guard(
+                                &per_file_lock_table,
+                                sb,
+                                meta_offset,
+                                "FILE_CLOSE",
+                                &close_guard)) {
+                            std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for precheck: "
+                                      << std::strerror(errno)
+                                      << " (meta_offset=" << meta_offset << ")" << std::endl;
+                            continue;
+                        }
 
+                        has_cached_pages =
+                            (meta->file_size > 0 &&
+                             meta->first_page_offset != TachyonConfig::NULL_OFFSET);
+                        if (has_cached_pages) {
+                            is_file_dirty = file_has_dirty_pages(shm, sb, meta);
+                            has_active_upload =
+                                static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
+                        }
+                    }
+
+                    if (has_cached_pages) {
                         if (is_file_dirty || has_active_upload) {
                             std::cout << "[Upload][FILE_CLOSE] Syncing " << meta->filename
                                       << " (" << meta->file_size << " bytes)..." << std::endl;
@@ -2661,7 +2931,9 @@ int main() {
                                 true
                             );
                             if (!success) {
+                                const int upload_errno = (errno != 0) ? errno : EIO;
                                 std::cerr << "[Upload][FILE_CLOSE] CRITICAL FAILED: data remains in RAM (dirty)."
+                                          << " errno=" << upload_errno
                                           << std::endl;
                                 // 上传失败时保持链表不回收，防止数据丢失。
                                 continue;
@@ -2675,9 +2947,38 @@ int main() {
                         // released page pins before eviction/deallocation.
                         mpu_part_pool.wait_for_file(meta_offset);
 
-                        allocator.deallocate_chain(meta->first_page_offset);
-                        meta->first_page_offset = TachyonConfig::NULL_OFFSET;
-                        meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+                        {
+                            PerFileWriteGuard reclaim_guard;
+                            if (!acquire_per_file_write_guard(
+                                    &per_file_lock_table,
+                                    sb,
+                                    meta_offset,
+                                    "FILE_CLOSE_RECLAIM",
+                                    &reclaim_guard)) {
+                                std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for reclaim: "
+                                          << std::strerror(errno)
+                                          << " (meta_offset=" << meta_offset << ")" << std::endl;
+                                continue;
+                            }
+
+                            const bool still_dirty =
+                                (meta->first_page_offset != TachyonConfig::NULL_OFFSET) &&
+                                file_has_dirty_pages(shm, sb, meta);
+                            const bool still_active_upload =
+                                static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
+                            if (still_dirty || still_active_upload) {
+                                std::cerr << "[Upload][FILE_CLOSE] Skip reclaim due to pending dirty state"
+                                          << " (dirty=" << still_dirty
+                                          << ", active_upload=" << still_active_upload << ")." << std::endl;
+                                continue;
+                            }
+
+                            if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
+                                allocator.deallocate_chain(meta->first_page_offset);
+                                meta->first_page_offset = TachyonConfig::NULL_OFFSET;
+                                meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+                            }
+                        }
 
                         std::cout << "[Resource] Memory Pool: " << allocator.get_free_count()
                                   << "/" << allocator.get_total_count()

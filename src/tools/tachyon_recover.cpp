@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
@@ -22,8 +23,15 @@
 #include "core/allocator.hpp"
 #include "core/config.hpp"
 #include "core/layout.hpp"
+#include "core/per_file_rwlock.hpp"
 #include "core/ring_buffer.hpp"
 #include "core/shm_manager.hpp"
+
+constexpr uint64_t kPerFileLockTimeoutNs = 250ULL * 1000ULL * 1000ULL;
+constexpr uint64_t kPerFileWriteLeaseNs = 500ULL * 1000ULL * 1000ULL;
+constexpr uint64_t kRecoverPerFileOwnerTag = 0x5245434F56455200ULL; // "RECOVER"
+
+thread_local uint32_t g_recover_allocator_lock_depth = 0;
 
 class AwsSdkGuard {
 public:
@@ -98,6 +106,39 @@ private:
     TachyonPageStreambuf buffer_;
 };
 
+uint64_t recover_lock_owner_session_id(const SuperBlock* sb) {
+    if (!sb) {
+        return kRecoverPerFileOwnerTag;
+    }
+    const uint64_t session_id = sb->session_id.load(std::memory_order_acquire);
+    return session_id ^ kRecoverPerFileOwnerTag;
+}
+
+bool verify_per_file_lock_order(const char* stage, uint32_t meta_offset) {
+    if (g_recover_allocator_lock_depth == 0) {
+        return true;
+    }
+
+    errno = EDEADLK;
+    std::cerr << "[Recover][" << (stage ? stage : "UNKNOWN")
+              << "] Lock order violation: attempted to wait per-file lock while allocator_lock held"
+              << " (meta_offset=" << meta_offset << ")." << std::endl;
+    return false;
+}
+
+bool verify_network_call_outside_allocator_lock(const char* stage, const char* op_name, uint32_t meta_offset) {
+    if (g_recover_allocator_lock_depth == 0) {
+        return true;
+    }
+
+    errno = EDEADLK;
+    std::cerr << "[Recover][" << (stage ? stage : "UNKNOWN")
+              << "] allocator_lock is unexpectedly held before network call "
+              << (op_name ? op_name : "UNKNOWN")
+              << " (meta_offset=" << meta_offset << ")." << std::endl;
+    return false;
+}
+
 std::string get_state_string(SharedMemoryState state_val) {
     switch (state_val) {
         case SharedMemoryState::UNKNOWN: return "UNKNOWN";
@@ -124,6 +165,47 @@ bool is_valid_page_offset(const SuperBlock* sb, uint32_t page_offset) {
     }
 
     return ((page_offset - static_cast<uint32_t>(start)) % sizeof(Page)) == 0;
+}
+
+bool is_valid_meta_offset(const SuperBlock* sb, uint32_t meta_offset) {
+    const uint64_t start = sb->meta_area_offset;
+    const uint64_t end = start + static_cast<uint64_t>(sb->max_files) * sizeof(FileMeta);
+    const uint64_t candidate_end = static_cast<uint64_t>(meta_offset) + sizeof(FileMeta);
+
+    if (meta_offset < start || candidate_end > end) {
+        return false;
+    }
+
+    return ((meta_offset - static_cast<uint32_t>(start)) % sizeof(FileMeta)) == 0;
+}
+
+bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
+                                  const SuperBlock* sb,
+                                  uint32_t meta_offset,
+                                  const char* stage,
+                                  PerFileWriteGuard* out_guard) {
+    if (!lock_table || !sb || !out_guard) {
+        errno = EIO;
+        return false;
+    }
+    if (!is_valid_meta_offset(sb, meta_offset)) {
+        errno = EINVAL;
+        return false;
+    }
+    if (!verify_per_file_lock_order(stage, meta_offset)) {
+        return false;
+    }
+
+    if (lock_table->try_acquire_write(meta_offset,
+                                      recover_lock_owner_session_id(sb),
+                                      kPerFileLockTimeoutNs,
+                                      kPerFileWriteLeaseNs,
+                                      out_guard)) {
+        return true;
+    }
+
+    errno = ETIMEDOUT;
+    return false;
 }
 
 inline bool page_has_unflushed_writes(const Page* page) {
@@ -313,47 +395,91 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
                         SharedMemoryManager& shm,
                         const SuperBlock* sb,
                         const std::string& bucket,
+                        PerFileRWLockTable* lock_table,
+                        uint32_t meta_offset,
                         FileMeta* meta) {
-    if (!meta || !meta->is_valid || meta->file_size == 0 ||
+    if (!lock_table || !meta) {
+        errno = EIO;
+        return false;
+    }
+
+    PerFileWriteGuard precheck_guard;
+    if (!acquire_per_file_write_guard(
+            lock_table,
+            sb,
+            meta_offset,
+            "RECOVER_ORPHAN_PRECHECK",
+            &precheck_guard)) {
+        std::cerr << "[Recover] Failed to acquire per-file lock for precheck: "
+                  << std::strerror(errno)
+                  << " (meta_offset=" << meta_offset << ")" << std::endl;
+        return false;
+    }
+
+    if (!meta->is_valid || meta->file_size == 0 ||
         meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
         return true;
     }
-
     const bool file_dirty = file_has_unflushed_writes(shm, sb, meta);
     if (!file_dirty) {
         return true;
     }
 
-    if (meta->file_size > static_cast<uint64_t>(std::numeric_limits<long long>::max())) {
-        std::cerr << "[Recover] File too large for PutObject content-length: " << meta->filename << std::endl;
+    const uint64_t file_size = meta->file_size;
+    const uint32_t first_page_offset = meta->first_page_offset;
+    const std::string filename = meta->filename;
+    precheck_guard.release();
+
+    if (file_size > static_cast<uint64_t>(std::numeric_limits<long long>::max())) {
+        errno = EOVERFLOW;
+        std::cerr << "[Recover] File too large for PutObject content-length: " << filename << std::endl;
         return false;
     }
 
-    const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
+    const char* key_name = (filename.c_str()[0] == '/') ? filename.c_str() + 1 : filename.c_str();
     Aws::S3::Model::PutObjectRequest request;
     request.SetBucket(bucket.c_str());
     request.SetKey(key_name);
-    request.SetContentLength(static_cast<long long>(meta->file_size));
+    request.SetContentLength(static_cast<long long>(file_size));
 
     auto stream_ptr = Aws::MakeShared<TachyonStream>(
         "RecoverOrphanInputStream",
         shm,
-        meta->first_page_offset,
-        static_cast<size_t>(meta->file_size)
+        first_page_offset,
+        static_cast<size_t>(file_size)
     );
     request.SetBody(stream_ptr);
 
+    if (!verify_network_call_outside_allocator_lock("RECOVER_ORPHAN_UPLOAD", "PutObject", meta_offset)) {
+        std::cerr << "[Recover] PutObject blocked by lock-order check for " << filename << std::endl;
+        return false;
+    }
+
     const auto outcome = s3_client.PutObject(request);
     if (!outcome.IsSuccess()) {
+        errno = EIO;
         const auto& error = outcome.GetError();
-        std::cerr << "[Recover] PutObject failed for " << meta->filename << ": "
+        std::cerr << "[Recover] PutObject failed for " << filename << ": "
                   << error.GetExceptionName() << " - " << error.GetMessage() << std::endl;
         return false;
     }
 
+    PerFileWriteGuard commit_guard;
+    if (!acquire_per_file_write_guard(
+            lock_table,
+            sb,
+            meta_offset,
+            "RECOVER_ORPHAN_COMMIT",
+            &commit_guard)) {
+        std::cerr << "[Recover] Failed to acquire per-file lock for commit: "
+                  << std::strerror(errno)
+                  << " (meta_offset=" << meta_offset << ")" << std::endl;
+        return false;
+    }
+
     mark_file_pages_clean(shm, sb, meta);
-    std::cout << "[Recover] Recovered orphan file: " << meta->filename
-              << " (" << meta->file_size << " bytes)" << std::endl;
+    std::cout << "[Recover] Recovered orphan file: " << filename
+              << " (" << file_size << " bytes)" << std::endl;
     return true;
 }
 
@@ -365,6 +491,7 @@ bool recover_orphans(Aws::S3::S3Client& s3_client,
     bool all_ok = true;
     uint32_t recovered = 0;
     uint32_t failed = 0;
+    PerFileRWLockTable lock_table(shm.get_base());
 
     for (uint32_t i = 0; i < sb->max_files; ++i) {
         FileMeta* meta = &metas[i];
@@ -373,11 +500,26 @@ bool recover_orphans(Aws::S3::S3Client& s3_client,
             continue;
         }
 
-        if (!file_has_unflushed_writes(shm, sb, meta)) {
+        const uint64_t raw_meta_offset =
+            static_cast<uint64_t>(sb->meta_area_offset) + static_cast<uint64_t>(i) * sizeof(FileMeta);
+        if (raw_meta_offset > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+            errno = EOVERFLOW;
+            std::cerr << "[Recover] Invalid meta offset overflow for slot " << i << std::endl;
+            ++failed;
+            all_ok = false;
+            continue;
+        }
+        const uint32_t meta_offset = static_cast<uint32_t>(raw_meta_offset);
+        if (!is_valid_meta_offset(sb, meta_offset)) {
+            errno = EINVAL;
+            std::cerr << "[Recover] Invalid meta offset for slot " << i
+                      << ": " << meta_offset << std::endl;
+            ++failed;
+            all_ok = false;
             continue;
         }
 
-        if (upload_orphan_file(s3_client, shm, sb, bucket, meta)) {
+        if (upload_orphan_file(s3_client, shm, sb, bucket, &lock_table, meta_offset, meta)) {
             ++recovered;
         } else {
             ++failed;
