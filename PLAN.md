@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-03-01 00:13 CST
+更新时间: 2026-03-01 01:03 CST
 
 ## Phase A: 基线稳定性（已完成）
 - [x] A1: `READ_MISS rollback` 单轮链路收口（`gating single` 通过）。
@@ -27,7 +27,13 @@
 - [x] E4: 落地 P4“CRC32 挂点与验证任务”补丁，接通写后/上传前校验与回归脚本。
 
 ## Phase F: Proposal 5.1 自适应背压工程化（进行中）
-- [ ] F1: 落地 M1“水位观测与门控元数据”最小补丁（新增高/低水位配置与状态快照接口，默认 no-op 兼容）。
+- [x] F1: 落地 M1“水位观测与门控元数据”最小补丁（新增高/低水位配置与状态快照接口，默认 no-op 兼容）。
 - [ ] F2: 落地 M2“Shim 写路径背压原型”补丁（高水位阻塞、低水位唤醒、超时失败语义统一）。
 - [ ] F3: 落地 M3“Worker 消费侧唤醒链路”补丁（消费后通知等待写线程，保持 `allocator_lock` 锁顺序约束）。
 - [ ] F4: 新增背压最小回归脚本并验证（覆盖触发/解除/超时三类场景，输出固定 marker）。
+
+## Phase G: `s3_worker.cpp` 拆分重构（条件触发）
+- [ ] G0: 拆分启动门槛达成（建议在 F3 验收后启动）：`gating single`、`gating stress`、`recovery_auto`、`test_crc32_guard.sh`、背压脚本全绿，且 48 小时内无 P0/P1 回归。
+- [ ] G1: 低风险先拆 `worker_s3_bootstrap.*`（桶校验/错误码映射/S3->Registry 同步），要求行为零变更且编译通过。
+- [ ] G2: 主收益拆 `worker_upload_pipeline.*`（CRC 预检 + MPU 管线 + 提交/收敛），要求 Worker/Recover 失败语义与锁序约束不退化。
+- [ ] G3: 收尾拆 `worker_cache_policy.*`（预取/驱逐/紧急 flush/read-miss 相关策略），并将 `s3_worker.cpp` 收敛为主循环与事件分发壳层。

@@ -18,6 +18,13 @@ enum class SharedMemoryState : uint32_t {
     CORRUPTED = 0xFF  // 损坏状态 (需人工干预)
 };
 
+// 写入背压门控状态 (F1: 仅元数据/观测，默认禁用)
+enum class BackpressureGateState : uint32_t {
+    DISABLED = 0,  // no-op compatibility mode
+    OPEN = 1,      // backpressure enabled, writes allowed
+    THROTTLED = 2  // backpressure enabled, writes throttled
+};
+
 // 页面状态枚举
 enum class PageState : uint32_t {
     FREE = 0,       // 未分配，在 FreeList 中
@@ -130,9 +137,14 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
     uint32_t per_file_lock_area_capacity;
     std::atomic<uint32_t> per_file_locking_enabled;
 
+    // 背压元数据 (F1: 只做观测与状态表达，不改变写入语义)
+    std::atomic<uint32_t> backpressure_high_watermark_pages;
+    std::atomic<uint32_t> backpressure_low_watermark_pages;
+    std::atomic<BackpressureGateState> backpressure_gate_state;
+
     // 手动填充确保 128 字节对齐
-    // 注意：新增锁表字段占用原预留区，不改变 ring_buffer 的相对位置语义。
-    uint8_t _padding_final[40];
+    // 注意：锁表与背压字段占用原预留区，不改变 ring_buffer 的相对位置语义。
+    uint8_t _padding_final[28];
 
     SharedRingBuffer<4096> ring_buffer;
     
@@ -141,3 +153,4 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
 
 static_assert(sizeof(SuperBlock) % TACHYON_CACHE_LINE_SIZE == 0, "SuperBlock descriptor size must be 128 bytes");
 static_assert(sizeof(std::atomic<SharedMemoryState>) == 4, "Atomic SharedMemoryState must be 4 bytes");
+static_assert(sizeof(std::atomic<BackpressureGateState>) == 4, "Atomic BackpressureGateState must be 4 bytes");

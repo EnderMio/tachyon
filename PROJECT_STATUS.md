@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-01 00:13 CST
-状态: GREEN（基线稳定，Phase E 已全量验收，进入 Phase F1 背压工程化）
+更新时间: 2026-03-01 01:03 CST
+状态: GREEN（基线稳定，Phase F2 进行中；Phase G `s3_worker.cpp` 拆分等待门槛触发）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -16,6 +16,8 @@
 - Phase E 已完成 E3（P3 Worker + Recover 路径接入）：`upload_file_to_s3`、`FSYNC/FILE_CLOSE`、`recover-orphans` 已接入 Per-File 写锁；网络调用前加入 `allocator_lock` 检查，锁失败语义在 Worker/Recover 间统一。
 - Phase E 已完成 E4（P4 CRC32 挂点与回归）：Shim 写后 CRC32 刷新、Worker/Recover 上传前 CRC32 复核、`EILSEQ` 失配语义对齐、`test_crc32_guard.sh` 最小回归脚本均已落地并给出通过证据。
 - Proposal 5.2（文件级并发锁 + CRC32）工程化闭环已完成，下一阶段切换至 Proposal 5.1（自适应背压）工程化。
+- Phase F 已完成 F1（M1 水位观测与门控元数据）：`SuperBlock` 背压字段、默认 no-op 初始化、统一快照读取接口与 stats marker 均已落地并通过最小验证。
+- `src/worker/s3_worker.cpp` 当前规模约 `3099` 行（约 `115 KB`），已判定达到可维护性红线；采用“条件触发拆分”策略：先完成 F1~F3 稳定背压语义，再启动 Phase G 分步拆分。
 
 ## 2. 基线与版本锚点
 - 不可变基线 Tag: `v0.5.0-read-miss-stable`
@@ -63,6 +65,7 @@
 - 演进风险：已确认“自适应背压”缺口（OOM 后阻塞、RingBuffer busy-retry、flush 队列无水位反馈），若不补齐会持续放大长尾延迟与抖动。
 - 性能风险：当前 Shim 写后采用“整文件 CRC32 快照重算”策略，写放大与大文件延迟风险上升，需要在后续阶段评估增量 CRC 或批处理刷新策略。
 - 回归风险：现有 CRC 回归脚本已覆盖“通过 + 失配快失败”主干场景，但尚未覆盖高并发多文件交叉写入下的 CRC 元数据竞争。
+- 可维护性风险：`s3_worker.cpp` 职责过载（上传管线/缓存策略/read-miss/主循环耦合于单文件），继续在 F2/F3 期间叠加改动会放大冲突与回归定位成本。
 
 ## 6. 正式判定规则
 - 正式验收环境仅限非沙盒宿主机（可访问 `host.orb.internal` 且具备真实 `/dev/shm`）。
@@ -72,12 +75,13 @@
 
 ## 7. 当前工作区状态
 - 已提交最新调度提交：`b7baec8 feat: accept phase E3 and dispatch E4 crc32 task`
-- 当前存在未提交变更：`AGENTS.md`、`PLAN.md`、`PROJECT_STATUS.md`、`DESIGN.md`、`TASK.md` 与 E4 相关源码/脚本改动（含 `src/core/file_crc32.hpp`、`tests/scripts/test_crc32_guard.sh`、`src/tools/tachyon_crc_tamper.cpp`）。
-- 当前处于 Phase F 调度窗口，优先推进 F1（水位观测与门控元数据）。
+- 当前存在未提交变更：`AGENTS.md`、`PLAN.md`、`PROJECT_STATUS.md`、`DESIGN.md`、`TASK.md` 及 F1 相关源码改动（`src/core/layout.hpp`、`src/core/backpressure.hpp`、`src/core/allocator.cpp`、`src/tools/tachyon_recover.cpp`）。
+- 当前处于 Phase F 调度窗口，F1 已验收，进入 F2（Shim 写路径背压原型）派工阶段。
 
 ## 8. 下一阶段工作
-- Phase F 优先顺序：先做 F1 水位观测与门控元数据，再做 F2/F3 背压阻塞与唤醒链路接入。
+- Phase F 优先顺序：F1 已完成，优先推进 F2（Shim 写路径背压阻塞/解除/超时语义），随后进入 F3 消费侧唤醒。
 - 为背压阶段补充验证基线：新增“高水位触发阻塞、低水位解除阻塞、超时快失败”三类固定 marker。
+- `s3_worker.cpp` 拆分策略：满足 G0 门槛后启动 Phase G，顺序为 `worker_s3_bootstrap.*` -> `worker_upload_pipeline.*` -> `worker_cache_policy.*`，最后收敛主文件为事件循环壳层。
 - 在重要合并前固定执行：
   - `gating single`
   - `gating stress (>=5 rounds)`
@@ -195,3 +199,26 @@
 - 判定：
   - `PLAN.md` 中 E4 标记为 `[x]`，Phase E 收口完成。
   - 新增 Phase F（F1~F4）任务树，下一派工切换至 F1（水位观测与门控元数据）。
+
+## 20. 本轮 Supervisor 决策记录（2026-03-01 00:51 CST）
+- 触发背景：收到“`s3_worker.cpp` 过大是否应拆分、何时拆分”的评估请求。
+- 静态评估要点：
+  - 文件规模：`3099` 行，约 `115118` 字节。
+  - 近阶段改动热度高（最近 30/90 天提交均集中于该文件），且当前仍处于 Phase F（背压语义演进窗口）。
+  - 高耦合面集中在事件协议（Shim）、恢复流程（Recover）、共享内存布局与锁序（Core）。
+- 决策：不在 F1/F2 期间立即大拆；采用“先稳语义、后拆结构”的两段策略。
+  - 低风险可先拆：`worker_s3_bootstrap.*`（配置/桶校验/同步辅助）。
+  - 主体拆分窗口：建议在 F3 验收后启动，按 `upload_pipeline` -> `cache_policy` 顺序推进。
+- 启动门槛（与 PLAN G0 对齐）：`gating single`、`gating stress`、`recovery_auto`、`test_crc32_guard.sh`、背压脚本全绿，且 48 小时无 P0/P1 回归。
+
+## 21. 本轮 Supervisor 验收记录（2026-03-01 01:03 CST）
+- 从 `TASK.md` 尾部读取到 Worker 执行报告（2026-03-01 00:59:59 CST），结论为 `成功`。
+- F1 验收项满足（静态复核 `src/core/layout.hpp`、`src/core/backpressure.hpp`、`src/core/allocator.cpp`、`src/tools/tachyon_recover.cpp`）：
+  - `SuperBlock` 已新增 `backpressure_high_watermark_pages`、`backpressure_low_watermark_pages`、`backpressure_gate_state` 三项背压元数据，且保持 ring buffer 相对布局语义不变。
+  - 共享内存格式化默认值已落地：`high=total_pages`、`low=total_pages`、`gate_state=DISABLED`，满足默认 no-op 兼容策略。
+  - 已提供统一读取接口 `read_backpressure_snapshot()` 与状态字符串映射 `backpressure_gate_state_to_cstr()`，可供 F2/F3 复用。
+  - `tachyon_recover stats` 已接入固定 marker：`[Stats][Backpressure] high_pages=... low_pages=... gate_state=... gate_state_code=... no_op=...`。
+  - Worker 回报构建与最小运行验证通过：`cmake -S . -B build`、`cmake --build build -j`、`bash -n tests/scripts/test_crc32_guard.sh` 均成功，运行态输出含背压 marker 且 `__CMD_RC=0`。
+- 判定：
+  - `PLAN.md` 中 F1 标记为 `[x]`。
+  - Phase F 切换至 F2（Shim 写路径背压原型）派工阶段。

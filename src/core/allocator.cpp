@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "core/allocator.hpp"
+#include "core/backpressure.hpp"
 #include "core/layout.hpp"
 #include "core/config.hpp"
 #include "core/per_file_rwlock.hpp"
@@ -78,6 +79,9 @@ void format_shared_memory(void* base_ptr) {
     sb->per_file_lock_area_offset = offset_lock_start;
     sb->per_file_lock_area_capacity = lock_capacity;
     sb->per_file_locking_enabled.store(0, std::memory_order_relaxed);
+    sb->backpressure_high_watermark_pages.store(sb->total_pages, std::memory_order_relaxed);
+    sb->backpressure_low_watermark_pages.store(sb->total_pages, std::memory_order_relaxed);
+    sb->backpressure_gate_state.store(BackpressureGateState::DISABLED, std::memory_order_relaxed);
     sb->file_index_offset = offset_index_start;
     sb->file_index_capacity = index_capacity;
 
@@ -160,6 +164,10 @@ void format_shared_memory(void* base_ptr) {
     std::cout << "  - Meta Offset: " << sb->meta_area_offset << std::endl;
     std::cout << "  - Lock Offset: " << sb->per_file_lock_area_offset
               << " (enabled=" << sb->per_file_locking_enabled.load(std::memory_order_relaxed) << ")" << std::endl;
+    std::cout << "  - Backpressure: high=" << sb->backpressure_high_watermark_pages.load(std::memory_order_relaxed)
+              << " low=" << sb->backpressure_low_watermark_pages.load(std::memory_order_relaxed)
+              << " gate_state=" << static_cast<uint32_t>(sb->backpressure_gate_state.load(std::memory_order_relaxed))
+              << std::endl;
     std::cout << "  - Index Offset: " << sb->file_index_offset << std::endl;
     std::cout << "  - Data Offset: " << offset_data_start << std::endl;
 }

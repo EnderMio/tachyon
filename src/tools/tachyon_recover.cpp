@@ -21,6 +21,7 @@
 #include <aws/s3/model/PutObjectRequest.h>
 
 #include "core/allocator.hpp"
+#include "core/backpressure.hpp"
 #include "core/config.hpp"
 #include "core/file_crc32.hpp"
 #include "core/layout.hpp"
@@ -356,6 +357,7 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
     const uint32_t used = allocator.get_used_count();
     const uint32_t free = total - used;
     const uint32_t dirty_orphans = count_dirty_orphan_files(shm, sb, metas);
+    const BackpressureSnapshot backpressure = read_backpressure_snapshot(sb);
 
     const auto current_state = sb->state.load(std::memory_order_acquire);
     const std::string state_str = get_state_string(current_state);
@@ -371,6 +373,12 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
     std::cout << "[Stats] Ring Buffer: "
               << (sb->ring_buffer.is_empty() ? "Empty" : "Has Data") << std::endl;
     std::cout << "[Stats] Dirty Orphan Files: " << dirty_orphans << std::endl;
+    std::cout << "[Stats][Backpressure] high_pages=" << backpressure.high_watermark_pages
+              << " low_pages=" << backpressure.low_watermark_pages
+              << " gate_state=" << backpressure_gate_state_to_cstr(backpressure.gate_state)
+              << " gate_state_code=" << static_cast<uint32_t>(backpressure.gate_state)
+              << " no_op=" << (backpressure.gate_state == BackpressureGateState::DISABLED ? 1 : 0)
+              << std::endl;
 }
 
 Aws::S3::S3Client make_s3_client_from_config(const TachyonConfig& config) {

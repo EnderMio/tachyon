@@ -1,6 +1,6 @@
 # DESIGN
 
-更新时间: 2026-03-01 00:13 CST
+更新时间: 2026-03-01 01:03 CST
 
 ## 1. Per-File RW-Lock 基础设施设计沉淀（来自 E1 验收）
 
@@ -116,3 +116,35 @@
 ### 4.6 已知技术债（进入后续阶段跟踪）
 - 当前写后刷新采用“整文件重算”模型，大文件与高频小写场景存在 O(file_size) 级写放大风险。
 - 后续可评估增量 CRC、批处理刷新或基于脏区间的分段校验，以降低写路径尾延迟。
+
+## 5. 自适应背压 F1 设计沉淀（来自 F1 验收）
+
+### 5.1 目标边界
+- 本阶段仅落地“背压元数据 + 可观测链路”，不引入真实写阻塞/唤醒行为。
+- 兼容要求：默认值必须保持 no-op，不改变现有写路径语义。
+
+### 5.2 SuperBlock 元数据扩展
+- 在 `SuperBlock` 新增三项原子字段：
+  - `backpressure_high_watermark_pages`
+  - `backpressure_low_watermark_pages`
+  - `backpressure_gate_state`（`DISABLED/OPEN/THROTTLED`）
+- 通过复用原预留 padding 保持 ring buffer 相对布局语义不变（`_padding_final` 从 40 调整为 28）。
+
+### 5.3 初始化与默认策略
+- 在共享内存格式化阶段初始化：
+  - `high_watermark_pages = total_pages`
+  - `low_watermark_pages = total_pages`
+  - `gate_state = DISABLED`
+- 该默认组合对应 no-op：不会触发额外背压门控动作，便于 F2/F3 渐进接入。
+
+### 5.4 统一快照接口
+- 新增 `core/backpressure.hpp`：
+  - `BackpressureSnapshot`（高水位/低水位/门控状态三元快照）
+  - `read_backpressure_snapshot(const SuperBlock*)`（统一读取入口）
+  - `backpressure_gate_state_to_cstr(...)`（状态字符串映射）
+- 目的：避免 F2/F3 在多处重复读取与状态字符串拼接。
+
+### 5.5 观测出口规范
+- `tachyon_recover stats` 新增固定 marker 行：
+  - `[Stats][Backpressure] high_pages=... low_pages=... gate_state=... gate_state_code=... no_op=...`
+- 该格式为后续脚本复用的稳定 grep 锚点，`no_op=1` 作为兼容模式判据。
