@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-02-28 17:28 CST
+更新时间: 2026-02-28 18:13 CST
 
 ## Phase A: 基线稳定性（已完成）
 - [x] A1: `READ_MISS rollback` 单轮链路收口（`gating single` 通过）。
@@ -21,7 +21,7 @@
 - [x] D2: 设计最小化“Per-File RW-Lock + CRC32”验证方案与验收基线（仅方案，不改代码）。
 
 ## Phase E: D2 方案工程化落地（进行中）
-- [ ] E1: 落地 P1“锁基础设施”最小补丁（`PerFileRWLock` 结构、共享内存初始化、RAII API、超时接口），保证默认行为可回退且编译通过。
+- [x] E1: 落地 P1“锁基础设施”最小补丁（`PerFileRWLock` 结构、共享内存初始化、RAII API、超时接口），保证默认行为可回退且编译通过。
 - [ ] E2: 落地 P2“Shim 路径接入”补丁（`open/truncate`、`fwrite/fread`、`fsync/fclose`），完成错误码映射与锁顺序断言。
 - [ ] E3: 落地 P3“Worker + Recover 路径接入”补丁（`upload_file_to_s3`、`FSYNC/FILE_CLOSE`、`recover-orphans`），确保网络调用不持 `allocator_lock`。
 - [ ] E4: 落地 P4“CRC32 挂点与验证任务”补丁，接通写后/上传前校验与回归脚本。

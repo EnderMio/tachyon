@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-02-28 17:28 CST
-状态: GREEN（基线稳定，Phase D 已收口，进入 E1 工程化落地）
+更新时间: 2026-02-28 18:13 CST
+状态: GREEN（基线稳定，Phase E1 已验收，进入 E2 路径接入）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -11,6 +11,7 @@
 - 当前可将 `main@591456c` 作为“基线之上的稳定推进点”。
 - Phase C 已完成：C1/C2 诊断与 MVP 方案已形成，结论为“当前未具备自适应背压，仅存在 OOM 后被动阻塞雏形”。
 - Phase D 已完成：D1 缺口诊断 + D2 单一方案定稿均已验收，已形成可执行的 P1~P4 实施切分与验收基线。
+- Phase E 已完成 E1（P1 锁基础设施）：`PerFileRWLock` 结构、RAII guard、超时接口、SHM 初始化均已落地且编译通过，默认回退路径保持开启（未接入业务语义）。
 
 ## 2. 基线与版本锚点
 - 不可变基线 Tag: `v0.5.0-read-miss-stable`
@@ -56,7 +57,7 @@
 - 覆盖范围风险：并发隔离已覆盖 read_miss/recovery_auto，其他脚本需按同标准继续审计。
 - 流程风险：若非沙盒准则被绕过，结论可信度会下降。
 - 演进风险：已确认“自适应背压”缺口（OOM 后阻塞、RingBuffer busy-retry、flush 队列无水位反馈），若不补齐会持续放大长尾延迟与抖动。
-- 一致性风险：`PROPOSAL` 5.2 已完成方案定稿但尚未工程化落地；在 E1~E4 代码补丁合入前，极端并发写同文件场景仍有一致性暴露面。
+- 一致性风险：`PROPOSAL` 5.2 已完成 E1 工程化落地，但 E2~E4 尚未合入；在端到端接入完成前，极端并发写同文件场景仍有一致性暴露面。
 
 ## 6. 正式判定规则
 - 正式验收环境仅限非沙盒宿主机（可访问 `host.orb.internal` 且具备真实 `/dev/shm`）。
@@ -66,11 +67,11 @@
 
 ## 7. 当前工作区状态
 - 已提交最新调度提交：`edf1ad8 feat(supervisor): close phase D and dispatch E1`
-- 当前存在未提交变更：`AGENTS.md`、`run_cfitsio_test.sh`，以及未跟踪文件 `PROPOSAL.md`、`file_id`、`run_workflow.py`。
-- 当前处于 Phase E 调度窗口，优先推进 E1（Per-File RW-Lock 基础设施最小补丁）。
+- 当前存在未提交变更：`AGENTS.md`、`run_cfitsio_test.sh`、`src/core/layout.hpp`、`src/core/allocator.cpp`、`src/core/per_file_rwlock.hpp`、`TASK.md`，以及未跟踪文件 `PROPOSAL.md`、`file_id`、`run_workflow.py`。
+- 当前处于 Phase E 调度窗口，E1 已验收，优先推进 E2（Shim 路径接入）。
 
 ## 8. 下一阶段工作
-- Phase E 优先顺序：先完成 E1 锁基础设施落地，再逐步推进 E2/E3/E4。
+- Phase E 优先顺序：推进 E2 Shim 路径接入，再逐步推进 E3/E4。
 - 将并发隔离标准推广到其余测试脚本（统一 RUN_ID/SHM/对象命名策略）。
 - 在重要合并前固定执行：
   - `gating single`
@@ -141,3 +142,14 @@
 - 判定：
   - `PLAN.md` 中 D2 标记为 `[x]`，Phase D 收口完成。
   - 新增 Phase E（E1~E4）作为工程化落地任务树，下一派工切换至 E1。
+
+## 16. 本轮 Supervisor 验收记录（2026-02-28 18:13 CST）
+- 从 `TASK.md` 尾部读取到 Worker 执行报告（2026-02-28 18:12:11 CST），结论为 `成功`。
+- E1 验收项满足：
+  - 文件改动满足边界要求：`src/core/layout.hpp`、`src/core/allocator.cpp`、`src/core/per_file_rwlock.hpp`。
+  - 锁基础设施落地完整：`PerFileRWLock`、`owner_session_id`、`lease_deadline_ns`、`lock_epoch`、`meta_offset` 寻址、`try_acquire_read/write`、`PerFileReadGuard/PerFileWriteGuard`。
+  - 共享内存初始化已与 `max_files` 对齐，且默认 `per_file_locking_enabled=0` 保留回退路径。
+  - 编译验证通过：`cmake -S . -B build` 与 `cmake --build build -j` 均 `RC=0`。
+- 判定：
+  - `PLAN.md` 中 E1 标记为 `[x]`。
+  - Phase E 进入 E2（Shim 路径接入）派工阶段。

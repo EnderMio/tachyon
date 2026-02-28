@@ -119,10 +119,14 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
     uint32_t file_index_offset; 
     uint32_t file_index_capacity;
 
+    // Per-file RW 锁表元信息（E1 基础设施）
+    uint32_t per_file_lock_area_offset;
+    uint32_t per_file_lock_area_capacity;
+    std::atomic<uint32_t> per_file_locking_enabled;
+
     // 手动填充确保 128 字节对齐
-    // 已用: 14*4 + 1+3 + 4(state)+4(error)+8(session) = 76 bytes. 
-    // 128 - 76 = 52 bytes padding
-    uint8_t _padding_final[52];
+    // 注意：新增锁表字段占用原预留区，不改变 ring_buffer 的相对位置语义。
+    uint8_t _padding_final[40];
 
     SharedRingBuffer<4096> ring_buffer;
     

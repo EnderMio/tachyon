@@ -8,6 +8,7 @@
 #include "core/allocator.hpp"
 #include "core/layout.hpp"
 #include "core/config.hpp"
+#include "core/per_file_rwlock.hpp"
 
 void format_shared_memory(void* base_ptr) {
     auto& config = TachyonConfig::Get();
@@ -20,6 +21,8 @@ void format_shared_memory(void* base_ptr) {
     // 2. 计算静态元数据区域大小
     size_t sb_size = sizeof(SuperBlock);
     size_t meta_region_size = max_files * sizeof(FileMeta);
+    uint32_t lock_capacity = max_files;
+    size_t lock_region_size = lock_capacity * sizeof(PerFileRWLock);
 
     // 计算哈希索引区域大小
     // 容量设为 max_files 的 2 倍，以降低开放寻址法的冲突率
@@ -27,7 +30,7 @@ void format_shared_memory(void* base_ptr) {
     size_t index_region_size = index_capacity * sizeof(uint32_t); // 存储 id
     
     // 检查：如果元数据都放不下，抛出异常
-    size_t static_overhead = sb_size + meta_region_size + index_region_size;
+    size_t static_overhead = sb_size + meta_region_size + lock_region_size + index_region_size;
     
     if (static_overhead >= pool_size) {
         throw std::runtime_error(
@@ -50,7 +53,8 @@ void format_shared_memory(void* base_ptr) {
 
     // 4. 计算各区域的物理起始偏移量
     uint32_t offset_meta_start = sb_size;
-    uint32_t offset_index_start = offset_meta_start + meta_region_size;
+    uint32_t offset_lock_start = offset_meta_start + meta_region_size;
+    uint32_t offset_index_start = offset_lock_start + lock_region_size;
     uint32_t offset_page_desc_start = offset_index_start + index_region_size;
     uint32_t offset_data_start = offset_page_desc_start + (total_pages * sizeof(Page));
 
@@ -70,6 +74,9 @@ void format_shared_memory(void* base_ptr) {
     sb->used_pages = 0;
 
     sb->meta_area_offset = offset_meta_start;
+    sb->per_file_lock_area_offset = offset_lock_start;
+    sb->per_file_lock_area_capacity = lock_capacity;
+    sb->per_file_locking_enabled.store(0, std::memory_order_relaxed);
     sb->file_index_offset = offset_index_start;
     sb->file_index_capacity = index_capacity;
 
@@ -106,11 +113,21 @@ void format_shared_memory(void* base_ptr) {
         std::memset(metas[i].filename, 0, sizeof(metas[i].filename));
     }
 
-    // 7. 初始化 Hash Index 区域 (全部置为 NULL_OFFSET 0xFFFFFFFF)
+    // 7. 初始化 Per-File RW Lock 区域（默认关闭，保持兼容行为）
+    PerFileRWLock* file_locks = reinterpret_cast<PerFileRWLock*>(base_char + offset_lock_start);
+    for (uint32_t i = 0; i < lock_capacity; ++i) {
+        file_locks[i].reader_count.store(0, std::memory_order_relaxed);
+        file_locks[i].writer_active.store(0, std::memory_order_relaxed);
+        file_locks[i].owner_session_id.store(0, std::memory_order_relaxed);
+        file_locks[i].lease_deadline_ns.store(0, std::memory_order_relaxed);
+        file_locks[i].lock_epoch.store(0, std::memory_order_relaxed);
+    }
+
+    // 8. 初始化 Hash Index 区域 (全部置为 NULL_OFFSET 0xFFFFFFFF)
     // 0xFF 表示该哈希槽位为空
     std::memset(base_char + offset_index_start, 0xFF, index_region_size);
     
-    // 8. 初始化 Page 描述符链表
+    // 9. 初始化 Page 描述符链表
     Page* pages = reinterpret_cast<Page*>(base_char + offset_page_desc_start);
     
     for (size_t i = 0; i < total_pages; ++i) {
@@ -135,9 +152,12 @@ void format_shared_memory(void* base_ptr) {
 
     std::cout << "[Tachyon] Layout Formatted (v2):" << std::endl;
     std::cout << "  - Max Files : " << max_files << std::endl;
+    std::cout << "  - Lock Cap  : " << lock_capacity << " entries" << std::endl;
     std::cout << "  - Index Cap : " << index_capacity << " slots" << std::endl;
     std::cout << "  - Total Pages: " << total_pages << std::endl;
     std::cout << "  - Meta Offset: " << sb->meta_area_offset << std::endl;
+    std::cout << "  - Lock Offset: " << sb->per_file_lock_area_offset
+              << " (enabled=" << sb->per_file_locking_enabled.load(std::memory_order_relaxed) << ")" << std::endl;
     std::cout << "  - Index Offset: " << sb->file_index_offset << std::endl;
     std::cout << "  - Data Offset: " << offset_data_start << std::endl;
 }
