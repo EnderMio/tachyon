@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cerrno>
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -21,6 +22,7 @@
 #include "core/allocator.hpp"
 #include "core/file_registry.hpp"
 #include "core/layout.hpp"
+#include "core/per_file_rwlock.hpp"
 
 // ==========================================
 // 1. 异常防火墙宏 (Exception Firewall)
@@ -176,6 +178,103 @@ private:
     int next_fd_ = kVirtualFdStart;
 };
 
+namespace {
+constexpr uint64_t kPerFileLockTimeoutNs = 250ULL * 1000ULL * 1000ULL; // 250ms
+constexpr uint64_t kPerFileWriteLeaseNs = 500ULL * 1000ULL * 1000ULL;  // 500ms
+thread_local uint32_t g_allocator_lock_depth = 0;
+
+class ShimAllocatorLockGuard {
+public:
+    explicit ShimAllocatorLockGuard(SpinLock& lock) : lock_(lock) {
+        lock_.lock();
+        ++g_allocator_lock_depth;
+    }
+
+    ShimAllocatorLockGuard(const ShimAllocatorLockGuard&) = delete;
+    ShimAllocatorLockGuard& operator=(const ShimAllocatorLockGuard&) = delete;
+
+    ~ShimAllocatorLockGuard() {
+        if (g_allocator_lock_depth > 0) {
+            --g_allocator_lock_depth;
+        }
+        lock_.unlock();
+    }
+
+private:
+    SpinLock& lock_;
+};
+
+bool verify_per_file_lock_order() {
+    if (g_allocator_lock_depth == 0) {
+        return true;
+    }
+    errno = EDEADLK;
+    fprintf(stderr,
+            "[Shim] Lock order violation: attempted to wait per-file lock while allocator_lock held.\n");
+    return false;
+}
+
+bool resolve_meta_offset(TachyonShimContext& ctx, TachyonHandle* handle, uint32_t* out_meta_offset) {
+    if (!out_meta_offset || !handle || !handle->meta || !ctx.shm) {
+        errno = EIO;
+        return false;
+    }
+
+    const size_t raw_offset = ctx.shm->get_offset(handle->meta);
+    if (raw_offset == TachyonConfig::NULL_OFFSET ||
+        raw_offset > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        errno = EOVERFLOW;
+        return false;
+    }
+
+    *out_meta_offset = static_cast<uint32_t>(raw_offset);
+    return true;
+}
+
+bool acquire_per_file_read_guard(PerFileRWLockTable* lock_table,
+                                 TachyonHandle* handle,
+                                 uint32_t meta_offset,
+                                 PerFileReadGuard* out_guard) {
+    if (!lock_table || !handle || !out_guard) {
+        errno = EIO;
+        return false;
+    }
+    if (!verify_per_file_lock_order()) {
+        return false;
+    }
+    if (lock_table->try_acquire_read(meta_offset,
+                                     handle->session_id,
+                                     kPerFileLockTimeoutNs,
+                                     out_guard)) {
+        return true;
+    }
+    errno = ETIMEDOUT;
+    return false;
+}
+
+bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
+                                  TachyonHandle* handle,
+                                  uint32_t meta_offset,
+                                  PerFileWriteGuard* out_guard) {
+    if (!lock_table || !handle || !out_guard) {
+        errno = EIO;
+        return false;
+    }
+    if (!verify_per_file_lock_order()) {
+        return false;
+    }
+    if (lock_table->try_acquire_write(meta_offset,
+                                      handle->session_id,
+                                      kPerFileLockTimeoutNs,
+                                      kPerFileWriteLeaseNs,
+                                      out_guard)) {
+        return true;
+    }
+    errno = ETIMEDOUT;
+    return false;
+}
+} // namespace
+
 bool wait_until_ready(TachyonShimContext& ctx) {
     if (!ctx.sb) return true;
 
@@ -222,18 +321,40 @@ TachyonHandle* open_tachyon_handle(const char* path,
 
     TachyonHandle* handle = new TachyonHandle(meta, current_sid);
 
-    if (append_mode) {
-        handle->cursor = meta->file_size;
-    }
-
-    if (truncate_mode) {
-        if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
-            ctx.allocator->deallocate_chain(meta->first_page_offset);
+    if (append_mode || truncate_mode) {
+        uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+        if (!resolve_meta_offset(ctx, handle, &meta_offset)) {
+            delete handle;
+            return nullptr;
         }
-        meta->first_page_offset = TachyonConfig::NULL_OFFSET;
-        meta->last_page_offset = TachyonConfig::NULL_OFFSET;
-        meta->file_size = 0;
-        handle->cursor = 0;
+
+        PerFileRWLockTable lock_table(ctx.shm->get_base());
+        if (truncate_mode) {
+            PerFileWriteGuard write_guard;
+            if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
+                delete handle;
+                return nullptr;
+            }
+
+            if (append_mode) {
+                handle->cursor = meta->file_size;
+            }
+
+            if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
+                ctx.allocator->deallocate_chain(meta->first_page_offset);
+            }
+            meta->first_page_offset = TachyonConfig::NULL_OFFSET;
+            meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+            meta->file_size = 0;
+            handle->cursor = 0;
+        } else {
+            PerFileReadGuard read_guard;
+            if (!acquire_per_file_read_guard(&lock_table, handle, meta_offset, &read_guard)) {
+                delete handle;
+                return nullptr;
+            }
+            handle->cursor = meta->file_size;
+        }
     }
 
     return handle;
@@ -284,7 +405,7 @@ uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Pa
         Page* page_ptr = nullptr;
 
         {
-            std::lock_guard<SpinLock> guard(ctx.sb->allocator_lock);
+            ShimAllocatorLockGuard guard(ctx.sb->allocator_lock);
 
             current_page_offset = handle->meta->first_page_offset;
             uint32_t prev_page_offset = TachyonConfig::NULL_OFFSET;
@@ -353,7 +474,10 @@ uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Pa
 }
 
 // 触发缺页并阻塞等待
-bool trigger_read_miss_and_wait(TachyonHandle* handle, Page* page, uint32_t page_offset) {
+bool trigger_read_miss_and_wait(TachyonHandle* handle,
+                                Page* page,
+                                uint32_t page_offset,
+                                uint32_t meta_offset) {
     auto& ctx = TachyonShimContext::Get();
     
     // 1. 设置 Page 元数据 (对齐到页边界)
@@ -362,9 +486,8 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle, Page* page, uint32_t page
     // 2. CAS 修改状态: ALLOCATED -> FETCHING
     PageState expected = PageState::ALLOCATED;
     if (page->state.compare_exchange_strong(expected, PageState::FETCHING, std::memory_order_acquire)) {
-        size_t meta_off = ctx.shm->get_offset(handle->meta);
         // 推送事件: arg1=page, arg2=meta
-        while (!ctx.sb->ring_buffer.push(EventType::READ_MISS, page_offset, static_cast<uint32_t>(meta_off))) {
+        while (!ctx.sb->ring_buffer.push(EventType::READ_MISS, page_offset, meta_offset)) {
              std::this_thread::yield(); // MPSC Full Check
         }
         fprintf(stderr, "[Shim] Event READ_MISS pushed to RingBuffer\n");
@@ -393,11 +516,26 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
     auto& ctx = TachyonShimContext::Get();
 
     if (!ctx.ready) return -1;
+    if (!handle || !handle->meta) {
+        errno = EBADF;
+        return -1;
+    }
 
     // Check 1: 入口检查僵尸写入
     if (handle->session_id != ctx.sb->session_id.load(std::memory_order_relaxed)) {
         fprintf(stderr, "[Shim] Error: Stale file handle (Epoch mismatch)!\n");
         errno = EIO; 
+        return -1;
+    }
+
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(ctx, handle, &meta_offset)) {
+        return -1;
+    }
+
+    PerFileRWLockTable lock_table(ctx.shm->get_base());
+    PerFileWriteGuard write_guard;
+    if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
         return -1;
     }
 
@@ -453,8 +591,6 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
             // 使用 compare_exchange_strong 确保只有一个线程（在多线程写同一个页时）能触发事件推送
             // 虽然 shim 是单线程模型（针对单个 FILE*），但为了严谨性还是用 CAS
             if (page->state.compare_exchange_strong(old_state, PageState::READY, std::memory_order_acquire)) {
-                const uint32_t meta_offset = static_cast<uint32_t>(ctx.shm->get_offset(handle->meta));
-                
                 // 推送事件到 Ring Buffer
                 int retries = 0;
                 while (!ctx.sb->ring_buffer.push(EventType::WRITE_PAGE, page_addr_offset, meta_offset)) {
@@ -487,6 +623,21 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
     auto* handle = static_cast<TachyonHandle*>(cookie);
     auto& ctx = TachyonShimContext::Get();
     if (!ctx.ready) return -1;
+    if (!handle || !handle->meta) {
+        errno = EBADF;
+        return -1;
+    }
+
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(ctx, handle, &meta_offset)) {
+        return -1;
+    }
+
+    PerFileRWLockTable lock_table(ctx.shm->get_base());
+    PerFileReadGuard read_guard;
+    if (!acquire_per_file_read_guard(&lock_table, handle, meta_offset, &read_guard)) {
+        return -1;
+    }
 
     size_t bytes_read = 0;
     char* dst = buf;
@@ -523,7 +674,7 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
         // 如果页还没准备好，触发下载并等待
         if (s == PageState::ALLOCATED || s == PageState::FETCHING) {
             fprintf(stderr, "[Shim] Read Miss! Triggering download for page at offset %lu\n", page->file_offset);
-            if (!trigger_read_miss_and_wait(handle, page, page_addr)) {
+            if (!trigger_read_miss_and_wait(handle, page, page_addr, meta_offset)) {
                 // 下载失败 (可能是 S3 404 或者网络错误)
                 // 此时 errno 已经被 trigger 函数设置了
                 unpin_page_for_io(page);
@@ -609,28 +760,11 @@ int shim_fseek(void* cookie, off64_t *offset, int whence) {
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
-int shim_fsync_handle(TachyonHandle* handle) {
-    SHIM_EXCEPTION_GUARD_BEGIN
-
-    auto& ctx = TachyonShimContext::Get();
-    if (!ctx.ready || !handle || !handle->meta) {
-        errno = EIO;
-        return -1;
-    }
-
-    if (!wait_until_ready(ctx)) {
-        return -1;
-    }
-
-    const uint64_t current_sid = ctx.sb->session_id.load(std::memory_order_acquire);
-    if (handle->session_id != current_sid) {
-        errno = EIO;
-        return -1;
-    }
-
+static int shim_fsync_handle_locked(TachyonHandle* handle,
+                                    TachyonShimContext& ctx,
+                                    uint32_t meta_offset) {
     const uint32_t req_seq =
         handle->meta->sync_request_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
-    const uint32_t meta_offset = static_cast<uint32_t>(ctx.shm->get_offset(handle->meta));
 
     int retries = 0;
     while (!ctx.sb->ring_buffer.push(EventType::FSYNC, meta_offset, req_seq)) {
@@ -661,6 +795,39 @@ int shim_fsync_handle(TachyonHandle* handle) {
     }
 
     return 0;
+}
+
+int shim_fsync_handle(TachyonHandle* handle) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    auto& ctx = TachyonShimContext::Get();
+    if (!ctx.ready || !handle || !handle->meta) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (!wait_until_ready(ctx)) {
+        return -1;
+    }
+
+    const uint64_t current_sid = ctx.sb->session_id.load(std::memory_order_acquire);
+    if (handle->session_id != current_sid) {
+        errno = EIO;
+        return -1;
+    }
+
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(ctx, handle, &meta_offset)) {
+        return -1;
+    }
+
+    PerFileRWLockTable lock_table(ctx.shm->get_base());
+    PerFileWriteGuard write_guard;
+    if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
+        return -1;
+    }
+
+    return shim_fsync_handle_locked(handle, ctx, meta_offset);
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
@@ -673,25 +840,40 @@ int shim_fclose(void* cookie) {
     // 1. 获取上下文以访问 RingBuffer 和 SHM 管理器
     auto& ctx = TachyonShimContext::Get();
     int sync_rc = 0;
-    if (ctx.ready && handle) {
-        sync_rc = shim_fsync_handle(handle);
-    }
 
-    // 仅当上下文就绪且 Handle 有效时才推送事件
+    // 仅当上下文就绪且 Handle 有效时才执行同步与推送事件
     if (ctx.ready && handle && handle->meta) {
-        // 【关键】计算 FileMeta 在共享内存中的偏移量
-        // Worker 接收到此 Offset 后，可以反向解析出 FileMeta 指针，读取文件名和大小
-        size_t meta_offset_raw = ctx.shm->get_offset(handle->meta);
-        uint32_t meta_offset = static_cast<uint32_t>(meta_offset_raw);
+        if (!wait_until_ready(ctx)) {
+            sync_rc = -1;
+        } else {
+            const uint64_t current_sid = ctx.sb->session_id.load(std::memory_order_acquire);
+            if (handle->session_id != current_sid) {
+                errno = EIO;
+                sync_rc = -1;
+            } else {
+                uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+                if (!resolve_meta_offset(ctx, handle, &meta_offset)) {
+                    sync_rc = -1;
+                } else {
+                    PerFileRWLockTable lock_table(ctx.shm->get_base());
+                    PerFileWriteGuard write_guard;
+                    if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
+                        sync_rc = -1;
+                    } else {
+                        sync_rc = shim_fsync_handle_locked(handle, ctx, meta_offset);
 
-        // 2. 推送 FILE_CLOSE 事件到 Ring Buffer
-        // 这是一个“同步屏障”事件，绝不能丢失。
-        // 如果队列满，必须自旋等待 (Backpressure)，直到推入成功。
-        int retries = 0;
-        while (!ctx.sb->ring_buffer.push(EventType::FILE_CLOSE, meta_offset)) {
-            // 简单的指数退避或让出 CPU，避免死锁整个核心
-            if (++retries % 100 == 0) {
-                std::this_thread::yield();
+                        // 2. 推送 FILE_CLOSE 事件到 Ring Buffer
+                        // 这是一个“同步屏障”事件，绝不能丢失。
+                        // 如果队列满，必须自旋等待 (Backpressure)，直到推入成功。
+                        int retries = 0;
+                        while (!ctx.sb->ring_buffer.push(EventType::FILE_CLOSE, meta_offset)) {
+                            // 简单的指数退避或让出 CPU，避免死锁整个核心
+                            if (++retries % 100 == 0) {
+                                std::this_thread::yield();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
