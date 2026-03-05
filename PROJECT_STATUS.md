@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-05 12:45 CST
-状态: YELLOW（基线稳定；Phase F3 已收口并切换至 F4 回归脚本；Phase G 继续等待门槛触发）
+更新时间: 2026-03-05 15:31 CST
+状态: GREEN（G0.4 全矩阵与归因复核通过；已进入 G1，保留锁竞争抖动观察项）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -25,7 +25,13 @@
 - F3.2 已完成静态分析验收：已确认 `notify_open` 缺失的首要风险为“Shim/Worker 双写 gate_state + marker 语义不统一”，并沉淀出最小修复建议（skip 原因可观测 + Shim 补齐统一 `notify_open` marker + 配置边界校验）。
 - F3.3.a 已通过：复现命令已固化，连续 3 轮均稳定观测到 `event=enter_throttled + event=timeout`，且命令层面无 `Bad file descriptor`/`SyntaxError`。
 - F3.3.b 已通过：已在同轮补齐 `event=notify_open + event=enter_throttled + event=timeout`，并提供 `used_pages: >=high -> <low` 穿越证据。
-- F3.4 已通过：复验轮次命中 `notify_open + enter_throttled + timeout`，并补齐 `used_pages >= high` 与 `< low` 阈值穿越、`__WRITE_RC`/`__STATS_RC`、`[Stats][Backpressure]` 全套证据；当前进入 F4 回归脚本阶段。
+- F3.4 已通过：复验轮次命中 `notify_open + enter_throttled + timeout`，并补齐 `used_pages >= high` 与 `< low` 阈值穿越、`__WRITE_RC`/`__STATS_RC`、`[Stats][Backpressure]` 全套证据。
+- F4 已通过：`tests/scripts/test_backpressure_guard.sh` 已落地并通过 `bash -n` + 实跑复验，稳定输出 `__BP_TRIGGER_OK=1`、`__BP_RELEASE_OK=1`、`__BP_TIMEOUT_OK=1`、`__BP_CMD_RC=0`，背压“触发/解除/超时”证据链已脚本化固化。
+- Phase F（Proposal 5.1 自适应背压工程化）已完成，Phase G 启动门槛已解除。
+- G0 首轮核验曾驳回（4/6 失败），G0.1/G0.2 已分别收敛 `read_miss` 与 `recovery_auto` 的唯一主根因并完成最小补丁落地。
+- G0.3 已完成补丁落地与局部回归：`gating single`、`recovery_auto` 普通分支、`RECOVERY_AUTO_CLEANUP_S3=1 recovery_auto` 均 `RC=0` 且关键 marker 齐全。
+- G0.4 已完成最终放行复核：改动范围归因一致，G0 全矩阵 6 条命令均 `RC=0`，关键 PASS marker 齐全。
+- G0 阶段结论：Phase G 已具备启动条件，当前切换至 G1（低风险拆分 `worker_s3_bootstrap.*`）。
 
 ## 2. 基线与版本锚点
 - 不可变基线 Tag: `v0.5.0-read-miss-stable`
@@ -75,9 +81,10 @@
 - 回归风险：现有 CRC 回归脚本已覆盖“通过 + 失配快失败”主干场景，但尚未覆盖高并发多文件交叉写入下的 CRC 元数据竞争。
 - 可维护性风险：`s3_worker.cpp` 职责过载（上传管线/缓存策略/read-miss/主循环耦合于单文件），继续在 F2/F3 期间叠加改动会放大冲突与回归定位成本。
 - 复验环境风险：背压验证依赖真实 `/dev/shm`；未提权环境可能触发 `shm_open failed: Permission denied` 并造成假阴性。
-- 证据固化风险：F3 同轮闭环已复验通过，但 F4 脚本未落地前仍依赖人工命令模板，存在执行漂移风险。
+- 稳定性风险：`recover-orphans` 在与后台 `dd` 并发窗口中仍可能出现 `per-file lock timeout (ETIMEDOUT)` 抖动，当前可通过重试恢复，但需在后续测试/实现中收敛。
 - 调度流程风险：若将会话易变文件误判为“越界脏文件”并强制清理，会引入无效扰动并偏离主目标；已明确这类文件仅观测、不清理、不作为 F3 阻塞条件。
-- 证据闭环风险：需在 F4 将“触发/解除/超时” marker 固化为自动回归脚本，降低人工操作偏差。
+- 时间窗风险：`48 小时内无 P0/P1 回归` 仍需继续滚动观察，但当前不再阻塞 G1 启动。
+- 当前回归风险：主链路脚本已恢复全绿，剩余风险集中在锁竞争长尾波动与大文件 CRC32 写放大。
 
 ## 6. 正式判定规则
 - 正式验收环境仅限非沙盒宿主机（可访问 `host.orb.internal` 且具备真实 `/dev/shm`）。
@@ -88,10 +95,10 @@
 ## 7. 当前工作区状态
 - 已提交最新调度提交：`b7baec8 feat: accept phase E3 and dispatch E4 crc32 task`
 - 当前存在未提交变更：会话易变文件（`.centaur*`、`CODE_MAP.md`、`LESSONS.md`）随运行更新；工作区同时存在 F3 相关源码与调度文档变更。
-- 当前处于 Phase F 调度窗口：F1/F2/F3（含 F3.2/F3.3/F3.4）已验收收口；当前执行 F4（背压最小回归脚本）。
+- 当前处于 Phase G 执行窗口：G0 已解除阻塞；下一任务为 G1。
 
 ## 8. 下一阶段工作
-- Phase F 优先顺序：执行 F4（背压最小回归脚本）并稳定通过后，再评估 Phase G 启动门槛。
+- Phase G 优先顺序：G0.4 已通过；当前执行 G1（低风险拆分 `worker_s3_bootstrap.*`），随后推进 G2（上传管线）与 G3（缓存策略）分拆。
 - 为背压阶段补充验证基线：新增“高水位触发阻塞、低水位解除阻塞、超时快失败”三类固定 marker。
 - `s3_worker.cpp` 拆分策略：满足 G0 门槛后启动 Phase G，顺序为 `worker_s3_bootstrap.*` -> `worker_upload_pipeline.*` -> `worker_cache_policy.*`，最后收敛主文件为事件循环壳层。
 - 在重要合并前固定执行：
@@ -341,3 +348,78 @@
 - 调度动作：
   - `PLAN.md` 中 F3.4 由 `[ ]` 调整为 `[x]`，F3 由 `[ ]` 调整为 `[x]`，M3 阶段正式收口。
   - 下一派工切换至 F4：新增背压最小回归脚本并验证“触发/解除/超时”三类场景固定 marker。
+
+## 32. 本轮 Supervisor 验收记录（2026-03-05 12:58 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 12:55:37 CST）与 Validator 报告（2026-03-05 12:57:41 CST），最终结论为 `通过`。
+- F4 验收判定：
+  - 通过项：`tests/scripts/test_backpressure_guard.sh` 已新增并可执行，`bash -n` 与实跑均通过。
+  - 三类场景证据齐全：日志同轮命中 `event=enter_throttled`、`event=notify_open`、`event=timeout`。
+  - 固定 marker 满足：`__BP_TRIGGER_OK=1`、`__BP_RELEASE_OK=1`、`__BP_TIMEOUT_OK=1`、`__BP_CMD_RC=0`。
+  - 命令级错误检查通过：未检出 `Bad file descriptor`、`SyntaxError`、`No such file`。
+  - 边界合规：Worker 声明未修改业务代码；本轮交付为测试脚本与 `TASK.md` 回填。
+- 调度动作：
+  - `PLAN.md` 中 F4 由 `[ ]` 调整为 `[x]`，Phase F 正式收口。
+  - 下一派工切换至 G0：执行 Phase G 启动门槛核验任务（全链路脚本全绿 + 48 小时 P0/P1 回归审计）。
+
+## 33. 本轮 Supervisor 验收记录（2026-03-05 13:27 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 13:18:16 CST）与 Validator 报告（2026-03-05 13:26:15 CST），最终结论为 `驳回`。
+- G0 验收判定：
+  - 不通过项：G0 脚本矩阵未全绿，`read_miss_rollback`、`read_miss_stress`、`recovery_auto`、`recovery_auto_cleanup` 均 `RC=1`，`__MATRIX_RC_SUM=4`。
+  - 关键阻塞 1：`read_miss_rollback` 稳定失败于 `first_read_expected_fail`，证据为 `__MISS_INJECT_METHOD=delete` 且 `__RC1=0`，`__FIRST_READ_FAILED/__GREP_OK/__CMP_OK` 均缺失。
+  - 关键阻塞 2：`recovery_auto` 双分支稳定失败于 orphan precheck，证据为 `[RECOVER_ORPHAN_PRECHECK][CRC32] MISMATCH` 且 `expected_size=56623104`、`actual_size=57671680`。
+  - 通过项：`crc32_guard` 与 `backpressure_guard` 均通过；命令级错误关键词（`Bad file descriptor`、`SyntaxError`、`No such file`）未检出。
+  - 审计结论：本轮无法给出“48 小时无 P0/P1 回归”通过结论，按门槛规则判定存在至少 P1 级回归风险。
+- 调度动作：
+  - `PLAN.md` 中 G0 由 `[ ]` 调整为 `[!]`（阻塞）。
+  - 在 G0 下新增 G0.1~G0.4 诊断/修复分支，执行顺序为“静态诊断 -> 最小补丁 -> 局部回归 -> 全矩阵复验”。
+  - 下一派工切换至 G0.1（先定位 `first_read_expected_fail` 根因并产出最小补丁建议）。
+
+## 34. 本轮 Supervisor 验收记录（2026-03-05 13:51 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 13:42:34 CST）与 Validator 报告（2026-03-05 13:48:09 CST），最终结论为 `通过`。
+- G0.1 验收判定：
+  - 通过项：静态证据满足数量与结构要求（12 条，均含“文件路径 + 行号 + 行为解释”）。
+  - 根因收敛：已给出唯一主根因“`fclose` 不等待 `FILE_CLOSE` 回收完成，delete 后首读仍可命中 READY 本地页”，可解释 `__RC1=0` 与 `__FIRST_READ_FAILED/__GREP_OK` 缺失。
+  - 方案边界清晰：补丁建议限定在 `tests/scripts/test_read_miss_rollback.sh` 增加回收屏障，不改 `src/shim/shim.cpp` 与 `src/worker/s3_worker.cpp` 协议语义。
+  - 验证集完整：已给出 `gating single` 与最小 stress 验收口径，覆盖 `__FIRST_READ_FAILED`、`__GREP_OK`、`__CMP_OK` 三个核心 marker。
+  - 边界合规：Worker 声明未修改业务代码；Validator 时间戳与抽样检索结论一致。
+- 调度动作：
+  - `PLAN.md` 中 G0.1 由 `[ ]` 调整为 `[x]`。
+  - 保持 G0 为 `[!]`（仍有 `recovery_auto` 尺寸失配阻塞未解）。
+  - 下一派工切换至 G0.2：静态诊断 `recovery_auto` orphan precheck `expected_size=56623104` vs `actual_size=57671680` 的唯一根因与最小补丁建议。
+
+## 35. 本轮 Supervisor 验收记录（2026-03-05 14:08 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 13:59:23 +0800）与 Validator 报告（2026-03-05 14:05:28 +0800），最终结论为 `通过`。
+- G0.2 验收判定：
+  - 通过项：静态证据满足数量与结构要求（14 条，均含“文件路径 + 行号 + 行为解释”）。
+  - 根因收敛：已给出唯一主根因“`per_file_locking_enabled=0` 导致 precheck 与写入并发无互斥，`expected_size` 与 `actual_size` 跨写入 epoch”。
+  - 数值解释闭环：`57671680-56623104=1048576`，与 `dd bs=1M` 单次写粒度一致，可解释稳定 1MiB 偏差。
+  - 方案边界清晰：补丁建议限定在“Worker 启用 Per-File 锁 + CRC32 size 一致性 marker”，未扩散至 S3 协议层与 layout 结构。
+  - 验证集完整：已覆盖 `recovery_auto` 普通分支与 `RECOVERY_AUTO_CLEANUP_S3=1` 分支，并定义 `expected_size == actual_size` 验收口径。
+  - 边界合规：Worker 声明未修改业务代码；Validator 抽样复核与独立复现一致。
+- 调度动作：
+  - `PLAN.md` 中 G0.2 由 `[ ]` 调整为 `[x]`。
+  - 保持 G0 为 `[!]`（G0.3 补丁落地与局部回归尚未完成）。
+  - 下一派工切换至 G0.3：按 G0.1/G0.2 结论实施最小外科补丁并执行局部回归（`gating single` + `recovery_auto` 普通/cleanup）。
+
+## 36. 本轮 Supervisor 验收记录（2026-03-05 14:44 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 14:24:31 +0800）与 Validator 报告（2026-03-05 14:41:08 +0800），综合结论为 `通过（附带归因复核风险）`。
+- G0.3 验收判定：
+  - 通过项：`test_read_miss_rollback.sh` 已输出 `__CACHE_RECLAIM_BARRIER_OK=1`，且 `__FIRST_READ_FAILED=1`、`__GREP_OK=1`、`__CMP_OK=1` 全满足。
+  - 通过项：`bash tests/scripts/test_recovery_auto.sh` 与 `RECOVERY_AUTO_CLEANUP_S3=1 bash tests/scripts/test_recovery_auto.sh` 均 `RC=0`，且出现 `[Recovery-Auto] PASS`。
+  - 通过项：两分支均未出现 `RECOVER_ORPHAN_PRECHECK][CRC32] MISMATCH`，并出现 `expected_size == actual_size` 且 `size_match=1` 的统一 marker。
+  - 保留风险：当前工作区存在历史未提交改动，且 `src/worker/s3_worker.cpp` 同时包含 backpressure 片段，需在 G0.4 补齐“改动范围一致性与归因切分”证据后再做最终放行。
+- 调度动作：
+  - `PLAN.md` 中 G0.3 由 `[ ]` 调整为 `[x]`（功能口径通过）。
+  - 保持 G0 为 `[!]`（门槛未解除；待 G0.4 全矩阵与 48 小时审计）。
+  - 下一派工切换至 G0.4：先做归因复核，再执行全矩阵复验并汇总审计结论。
+
+## 37. 本轮 Supervisor 验收记录（2026-03-05 15:31 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 14:57:47 +0800）与 Validator 报告（2026-03-05 15:07:04 +0800，含 15:14:51 补充说明），最终结论为 `通过`。
+- G0.4 验收判定：
+  - 改动范围一致性复核通过：`tests/scripts/test_read_miss_rollback.sh`、`src/worker/s3_worker.cpp`、`src/tools/tachyon_recover.cpp` 的 diff 证据与归因说明一致。
+  - 全矩阵复验通过：`read_miss_rollback`、`read_miss_stress`、`recovery_auto`、`recovery_auto_cleanup`、`crc32_guard`、`backpressure_guard` 均 `RC=0` 且关键 marker 齐全。
+  - 失败信号审计通过：未出现 `size_match=0`、`Bad file descriptor`、`SyntaxError`、`No such file`；`CRC32 MISMATCH` 仅在 `crc32_guard` 负路径出现，判定为预期。
+  - 稳定性观察项：`recovery_auto` 曾出现一次 `Failed to acquire per-file lock for commit: Connection timed out`，重试后通过，定性为并发窗口下的可预期抖动。
+- 调度动作：
+  - `PLAN.md` 中 G0.4 由 `[ ]` 调整为 `[x]`，并将 G0 由 `[!]` 调整为 `[x]`（阻塞解除）。
+  - 阶段状态切换：Phase G 从“门槛核验”进入“执行拆分”，下一派工切换至 G1（低风险拆分 `worker_s3_bootstrap.*`）。

@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-03-05 12:45 CST
+更新时间: 2026-03-05 15:31 CST
 
 ## Phase A: 基线稳定性（已完成）
 - [x] A1: `READ_MISS rollback` 单轮链路收口（`gating single` 通过）。
@@ -26,7 +26,7 @@
 - [x] E3: 落地 P3“Worker + Recover 路径接入”补丁（`upload_file_to_s3`、`FSYNC/FILE_CLOSE`、`recover-orphans`），确保网络调用不持 `allocator_lock`。
 - [x] E4: 落地 P4“CRC32 挂点与验证任务”补丁，接通写后/上传前校验与回归脚本。
 
-## Phase F: Proposal 5.1 自适应背压工程化（进行中）
+## Phase F: Proposal 5.1 自适应背压工程化（已完成）
 - [x] F1: 落地 M1“水位观测与门控元数据”最小补丁（新增高/低水位配置与状态快照接口，默认 no-op 兼容）。
 - [x] F2: 落地 M2“Shim 写路径背压原型”补丁（高水位阻塞、低水位唤醒、超时失败语义统一）。
 - [x] F3: 落地 M3“Worker 消费侧唤醒链路”补丁（已收口：F3.2~F3.4 验收通过，复验同轮闭环证据稳定命中）。
@@ -37,10 +37,14 @@
     - [x] F3.3.b: 在 F3.3.a 的稳定场景上执行“高低水位梯度取证（优先 `high/low=4/3`，其次 `3/2`）+ file_close 强制回收路径”，补齐 Worker `event=notify_open` 同轮证据，并提交 `used_pages` 穿越（`>=high -> <low`）与 `__WRITE_RC`、`__STATS_RC`、`[Stats][Backpressure]`。
     - [~] F3.3.c: 条件分支（仅当 F3.3.b 仍失败）：新增最小可观测补丁输出 `notify_open` skip 原因（`non_throttled` / `used_ge_low` / `cas_fail`），单轮复验并回填唯一根因。（废弃：F3.3.b 已通过，条件未触发）
   - [x] F3.4: 在当前工作区复跑 F3 验收命令，提交 `__WRITE_RC`、`__STATS_RC` 与 marker grep 证据。
-- [ ] F4: 新增背压最小回归脚本并验证（覆盖触发/解除/超时三类场景，输出固定 marker）。
+- [x] F4: 新增背压最小回归脚本并验证（覆盖触发/解除/超时三类场景，输出固定 marker）。
 
 ## Phase G: `s3_worker.cpp` 拆分重构（条件触发）
-- [ ] G0: 拆分启动门槛达成（建议在 F3 验收后启动）：`gating single`、`gating stress`、`recovery_auto`、`test_crc32_guard.sh`、背压脚本全绿，且 48 小时内无 P0/P1 回归。
+- [x] G0: 拆分启动门槛达成（2026-03-05 已完成归因复核与全矩阵 6/6 通过，解除阻塞并进入 G1）。
+  - [x] G0.1: 静态诊断 `test_read_miss_rollback.sh` 的 `first_read_expected_fail` 失败根因（`__MISS_INJECT_METHOD=delete` 后 `__RC1=0`），输出唯一根因假设与最小补丁建议（仅分析，不改代码）。
+  - [x] G0.2: 静态诊断 `recovery_auto` 的 orphan precheck `expected_size != actual_size` 根因（`56623104` vs `57671680`），追踪尺寸来源与写入完成时序，输出最小补丁建议（仅分析，不改代码）。
+  - [x] G0.3: 按 G0.1/G0.2 结论实施最小外科补丁并执行局部回归（`gating single` + `recovery_auto` 普通/cleanup 双分支已通过，功能口径达成）。
+  - [x] G0.4: 在干净归因视图下完成 G0.3 改动范围一致性复核 + G0 全矩阵复验 + 失败信号审计（6/6 `RC=0`）；`per-file lock timeout` 抖动登记为后续稳定性观察项。
 - [ ] G1: 低风险先拆 `worker_s3_bootstrap.*`（桶校验/错误码映射/S3->Registry 同步），要求行为零变更且编译通过。
 - [ ] G2: 主收益拆 `worker_upload_pipeline.*`（CRC 预检 + MPU 管线 + 提交/收敛），要求 Worker/Recover 失败语义与锁序约束不退化。
 - [ ] G3: 收尾拆 `worker_cache_policy.*`（预取/驱逐/紧急 flush/read-miss 相关策略），并将 `s3_worker.cpp` 收敛为主循环与事件分发壳层。

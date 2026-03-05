@@ -1,6 +1,6 @@
 # DESIGN
 
-更新时间: 2026-03-01 02:53 CST
+更新时间: 2026-03-05 15:31 CST
 
 ## 1. Per-File RW-Lock 基础设施设计沉淀（来自 E1 验收）
 
@@ -184,3 +184,103 @@
   - `event=invalid_config`（配置解析失败场景）
 - Recover stats 继续复用 F1 marker：
   - `[Stats][Backpressure] high_pages=... low_pages=... gate_state=... gate_state_code=... no_op=...`
+
+## 7. 自适应背压 F3.2 静态诊断沉淀（来自 F3.2 验收）
+
+### 7.1 根因模型（按置信度排序）
+- 高置信度：门控状态迁移由 Shim 与 Worker 双路径持有，且 marker 语义不统一。
+  - Shim 可在等待循环内完成 `THROTTLED -> OPEN` 并唤醒 waiters，但当前主要输出 `event=exit_throttled`。
+  - Worker 的 `maybe_notify_backpressure_gate_open()` 在 `gate_state != THROTTLED` 时直接早退，导致 `event=notify_open` 易缺失且不可解释。
+- 中置信度：Worker 触发 `notify_open` 的前置条件过窄（强绑定 `reclaimed_pages > 0` 与 `used < low`），覆盖面不足。
+- 低置信度：配置边界（如未启用门控或 `low=0`）可导致 `notify_open` 天然不可达。
+
+### 7.2 观测语义统一约束
+- `event=notify_open` 必须定义为“门从 `THROTTLED` 进入 `OPEN` 且已触发唤醒”，与执行主体（Shim/Worker）解耦。
+- 统一要求输出 `source` 字段（至少区分 `source=worker` / `source=shim_wait_loop`），避免多写入者场景下的证据歧义。
+- 对所有早退路径补齐 `event=notify_open_skip`，至少包含：
+  - `reason=gate_not_throttled`
+  - `reason=used_not_below_low`
+  - `reason=cas_lost`
+- skip marker 需同时携带 `used/high/low/gate_state/wakeup_seq`，用于离线复盘。
+
+### 7.3 配置边界与 fail-fast 约束
+- 门控配置启用时必须满足 `high > low > 0`；不满足则进入 `event=invalid_backpressure_config` 快失败路径。
+- `gate_state=DISABLED` 仍保留 no-op 兼容语义，但日志需显式标识“当前模式不产出 notify_open”。
+
+### 7.4 对 F3.3/F3.4 的验证指引
+- F3.3 最小复现需要先固定可达水位（`high>low>0`），再构造至少一次 `THROTTLED -> OPEN` 转换。
+- 验收不再只看“Worker 是否打印 `notify_open`”，而是看“统一 `notify_open` 是否出现且 source 可解释”。
+- F3.4 回归应对齐比例指标：`enter_throttled`、`notify_open`、`timeout` 三者关系可解释，且 `timeout` 相较基线下降。
+
+## 8. G0.1 `READ_MISS rollback` 首读成功回归根因沉淀（来自 G0.1 验收）
+
+### 8.1 结论与边界
+- 唯一主根因：`FILE_CLOSE` 为异步消费，`fclose` 返回前没有“缓存回收完成”同步屏障；因此对象已 delete 但本地 `READY` 页仍可被首读命中，导致 `__RC1=0`。
+- 该问题属于“测试时序与回收可见性”缺口，不是 `READ_MISS` 主协议错误。
+- 最小修复边界：优先只改测试脚本时序，不改 Shim/Worker 主协议。
+
+### 8.2 关键状态机（写入 -> 关闭 -> 删除 -> 首读）
+1. 写入阶段：`shim_fwrite` 把目标页推进到 `PageState::READY`，`data_len` 有效。
+2. 关闭阶段：`shim_fclose` 仅把 `FILE_CLOSE` 事件入队后返回，不等待 Worker 完成回收。
+3. 删除阶段：脚本执行 `delete-object`，远端对象不可见。
+4. 首读阶段：`open(O_RDONLY)` 复用既有 `FileMeta`，`get_page_for_cursor()` 先命中本地 `READY` 页。
+5. 结果：`shim_fread` 直接内存拷贝成功返回，不触发 `READ_MISS`，`S3 GetObject Failed` 与 `__FIRST_READ_FAILED` 链路均不会出现。
+
+### 8.3 设计约束（供后续任务复用）
+- 不将 `fclose` 语义升级为“强同步 ACK”等待，以避免扩大对现有主链路延迟与锁序影响。
+- 测试层需显式引入“回收完成屏障”，再执行 delete + first read。
+- 建议屏障实现：轮询 `tachyon_recover list` 直到目标 key 收敛到 `Synced (S3)`（等价 `first_page_offset` 已清空）。
+
+### 8.4 验收 marker 约定
+- 屏障通过后再执行首读，期望链路恢复：
+  - `__FIRST_READ_FAILED=1`
+  - `__GREP_OK=1`
+  - `__CMP_OK=1`
+- 可新增脚本 marker：`__CACHE_RECLAIM_BARRIER_OK=1`，用于与原有 read-miss marker 解耦诊断。
+
+## 9. G0.2 `recovery_auto` orphan precheck 尺寸失配根因沉淀（来自 G0.2 验收）
+
+### 9.1 结论与边界
+- 唯一主根因：文件级互斥在运行态未启用（`per_file_locking_enabled=0`），导致 `recover-orphans` precheck 与并发写入同时读取/更新同一 `FileMeta`，`expected_size` 与 `actual_size` 落在不同写入 epoch。
+- 数值闭环：失配差值稳定为 `1048576`（1MiB），与 `test_recovery_auto.sh` 的 `dd bs=1M` 写粒度一致。
+- 该问题属于并发互斥未生效下的口径采样竞态，不是 CRC32 算法本身错误。
+
+### 9.2 关键状态机（写入 -> 元数据发布 -> precheck）
+1. `shim_fwrite` 先推进 `meta->file_size`（actual 口径）。
+2. 写调用尾部再发布 `file_crc32_file_size`（expected 口径）。
+3. `recover-orphans` precheck 读取 `expected_size=file_crc32_file_size` 与 `actual_size=meta->file_size` 做一致性判定。
+4. 当 precheck 与写入并发且无真实互斥时，会出现“actual 已前进一块、expected 仍旧值”的 1MiB 窗口失配。
+
+### 9.3 最小修复边界
+- 优先修复点：
+  - 在 Worker 启动路径显式启用 `PerFileRWLockTable`（`set_enabled(true)`）。
+  - 在 Worker/Recover 的 CRC32 precheck 日志补充统一尺寸 marker：`expected_size`、`actual_size`、`size_match`。
+- 明确不改动：
+  - 不改 S3 协议流程。
+  - 不改 `compute_file_crc32_snapshot` 算法。
+  - 不改 SHM layout 与页组织结构。
+
+### 9.4 验收口径（供 G0.3/G0.4 复用）
+- `recovery_auto` 普通分支与 cleanup 分支均需满足：
+  - `RC=0` 且 `[Recovery-Auto] PASS`。
+  - 不出现 `RECOVER_ORPHAN_PRECHECK][CRC32] MISMATCH`。
+  - 出现 `expected_size == actual_size` 且 `size_match=1` 的统一 marker。
+
+## 10. G0.4 锁超时抖动观察沉淀（来自 G0.4 验收）
+
+### 10.1 现象与定性
+- 现象：`recovery_auto` 在 `recover-orphans` 的 `RECOVER_ORPHAN_COMMIT` 阶段曾出现 `Failed to acquire per-file lock for commit: Connection timed out`。
+- 定性：该失败对应 Per-File 写锁争用下的 `ETIMEDOUT` fail-fast，重试后通过，当前判定为并发窗口抖动，不等同于 CRC 回归或数据损坏。
+
+### 10.2 触发窗口
+- 在 `test_recovery_auto.sh` 流程中，后台 `dd` 与 `recover-orphans` 对同一文件可能并发，形成写锁竞争窗口。
+- 竞争窗口出现时，precheck/commit 关键段可能遇到短时锁超时；窗口收敛后同轮可恢复通过。
+
+### 10.3 最小收敛策略
+- 测试侧优先：在 recover 前显式停止或等待后台 `dd` 退出，收窄竞争窗口。
+- 实现侧备选：对 recover commit 锁获取增加有限次短重试与退避，避免偶发超时直接放大为流程失败。
+- 参数侧复核：评估锁 `timeout/lease` 是否过紧，防止 `ETIMEDOUT` 常态化。
+
+### 10.4 调度准则
+- 若同轮全矩阵通过且锁超时可在有限重试内收敛，可放行当前里程碑，但必须登记为稳定性观察项。
+- 后续阶段（G1~G3）每轮回归需持续审计 `ETIMEDOUT` 频次，避免拆分期间放大锁竞争风险。
