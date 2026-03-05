@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-03-05 15:31 CST
+更新时间: 2026-03-05 15:32 CST
 
 ## Phase A: 基线稳定性（已完成）
 - [x] A1: `READ_MISS rollback` 单轮链路收口（`gating single` 通过）。
@@ -39,12 +39,21 @@
   - [x] F3.4: 在当前工作区复跑 F3 验收命令，提交 `__WRITE_RC`、`__STATS_RC` 与 marker grep 证据。
 - [x] F4: 新增背压最小回归脚本并验证（覆盖触发/解除/超时三类场景，输出固定 marker）。
 
-## Phase G: `s3_worker.cpp` 拆分重构（条件触发）
+## Phase G: `s3_worker.cpp` 拆分重构（受长尾门禁约束）
 - [x] G0: 拆分启动门槛达成（2026-03-05 已完成归因复核与全矩阵 6/6 通过，解除阻塞并进入 G1）。
   - [x] G0.1: 静态诊断 `test_read_miss_rollback.sh` 的 `first_read_expected_fail` 失败根因（`__MISS_INJECT_METHOD=delete` 后 `__RC1=0`），输出唯一根因假设与最小补丁建议（仅分析，不改代码）。
   - [x] G0.2: 静态诊断 `recovery_auto` 的 orphan precheck `expected_size != actual_size` 根因（`56623104` vs `57671680`），追踪尺寸来源与写入完成时序，输出最小补丁建议（仅分析，不改代码）。
   - [x] G0.3: 按 G0.1/G0.2 结论实施最小外科补丁并执行局部回归（`gating single` + `recovery_auto` 普通/cleanup 双分支已通过，功能口径达成）。
   - [x] G0.4: 在干净归因视图下完成 G0.3 改动范围一致性复核 + G0 全矩阵复验 + 失败信号审计（6/6 `RC=0`）；`per-file lock timeout` 抖动登记为后续稳定性观察项。
-- [ ] G1: 低风险先拆 `worker_s3_bootstrap.*`（桶校验/错误码映射/S3->Registry 同步），要求行为零变更且编译通过。
-- [ ] G2: 主收益拆 `worker_upload_pipeline.*`（CRC 预检 + MPU 管线 + 提交/收敛），要求 Worker/Recover 失败语义与锁序约束不退化。
-- [ ] G3: 收尾拆 `worker_cache_policy.*`（预取/驱逐/紧急 flush/read-miss 相关策略），并将 `s3_worker.cpp` 收敛为主循环与事件分发壳层。
+- [!] G1: 低风险先拆 `worker_s3_bootstrap.*`（桶校验/错误码映射/S3->Registry 同步），要求行为零变更且编译通过。（阻塞：先完成 H0/H1，建立长尾基线与统一观测口径）
+- [!] G2: 主收益拆 `worker_upload_pipeline.*`（CRC 预检 + MPU 管线 + 提交/收敛），要求 Worker/Recover 失败语义与锁序约束不退化。（阻塞：H2~H5 未完成，当前禁止在无尾延迟门禁下推进）
+- [!] G3: 收尾拆 `worker_cache_policy.*`（预取/驱逐/紧急 flush/read-miss 相关策略），并将 `s3_worker.cpp` 收敛为主循环与事件分发壳层。（阻塞：依赖 G2 + H5 通过）
+
+## Phase H: Per-File Lock 长尾延迟收敛（新增，优先级 P0）
+- [ ] H0: 定义长尾 SLO 与观测口径（至少覆盖 `lock_wait_ms` 的 `p50/p95/p99/p99.9`、`timeout_rate`、`retry_success_rate`），形成统一 marker/schema 草案。
+- [ ] H1: 落地最小观测埋点（Worker/Recover 锁等待路径），并提供低开销开关与样例日志，保证不改变现有失败语义。
+- [ ] H2: 测试侧收窄并发窗口（`test_recovery_auto.sh`），减少 `dd` 与 recover commit 的无效竞争，提交前后对比证据。
+- [ ] H3: 在 recover commit 路径落地“有限重试 + 退避”最小补丁，确保可恢复且不放大临界区。
+- [ ] H4: 复核并调优 `timeout/lease` 参数，提交参数依据与回归结果，避免 `ETIMEDOUT` 常态化。
+- [ ] H5: 建立长尾门禁回归（脚本化），把 `RC=0` 扩展为“功能通过 + 分位延迟阈值通过 + timeout 频率阈值通过”。
+- [ ] H6: 完成连续稳定性窗口审计（建议 24~48 小时）并出具是否解除 G1/G2/G3 阻塞的结论。
