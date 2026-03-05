@@ -84,7 +84,10 @@ void emit_obs_v1(std::ostream& os,
                  const char* phase,
                  const char* op,
                  uint32_t meta_offset,
+                 uint64_t owner_session,
+                 uint64_t lock_epoch,
                  uint64_t wait_ms,
+                 int timeout,
                  int retry_idx,
                  int retry_max,
                  const char* result,
@@ -99,7 +102,10 @@ void emit_obs_v1(std::ostream& os,
        << " phase=" << (phase ? phase : "unknown")
        << " op=" << (op ? op : "unknown")
        << " meta_offset=" << meta_offset
+       << " owner_session=" << owner_session
+       << " lock_epoch=" << lock_epoch
        << " wait_ms=" << wait_ms
+       << " timeout=" << timeout
        << " retry_idx=" << retry_idx
        << " retry_max=" << retry_max
        << " result=" << (result ? result : "unknown")
@@ -186,6 +192,44 @@ uint64_t recover_lock_owner_session_id(const SuperBlock* sb) {
     }
     const uint64_t session_id = sb->session_id.load(std::memory_order_acquire);
     return session_id ^ kRecoverPerFileOwnerTag;
+}
+
+bool is_valid_meta_offset(const SuperBlock* sb, uint32_t meta_offset);
+
+struct PerFileLockObsSnapshot {
+    uint64_t owner_session = 0;
+    uint64_t lock_epoch = 0;
+};
+
+PerFileLockObsSnapshot snapshot_per_file_lock_obs(const SuperBlock* sb, uint32_t meta_offset) {
+    PerFileLockObsSnapshot snapshot;
+    if (!sb || meta_offset == TachyonConfig::NULL_OFFSET) {
+        return snapshot;
+    }
+    if (sb->per_file_locking_enabled.load(std::memory_order_acquire) == 0 ||
+        sb->per_file_lock_area_offset == TachyonConfig::NULL_OFFSET ||
+        sb->per_file_lock_area_capacity == 0) {
+        return snapshot;
+    }
+    if (!is_valid_meta_offset(sb, meta_offset)) {
+        return snapshot;
+    }
+
+    const uint32_t delta = meta_offset - sb->meta_area_offset;
+    if (delta % sizeof(FileMeta) != 0) {
+        return snapshot;
+    }
+    const uint32_t slot = delta / sizeof(FileMeta);
+    if (slot >= sb->per_file_lock_area_capacity || slot >= sb->max_files) {
+        return snapshot;
+    }
+
+    const auto* base = reinterpret_cast<const char*>(sb);
+    const auto* table = reinterpret_cast<const PerFileRWLock*>(base + sb->per_file_lock_area_offset);
+    const PerFileRWLock* lock = table + slot;
+    snapshot.owner_session = lock->owner_session_id.load(std::memory_order_acquire);
+    snapshot.lock_epoch = lock->lock_epoch.load(std::memory_order_acquire);
+    return snapshot;
 }
 
 bool verify_per_file_lock_order(const char* stage, uint32_t meta_offset) {
@@ -295,10 +339,15 @@ bool acquire_per_file_write_guard_with_obs(PerFileRWLockTable* lock_table,
         return acquire_per_file_write_guard(lock_table, sb, meta_offset, stage, out_guard);
     }
 
+    const uint64_t requested_owner_session = recover_lock_owner_session_id(sb);
     const auto begin = std::chrono::steady_clock::now();
     const bool acquired =
         acquire_per_file_write_guard(lock_table, sb, meta_offset, stage, out_guard);
     const int lock_errno = acquired ? 0 : errno;
+    const int timeout = (!acquired && lock_errno == ETIMEDOUT) ? 1 : 0;
+    const PerFileLockObsSnapshot snapshot = snapshot_per_file_lock_obs(sb, meta_offset);
+    const uint64_t owner_session =
+        (snapshot.owner_session != 0) ? snapshot.owner_session : (acquired ? requested_owner_session : 0);
     emit_obs_v1(acquired ? std::cout : std::cerr,
                 "[Recover]",
                 "recover",
@@ -306,7 +355,10 @@ bool acquire_per_file_write_guard_with_obs(PerFileRWLockTable* lock_table,
                 phase,
                 "per_file_write_lock",
                 meta_offset,
+                owner_session,
+                snapshot.lock_epoch,
                 elapsed_wait_ms(begin),
+                timeout,
                 retry_idx,
                 retry_max,
                 acquired ? "ok" : "fail",
@@ -636,6 +688,7 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
                                                  : std::chrono::steady_clock::time_point{};
     const auto outcome = s3_client.PutObject(request);
     if (lock_obs_enabled()) {
+        const PerFileLockObsSnapshot snapshot = snapshot_per_file_lock_obs(sb, meta_offset);
         emit_obs_v1(outcome.IsSuccess() ? std::cout : std::cerr,
                     "[Recover]",
                     "recover",
@@ -643,7 +696,10 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
                     "recover_orphans_upload",
                     "put_object",
                     meta_offset,
+                    snapshot.owner_session,
+                    snapshot.lock_epoch,
                     elapsed_wait_ms(upload_begin),
+                    0,
                     0,
                     0,
                     outcome.IsSuccess() ? "ok" : "fail",

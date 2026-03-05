@@ -150,6 +150,23 @@ wait_for_pool_usage_gt_zero() {
   done
 }
 
+wait_for_pid_exit_with_timeout() {
+  local pid="$1"
+  local timeout_s="$2"
+  local start_ts now elapsed
+  start_ts="$(date +%s)"
+  while kill -0 "${pid}" >/dev/null 2>&1; do
+    now="$(date +%s)"
+    elapsed=$((now - start_ts))
+    if (( elapsed >= timeout_s )); then
+      return 1
+    fi
+    sleep 0.1
+  done
+  wait "${pid}" 2>/dev/null || true
+  return 0
+}
+
 verify_s3_object_exists() {
   local bucket object_key endpoint
   bucket="${S3_BUCKET:-tachyon-data}"
@@ -233,6 +250,28 @@ kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
 wait "${WORKER_PID}" 2>/dev/null || true
 WORKER_PID=""
 sleep 0.5
+
+dd_barrier_applied=0
+dd_alive_before_recover=0
+dd_barrier_timeout_s="${RECOVERY_AUTO_DD_BARRIER_TIMEOUT_S:-10}"
+if [[ -n "${DD_PID}" ]]; then
+  kill -TERM "${DD_PID}" >/dev/null 2>&1 || true
+  if wait_for_pid_exit_with_timeout "${DD_PID}" "${dd_barrier_timeout_s}"; then
+    dd_barrier_applied=1
+    DD_PID=""
+  else
+    dd_alive_before_recover=1
+  fi
+else
+  dd_barrier_applied=1
+fi
+echo "__DD_BARRIER_APPLIED=${dd_barrier_applied}"
+echo "__DD_ALIVE_BEFORE_RECOVER=${dd_alive_before_recover}"
+if (( dd_alive_before_recover == 1 )); then
+  echo "[Recovery-Auto] ERROR: dd barrier timeout; dd still alive after TERM+wait (timeout=${dd_barrier_timeout_s}s, pid=${DD_PID})." >&2
+  ps -o pid=,ppid=,stat=,etime=,cmd= -p "${DD_PID}" >&2 || true
+  exit 1
+fi
 
 echo "[Recovery-Auto] Step 6: verify dirty orphan, recover, and verify S3..."
 stats_after_kill="$(stats_snapshot)"

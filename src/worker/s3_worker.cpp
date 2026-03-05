@@ -133,7 +133,10 @@ void emit_obs_v1(std::ostream& os,
                  const char* phase,
                  const char* op,
                  uint32_t meta_offset,
+                 uint64_t owner_session,
+                 uint64_t lock_epoch,
                  uint64_t wait_ms,
+                 int timeout,
                  int retry_idx,
                  int retry_max,
                  const char* result,
@@ -148,7 +151,10 @@ void emit_obs_v1(std::ostream& os,
        << " phase=" << (phase ? phase : "unknown")
        << " op=" << (op ? op : "unknown")
        << " meta_offset=" << meta_offset
+       << " owner_session=" << owner_session
+       << " lock_epoch=" << lock_epoch
        << " wait_ms=" << wait_ms
+       << " timeout=" << timeout
        << " retry_idx=" << retry_idx
        << " retry_max=" << retry_max
        << " result=" << (result ? result : "unknown")
@@ -457,6 +463,42 @@ uint64_t worker_lock_owner_session_id(const SuperBlock* sb) {
     return session_id ^ kWorkerPerFileOwnerTag;
 }
 
+struct PerFileLockObsSnapshot {
+    uint64_t owner_session = 0;
+    uint64_t lock_epoch = 0;
+};
+
+PerFileLockObsSnapshot snapshot_per_file_lock_obs(const SuperBlock* sb, uint32_t meta_offset) {
+    PerFileLockObsSnapshot snapshot;
+    if (!sb || meta_offset == TachyonConfig::NULL_OFFSET) {
+        return snapshot;
+    }
+    if (sb->per_file_locking_enabled.load(std::memory_order_acquire) == 0 ||
+        sb->per_file_lock_area_offset == TachyonConfig::NULL_OFFSET ||
+        sb->per_file_lock_area_capacity == 0) {
+        return snapshot;
+    }
+    if (!is_valid_meta_offset(sb, meta_offset)) {
+        return snapshot;
+    }
+
+    const uint32_t delta = meta_offset - sb->meta_area_offset;
+    if (delta % sizeof(FileMeta) != 0) {
+        return snapshot;
+    }
+    const uint32_t slot = delta / sizeof(FileMeta);
+    if (slot >= sb->per_file_lock_area_capacity || slot >= sb->max_files) {
+        return snapshot;
+    }
+
+    const auto* base = reinterpret_cast<const char*>(sb);
+    const auto* table = reinterpret_cast<const PerFileRWLock*>(base + sb->per_file_lock_area_offset);
+    const PerFileRWLock* lock = table + slot;
+    snapshot.owner_session = lock->owner_session_id.load(std::memory_order_acquire);
+    snapshot.lock_epoch = lock->lock_epoch.load(std::memory_order_acquire);
+    return snapshot;
+}
+
 bool verify_per_file_lock_order(const char* reason_tag, uint32_t meta_offset) {
     if (g_worker_allocator_lock_depth == 0) {
         return true;
@@ -550,10 +592,15 @@ bool acquire_per_file_write_guard_with_obs(PerFileRWLockTable* lock_table,
         return acquire_per_file_write_guard(lock_table, sb, meta_offset, reason_tag, out_guard);
     }
 
+    const uint64_t requested_owner_session = worker_lock_owner_session_id(sb);
     const auto begin = std::chrono::steady_clock::now();
     const bool acquired =
         acquire_per_file_write_guard(lock_table, sb, meta_offset, reason_tag, out_guard);
     const int lock_errno = acquired ? 0 : errno;
+    const int timeout = (!acquired && lock_errno == ETIMEDOUT) ? 1 : 0;
+    const PerFileLockObsSnapshot snapshot = snapshot_per_file_lock_obs(sb, meta_offset);
+    const uint64_t owner_session =
+        (snapshot.owner_session != 0) ? snapshot.owner_session : (acquired ? requested_owner_session : 0);
     const char* prefix_tag = legacy_tag ? legacy_tag : reason_tag;
     const std::string prefix = std::string("[Upload][") + (prefix_tag ? prefix_tag : "UNKNOWN") + "]";
     emit_obs_v1(acquired ? std::cout : std::cerr,
@@ -563,7 +610,10 @@ bool acquire_per_file_write_guard_with_obs(PerFileRWLockTable* lock_table,
                 phase,
                 "per_file_write_lock",
                 meta_offset,
+                owner_session,
+                snapshot.lock_epoch,
                 elapsed_wait_ms(begin),
+                timeout,
                 retry_idx,
                 retry_max,
                 acquired ? "ok" : "fail",
