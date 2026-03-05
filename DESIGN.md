@@ -1,6 +1,6 @@
 # DESIGN
 
-更新时间: 2026-03-05 15:31 CST
+更新时间: 2026-03-05 16:04 CST
 
 ## 1. Per-File RW-Lock 基础设施设计沉淀（来自 E1 验收）
 
@@ -284,3 +284,48 @@
 ### 10.4 调度准则
 - 若同轮全矩阵通过且锁超时可在有限重试内收敛，可放行当前里程碑，但必须登记为稳定性观察项。
 - 后续阶段（G1~G3）每轮回归需持续审计 `ETIMEDOUT` 频次，避免拆分期间放大锁竞争风险。
+
+## 11. Phase H0 长尾 SLO 与统一观测口径沉淀（来自 H0 验收）
+
+### 11.1 SLO 分组与阈值（首版）
+- 分组一：`upload_precheck`
+  - `lock_wait_ms(p50/p95/p99/p99.9) <= 3/20/80/180 ms`
+  - `timeout_rate <= 0.10%`（15 分钟滚动窗口）
+  - `retry_success_rate >= 99.0%`（1 小时窗口，`retry_triggered >= 20` 才参与失败判定）
+- 分组二：`fsync_file_close_precheck`
+  - `lock_wait_ms(p50/p95/p99/p99.9) <= 5/25/100/220 ms`
+  - `timeout_rate <= 0.20%`（15 分钟滚动窗口）
+  - `retry_success_rate >= 98.0%`（1 小时窗口，`retry_triggered >= 20` 才参与失败判定）
+- 分组三：`recover_commit`
+  - `lock_wait_ms(p50/p95/p99/p99.9) <= 8/40/120/230 ms`
+  - `timeout_rate <= 0.50%`（15 分钟滚动窗口）
+  - `retry_success_rate >= 95.0%`（1 小时窗口，`retry_triggered >= 10` 才参与失败判定）
+
+### 11.2 指标定义与统计纪律
+- `lock_wait_ms`：单次 `try_acquire_write` 从调用到返回的耗时。
+- `timeout_rate`：`result=timeout` 次数 / 总请求次数（按路径分组）。
+- `retry_success_rate`：`success_after_retry / retry_triggered`（仅统计 `retry_idx > 0` 事件）。
+- 分位失败判定：任一分位在连续 3 个窗口超阈值即判定 SLO 失败。
+
+### 11.3 统一观测 schema（`obs_v1`）
+- 最小字段集合：
+  - `ts_ms`、`component`、`path`、`phase`、`op`
+  - `meta_offset`、`file`
+  - `wait_ms`、`retry_idx`、`retry_max`
+  - `result`、`errno`、`run_id`
+- `component` 约束为 `worker|recover`；`result` 约束为 `ok|timeout|error`。
+- `path` 约束为 `upload_precheck|fsync_file_close_precheck|recover_commit`。
+
+### 11.4 兼容策略（保护现有脚本锚点）
+- 现有日志前缀与正文保持不变（如 `[Upload][FSYNC] ...`、`[Recover] ...`、`[Stats] ...`）。
+- 新字段仅追加为后缀段：`| obs_v1 key=value ...`，禁止替换旧字符串。
+- 冻结 `tachyon_recover stats` 既有文本格式，确保 `tests/scripts/test_recovery_auto.sh` 的 grep/sed 规则不回归。
+
+### 11.5 H1 最小实施边界与非目标
+- H1 必改文件与职责：
+  - `src/worker/s3_worker.cpp`：补齐锁等待 `wait_ms/result/errno` 与上传重试 `retry_idx/retry_max` 观测输出。
+  - `src/tools/tachyon_recover.cpp`：在 precheck/upload/commit 关键段补齐同口径 marker 与汇总计数。
+- H1 非目标（本轮不做）：
+  - 不改 `core/per_file_rwlock.hpp` 锁算法与 lease/timeout 机制。
+  - 不改 ring-buffer 协议与 `main()` 事件顺序。
+  - 不改 recover 语义级流程（如两阶段提交或大规模重写重试链路）。

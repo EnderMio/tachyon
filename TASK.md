@@ -1,33 +1,35 @@
 # 当前任务 (Task)
 
 ## 任务背景
-在最新调度中，项目目标从“功能正确 + 可恢复”升级为“低延迟 + 长尾可控”。
-`PLAN.md` 已新增 `Phase H (P0)`，当前首个待执行项为 `H0`：先定义长尾 SLO 与统一观测口径，避免在缺乏量化基线时直接推进实现改动。
+`PLAN.md` 中 `Phase H (P0)` 的 `H0` 已验收完成，已形成长尾 SLO 与统一 `obs_v1` 观测口径。
+当前进入 `H1`：在不改变现有失败语义与脚本兼容性的前提下，为 Worker/Recover 的锁等待关键路径落地最小观测埋点，为后续 H2~H5 提供真实分位数据基础。
 
 ## 执行步骤
-1. 现状静态盘点（只读分析）：
-   - 梳理 `src/worker/s3_worker.cpp`、`src/tools/tachyon_recover.cpp`、`tests/scripts/test_recovery_auto.sh` 中与锁等待/超时/重试相关的现有日志与语义。
-   - 在报告中给出证据（文件路径 + 行号 + 现有字段）。
-2. 产出 H0 的 SLO 草案（必须量化）：
-   - 至少覆盖指标：`lock_wait_ms` 的 `p50/p95/p99/p99.9`、`timeout_rate`、`retry_success_rate`。
-   - 指标按关键路径分组：至少区分 `upload precheck`、`fsync/file_close precheck`、`recover commit`。
-3. 定义统一观测口径与 marker/schema：
-   - 给出统一日志字段集合（示例：`path`、`meta_offset`、`phase`、`wait_ms`、`retry_idx`、`retry_max`、`result`、`errno`）。
-   - 给出兼容策略：如何与现有 marker 共存，避免破坏现有脚本 grep。
-4. 输出 H1 最小实施边界（仅计划，不改代码）：
-   - 明确 H1 需要改动的最小文件清单与每个文件职责。
-   - 明确“本轮不做”的高风险改动边界（如锁算法重写、协议语义改造）。
-5. 在反馈区追加完整分析报告：
-   - SLO 表格（指标名、阈值、统计窗口、失败判定）。
-   - 统一 schema 与样例日志行（建议格式）。
-   - H1 改动边界清单与风险说明。
+1. 仅在最小边界内改码（禁止越界）：
+   - 允许修改：`src/worker/s3_worker.cpp`、`src/tools/tachyon_recover.cpp`。
+   - 不允许修改：锁算法实现（如 `core/per_file_rwlock.hpp`）、事件协议、测试脚本断言逻辑。
+2. 在以下关键路径补齐 `obs_v1` 追加式 marker（保留旧前缀，不替换旧日志正文）：
+   - `worker/upload precheck`
+   - `worker/fsync/file_close precheck`（含 ack/reclaim 相关锁等待点）
+   - `recover/recover-orphans commit`（含 precheck/upload/commit 关键锁点）
+3. 埋点字段至少包含：
+   - `component`、`path`、`phase`、`op`、`meta_offset`、`wait_ms`、`retry_idx`、`retry_max`、`result`、`errno`。
+   - 锁等待耗时必须覆盖成功与失败两条路径，确保后续可计算分位数。
+4. 提供低开销开关并默认关闭：
+   - 建议使用环境变量开关（例如 `TACHYON_LOCK_OBS_ENABLE`），默认不输出新增字段或只输出最小必要字段。
+   - 开启后输出格式必须为追加段：`| obs_v1 key=value ...`。
+5. 完成本地验证并在反馈区给出证据：
+   - 构建验证：`cmake -S . -B build && cmake --build build -j`。
+   - 运行最小回归：`source tachyon.env && bash tests/scripts/test_recovery_auto.sh`（若环境受限需注明并给等价证据）。
+   - 提供样例日志（至少 3 行，覆盖 worker + recover，且包含 `obs_v1` 字段）。
+   - 提供兼容性证据：证明旧 marker 前缀（如 `[Upload][FSYNC]`、`[Recover]`、`[Stats]`）仍可 grep 命中。
 
 ## 验收标准
-- [ ] 提供可执行的 H0 SLO 草案，包含 `p50/p95/p99/p99.9`、`timeout_rate`、`retry_success_rate`，并按关键路径分组。
-- [ ] 提供统一 marker/schema 方案，字段定义完整且包含与现有日志兼容策略。
-- [ ] 提供 H1 的最小改动边界（文件清单 + 职责 + 非目标边界）。
-- [ ] 报告包含可复核静态证据（文件路径 + 行号）。
-- [ ] 本轮不得修改业务代码与测试脚本（仅允许在 `TASK.md` 反馈区追加报告）。
+- [ ] `src/worker/s3_worker.cpp` 与 `src/tools/tachyon_recover.cpp` 完成 H1 最小观测埋点，且默认低开销关闭，不改变既有错误码与控制流语义。
+- [ ] 新增日志采用 `| obs_v1 key=value` 追加式格式，字段覆盖 `wait_ms/result/errno` 与重试维度，且成功/失败路径均有观测。
+- [ ] 构建命令通过（`RC=0`），并提交最小回归或等价受限说明。
+- [ ] 提供样例日志与 grep 证据，证明“新增可观测字段可用 + 旧脚本锚点未破坏”。
+- [ ] 本轮改动边界符合任务要求（仅目标源码文件 + `TASK.md` 追加反馈）。
 
 ---
 ## Worker 反馈区
