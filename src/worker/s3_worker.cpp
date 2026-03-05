@@ -9,6 +9,7 @@
 #include <array>
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <climits>
 #include <condition_variable>
 #include <cstddef>
@@ -52,6 +53,7 @@
 #include "core/file_registry.hpp"
 #include "core/file_crc32.hpp"
 #include "core/per_file_rwlock.hpp"
+#include "core/backpressure.hpp"
 
 std::atomic<bool> g_running{true};
 
@@ -82,6 +84,77 @@ constexpr uint64_t kPerFileWriteLeaseNs = 500ULL * 1000ULL * 1000ULL;
 constexpr uint64_t kWorkerPerFileOwnerTag = 0x574F524B45520000ULL; // "WORKER"
 
 thread_local uint32_t g_worker_allocator_lock_depth = 0;
+
+bool parse_obs_env_flag(const char* value) {
+    if (!value || value[0] == '\0') {
+        return false;
+    }
+
+    std::string normalized(value);
+    std::transform(
+        normalized.begin(),
+        normalized.end(),
+        normalized.begin(),
+        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on";
+}
+
+bool lock_obs_enabled() {
+    static const bool enabled = parse_obs_env_flag(std::getenv("TACHYON_LOCK_OBS_ENABLE"));
+    return enabled;
+}
+
+uint64_t elapsed_wait_ms(const std::chrono::steady_clock::time_point& begin) {
+    const auto delta = std::chrono::steady_clock::now() - begin;
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(delta).count());
+}
+
+std::string sanitize_obs_value(const std::string& raw) {
+    if (raw.empty()) {
+        return "NA";
+    }
+
+    std::string sanitized;
+    sanitized.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (std::isalnum(ch) || ch == '/' || ch == '.' || ch == '_' || ch == '-' || ch == ':') {
+            sanitized.push_back(static_cast<char>(ch));
+        } else {
+            sanitized.push_back('_');
+        }
+    }
+    return sanitized.empty() ? "NA" : sanitized;
+}
+
+void emit_obs_v1(std::ostream& os,
+                 const std::string& legacy_prefix,
+                 const char* component,
+                 const std::string& path,
+                 const char* phase,
+                 const char* op,
+                 uint32_t meta_offset,
+                 uint64_t wait_ms,
+                 int retry_idx,
+                 int retry_max,
+                 const char* result,
+                 int err_code) {
+    if (!lock_obs_enabled()) {
+        return;
+    }
+
+    os << legacy_prefix
+       << " | obs_v1 component=" << (component ? component : "unknown")
+       << " path=" << sanitize_obs_value(path)
+       << " phase=" << (phase ? phase : "unknown")
+       << " op=" << (op ? op : "unknown")
+       << " meta_offset=" << meta_offset
+       << " wait_ms=" << wait_ms
+       << " retry_idx=" << retry_idx
+       << " retry_max=" << retry_max
+       << " result=" << (result ? result : "unknown")
+       << " errno=" << err_code
+       << std::endl;
+}
 
 class WorkerAllocatorLockGuard {
 public:
@@ -463,6 +536,44 @@ bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
     return false;
 }
 
+bool acquire_per_file_write_guard_with_obs(PerFileRWLockTable* lock_table,
+                                           const SuperBlock* sb,
+                                           uint32_t meta_offset,
+                                           const char* reason_tag,
+                                           const char* legacy_tag,
+                                           const char* phase,
+                                           const std::string& path,
+                                           int retry_idx,
+                                           int retry_max,
+                                           PerFileWriteGuard* out_guard) {
+    if (!lock_obs_enabled()) {
+        return acquire_per_file_write_guard(lock_table, sb, meta_offset, reason_tag, out_guard);
+    }
+
+    const auto begin = std::chrono::steady_clock::now();
+    const bool acquired =
+        acquire_per_file_write_guard(lock_table, sb, meta_offset, reason_tag, out_guard);
+    const int lock_errno = acquired ? 0 : errno;
+    const char* prefix_tag = legacy_tag ? legacy_tag : reason_tag;
+    const std::string prefix = std::string("[Upload][") + (prefix_tag ? prefix_tag : "UNKNOWN") + "]";
+    emit_obs_v1(acquired ? std::cout : std::cerr,
+                prefix,
+                "worker",
+                path,
+                phase,
+                "per_file_write_lock",
+                meta_offset,
+                elapsed_wait_ms(begin),
+                retry_idx,
+                retry_max,
+                acquired ? "ok" : "fail",
+                lock_errno);
+    if (!acquired) {
+        errno = lock_errno;
+    }
+    return acquired;
+}
+
 bool is_valid_page_offset(const SuperBlock* sb, uint32_t page_offset) {
     const uint64_t start = page_desc_area_start(sb);
     const uint64_t end = start + static_cast<uint64_t>(sb->total_pages) * sizeof(Page);
@@ -625,11 +736,14 @@ bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
         publish_file_crc32_metadata(meta, computed_crc32, meta->file_size);
         std::cout << "[Upload][" << reason_tag << "][CRC32] Seeded CRC32 metadata for "
                   << key_name << " (crc32=" << computed_crc32
-                  << ", size=" << meta->file_size << ")" << std::endl;
+                  << ", expected_size=" << meta->file_size
+                  << ", actual_size=" << meta->file_size
+                  << ", size_match=1)" << std::endl;
         return true;
     }
 
-    if (expected_size != meta->file_size || expected_crc32 != computed_crc32) {
+    const bool size_match = (expected_size == meta->file_size);
+    if (!size_match || expected_crc32 != computed_crc32) {
         errno = EILSEQ;
         std::cerr << "[Upload][" << reason_tag << "][CRC32] MISMATCH for "
                   << key_name
@@ -637,6 +751,7 @@ bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
                   << ", expected_size=" << expected_size
                   << ", actual_crc32=" << computed_crc32
                   << ", actual_size=" << meta->file_size
+                  << ", size_match=" << (size_match ? 1 : 0)
                   << ")" << std::endl;
         return false;
     }
@@ -644,7 +759,9 @@ bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
     std::cout << "[Upload][" << reason_tag << "][CRC32] verified for "
               << key_name
               << " (crc32=" << computed_crc32
-              << ", size=" << meta->file_size << ")" << std::endl;
+              << ", expected_size=" << expected_size
+              << ", actual_size=" << meta->file_size
+              << ", size_match=1)" << std::endl;
     return true;
 }
 
@@ -1623,8 +1740,19 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     std::lock_guard<std::mutex> upload_guard(*upload_lock);
 
     PerFileRWLockTable lock_table(shm.get_base());
+    const std::string obs_path = meta->filename;
     PerFileWriteGuard precheck_guard;
-    if (!acquire_per_file_write_guard(&lock_table, sb, meta_offset, reason_tag, &precheck_guard)) {
+    if (!acquire_per_file_write_guard_with_obs(
+            &lock_table,
+            sb,
+            meta_offset,
+            reason_tag,
+            reason_tag,
+            "upload_precheck",
+            obs_path,
+            0,
+            0,
+            &precheck_guard)) {
         std::cerr << "[Upload][" << reason_tag << "] Failed to acquire per-file lock for precheck: "
                   << std::strerror(errno) << " (meta_offset=" << meta_offset << ")" << std::endl;
         return false;
@@ -2102,6 +2230,48 @@ bool is_low_value_page_for_eviction(const FileMeta* meta, uint32_t page_idx) {
     return abs_delta > kFallbackKeepWindowPages;
 }
 
+uint32_t read_used_pages_with_allocator_lock(SuperBlock* sb) {
+    if (!sb) {
+        return 0;
+    }
+    WorkerAllocatorLockGuard guard(sb->allocator_lock);
+    return sb->used_pages;
+}
+
+void maybe_notify_backpressure_gate_open(SuperBlock* sb, const char* source_tag) {
+    if (!sb) {
+        return;
+    }
+
+    const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
+    if (snapshot.gate_state != BackpressureGateState::THROTTLED) {
+        return;
+    }
+
+    const uint32_t used_pages = read_used_pages_with_allocator_lock(sb);
+    if (used_pages >= snapshot.low_watermark_pages) {
+        return;
+    }
+
+    BackpressureGateState expected = BackpressureGateState::THROTTLED;
+    if (!sb->backpressure_gate_state.compare_exchange_strong(expected,
+                                                             BackpressureGateState::OPEN,
+                                                             std::memory_order_acq_rel,
+                                                             std::memory_order_acquire)) {
+        return;
+    }
+
+    const uint32_t wakeup_seq = notify_backpressure_waiters(sb);
+    std::cout << "[Worker][Backpressure] event=notify_open source="
+              << (source_tag ? source_tag : "unknown")
+              << " used_pages=" << used_pages
+              << " high_pages=" << snapshot.high_watermark_pages
+              << " low_pages=" << snapshot.low_watermark_pages
+              << " wakeup_seq=" << wakeup_seq
+              << " gate_state=" << backpressure_gate_state_to_cstr(BackpressureGateState::OPEN)
+              << std::endl;
+}
+
 uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
                                      SuperBlock* sb,
                                      PageAllocator& allocator,
@@ -2351,6 +2521,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         std::cout << "[SPEAR][Evict] Reclaimed " << reclaimed_clean
                   << " clean pages. Free pool: " << allocator.get_free_count()
                   << "/" << total_pages << std::endl;
+        maybe_notify_backpressure_gate_open(sb, "adaptive_clean");
     }
 
     if (allocator.get_free_count() >= target_free_pages) {
@@ -2395,6 +2566,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         std::cout << "[SPEAR][Evict] Reclaimed " << reclaimed_after_flush
                   << " pages after emergency flush. Free pool: " << allocator.get_free_count()
                   << "/" << total_pages << std::endl;
+        maybe_notify_backpressure_gate_open(sb, "adaptive_after_flush");
     }
 }
 
@@ -2751,6 +2923,15 @@ int main() {
         std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_flush_time_by_meta;
         MPURuntimeContext mpu_ctx;
         PerFileRWLockTable per_file_lock_table(shm.get_base());
+        per_file_lock_table.set_enabled(true);
+        std::cout << "__PER_FILE_RWLOCK_ENABLED="
+                  << (per_file_lock_table.is_enabled() ? 1 : 0) << std::endl;
+        if (!per_file_lock_table.is_enabled()) {
+            std::cerr << "[Worker][PerFileRWLock] WARNING: lock table cannot be enabled"
+                      << " (offset=" << sb->per_file_lock_area_offset
+                      << ", capacity=" << sb->per_file_lock_area_capacity
+                      << ")." << std::endl;
+        }
 
         BackgroundFlushPool* mpu_part_pool_ptr = nullptr;
         BackgroundFlushPool mpu_part_pool(
@@ -2863,13 +3044,19 @@ int main() {
                     int sync_errno = 0;
                     bool has_active_upload = false;
                     bool is_file_dirty = false;
+                    const std::string fsync_obs_path = meta->filename;
                     {
                         PerFileWriteGuard fsync_guard;
-                        if (!acquire_per_file_write_guard(
+                        if (!acquire_per_file_write_guard_with_obs(
                                 &per_file_lock_table,
                                 sb,
                                 meta_offset,
                                 "FSYNC",
+                                "FSYNC",
+                                "fsync_precheck",
+                                fsync_obs_path,
+                                0,
+                                0,
                                 &fsync_guard)) {
                             success = false;
                             sync_errno = errno;
@@ -2907,11 +3094,16 @@ int main() {
 
                     if (success) {
                         PerFileWriteGuard ack_guard;
-                        if (!acquire_per_file_write_guard(
+                        if (!acquire_per_file_write_guard_with_obs(
                                 &per_file_lock_table,
                                 sb,
                                 meta_offset,
                                 "FSYNC_ACK",
+                                "FSYNC",
+                                "fsync_ack",
+                                fsync_obs_path,
+                                0,
+                                0,
                                 &ack_guard)) {
                             success = false;
                             sync_errno = errno;
@@ -2946,13 +3138,20 @@ int main() {
                     bool has_cached_pages = false;
                     bool is_file_dirty = false;
                     bool has_active_upload = false;
+                    bool reclaimed_pages = false;
+                    const std::string file_close_obs_path = meta->filename;
                     {
                         PerFileWriteGuard close_guard;
-                        if (!acquire_per_file_write_guard(
+                        if (!acquire_per_file_write_guard_with_obs(
                                 &per_file_lock_table,
                                 sb,
                                 meta_offset,
                                 "FILE_CLOSE",
+                                "FILE_CLOSE",
+                                "file_close_precheck",
+                                file_close_obs_path,
+                                0,
+                                0,
                                 &close_guard)) {
                             std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for precheck: "
                                       << std::strerror(errno)
@@ -3005,11 +3204,16 @@ int main() {
 
                         {
                             PerFileWriteGuard reclaim_guard;
-                            if (!acquire_per_file_write_guard(
+                            if (!acquire_per_file_write_guard_with_obs(
                                     &per_file_lock_table,
                                     sb,
                                     meta_offset,
                                     "FILE_CLOSE_RECLAIM",
+                                    "FILE_CLOSE",
+                                    "file_close_reclaim",
+                                    file_close_obs_path,
+                                    0,
+                                    0,
                                     &reclaim_guard)) {
                                 std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for reclaim: "
                                           << std::strerror(errno)
@@ -3033,7 +3237,12 @@ int main() {
                                 allocator.deallocate_chain(meta->first_page_offset);
                                 meta->first_page_offset = TachyonConfig::NULL_OFFSET;
                                 meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+                                reclaimed_pages = true;
                             }
+                        }
+
+                        if (reclaimed_pages) {
+                            maybe_notify_backpressure_gate_open(sb, "file_close");
                         }
 
                         std::cout << "[Resource] Memory Pool: " << allocator.get_free_count()

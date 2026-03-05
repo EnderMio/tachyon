@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <cctype>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -34,6 +35,77 @@ constexpr uint64_t kPerFileWriteLeaseNs = 500ULL * 1000ULL * 1000ULL;
 constexpr uint64_t kRecoverPerFileOwnerTag = 0x5245434F56455200ULL; // "RECOVER"
 
 thread_local uint32_t g_recover_allocator_lock_depth = 0;
+
+bool parse_obs_env_flag(const char* value) {
+    if (!value || value[0] == '\0') {
+        return false;
+    }
+
+    std::string normalized(value);
+    std::transform(
+        normalized.begin(),
+        normalized.end(),
+        normalized.begin(),
+        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on";
+}
+
+bool lock_obs_enabled() {
+    static const bool enabled = parse_obs_env_flag(std::getenv("TACHYON_LOCK_OBS_ENABLE"));
+    return enabled;
+}
+
+uint64_t elapsed_wait_ms(const std::chrono::steady_clock::time_point& begin) {
+    const auto delta = std::chrono::steady_clock::now() - begin;
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(delta).count());
+}
+
+std::string sanitize_obs_value(const std::string& raw) {
+    if (raw.empty()) {
+        return "NA";
+    }
+
+    std::string sanitized;
+    sanitized.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (std::isalnum(ch) || ch == '/' || ch == '.' || ch == '_' || ch == '-' || ch == ':') {
+            sanitized.push_back(static_cast<char>(ch));
+        } else {
+            sanitized.push_back('_');
+        }
+    }
+    return sanitized.empty() ? "NA" : sanitized;
+}
+
+void emit_obs_v1(std::ostream& os,
+                 const char* legacy_prefix,
+                 const char* component,
+                 const std::string& path,
+                 const char* phase,
+                 const char* op,
+                 uint32_t meta_offset,
+                 uint64_t wait_ms,
+                 int retry_idx,
+                 int retry_max,
+                 const char* result,
+                 int err_code) {
+    if (!lock_obs_enabled()) {
+        return;
+    }
+
+    os << (legacy_prefix ? legacy_prefix : "[Recover]")
+       << " | obs_v1 component=" << (component ? component : "unknown")
+       << " path=" << sanitize_obs_value(path)
+       << " phase=" << (phase ? phase : "unknown")
+       << " op=" << (op ? op : "unknown")
+       << " meta_offset=" << meta_offset
+       << " wait_ms=" << wait_ms
+       << " retry_idx=" << retry_idx
+       << " retry_max=" << retry_max
+       << " result=" << (result ? result : "unknown")
+       << " errno=" << err_code
+       << std::endl;
+}
 
 class AwsSdkGuard {
 public:
@@ -208,6 +280,41 @@ bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
 
     errno = ETIMEDOUT;
     return false;
+}
+
+bool acquire_per_file_write_guard_with_obs(PerFileRWLockTable* lock_table,
+                                           const SuperBlock* sb,
+                                           uint32_t meta_offset,
+                                           const char* stage,
+                                           const std::string& path,
+                                           const char* phase,
+                                           int retry_idx,
+                                           int retry_max,
+                                           PerFileWriteGuard* out_guard) {
+    if (!lock_obs_enabled()) {
+        return acquire_per_file_write_guard(lock_table, sb, meta_offset, stage, out_guard);
+    }
+
+    const auto begin = std::chrono::steady_clock::now();
+    const bool acquired =
+        acquire_per_file_write_guard(lock_table, sb, meta_offset, stage, out_guard);
+    const int lock_errno = acquired ? 0 : errno;
+    emit_obs_v1(acquired ? std::cout : std::cerr,
+                "[Recover]",
+                "recover",
+                path,
+                phase,
+                "per_file_write_lock",
+                meta_offset,
+                elapsed_wait_ms(begin),
+                retry_idx,
+                retry_max,
+                acquired ? "ok" : "fail",
+                lock_errno);
+    if (!acquired) {
+        errno = lock_errno;
+    }
+    return acquired;
 }
 
 inline bool page_has_unflushed_writes(const Page* page) {
@@ -425,11 +532,14 @@ bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
         std::cout << "[Recover][" << stage_tag << "][CRC32] Seeded CRC32 metadata for "
                   << meta->filename
                   << " (crc32=" << computed_crc32
-                  << ", size=" << meta->file_size << ")" << std::endl;
+                  << ", expected_size=" << meta->file_size
+                  << ", actual_size=" << meta->file_size
+                  << ", size_match=1)" << std::endl;
         return true;
     }
 
-    if (expected_size != meta->file_size || expected_crc32 != computed_crc32) {
+    const bool size_match = (expected_size == meta->file_size);
+    if (!size_match || expected_crc32 != computed_crc32) {
         errno = EILSEQ;
         std::cerr << "[Recover][" << stage_tag << "][CRC32] MISMATCH for "
                   << meta->filename
@@ -437,6 +547,7 @@ bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
                   << ", expected_size=" << expected_size
                   << ", actual_crc32=" << computed_crc32
                   << ", actual_size=" << meta->file_size
+                  << ", size_match=" << (size_match ? 1 : 0)
                   << ")" << std::endl;
         return false;
     }
@@ -444,7 +555,9 @@ bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
     std::cout << "[Recover][" << stage_tag << "][CRC32] verified for "
               << meta->filename
               << " (crc32=" << computed_crc32
-              << ", size=" << meta->file_size << ")" << std::endl;
+              << ", expected_size=" << expected_size
+              << ", actual_size=" << meta->file_size
+              << ", size_match=1)" << std::endl;
     return true;
 }
 
@@ -460,12 +573,17 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
         return false;
     }
 
+    const std::string filename = meta->filename;
     PerFileWriteGuard precheck_guard;
-    if (!acquire_per_file_write_guard(
+    if (!acquire_per_file_write_guard_with_obs(
             lock_table,
             sb,
             meta_offset,
             "RECOVER_ORPHAN_PRECHECK",
+            filename,
+            "recover_orphans_precheck",
+            0,
+            0,
             &precheck_guard)) {
         std::cerr << "[Recover] Failed to acquire per-file lock for precheck: "
                   << std::strerror(errno)
@@ -487,7 +605,6 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
 
     const uint64_t file_size = meta->file_size;
     const uint32_t first_page_offset = meta->first_page_offset;
-    const std::string filename = meta->filename;
     precheck_guard.release();
 
     if (file_size > static_cast<uint64_t>(std::numeric_limits<long long>::max())) {
@@ -515,7 +632,23 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
         return false;
     }
 
+    const auto upload_begin = lock_obs_enabled() ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
     const auto outcome = s3_client.PutObject(request);
+    if (lock_obs_enabled()) {
+        emit_obs_v1(outcome.IsSuccess() ? std::cout : std::cerr,
+                    "[Recover]",
+                    "recover",
+                    filename,
+                    "recover_orphans_upload",
+                    "put_object",
+                    meta_offset,
+                    elapsed_wait_ms(upload_begin),
+                    0,
+                    0,
+                    outcome.IsSuccess() ? "ok" : "fail",
+                    outcome.IsSuccess() ? 0 : EIO);
+    }
     if (!outcome.IsSuccess()) {
         errno = EIO;
         const auto& error = outcome.GetError();
@@ -525,11 +658,15 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
     }
 
     PerFileWriteGuard commit_guard;
-    if (!acquire_per_file_write_guard(
+    if (!acquire_per_file_write_guard_with_obs(
             lock_table,
             sb,
             meta_offset,
             "RECOVER_ORPHAN_COMMIT",
+            filename,
+            "recover_orphans_commit",
+            0,
+            0,
             &commit_guard)) {
         std::cerr << "[Recover] Failed to acquire per-file lock for commit: "
                   << std::strerror(errno)
