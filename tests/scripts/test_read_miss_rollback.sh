@@ -78,6 +78,7 @@ READY_TIMEOUT_SEC="${READ_MISS_READY_TIMEOUT_SEC:-30}"
 KEY="${READ_MISS_KEY:-tachyon/read_miss_retry.dat}"
 TARGET_PATH="/${KEY}"
 KEY_ID="${KEY//\//_}"
+RECOVER_BIN="./build/src/tachyon_recover"
 PAYLOAD="${READ_MISS_PAYLOAD:-read_miss_retry_payload}"
 LEN="${#PAYLOAD}"
 READ_OUT="${LOG_DIR}/read_miss_${KEY_ID}.out"
@@ -195,6 +196,91 @@ wait_worker_ready() {
   fi
 }
 
+wait_cache_reclaim_barrier() {
+  local timeout_sec="${READ_MISS_RECLAIM_TIMEOUT_SEC:-30}"
+  local poll_sec="${READ_MISS_RECLAIM_POLL_SEC:-0.2}"
+  local list_timeout_sec="${READ_MISS_RECOVER_LIST_TIMEOUT_SEC:-10}"
+  local log_file="${TEMP_DIR}/cache_reclaim_barrier.log"
+  local force_reclaim_attempted=0
+  local start_ts now elapsed
+  : > "${log_file}"
+  start_ts="$(date +%s)"
+
+  while true; do
+    local list_out=""
+    local rc=0
+    local status_line=""
+    local file_id=""
+
+    set +e
+    list_out="$(timeout "${list_timeout_sec}" "${RECOVER_BIN}" list 2>&1)"
+    rc=$?
+    set -e
+
+    echo "__BARRIER_POLL_RC=${rc}" >>"${log_file}"
+
+    if [[ "${rc}" -eq 0 ]]; then
+      status_line="$(printf "%s\n" "${list_out}" | grep -F "${TARGET_PATH}" | tail -n 1 || true)"
+      if [[ -n "${status_line}" ]]; then
+        echo "__BARRIER_STATUS=${status_line}" >>"${log_file}"
+      else
+        echo "__BARRIER_STATUS=NOT_FOUND" >>"${log_file}"
+      fi
+      if [[ -n "${status_line}" ]] && printf "%s\n" "${status_line}" | grep -Fq "Synced (S3)"; then
+        echo "__CACHE_RECLAIM_BARRIER_OK=1"
+        return 0
+      fi
+
+      if [[ "${force_reclaim_attempted}" -ne 1 ]] && \
+         [[ -n "${status_line}" ]] && \
+         printf "%s\n" "${status_line}" | grep -Fq "Dirty (RAM)"; then
+        file_id="$(printf "%s\n" "${status_line}" | awk '{print $1}')"
+        if [[ "${file_id}" =~ ^[0-9]+$ ]]; then
+          local recover_orphans_out=""
+          local recover_out=""
+          local recover_orphans_rc=0
+          local recover_rc=0
+
+          set +e
+          recover_orphans_out="$(timeout "${list_timeout_sec}" "${RECOVER_BIN}" recover-orphans 2>&1)"
+          recover_orphans_rc=$?
+          recover_out="$(timeout "${list_timeout_sec}" "${RECOVER_BIN}" recover "${file_id}" 2>&1)"
+          recover_rc=$?
+          set -e
+
+          echo "__BARRIER_FORCE_RECLAIM_FILE_ID=${file_id}" >>"${log_file}"
+          echo "__BARRIER_FORCE_RECLAIM_ORPHANS_RC=${recover_orphans_rc}" >>"${log_file}"
+          printf "%s\n" "${recover_orphans_out}" >>"${log_file}"
+          echo "__BARRIER_FORCE_RECLAIM_RECOVER_RC=${recover_rc}" >>"${log_file}"
+          printf "%s\n" "${recover_out}" >>"${log_file}"
+          echo "__BARRIER_FORCE_RECLAIM_DONE=1" >>"${log_file}"
+
+          if [[ "${recover_orphans_rc}" -ne 0 ]] && is_external_text "${recover_orphans_out}"; then
+            exit_skip_external "cache_reclaim_force_recover_orphans" "${log_file}"
+          fi
+          if [[ "${recover_rc}" -ne 0 ]] && is_external_text "${recover_out}"; then
+            exit_skip_external "cache_reclaim_force_recover" "${log_file}"
+          fi
+          force_reclaim_attempted=1
+        fi
+      fi
+    elif is_external_text "${list_out}"; then
+      printf "%s\n" "${list_out}" >>"${log_file}"
+      exit_skip_external "cache_reclaim_barrier" "${log_file}"
+    else
+      printf "%s\n" "${list_out}" >>"${log_file}"
+    fi
+
+    now="$(date +%s)"
+    elapsed=$((now - start_ts))
+    if (( elapsed >= timeout_sec )); then
+      echo "__CACHE_RECLAIM_BARRIER_TIMEOUT=1"
+      exit_fail "cache_reclaim_barrier" "${log_file}"
+    fi
+    sleep "${poll_sec}"
+  done
+}
+
 require_env S3_ENDPOINT
 require_env S3_BUCKET
 require_env S3_ACCESS_KEY
@@ -205,6 +291,7 @@ require_cmd aws
 require_cmd timeout
 require_cmd grep
 require_cmd cmp
+require_cmd awk
 
 if [[ ! -x "./run_worker.sh" || ! -x "./run_shim.sh" ]]; then
   echo "[read_miss_rollback] ERROR: run_worker.sh or run_shim.sh missing executable bit." >&2
@@ -212,6 +299,10 @@ if [[ ! -x "./run_worker.sh" || ! -x "./run_shim.sh" ]]; then
 fi
 if [[ ! -x "./build/tests/demo_write_simple" ]]; then
   echo "[read_miss_rollback] ERROR: missing ./build/tests/demo_write_simple. Build first." >&2
+  exit 1
+fi
+if [[ ! -x "${RECOVER_BIN}" ]]; then
+  echo "[read_miss_rollback] ERROR: missing ${RECOVER_BIN}. Build first." >&2
   exit 1
 fi
 
@@ -267,6 +358,7 @@ retry_command "write" "${SHIM_TIMEOUT_SEC}" "${MAX_RETRIES}" \
   "${TEMP_DIR}/shim_write.log" \
   ./run_shim.sh ./build/tests/demo_write_simple "${TARGET_PATH}" "${PAYLOAD}"
 sleep 1
+wait_cache_reclaim_barrier
 
 MISS_INJECT_METHOD=""
 DELETE_LOG="${TEMP_DIR}/aws_delete.log"
