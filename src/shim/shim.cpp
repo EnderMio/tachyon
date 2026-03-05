@@ -766,6 +766,7 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
     const char* src = buf;
     size_t remaining = size;
     size_t page_size = TachyonConfig::Get().page_size;
+    bool crc_metadata_invalidated = false;
 
     while (remaining > 0) {
         if (!wait_for_backpressure_gate_open(ctx)) {
@@ -792,6 +793,11 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         // 计算当前页能写多少
         size_t space_in_page = page_size - offset_in_page;
         size_t to_write = std::min(remaining, space_in_page);
+
+        if (to_write > 0 && !crc_metadata_invalidated) {
+            invalidate_file_crc32_metadata(handle->meta);
+            crc_metadata_invalidated = true;
+        }
 
         // 维护页的逻辑偏移，供 Worker 的范围上传/回收逻辑精确定位。
         page->file_offset = (handle->cursor / page_size) * page_size;
