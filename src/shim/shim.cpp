@@ -441,14 +441,19 @@ bool wait_for_backpressure_gate_open(TachyonShimContext& ctx) {
                                                                         desired_state,
                                                                         std::memory_order_acq_rel,
                                                                         std::memory_order_acquire)) {
+                uint32_t wakeup_seq = read_backpressure_wakeup_seq(ctx.sb);
+                if (desired_state == BackpressureGateState::OPEN) {
+                    wakeup_seq = notify_backpressure_waiters(ctx.sb);
+                }
                 fprintf(stderr,
                         "[Shim][Backpressure] event=%s used_pages=%u high_pages=%u low_pages=%u "
-                        "gate_state=%s\n",
+                        "wakeup_seq=%u gate_state=%s\n",
                         desired_state == BackpressureGateState::THROTTLED ? "enter_throttled"
                                                                           : "exit_throttled",
                         used_pages,
                         snapshot.high_watermark_pages,
                         snapshot.low_watermark_pages,
+                        wakeup_seq,
                         backpressure_gate_state_to_cstr(desired_state));
             }
             continue;
@@ -471,7 +476,23 @@ bool wait_for_backpressure_gate_open(TachyonShimContext& ctx) {
             return false;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto now = std::chrono::steady_clock::now();
+        const auto remaining = deadline - now;
+        const auto wait_budget =
+            std::min(std::chrono::duration_cast<std::chrono::milliseconds>(remaining),
+                     std::chrono::milliseconds(5));
+        const uint32_t observed_wakeup_seq = read_backpressure_wakeup_seq(ctx.sb);
+        if (wait_for_backpressure_wakeup(ctx.sb, observed_wakeup_seq, wait_budget)) {
+            const uint32_t new_wakeup_seq = read_backpressure_wakeup_seq(ctx.sb);
+            fprintf(stderr,
+                    "[Shim][Backpressure] event=wakeup used_pages=%u high_pages=%u low_pages=%u "
+                    "wakeup_seq=%u gate_state=%s\n",
+                    used_pages,
+                    snapshot.high_watermark_pages,
+                    snapshot.low_watermark_pages,
+                    new_wakeup_seq,
+                    backpressure_gate_state_to_cstr(observed_state));
+        }
     }
 }
 } // namespace
