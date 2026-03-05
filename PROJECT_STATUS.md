@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-01 02:53 CST
-状态: GREEN（基线稳定，Phase F3 进行中；Phase G `s3_worker.cpp` 拆分等待门槛触发）
+更新时间: 2026-03-05 12:45 CST
+状态: YELLOW（基线稳定；Phase F3 已收口并切换至 F4 回归脚本；Phase G 继续等待门槛触发）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -18,7 +18,14 @@
 - Proposal 5.2（文件级并发锁 + CRC32）工程化闭环已完成，下一阶段切换至 Proposal 5.1（自适应背压）工程化。
 - Phase F 已完成 F1（M1 水位观测与门控元数据）：`SuperBlock` 背压字段、默认 no-op 初始化、统一快照读取接口与 stats marker 均已落地并通过最小验证。
 - Phase F 已完成 F2（M2 Shim 写路径背压原型）：`shim_fwrite` 写循环已接入门控等待与 `ETIMEDOUT` 失败语义，Shim marker 覆盖 `enter_throttled/exit_throttled/timeout/config`，默认 `gate_state=DISABLED` 维持 no-op 兼容。
+- Phase F 的 F3（M3 Worker 消费侧唤醒链路）已完成收口（`F3.2 -> F3.3 -> F3.4` 全部通过），运行态 `notify_open + enter_throttled + timeout|wakeup` 同轮闭环证据已稳定复现。
+- 经人工指令确认：`.centaur*`、`CODE_MAP.md`、`LESSONS.md` 属会话易变文件，不再纳入 F3 阻塞判定，也不得作为“清理目标”下发给 Worker。
+- 调度策略保持“停止清理易变文件，静态分析先行”，F3 路径已按 `F3.2 -> F3.3 -> F3.4` 顺序完成收口。
 - `src/worker/s3_worker.cpp` 当前规模约 `3099` 行（约 `115 KB`），已判定达到可维护性红线；采用“条件触发拆分”策略：先完成 F1~F3 稳定背压语义，再启动 Phase G 分步拆分。
+- F3.2 已完成静态分析验收：已确认 `notify_open` 缺失的首要风险为“Shim/Worker 双写 gate_state + marker 语义不统一”，并沉淀出最小修复建议（skip 原因可观测 + Shim 补齐统一 `notify_open` marker + 配置边界校验）。
+- F3.3.a 已通过：复现命令已固化，连续 3 轮均稳定观测到 `event=enter_throttled + event=timeout`，且命令层面无 `Bad file descriptor`/`SyntaxError`。
+- F3.3.b 已通过：已在同轮补齐 `event=notify_open + event=enter_throttled + event=timeout`，并提供 `used_pages: >=high -> <low` 穿越证据。
+- F3.4 已通过：复验轮次命中 `notify_open + enter_throttled + timeout`，并补齐 `used_pages >= high` 与 `< low` 阈值穿越、`__WRITE_RC`/`__STATS_RC`、`[Stats][Backpressure]` 全套证据；当前进入 F4 回归脚本阶段。
 
 ## 2. 基线与版本锚点
 - 不可变基线 Tag: `v0.5.0-read-miss-stable`
@@ -67,7 +74,10 @@
 - 性能风险：当前 Shim 写后采用“整文件 CRC32 快照重算”策略，写放大与大文件延迟风险上升，需要在后续阶段评估增量 CRC 或批处理刷新策略。
 - 回归风险：现有 CRC 回归脚本已覆盖“通过 + 失配快失败”主干场景，但尚未覆盖高并发多文件交叉写入下的 CRC 元数据竞争。
 - 可维护性风险：`s3_worker.cpp` 职责过载（上传管线/缓存策略/read-miss/主循环耦合于单文件），继续在 F2/F3 期间叠加改动会放大冲突与回归定位成本。
-- 语义完备性风险：F2 当前采用 1ms 轮询等待门控解除，尚未接入消费侧唤醒链路；若 F3 未及时落地，写路径在高压场景会出现可预期的无效轮询开销。
+- 复验环境风险：背压验证依赖真实 `/dev/shm`；未提权环境可能触发 `shm_open failed: Permission denied` 并造成假阴性。
+- 证据固化风险：F3 同轮闭环已复验通过，但 F4 脚本未落地前仍依赖人工命令模板，存在执行漂移风险。
+- 调度流程风险：若将会话易变文件误判为“越界脏文件”并强制清理，会引入无效扰动并偏离主目标；已明确这类文件仅观测、不清理、不作为 F3 阻塞条件。
+- 证据闭环风险：需在 F4 将“触发/解除/超时” marker 固化为自动回归脚本，降低人工操作偏差。
 
 ## 6. 正式判定规则
 - 正式验收环境仅限非沙盒宿主机（可访问 `host.orb.internal` 且具备真实 `/dev/shm`）。
@@ -77,11 +87,11 @@
 
 ## 7. 当前工作区状态
 - 已提交最新调度提交：`b7baec8 feat: accept phase E3 and dispatch E4 crc32 task`
-- 当前存在未提交变更：`AGENTS.md`、`PLAN.md`、`PROJECT_STATUS.md`、`DESIGN.md`、`TASK.md` 及 F2 相关源码改动（`src/shim/shim.cpp`）。
-- 当前处于 Phase F 调度窗口，F1/F2 已验收，进入 F3（Worker 消费侧唤醒链路）派工阶段。
+- 当前存在未提交变更：会话易变文件（`.centaur*`、`CODE_MAP.md`、`LESSONS.md`）随运行更新；工作区同时存在 F3 相关源码与调度文档变更。
+- 当前处于 Phase F 调度窗口：F1/F2/F3（含 F3.2/F3.3/F3.4）已验收收口；当前执行 F4（背压最小回归脚本）。
 
 ## 8. 下一阶段工作
-- Phase F 优先顺序：F1/F2 已完成，优先推进 F3（消费后通知等待写线程），随后进入 F4（背压最小回归脚本）。
+- Phase F 优先顺序：执行 F4（背压最小回归脚本）并稳定通过后，再评估 Phase G 启动门槛。
 - 为背压阶段补充验证基线：新增“高水位触发阻塞、低水位解除阻塞、超时快失败”三类固定 marker。
 - `s3_worker.cpp` 拆分策略：满足 G0 门槛后启动 Phase G，顺序为 `worker_s3_bootstrap.*` -> `worker_upload_pipeline.*` -> `worker_cache_policy.*`，最后收敛主文件为事件循环壳层。
 - 在重要合并前固定执行：
@@ -239,3 +249,95 @@
 - 判定：
   - `PLAN.md` 中 F2 标记为 `[x]`。
   - Phase F 切换至 F3（Worker 消费侧唤醒链路）派工阶段。
+
+## 23. 本轮 Supervisor 验收记录（2026-03-03 02:39 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-03 02:20:52 +0800）与 Validator 报告（2026-03-03 02:36:32 +0800），最终结论为 `驳回`。
+- F3 验收判定：
+  - 通过项：锁序红线检查通过；`gate_state=DISABLED` 的 no-op 兼容语义保持。
+  - 不通过项：缺少 Worker `event=notify_open` 运行态日志；本轮未提供独立可复现实验闭环；最小验证链路证据不完整。
+  - 边界问题：出现 `D AGENTS.md`、`D run_workflow.py`，超出 F3 任务范围。
+- 调度动作：
+  - `PLAN.md` 中 F3 由 `[ ]` 调整为 `[!]`（阻塞）。
+  - 在 F3 下新增 F3.1/F3.2/F3.3 诊断分支，下一派工切换到 F3.1（先清理边界外改动）。
+
+## 24. 本轮 Supervisor 验收记录（2026-03-03 02:56 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-03 02:48:32 CST）与 Validator 报告（2026-03-03 02:50:27 CST），并复跑 `git status --short`、`git diff --name-status`、`git diff --name-status --cached`，最终结论为 `驳回`。
+- F3.1 验收判定：
+  - 通过项：`AGENTS.md`、`run_workflow.py` 未再出现删除或修改，边界污染主因已从“删除变更”转移。
+  - 不通过项：暂存区仍包含 5 个越界新增文件（`.centaur_project.json`、`.centaur_prompts_backup/20260303_013843/AGENTS.md`、`.centaur_state.json`、`CODE_MAP.md`、`LESSONS.md`），不满足“仅保留 F3 相关源码与调度文档”。
+  - 过程缺口：仅提供 `git diff --name-status` 不足以覆盖暂存区新增项，需强制纳入 `--cached` 视图作为边界验收基线。
+- 调度动作：
+  - `PLAN.md` 中 F3.1 由 `[ ]` 调整为 `[!]`。
+  - 在 F3.1 下新增 F3.1.a/F3.1.b，下一派工切换到 F3.1.a（先清暂存区越界新增文件，再做双视图复验）。
+
+## 25. 本轮 Supervisor 决策记录（2026-03-03 03:00 CST）
+- 触发背景：收到人工指令“不要再处理/清理会话易变文件（会持续更新）”。
+- 决策：
+  - 将 `.centaur*`、`CODE_MAP.md`、`LESSONS.md` 定义为“会话易变文件”，后续仅观测，不执行清理、回滚、删除。
+  - F3 阻塞根因回归为单一技术问题：缺少 `event=notify_open` 运行态证据；不再把易变文件作为阻塞项。
+  - `PLAN.md` 中 F3.1 标记为 `[~]`（废弃），下一派工直接切换至 F3.2（最小复现场景与证据补齐）。
+- 约束：
+  - 后续 TASK 不得要求 Worker 对上述易变文件执行 `git restore`、`git rm`、`git reset` 等清理动作。
+
+## 26. 本轮 Supervisor 决策记录（2026-03-03 03:04 CST）
+- 触发背景：收到人工指令“增加代码分析任务，先通过静态分析查找 bug”。
+- 决策：
+  - 在 `PLAN.md` 中将 F3 路径调整为“静态分析优先”：新增/改写 F3.2 为静态分析任务，原运行复现实验顺延到 F3.3，复验顺延到 F3.4。
+  - 本轮派工切换为只读分析任务：先做 Worker/Shim 背压唤醒链路静态走查，产出候选根因与最小修复建议，再决定运行态实验参数。
+- 约束：
+  - 静态分析阶段禁止修改业务代码；仅允许读取源码、整理证据、输出诊断结论。
+
+## 27. 本轮 Supervisor 验收记录（2026-03-03 03:23 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-03 03:10:30 CST）与 Validator 报告（2026-03-03 03:16:06 CST），最终结论为 `通过`。
+- F3.2 验收判定：
+  - 通过项：静态证据 12 条（均含文件 + 行号 + 行为判断），候选根因 3 条且已排序，最小修复建议覆盖“改动点 + marker + 回归建议”三要素。
+  - 关键结论：`notify_open` 缺失并非单点缺陷，主因是“门控状态迁移跨 Shim/Worker 双路径发生 + 观测 marker 不统一”；其次是 Worker 触发条件仅绑定“reclaimed>0”场景导致覆盖不足。
+  - 边界合规：Worker 明确声明本轮未修改业务代码；Validator 抽样复核关键行号与结论一致。
+- 调度动作：
+  - `PLAN.md` 中 F3.2 由 `[ ]` 调整为 `[x]`。
+  - 下一派工切换至 F3.3：按 F3.2 建议执行最小复现场景，补齐 `event=notify_open`/`event=wakeup|timeout` 运行态原样日志证据链。
+
+## 28. 本轮 Supervisor 验收记录（2026-03-03 04:01 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-03 03:42:30 CST）与 Validator 报告（2026-03-03 03:59:11 +0800），最终结论为 `驳回`。
+- F3.3 验收判定：
+  - 通过项：三轮均使用 `high > low > 0`；已提交 `__WRITE_RC`、`__STATS_RC` 与 `[Stats][Backpressure]` 片段；已给出失败证据表与卡点结论；已声明“未修改业务代码”。
+  - 不通过项：未提供 Worker `event=notify_open` 原样日志，且同轮缺失 Shim `event=wakeup|timeout`；Round2/3 出现命令级错误（`Bad file descriptor`、`SyntaxError`），导致复现链路不稳定。
+  - 交叉证据：Validator 独立复跑可触发 `event=enter_throttled` 与 `event=timeout`，说明环境可进入节流态；但 `notify_open` 仍缺失，F3 主阻塞未解除。
+- 调度动作：
+  - `PLAN.md` 中 F3.3 由 `[ ]` 调整为 `[!]`，并新增 F3.3.a/F3.3.b 诊断分支，避免盲目重试。
+  - 下一派工切换至 F3.3.a：先修正 hold/触发命令并固化稳定 `THROTTLED` 证据，再推进 `notify_open` 取证。
+
+## 29. 本轮 Supervisor 验收记录（2026-03-03 16:28 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-03 15:50:43 CST）与 Validator 报告（2026-03-03 16:19:55 CST），最终结论为 `通过`。
+- F3.3.a 验收判定：
+  - 通过项：已提供 `source tachyon.env` 与 `high > low > 0` 参数证据；3 轮均检出 `event=enter_throttled + event=timeout`；每轮均含 `__WRITE_RC`、`__STATS_RC` 与 `[Stats][Backpressure]`；命令级错误（`Bad file descriptor`/`SyntaxError`）为 0；已声明未修改业务代码。
+  - 交叉核验：Validator 抽样 grep 与提权复跑均复现关键 marker；判定 F3.3.a“命令稳定性收敛”目标达成。
+  - 保留问题：`event=notify_open` 仍未在同轮证据链中出现，F3 主阻塞未解除。
+- 调度动作：
+  - `PLAN.md` 中 F3.3.a 由 `[ ]` 调整为 `[x]`，F3.3 保持 `[!]`。
+  - 下一派工切换至 F3.3.b：在已稳定命令模板上补齐 Worker `event=notify_open` 同轮原样证据，并附 `__WRITE_RC`、`__STATS_RC` 与 `[Stats][Backpressure]`。
+
+## 30. 本轮 Supervisor 验收记录（2026-03-05 12:18 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 12:14:35 CST）与 Validator 报告（2026-03-05 12:17:07 CST），最终结论为 `通过`。
+- F3.3.b 验收判定：
+  - 通过项：已提供 `source tachyon.env`、共享内存可达性检查与 `high > low > 0` 参数证据；按梯度策略执行并说明未切换到 B(3/2) 的原因。
+  - 闭环证据：同轮出现 `event=notify_open + event=enter_throttled + event=timeout`，满足 F3.3.b 核心验收要求。
+  - 阈值穿越：已提供 `used_pages=4 >= high_pages=4` 与 `used_pages=1 < low_pages=3` 原样日志证据。
+  - 稳定性：`__WRITE_RC=0`、`__STATS_RC=0`、`[Stats][Backpressure]` marker 齐全，且未出现 `Bad file descriptor`、`SyntaxError`、`No such file`。
+  - 边界合规：Worker 明确声明未修改业务代码；本轮仅追加 `TASK.md` 留档。
+- 调度动作：
+  - `PLAN.md` 中 F3.3.b 由 `[ ]` 调整为 `[x]`，F3.3 由 `[!]` 调整为 `[x]`，F3 主任务由 `[!]` 调整为 `[ ]`（解除阻塞，待 F3.4 复验收口）。
+  - 下一派工切换至 F3.4：在当前工作区复跑 F3 验收命令并提交完整 marker/RC 证据链，为进入 F4 提供稳定门槛。
+
+## 31. 本轮 Supervisor 验收记录（2026-03-05 12:45 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 12:26:36 CST）与 Validator 报告（2026-03-05 12:43:38 CST），最终结论为 `通过`。
+- F3.4 验收判定：
+  - 通过项：已提供 `source tachyon.env` 与 `high > low > 0` 参数证据；两轮留档均包含 `hold.log`、`write.log`、`worker.log`、`stats.log` 原样路径。
+  - 闭环证据：Round2 同轮出现 `event=notify_open + event=enter_throttled + event=timeout`，满足 F3.4 核心条件。
+  - 阈值穿越：已提供 `used_pages=3 >= high_pages=3` 与 `used_pages=0 < low_pages=2` 原样日志证据。
+  - 稳定性：`__WRITE_RC=0`、`__STATS_RC=0`、`[Stats][Backpressure]` marker 齐全；日志未出现 `Bad file descriptor`、`SyntaxError`、`No such file`。
+  - 边界合规：Worker 声明未修改业务代码；本轮仅追加 `TASK.md`。
+  - 环境注意：未提权复跑会出现 `shm_open failed: Permission denied`；提权后复验通过。
+- 调度动作：
+  - `PLAN.md` 中 F3.4 由 `[ ]` 调整为 `[x]`，F3 由 `[ ]` 调整为 `[x]`，M3 阶段正式收口。
+  - 下一派工切换至 F4：新增背压最小回归脚本并验证“触发/解除/超时”三类场景固定 marker。

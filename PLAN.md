@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-03-01 02:53 CST
+更新时间: 2026-03-05 12:45 CST
 
 ## Phase A: 基线稳定性（已完成）
 - [x] A1: `READ_MISS rollback` 单轮链路收口（`gating single` 通过）。
@@ -29,7 +29,14 @@
 ## Phase F: Proposal 5.1 自适应背压工程化（进行中）
 - [x] F1: 落地 M1“水位观测与门控元数据”最小补丁（新增高/低水位配置与状态快照接口，默认 no-op 兼容）。
 - [x] F2: 落地 M2“Shim 写路径背压原型”补丁（高水位阻塞、低水位唤醒、超时失败语义统一）。
-- [ ] F3: 落地 M3“Worker 消费侧唤醒链路”补丁（消费后通知等待写线程，保持 `allocator_lock` 锁顺序约束）。
+- [x] F3: 落地 M3“Worker 消费侧唤醒链路”补丁（已收口：F3.2~F3.4 验收通过，复验同轮闭环证据稳定命中）。
+  - [~] F3.1: 清理任务边界外改动并提交最小差异（废弃：根据人工指令，`.centaur*`、`CODE_MAP.md`、`LESSONS.md` 为会话易变文件，不再要求清理）。
+  - [x] F3.2: 静态分析 Worker/Shim 背压唤醒链路（先于运行实验），定位 `notify_open` 缺失的候选根因并输出最小修复建议（仅分析，不改代码）。
+  - [x] F3.3: 基于 F3.2 结论执行最小复现场景（已通过：F3.3.a/F3.3.b 均通过，且已形成同轮闭环证据）。
+    - [x] F3.3.a: 先修正并固化 hold/触发命令，确保最小场景稳定出现 Shim `event=enter_throttled` 与 `event=timeout|wakeup`，且命令层面无语法/FD 错误。
+    - [x] F3.3.b: 在 F3.3.a 的稳定场景上执行“高低水位梯度取证（优先 `high/low=4/3`，其次 `3/2`）+ file_close 强制回收路径”，补齐 Worker `event=notify_open` 同轮证据，并提交 `used_pages` 穿越（`>=high -> <low`）与 `__WRITE_RC`、`__STATS_RC`、`[Stats][Backpressure]`。
+    - [~] F3.3.c: 条件分支（仅当 F3.3.b 仍失败）：新增最小可观测补丁输出 `notify_open` skip 原因（`non_throttled` / `used_ge_low` / `cas_fail`），单轮复验并回填唯一根因。（废弃：F3.3.b 已通过，条件未触发）
+  - [x] F3.4: 在当前工作区复跑 F3 验收命令，提交 `__WRITE_RC`、`__STATS_RC` 与 marker grep 证据。
 - [ ] F4: 新增背压最小回归脚本并验证（覆盖触发/解除/超时三类场景，输出固定 marker）。
 
 ## Phase G: `s3_worker.cpp` 拆分重构（条件触发）
