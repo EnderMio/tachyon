@@ -33,6 +33,8 @@
 constexpr uint64_t kPerFileLockTimeoutNs = 250ULL * 1000ULL * 1000ULL;
 constexpr uint64_t kPerFileWriteLeaseNs = 500ULL * 1000ULL * 1000ULL;
 constexpr uint64_t kRecoverPerFileOwnerTag = 0x5245434F56455200ULL; // "RECOVER"
+constexpr int kRecoverOrphansCommitRetryMax = 2;
+constexpr uint64_t kRecoverOrphansCommitBackoffBaseMs = 25ULL;
 
 thread_local uint32_t g_recover_allocator_lock_depth = 0;
 
@@ -230,6 +232,32 @@ PerFileLockObsSnapshot snapshot_per_file_lock_obs(const SuperBlock* sb, uint32_t
     snapshot.owner_session = lock->owner_session_id.load(std::memory_order_acquire);
     snapshot.lock_epoch = lock->lock_epoch.load(std::memory_order_acquire);
     return snapshot;
+}
+
+void emit_recover_commit_retry_obs(const SuperBlock* sb,
+                                   const std::string& path,
+                                   uint32_t meta_offset,
+                                   int retry_idx,
+                                   int retry_max,
+                                   uint64_t backoff_ms,
+                                   const char* result,
+                                   int err_code) {
+    const PerFileLockObsSnapshot snapshot = snapshot_per_file_lock_obs(sb, meta_offset);
+    std::cerr << "[Recover] | obs_v1 component=recover"
+              << " path=" << sanitize_obs_value(path)
+              << " phase=recover_orphans_commit"
+              << " op=per_file_write_lock_backoff"
+              << " meta_offset=" << meta_offset
+              << " owner_session=" << snapshot.owner_session
+              << " lock_epoch=" << snapshot.lock_epoch
+              << " wait_ms=" << backoff_ms
+              << " timeout=1"
+              << " retry_idx=" << retry_idx
+              << " retry_max=" << retry_max
+              << " backoff_ms=" << backoff_ms
+              << " result=" << (result ? result : "retry")
+              << " errno=" << err_code
+              << std::endl;
 }
 
 bool verify_per_file_lock_order(const char* stage, uint32_t meta_offset) {
@@ -714,16 +742,46 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
     }
 
     PerFileWriteGuard commit_guard;
-    if (!acquire_per_file_write_guard_with_obs(
-            lock_table,
+    int commit_lock_errno = 0;
+    bool commit_lock_acquired = false;
+    for (int retry_idx = 0; retry_idx <= kRecoverOrphansCommitRetryMax; ++retry_idx) {
+        if (acquire_per_file_write_guard_with_obs(
+                lock_table,
+                sb,
+                meta_offset,
+                "RECOVER_ORPHAN_COMMIT",
+                filename,
+                "recover_orphans_commit",
+                retry_idx,
+                kRecoverOrphansCommitRetryMax,
+                &commit_guard)) {
+            commit_lock_acquired = true;
+            break;
+        }
+
+        commit_lock_errno = errno;
+        if (commit_lock_errno != ETIMEDOUT || retry_idx == kRecoverOrphansCommitRetryMax) {
+            break;
+        }
+
+        const uint64_t backoff_ms =
+            kRecoverOrphansCommitBackoffBaseMs * static_cast<uint64_t>(retry_idx + 1);
+        emit_recover_commit_retry_obs(
             sb,
-            meta_offset,
-            "RECOVER_ORPHAN_COMMIT",
             filename,
-            "recover_orphans_commit",
-            0,
-            0,
-            &commit_guard)) {
+            meta_offset,
+            retry_idx,
+            kRecoverOrphansCommitRetryMax,
+            backoff_ms,
+            "retry",
+            commit_lock_errno);
+        std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+    }
+
+    if (!commit_lock_acquired) {
+        if (commit_lock_errno != 0) {
+            errno = commit_lock_errno;
+        }
         std::cerr << "[Recover] Failed to acquire per-file lock for commit: "
                   << std::strerror(errno)
                   << " (meta_offset=" << meta_offset << ")" << std::endl;
