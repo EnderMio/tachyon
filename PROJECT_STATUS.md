@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-06 18:40 CST
-状态: YELLOW（Phase H: H1/H2/H3/H4 与 `H5.a/H5.b/H5.c/H5.d/H5.e` 已完成；当前进入 `H5.f` 参数入口预留任务；Phase G 维持门禁冻结；Phase I/J 已建树待执行；`S3Factory` 清理已纳入未来 Phase K）
+更新时间: 2026-03-06 20:16 CST
+状态: YELLOW（Phase H: H1/H2/H3/H4/H5 已完成；当前执行 `H6.a` 稳定性窗口预检与短窗审计；Phase G 维持门禁冻结；Phase I/J 已建树待执行；`S3Factory` 清理已纳入未来 Phase K）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -56,11 +56,12 @@
 - `H3.b` 已通过：本轮在“无新增业务代码改动”前提下完成 20 轮收敛复验（`H3B_TOTAL_ROUNDS=20`、`H3B_PASS_ROUNDS=20`、`H3B_FAIL_ROUNDS=0`），并确认 `recover commit` 重试语义满足“仅 `ETIMEDOUT` 触发”（`H3B_ETIMEDOUT_RETRY_ONLY=1`），阶段决策为 `H3B_RELEASE_DECISION=READY_FOR_H4`。
 - `H4` 已通过：`timeout/lease` 参数复核后将 Worker/Recover 双侧 `kPerFileLockTimeoutNs` 与 `kPerFileWriteLeaseNs` 对齐到 `500ms`，20 轮回归 `PASS=20/20`，`H4_TIMEOUT_HITS_COMMIT=0`、`H4_TIMEOUT_HITS_PRECHECK=0`，并保持 `H4_ETIMEDOUT_RETRY_ONLY_PRESERVED=1`，阶段决策 `H4_RELEASE_DECISION=READY_FOR_H5`。
 - `S3Factory` 当前为事实弃用状态（仓内无调用点，Worker/Recover 已各自使用 `*_from_config` 构造 S3 client）；已登记为未来工程债任务 `K1`，待 H2~H5 门禁后处理。
+- `H5` 已完成收口：`H5.g.1` 提交优先路径通过并形成原子提交 `f7ad573c43429858cdd8d4fa95fcf887b5e1d980`，`CARRYOVER_FILES` 清零；执行入口已切换至 `H6.a`（稳定性窗口预检与短窗审计）。
 
 ## 2. 基线与版本锚点
 - 不可变基线 Tag: `v0.5.0-read-miss-stable`
 - Tag 指向提交: `cfeb740488df4480d01b9df6cf8c27ce880685de`
-- 当前主线提交: `dc3ef20 fix(shim): invalidate crc metadata before first write`
+- 当前主线提交: `f7ad573 worker: reserve cache-policy env wiring and boundary constants`
 
 ## 3. 已完成里程碑
 - READ_MISS 测试体系收口：
@@ -105,12 +106,12 @@
 - 回归风险：现有 CRC 回归脚本已覆盖“通过 + 失配快失败”主干场景，但尚未覆盖高并发多文件交叉写入下的 CRC 元数据竞争。
 - 可维护性风险：`s3_worker.cpp` 职责过载（上传管线/缓存策略/read-miss/主循环耦合于单文件），继续在 F2/F3 期间叠加改动会放大冲突与回归定位成本。
 - 复验环境风险：背压验证依赖真实 `/dev/shm`；未提权环境可能触发 `shm_open failed: Permission denied` 并造成假阴性。
-- 稳定性风险：`H3.b` 虽已 20/20 通过，但 `H4` 参数窗口（`timeout/lease`）尚未收敛，`ETIMEDOUT` 仍可能在高竞争窗口间歇出现。
+- 稳定性风险：`H4` 参数窗口（`timeout/lease=500ms`）已收敛，但 `H5/H6` 长尾门禁与连续稳定窗口尚未完成，`ETIMEDOUT` 仍需持续监控。
 - 指标风险：`obs_v1` 字段已补齐，但尚缺 H4/H5 后的分位统计基线（`retry_success_rate`、`timeout_rate`）长期样本。
 - 调度流程风险：若将会话易变文件误判为“越界脏文件”并强制清理，会引入无效扰动并偏离主目标；已明确这类文件仅观测、不清理、不作为 F3 阻塞条件。
 - 时间窗风险：`48 小时内无 P0/P1 回归` 仍需继续滚动观察；当前策略要求先完成 H3~H5 再解锁 G1，避免并行扰动判读。
 - 当前回归风险：主链路脚本已恢复全绿，剩余风险集中在锁竞争长尾波动与大文件 CRC32 写放大。
-- 当前阻塞风险：H1/H2/H3 已收口；当前阻塞集中在 H4/H5 尚未完成，导致 G1/G2/G3 继续冻结。
+- 当前阻塞风险：H1/H2/H3/H4 已收口；当前阻塞集中在 H5/H6 尚未完成，导致 G1/G2/G3 继续冻结。
 - 审计延续风险：当前为 `ANNOTATED_SEAL` 形态且尚未拆分提交，若后续继续叠加同文件改动，审计复杂度会再次上升。
 - 代码卫生风险：`src/core/s3_factory.hpp` 处于无调用状态，若长期保留且不标注语义，可能造成配置口径漂移与维护认知负担。
 
@@ -123,12 +124,12 @@
 ## 7. 当前工作区状态
 - 已提交最新调度提交：`b7baec8 feat: accept phase E3 and dispatch E4 crc32 task`
 - 当前存在未提交变更：会话易变文件（`.centaur*`、`CODE_MAP.md`、`LESSONS.md`）随运行更新；工作区同时存在 F3 相关源码与调度文档变更。
-- 当前处于 Phase H 执行窗口：H0/H1/H2/H3/H4 已完成，`H5.a~H5.e` 已通过，当前执行 `H5.f` 并继续推进 H5/H6 门禁收敛。
+- 当前处于 Phase H 执行窗口：H0/H1/H2/H3/H4/H5 已完成，当前执行 `H6.a` 并推进“短窗审计前置放行 -> H6.b 长窗审计 -> G1/G2/G3 解锁结论”。
 
 ## 8. 下一阶段工作
-- Phase H 优先顺序（P0）：H0/H1/H2（已完成）-> H3.a.2.c（运行闭环已完成，`READY_FOR_H3B`）-> H3.a.2.d（已完成，审计封板通过）-> H3.b（已完成，`READY_FOR_H4`）-> H4（已完成：`timeout/lease=500ms`）-> H5（进行中：`H5.a~H5.e` 已完成，当前 `H5.f`）-> H6（稳定性窗口审计）。
+- Phase H 优先顺序（P0）：H0/H1/H2（已完成）-> H3.a.2.c（运行闭环已完成，`READY_FOR_H3B`）-> H3.a.2.d（已完成，审计封板通过）-> H3.b（已完成，`READY_FOR_H4`）-> H4（已完成：`timeout/lease=500ms`）-> H5（已完成：`H5.g.1` 提交收口）-> H6.a（当前执行）-> H6.b（24~48 小时长窗审计）。
 - H1 执行闭环：H1.1（已完成）-> H1.2 系列（历史分支归档）-> H2（已放行）-> H1.3.b（已完成并提交 `dc3ef20`）。
-- Phase G 解锁顺序：当前策略先完成 H3~H5 再放行 G1；G2/G3 仍依赖 H2~H5 全通过。
+- Phase G 解锁顺序：当前策略为“先完成 H6.a/H6.b 并形成稳定性结论再判定 G1 放行”；G2/G3 仍依赖 G1 与 H6 结论。
 - Phase I（Proposal 5.3）后续顺序：缓存策略基线 -> 最小淘汰原型 -> 预取原型 -> Prometheus 指标 -> 回归脚本。
 - Phase J（`v1.0.0` 毕业门禁）后续顺序：混沌并发回归 -> 长稳审计 -> Benchmark 报告 -> 发布决议。
 - Phase K（工程债与代码卫生）后续顺序：`K1/S3Factory` 处理（弃用标注或删除二选一）-> 回归验证 -> 文档化影响面。
@@ -1049,3 +1050,67 @@
   - `TASK.md` 下一派工切换为 `H5.f`：登记并预留缓存/淘汰策略参数的环境变量化入口（默认不启用），并完成边界留证与封板字段回填。
 - 架构知识沉淀：
   - 已将 Worker 参数环境变量化契约（键集合、默认值、非法回退与来源打印规则）提炼追加到 `DESIGN.md`，作为 H5.f/H5.g 统一复用约束。
+
+## 77. 本轮 Supervisor 验收记录（2026-03-06 19:03 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 18:54:56 +0800）与 Validator 报告（2026-03-06 19:01:14 +0800），最终结论为 `驳回`。
+- H5.f 验收判定：
+  - 通过项：证据文件齐全（`/tmp/h5f_git_status_pre.out`、`/tmp/h5f_diff_pre.out`、`/tmp/h5f_build.out`、`/tmp/h5f_default_run.out`、`/tmp/h5f_reserved_run.out`、`/tmp/h5f_marker_scan.out`、`/tmp/h5f_decision.out`）。
+  - 通过项：改动边界满足约束，业务代码改动仅 `src/worker/s3_worker.cpp`，`TASK.md` 仅追加反馈。
+  - 通过项：8 个 cache/eviction 预留 key 已建立解析与 `group=cache_policy_reserved` 视图；默认不启用行为变更成立。
+  - 不通过项：`RELEASE_DECISION=SEALED_BLOCKED` 但缺少“阻塞原因 + 下一最小动作”可执行描述（`H5F_MIN_ACTION=N/A`），不满足封板闸门可回流要求。
+- 全局风险与技术债登记：
+  - 流程封板风险：未提交状态下若封板描述不完整，会导致下一轮无法可靠承接，形成“技术通过但流程驳回”的重复失败。
+  - 总线可读性风险：`TASK.md` 中出现一次异常膨胀中间报告（环境变量整段注入），后续要求仅保留最小必要证据摘要。
+- 调度动作：
+  - `PLAN.md` 已更新：`H5.f` 调整为 `[!]`，新增 `H5.f.1`（`[ ]`）作为唯一下一入口；`H5.g` 保持待执行。
+  - `TASK.md` 下一派工切换为 `H5.f.1`：仅补齐封板最小信息（阻塞原因、hunk 归属、下一最小动作）并触发 Validator 快速复核，禁止新增业务代码改动。
+- 架构知识沉淀：
+  - 本轮反馈以流程封板修复为主，未产生新的架构/协议设计结论，`DESIGN.md` 不追加。
+
+## 78. 本轮 Supervisor 验收记录（2026-03-06 19:12 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 19:09:01 CST）与 Validator 报告（2026-03-06 19:12:57 CST），最终结论为 `通过`。
+- H5.f.1 验收判定：
+  - 通过项：封板修复证据齐全（`/tmp/h5f1_git_status_pre.out`、`/tmp/h5f1_diff_s3_worker_pre.out`、`/tmp/h5f1_decision.out`、`/tmp/h5f1_git_status_post.out`、`/tmp/h5f1_diff_s3_worker_post.out`、`/tmp/h5f1_selfcheck.out`）。
+  - 通过项：本轮无新增业务代码改动（`H5F1_BUSINESS_CODE_CHANGED=0`），且 `src/worker/s3_worker.cpp` pre/post diff 一致。
+  - 通过项：`H5F1_BLOCK_REASON`、`H5F1_HUNK_OWNERSHIP`、`H5F1_MIN_ACTION` 三要素补齐，且下一最小动作可执行。
+  - 通过项：模板字段一致（`PATCH_APPLIED=1`、`COMMIT_CREATED=0`、`COMMIT_HASH=N/A`、`SEAL_MODE=ANNOTATED_SEAL`、`CARRYOVER_FILES=src/worker/s3_worker.cpp`、`RELEASE_DECISION=SEALED_BLOCKED`）。
+  - 通过项：Validator 复核命中 `H5F1_VALIDATOR_READY=1` 与 `H5F1_READY_FOR_VALIDATOR=1`。
+- 全局风险与技术债登记：
+  - 当前仍为封板态（`COMMIT_CREATED=0`）；后续轮次需继续执行同文件增量归因，防止 `src/worker/s3_worker.cpp` 多主题差异混叠。
+  - 环境耦合风险持续：正式回归与审计证据仍需固定提权执行面（`/dev/shm` 可访问）。
+- 调度动作：
+  - `PLAN.md` 已更新：`H5.f`、`H5.f.1` 标记为 `[x]`，`H5` 主线执行入口切换为 `H5.g`。
+  - `TASK.md` 下一派工切换为 `H5.g`：固化“不做环境变量化”的常量清单，并补齐代码注释与证据化回填。
+- 架构知识沉淀：
+  - 本轮反馈以流程收口与封板一致性为主，未新增架构/协议设计结论，`DESIGN.md` 不追加。
+
+## 79. 本轮 Supervisor 验收记录（2026-03-06 19:56 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 19:51:20 CST）与 Validator 报告（2026-03-06 19:53:37 CST），最终结论为 `通过（SEALED_BLOCKED）`。
+- H5.g 验收判定：
+  - 通过项：证据文件齐全（`/tmp/h5g_git_status_pre.out`、`/tmp/h5g_diff_worker_pre.out`、`/tmp/h5g_diff_recover_pre.out`、`/tmp/h5g_diff_shim_pre.out`、`/tmp/h5g_non_env_constants.out`、`/tmp/h5g_git_status_post.out`、`/tmp/h5g_diff_worker_post.out`、`/tmp/h5g_diff_recover_post.out`、`/tmp/h5g_diff_shim_post.out`、`/tmp/h5g_constant_refs.out`、`/tmp/h5g_selfcheck.out`）。
+  - 通过项：四类常量“禁止运行时覆盖”注释已落地，且 `H5G_TASK_SCOPE_OK=1`、`H5G_NO_NEW_ENV_OVERRIDE=1`、`H5G_READY_FOR_VALIDATOR=1`。
+  - 通过项：提交与封板字段一致（`PATCH_APPLIED=1`、`COMMIT_CREATED=0`、`SEAL_MODE=ANNOTATED_SEAL`、`CARRYOVER_FILES=src/worker/s3_worker.cpp,src/tools/tachyon_recover.cpp,src/shim/shim.cpp`、`RELEASE_DECISION=SEALED_BLOCKED`）。
+- 全局风险与技术债登记：
+  - 提交流程风险：当前仍有 3 个业务代码文件处于未提交封板态；按“提交与封板闸门”不得直接跨轮推进到 `H6` 功能任务。
+  - 审计边界风险：`src/worker/s3_worker.cpp` 现存多主题叠加差异，若直接推进新任务会放大后续 hunk 归因难度。
+- 调度动作：
+  - `PLAN.md` 已更新：`H5.g` 标记为 `[x]`，新增 `H5.g.1`（`[ ]`）作为唯一下一入口，`H6` 顺延。
+  - `TASK.md` 下一派工切换为 `H5.g.1`：执行“提交优先”的封板收口任务，目标是将当前 `CARRYOVER_FILES` 收敛到可审计的 `COMMITTED` 或有效 `SEALED_BLOCKED` 结论。
+- 架构知识沉淀：
+  - 本轮反馈以验收与流程收口为主，未新增大段架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 80. 本轮 Supervisor 验收记录（2026-03-06 20:16 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 20:04:16 CST）与 Validator 报告（2026-03-06 20:09:12 CST），最终结论为 `通过（COMMITTED）`。
+- H5.g.1 验收判定：
+  - 通过项：证据文件齐全（`/tmp/h5g1_git_status_pre.out`、`/tmp/h5g1_diff_worker_pre.out`、`/tmp/h5g1_diff_recover_pre.out`、`/tmp/h5g1_diff_shim_pre.out`、`/tmp/h5g1_git_status_post.out`、`/tmp/h5g1_diff_name_post.out`、`/tmp/h5g1_decision.out`、`/tmp/h5g1_git_log_post.out`、`/tmp/h5g1_last_commit_files.out`）。
+  - 通过项：提交优先路径达成，已创建原子提交 `f7ad573c43429858cdd8d4fa95fcf887b5e1d980`，且提交文件边界仅包含 `src/worker/s3_worker.cpp`、`src/tools/tachyon_recover.cpp`、`src/shim/shim.cpp`。
+  - 通过项：模板字段一致（`PATCH_APPLIED=1`、`COMMIT_CREATED=1`、`COMMIT_HASH=f7ad573c43429858cdd8d4fa95fcf887b5e1d980`、`SEAL_MODE=NONE`、`CARRYOVER_FILES=NONE`、`RELEASE_DECISION=COMMITTED`）。
+  - 通过项：`H5G1_TASK_SCOPE_OK=1` 且 `H5G1_READY_FOR_VALIDATOR=1`，无封板替代路径残留。
+- 全局风险与技术债登记：
+  - `H6`（24~48 小时稳定性窗口审计）尚未执行完成，`G1/G2/G3` 仍维持冻结，不进入拆分实现阶段。
+  - 验收仍依赖提权执行面访问 `/dev/shm`；沙箱面可能出现 `shm_open failed: Permission denied` 假阴性。
+- 调度动作：
+  - `PLAN.md` 已更新：`H5.g.1` 与 `H5` 标记为 `[x]`，并将 `H6` 细化为 `H6.a -> H6.b`；执行入口切换到 `H6.a`。
+  - `TASK.md` 已覆写下发 `H6.a`：先完成稳定性窗口审计前置校验、审计脚本留档与短窗试运行，再输出进入 `H6.b` 与解除 `G1/G2/G3` 的证据化建议。
+- 架构知识沉淀：
+  - 本轮反馈以提交收口与流程推进为主，未新增大段架构/协议设计结论，`DESIGN.md` 不追加。
