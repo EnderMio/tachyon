@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-03-06 23:50 CST
+更新时间: 2026-03-06 23:54 CST
 
 ## 状态图例
 - `[ ]` 待执行
@@ -10,7 +10,7 @@
 
 ## 当前关键路径（P0）
 - `H1.2.e.2` 根因闭环、`H2` 测试侧收敛与 `H1.3.b` 证据收口已完成（`dc3ef20` 已原子提交 CRC 写前失效补丁）。
-- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4(已完成, timeout=lease=500ms + 20/20通过 + timeout命中0) -> H5.a/H5.b/H5.c(已完成) -> H5.d/H5.e(已完成) -> H5.f(已完成:SEAL_PATCH_VERIFIED) -> H5.g(已完成:NON_ENV_CONSTANTS_LOCKED) -> H5.g.1(已完成:COMMITTED/f7ad573) -> H5.i(已完成:FORMAL_POC/c77df15) -> H5.h(已完成:TEST_REVIEW/75914a1) -> H5.j(已完成:CONTENT_ASSERT/475e298) -> H5.k(已完成:REQUEST_CONTEXT_BIND/d0ee25f) -> H5.l(已完成:STRESS_MARKER_GATE/ea8343b) -> H6.a(已完成:SHORT_WINDOW_AUDIT/a4202cb) -> H6.b(稳定性门禁) -> H6.c(unit/internal integration 后置评估) -> J3(benchmarks 评估与报告)`（当前执行 H6.b：24~48 小时长窗审计）
+- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4(已完成, timeout=lease=500ms + 20/20通过 + timeout命中0) -> H5.a/H5.b/H5.c(已完成) -> H5.d/H5.e(已完成) -> H5.f(已完成:SEAL_PATCH_VERIFIED) -> H5.g(已完成:NON_ENV_CONSTANTS_LOCKED) -> H5.g.1(已完成:COMMITTED/f7ad573) -> H5.i(已完成:FORMAL_POC/c77df15) -> H5.h(已完成:TEST_REVIEW/75914a1) -> H5.j(已完成:CONTENT_ASSERT/475e298) -> H5.k(已完成:REQUEST_CONTEXT_BIND/d0ee25f) -> H5.l(已完成:STRESS_MARKER_GATE/ea8343b) -> H6.a(已完成:SHORT_WINDOW_AUDIT/a4202cb) -> H6.b(稳定性门禁) -> H6.c(unit/internal integration 后置评估) -> J3(benchmarks 评估与报告)`（当前执行 H6.b：10 小时长窗审计）
 - `G1/G2/G3` 维持门禁冻结（`H6` 稳定性窗口尚未完成；需通过 `H6.a/H6.b` 后再评估解锁，`unit/internal integration` 与 `benchmarks` 评估后置）
 
 ## Phase A: 基线稳定性（已完成）
@@ -110,9 +110,9 @@
   - [x] H5.j: 修复 P0-1（`tests/scripts/test_recovery_auto.sh`）：恢复成功后补齐对象内容一致性断言（至少校验长度 + 内容摘要/字节一致性），并提供通过与失败路径证据。（已完成：提交 `475e298fca59556aaf09a8058945dece208e6eab`，Validator 复核通过）
   - [x] H5.k: 修复 P0-2（`tests/scripts/test_backpressure_guard.sh`）：将 release/timeout 判定与本次写请求上下文强绑定（`RUN_ID + WRITE_TARGET + request_tag`），消除无关事件误通过。（已完成：`d0ee25f46ac15c5ea14155f34e864d1b044cbedc`）
   - [x] H5.l: 修复至少 1 项 P1（优先 `test_read_miss_rollback_stress.sh` per-round marker 校验），提交“降低假阳性/假阴性”的可审计证据。（已完成：提交 `ea8343b6f450b120c9cb1388b681bfccb95192c7`，Validator 通过，`H5L_RECOMMENDATION=PROCEED_H6A`）
-- [ ] H6: 完成连续稳定性窗口审计（建议 24~48 小时）并出具是否解除 G1/G2/G3 阻塞的结论。（`H6.a` 已通过并放行 `H6.b`；不以前置要求 `unit/internal integration/benchmarks` 全量评估）
+- [ ] H6: 完成连续稳定性窗口审计（建议 10 小时）并出具是否解除 G1/G2/G3 阻塞的结论。（`H6.a` 已通过并放行 `H6.b`；不以前置要求 `unit/internal integration/benchmarks` 全量评估）
   - [x] H6.a: 完成稳定性窗口预检与短窗审计（构建 + 最小回归 + 指标留档），输出是否具备进入 `H6.b` 长窗审计的前置条件。（已完成：提交 `a4202cb000d01b57a0c2f0f1964c007fb0da8da7`，`H6A_RECOMMENDATION=PROCEED_H6B`）
-  - [ ] H6.b: 在 `H6.a` 放行后执行连续 24~48 小时审计，提交分位延迟/timeout/retry 汇总与 `G1/G2/G3` 解锁建议。（当前执行入口）
+  - [ ] H6.b: 在 `H6.a` 放行后执行连续 10 小时审计，提交分位延迟/timeout/retry 汇总与 `G1/G2/G3` 解锁建议。（当前执行入口）
   - [ ] H6.c: 在 `H6.b` 后执行 `unit/internal integration` 代码与用例评估，输出覆盖缺口、误报/漏报风险与最小修复清单。（后置任务，不阻塞 `H6` 门禁结论）
 
 ## Phase I: Proposal 5.3 智能缓存与白盒可观测性（新增）

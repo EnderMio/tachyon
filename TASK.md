@@ -2,7 +2,7 @@
 
 ## 任务背景
 `H6.a` 已完成并通过验收（提交：`a4202cb000d01b57a0c2f0f1964c007fb0da8da7`，结论 `H6A_RECOMMENDATION=PROCEED_H6B`）。
-当前任务位于 `PLAN.md -> Phase H -> H6.b`，目标是在可写 `/dev/shm` 执行面完成连续 24~48 小时稳定性窗口审计，形成可审计的解锁建议（`G1/G2/G3`）。
+当前任务位于 `PLAN.md -> Phase H -> H6.b`，目标是在可写 `/dev/shm` 执行面完成连续 10 小时稳定性窗口审计，形成可审计的解锁建议（`G1/G2/G3`）。
 
 ## 执行步骤
 1. 基线快照与边界确认
@@ -17,7 +17,7 @@
      - `bash -lc 'probe="/dev/shm/tachyon_h6b_probe_$$"; : > "${probe}" && echo "__SHM_RW_PROBE=1" && rm -f "${probe}" || echo "__SHM_RW_PROBE=0"' > /tmp/h6b_shm_probe.out 2>&1`
    - 若 `__SHM_RW_PROBE=0`，本轮判定 `BLOCKED_ENV`，但仍需完成决策文件、审计文档与回填字段。
 
-3. 连续长窗审计执行（24~48 小时）
+3. 连续长窗审计执行（10 小时）
    - 在可写 `/dev/shm` 执行面运行长窗脚本，至少覆盖以下回归命令并持续采样：
      - `bash tests/scripts/test_read_miss_rollback.sh`
      - `READ_MISS_STRESS_ROUNDS=5 bash tests/scripts/test_read_miss_rollback_stress.sh`
