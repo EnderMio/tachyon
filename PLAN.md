@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-03-06 20:32 CST
+更新时间: 2026-03-06 20:50 CST
 
 ## 状态图例
 - `[ ]` 待执行
@@ -10,7 +10,7 @@
 
 ## 当前关键路径（P0）
 - `H1.2.e.2` 根因闭环、`H2` 测试侧收敛与 `H1.3.b` 证据收口已完成（`dc3ef20` 已原子提交 CRC 写前失效补丁）。
-- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4(已完成, timeout=lease=500ms + 20/20通过 + timeout命中0) -> H5.a/H5.b/H5.c(已完成) -> H5.d/H5.e(已完成) -> H5.f(已完成:SEAL_PATCH_VERIFIED) -> H5.g(已完成:NON_ENV_CONSTANTS_LOCKED) -> H5.g.1(已完成:COMMITTED/f7ad573) -> H5.h -> H6.a -> H6.b`（当前执行 H5.h：进入 H6 前测试代码全面 review）
+- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4(已完成, timeout=lease=500ms + 20/20通过 + timeout命中0) -> H5.a/H5.b/H5.c(已完成) -> H5.d/H5.e(已完成) -> H5.f(已完成:SEAL_PATCH_VERIFIED) -> H5.g(已完成:NON_ENV_CONSTANTS_LOCKED) -> H5.g.1(已完成:COMMITTED/f7ad573) -> H5.i(并行试点) + H5.h(入 H6 闸门) -> H6.a -> H6.b`（当前执行 H5.i：形式化规格 + 模型检查试点）
 - `G1/G2/G3` 维持门禁冻结（`H5.h` 测试代码 review 与 `H6` 稳定性窗口结论未完成，暂不并行启动拆分）
 
 ## Phase A: 基线稳定性（已完成）
@@ -95,7 +95,7 @@
       - [x] H3.a.2.d: 在不回退代码前提下完成“同文件多主题差异”封板：按 hunk 给出来源归属（前序遗留/本轮新增）并形成可审计提交拆分方案或等效标注；复跑 H3.a.2.c 验收最小集后输出唯一放行结论。（已完成：证据齐全、hunk 唯一归属、`H3A2D_RELEASE_DECISION=READY_FOR_H3B`）
   - [x] H3.b: 基于 H3.a.2 证据在 `recover commit` 路径实施“仅 ETIMEDOUT 触发”的有限重试 + 退避最小补丁，并完成 20 轮收敛验证。（已完成：本轮无新增业务代码改动，`READY_FOR_H4`）
 - [x] H4: 复核并调优 `timeout/lease` 参数，提交参数依据与回归结果，避免 `ETIMEDOUT` 常态化。（已完成：`H4_TOTAL_ROUNDS=20`、`H4_PASS_ROUNDS=20`、`H4_FAIL_ROUNDS=0`、`H4_TIMEOUT_HITS_COMMIT=0`、`H4_TIMEOUT_HITS_PRECHECK=0`、`H4_ETIMEDOUT_RETRY_ONLY_PRESERVED=1`、`H4_RELEASE_DECISION=READY_FOR_H5`）
-- [ ] H5: 建立长尾门禁回归（脚本化），把 `RC=0` 扩展为“功能通过 + 分位延迟阈值通过 + timeout 频率阈值通过”。（状态说明：当前因人工闸门临时保持 `[ ]`，`H5.h` 完成后恢复 `[x]`）
+- [ ] H5: 建立长尾门禁回归（脚本化），把 `RC=0` 扩展为“功能通过 + 分位延迟阈值通过 + timeout 频率阈值通过”。（状态说明：`H5.h` 为入 `H6` 必过闸门；`H5.i` 为并行试点，不替代闸门）
   - [x] H5.a: 增加 Per-File Lock 参数“环境变量可覆盖”入口（`worker/recover/shim`），默认值保持与集中配置一致，未设置环境变量时行为零变化。（已完成：6 个 lock 参数支持 env 覆盖，非法值回退默认）
   - [x] H5.b: 在 Worker/Recover/Shim 启动阶段打印 Per-File Lock 生效值（`timeout/lease` 与来源 `default|env`），并纳入 H5 回归留证。（已完成：三端均打印 component/timeout/lease/source）
   - [x] H5.c: 增加 `recover commit` 重试参数的环境变量可覆盖（`retry_max`、`backoff_base_ms`），并在 Recover 启动/命令入口打印生效值与来源（`default|env`）。（已完成：env 覆盖生效且默认兼容保持）
@@ -105,6 +105,7 @@
     - [x] H5.f.1: 仅做封板最小修复（不改业务代码）：补齐 `SEALED_BLOCKED` 的阻塞原因、hunk 归属与下一最小动作，完成 Validator 快速复核后再恢复 `H5.f` 放行判定。（已完成：`H5F1_VALIDATOR_READY=1`、`H5F1_READY_FOR_VALIDATOR=1`）
   - [x] H5.g: 明确并固化“不做环境变量化”的常量清单（`S3 multipart min part size`、`owner tag`、`virtual fd start`）；在文档与代码注释中标注“协议/安全边界，禁止运行时覆盖”。（已完成：Validator 通过，`H5G_READY_FOR_VALIDATOR=1`）
   - [x] H5.g.1: 按“提交与封板闸门”完成 `CARRYOVER_FILES` 收口（优先原子提交；若不可提交则输出 hunk 归属与下一最小动作），清理 `src/worker/s3_worker.cpp`、`src/tools/tachyon_recover.cpp`、`src/shim/shim.cpp` 的未提交状态。（已完成：`COMMIT_CREATED=1`、`COMMIT_HASH=f7ad573c43429858cdd8d4fa95fcf887b5e1d980`）
+  - [ ] H5.i: 形式化规格 + 模型检查试点（先覆盖 `per-file lock/recover retry/CRC 发布时序` 的最小状态机），输出不变量、反例轨迹与落地建议。（并行任务，不替代 `H5.h`）
   - [ ] H5.h: 进入 `H6` 前完成测试代码全面 review（覆盖面、断言有效性、脚本并发窗口、假阳性/假阴性风险），并输出可执行修复清单。（通过后回填 `H5` 主节点为 `[x]`）
 - [!] H6: 完成连续稳定性窗口审计（建议 24~48 小时）并出具是否解除 G1/G2/G3 阻塞的结论。（阻塞：依赖 `H5.h` 先通过）
   - [!] H6.a: 完成稳定性窗口预检与短窗审计（构建 + 最小回归 + 指标留档），输出是否具备进入 `H6.b` 长窗审计的前置条件。（阻塞：依赖 `H5.h`）
