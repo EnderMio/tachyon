@@ -34,7 +34,11 @@
    - 模型输出至少包含键（键名不可改）：
      - `H5I_MODEL_CHECK_PASS=<0|1>`
      - `H5I_STATE_SPACE_SIZE=<int>`
+     - `H5I_STATE_SPACE_MIN_OK=<0|1>`（`H5I_STATE_SPACE_SIZE>=20` 时为 `1`）
      - `H5I_INVARIANTS_CHECKED=<int>`
+     - `H5I_TRANSITIONS_DEFINED=<int>`
+     - `H5I_TRANSITIONS_COVERED=<int>`
+     - `H5I_TRANSITION_COVERAGE_OK=<0|1>`（`COVERED == DEFINED` 时为 `1`）
      - `H5I_COUNTEREXAMPLE_COUNT=<int>`
 
 4. 形成实现可追溯映射与决策
@@ -45,23 +49,31 @@
        - `H5I_TRACE_MAPPED_COUNT=<int>`
        - `H5I_TRACE_GAP_COUNT=<int>`
        - `H5I_TRACE_COMPLETE=<0|1>`（`MAPPED_COUNT + GAP_COUNT == TOTAL_INVARIANTS` 时为 `1`）
+       - `H5I_TRACE_MEANINGFUL=<0|1>`（`TRACE_COMPLETE=1` 且 `MAPPED_COUNT>=2` 且 `GAP_COUNT<TOTAL_INVARIANTS` 时为 `1`）
    - 产出 `/tmp/h5i_decision.out`，至少包含键（键名不可改）：
      - `H5I_EVIDENCE_COMPLETE=<0|1>`
      - `H5I_SPEC_COMPLETE=<0|1>`
      - `H5I_MODEL_CHECK_PASS=<0|1>`
+     - `H5I_STATE_SPACE_MIN_OK=<0|1>`
+     - `H5I_TRANSITION_COVERAGE_OK=<0|1>`
      - `H5I_COUNTEREXAMPLE_COUNT=<int>`
      - `H5I_TRACE_COMPLETE=<0|1>`
+     - `H5I_TRACE_MEANINGFUL=<0|1>`
      - `H5I_READY_FOR_VALIDATOR=<0|1>`
      - `H5I_RECOMMENDATION=<KEEP_PILOT|EXPAND_SCOPE|BLOCKED_ENV>`
      - `H5I_DECISION_CONSISTENT=<0|1>`
      - `H5I_MIN_ACTION=<...>`
    - 决策一致性硬约束（必须满足）：
-     - 若 `H5I_MODEL_CHECK_PASS=1`，则 `H5I_COUNTEREXAMPLE_COUNT=0`。
-     - 若 `H5I_COUNTEREXAMPLE_COUNT>0`，则 `H5I_RECOMMENDATION!=KEEP_PILOT`。
-     - 若 `H5I_RECOMMENDATION=KEEP_PILOT`，则必须同时满足：
-       - `H5I_MODEL_CHECK_PASS=1`
-       - `H5I_COUNTEREXAMPLE_COUNT=0`
-       - `H5I_TRACE_COMPLETE=1`
+      - 若 `H5I_MODEL_CHECK_PASS=1`，则 `H5I_COUNTEREXAMPLE_COUNT=0`。
+      - 若 `H5I_COUNTEREXAMPLE_COUNT>0`，则 `H5I_RECOMMENDATION!=KEEP_PILOT`。
+      - 若 `H5I_STATE_SPACE_MIN_OK=0` 或 `H5I_TRANSITION_COVERAGE_OK=0`，则 `H5I_RECOMMENDATION!=KEEP_PILOT`。
+      - 若 `H5I_TRACE_MEANINGFUL=0`，则 `H5I_RECOMMENDATION!=KEEP_PILOT`。
+      - 若 `H5I_RECOMMENDATION=KEEP_PILOT`，则必须同时满足：
+        - `H5I_MODEL_CHECK_PASS=1`
+        - `H5I_COUNTEREXAMPLE_COUNT=0`
+        - `H5I_STATE_SPACE_MIN_OK=1`
+        - `H5I_TRANSITION_COVERAGE_OK=1`
+        - `H5I_TRACE_MEANINGFUL=1`
 
 5. 提交优先收口与字段回填
    - 优先路径：形成原子提交，仅允许暂存：
@@ -87,8 +99,8 @@
 ## 验收标准
 - [ ] 必交证据文件存在且可读：`/tmp/h5i_git_status_pre.out`、`/tmp/h5i_diff_name_pre.out`、`/tmp/h5i_model_check.out`、`/tmp/h5i_traceability.out`、`/tmp/h5i_decision.out`、`/tmp/h5i_git_status_post.out`、`/tmp/h5i_diff_name_post.out`；若走提交路径还需 `/tmp/h5i_git_log_post.out`、`/tmp/h5i_last_commit_files.out`。
 - [ ] 仓库内必须新增/更新：`docs/formal/H5I_SPEC.md`、`tests/formal/h5i_model_check.py`、`tests/formal/README.md`。
-- [ ] 模型检查输出必须满足：`H5I_INVARIANTS_CHECKED>=4`、`H5I_STATE_SPACE_SIZE>0`、`H5I_MODEL_CHECK_PASS=1`、`H5I_COUNTEREXAMPLE_COUNT=0`。
-- [ ] 可追溯映射完整性必须满足：`H5I_TRACE_COMPLETE=1` 且 `H5I_TRACE_TOTAL_INVARIANTS>=4`。
+- [ ] 模型检查输出必须满足：`H5I_INVARIANTS_CHECKED>=4`、`H5I_STATE_SPACE_SIZE>=20`、`H5I_STATE_SPACE_MIN_OK=1`、`H5I_TRANSITION_COVERAGE_OK=1`、`H5I_MODEL_CHECK_PASS=1`、`H5I_COUNTEREXAMPLE_COUNT=0`。
+- [ ] 可追溯映射完整性必须满足：`H5I_TRACE_COMPLETE=1`、`H5I_TRACE_TOTAL_INVARIANTS>=4`、`H5I_TRACE_MAPPED_COUNT>=2`、`H5I_TRACE_GAP_COUNT<H5I_TRACE_TOTAL_INVARIANTS`、`H5I_TRACE_MEANINGFUL=1`。
 - [ ] 决策一致性必须满足：`H5I_DECISION_CONSISTENT=1`，且 `H5I_RECOMMENDATION` 与模型结果满足第 4 步硬约束。
 - [ ] 任务边界满足：不得修改业务代码文件。
 - [ ] `H5I_EVIDENCE_COMPLETE=1` 且 `H5I_READY_FOR_VALIDATOR=1`。
