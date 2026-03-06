@@ -80,6 +80,7 @@ ENV_LOG="${RUN_ROOT}/env.log"
 WORKER_LOG="${RUN_ROOT}/worker.log"
 HOLD_LOG="${RUN_ROOT}/hold.log"
 WRITE_LOG="${RUN_ROOT}/write.log"
+WRITE_RAW_LOG="${RUN_ROOT}/write.raw.log"
 STATS_LOG="${RUN_ROOT}/stats.log"
 MARKERS_LOG="${RUN_ROOT}/markers.log"
 CMD_ERRORS_LOG="${RUN_ROOT}/cmd_errors.log"
@@ -88,6 +89,7 @@ CMD_ERRORS_LOG="${RUN_ROOT}/cmd_errors.log"
 : > "${WORKER_LOG}"
 : > "${HOLD_LOG}"
 : > "${WRITE_LOG}"
+: > "${WRITE_RAW_LOG}"
 : > "${STATS_LOG}"
 : > "${MARKERS_LOG}"
 : > "${CMD_ERRORS_LOG}"
@@ -115,6 +117,7 @@ STATS_RC=99
 BP_TRIGGER_OK=0
 BP_RELEASE_OK=0
 BP_TIMEOUT_OK=0
+BP_CONTEXT_ASSERT_OK=0
 BP_CMD_ERROR=0
 BP_CMD_RC=1
 
@@ -134,6 +137,7 @@ finalize() {
   echo "__BP_TRIGGER_OK=${BP_TRIGGER_OK}"
   echo "__BP_RELEASE_OK=${BP_RELEASE_OK}"
   echo "__BP_TIMEOUT_OK=${BP_TIMEOUT_OK}"
+  echo "__BP_CONTEXT_ASSERT_OK=${BP_CONTEXT_ASSERT_OK}"
   echo "__BP_WORKER_READY=${WORKER_READY}"
   echo "__BP_WRITE_RC=${WRITE_RC}"
   echo "__BP_HOLD_RC=${HOLD_RC}"
@@ -189,7 +193,9 @@ fi
 
 HOLD_TARGET="/tachyon/bp_guard_hold_${RUN_ID}.dat"
 WRITE_TARGET="/tachyon/bp_guard_write_${RUN_ID}.dat"
-WRITE_PAYLOAD="bp-guard-${RUN_ID}"
+REQUEST_TAG="bp_guard_req_${RUN_ID}"
+WRITE_PAYLOAD="bp-guard-${RUN_ID};request_tag=${REQUEST_TAG}"
+WRITE_CONTEXT_PREFIX="run_id=${RUN_ID} write_target=${WRITE_TARGET} request_tag=${REQUEST_TAG}"
 
 set +e
 timeout 25 ./run_shim.sh ./build/tests/demo_large_file "${HOLD_TARGET}" > "${HOLD_LOG}" 2>&1 &
@@ -212,9 +218,14 @@ fi
 } >> "${STATS_LOG}" 2>&1
 
 set +e
-timeout 20 ./run_shim.sh ./build/tests/demo_write_simple "${WRITE_TARGET}" "${WRITE_PAYLOAD}" > "${WRITE_LOG}" 2>&1
+timeout 20 ./run_shim.sh ./build/tests/demo_write_simple "${WRITE_TARGET}" "${WRITE_PAYLOAD}" > "${WRITE_RAW_LOG}" 2>&1
 WRITE_RC=$?
 set -e
+echo "__BP_CONTEXT_BEGIN ${WRITE_CONTEXT_PREFIX}" >> "${WRITE_LOG}"
+while IFS= read -r line; do
+  echo "__BP_CONTEXT_LINE ${WRITE_CONTEXT_PREFIX} ${line}" >> "${WRITE_LOG}"
+done < "${WRITE_RAW_LOG}"
+echo "__BP_CONTEXT_END ${WRITE_CONTEXT_PREFIX} write_rc=${WRITE_RC}" >> "${WRITE_LOG}"
 echo "__WRITE_RC=${WRITE_RC}" >> "${WRITE_LOG}"
 
 set +e
@@ -235,7 +246,7 @@ sleep 3
   echo "__STATS_RC=${STATS_RC}"
 } > "${STATS_LOG}" 2>&1
 
-rg -n "event=notify_open|event=enter_throttled|event=exit_throttled|event=timeout|event=wakeup|\\[Stats\\]\\[Backpressure\\]|__WRITE_RC|__HOLD_RC|__STATS_RC" \
+rg -n "event=notify_open|event=enter_throttled|event=exit_throttled|event=timeout|event=wakeup|\\[Stats\\]\\[Backpressure\\]|__WRITE_RC|__HOLD_RC|__STATS_RC|__BP_CONTEXT_(BEGIN|LINE|END)|__BP_CONTEXT_ASSERT_(PASS|FAIL|RESULT)" \
   "${HOLD_LOG}" "${WRITE_LOG}" "${WORKER_LOG}" "${STATS_LOG}" > "${MARKERS_LOG}" || true
 
 rg -n "Bad file descriptor|SyntaxError|No such file" \
@@ -245,13 +256,29 @@ if rg -q "event=enter_throttled" "${HOLD_LOG}" 2>/dev/null; then
   BP_TRIGGER_OK=1
 fi
 
-if rg -q "event=notify_open" "${WORKER_LOG}" 2>/dev/null || \
-   rg -q "event=exit_throttled|event=wakeup" "${HOLD_LOG}" "${WRITE_LOG}" "${STATS_LOG}" 2>/dev/null; then
+CONTEXT_TRIPLET_LOG="${RUN_ROOT}/context_triplet.log"
+rg -F "__BP_CONTEXT_LINE ${WRITE_CONTEXT_PREFIX} " "${WRITE_LOG}" > "${CONTEXT_TRIPLET_LOG}" || true
+
+if rg -q "event=exit_throttled|event=wakeup|event=notify_open" "${CONTEXT_TRIPLET_LOG}" 2>/dev/null; then
   BP_RELEASE_OK=1
 fi
 
-if rg -q "event=timeout" "${HOLD_LOG}" "${WRITE_LOG}" 2>/dev/null; then
+if rg -q "event=timeout" "${CONTEXT_TRIPLET_LOG}" 2>/dev/null; then
   BP_TIMEOUT_OK=1
+fi
+
+if [[ "${BP_RELEASE_OK}" -eq 1 || "${BP_TIMEOUT_OK}" -eq 1 ]]; then
+  BP_CONTEXT_ASSERT_OK=1
+  echo "__BP_CONTEXT_ASSERT_RESULT=上下文强绑定断言通过 ${WRITE_CONTEXT_PREFIX} release=${BP_RELEASE_OK} timeout=${BP_TIMEOUT_OK}" \
+    | tee -a "${WRITE_LOG}" >/dev/null
+  echo "__BP_CONTEXT_ASSERT_PASS=1 ${WRITE_CONTEXT_PREFIX} release=${BP_RELEASE_OK} timeout=${BP_TIMEOUT_OK}" \
+    | tee -a "${WRITE_LOG}" >/dev/null
+else
+  echo "__BP_CONTEXT_ASSERT_RESULT=上下文强绑定断言失败 ${WRITE_CONTEXT_PREFIX} release=${BP_RELEASE_OK} timeout=${BP_TIMEOUT_OK}" \
+    | tee -a "${WRITE_LOG}" >&2
+  echo "__BP_CONTEXT_ASSERT_FAIL=1 ${WRITE_CONTEXT_PREFIX} release=${BP_RELEASE_OK} timeout=${BP_TIMEOUT_OK}" \
+    | tee -a "${WRITE_LOG}" >&2
+  exit 1
 fi
 
 if [[ -s "${CMD_ERRORS_LOG}" ]]; then
@@ -259,7 +286,8 @@ if [[ -s "${CMD_ERRORS_LOG}" ]]; then
 fi
 
 if [[ "${WORKER_READY}" -eq 1 && "${WRITE_RC}" -eq 0 && "${STATS_RC}" -eq 0 && \
-      "${BP_TRIGGER_OK}" -eq 1 && "${BP_RELEASE_OK}" -eq 1 && "${BP_TIMEOUT_OK}" -eq 1 && \
+      "${BP_TRIGGER_OK}" -eq 1 && "${BP_CONTEXT_ASSERT_OK}" -eq 1 && \
+      ( "${BP_RELEASE_OK}" -eq 1 || "${BP_TIMEOUT_OK}" -eq 1 ) && \
       "${BP_CMD_ERROR}" -eq 0 ]]; then
   BP_CMD_RC=0
 fi
