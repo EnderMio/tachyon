@@ -1,138 +1,94 @@
 # 当前任务 (Task)
 
 ## 任务背景
-基于人工指令“希望尝试形式化规格 + 模型检查”，在不替代 `H5.h` 闸门的前提下，新增并行任务 `H5.i`。
-本任务目标是对 `per-file lock / recover retry / CRC 发布时序` 建立最小形式化规格与可执行模型检查 PoC，输出可审计证据与后续落地建议。
+`PLAN.md` 中 `H5.i` 已完成并通过 Validator 验收（提交 `c77df15f5d87329268787c6bb889ffe023cfdb41`）。
+根据当前门禁策略，进入 `H6.a/H6.b` 前必须先完成 `H5.h`：对测试代码进行全面 review，产出可执行修复清单，避免把测试缺陷误判为系统稳定性问题。
+本任务对应 `PLAN.md` 路径：`Phase H -> H5 -> H5.h`。
 
 ## 执行步骤
-1. 前置快照与边界确认
+1. 前置快照与任务边界确认
    - 执行并留档：
-     - `git status --short > /tmp/h5i_git_status_pre.out`
-     - `git diff --name-only > /tmp/h5i_diff_name_pre.out`
-   - 任务边界：禁止修改业务代码文件；仅允许修改以下路径：
-     - `docs/formal/*`
-     - `tests/formal/*`
+     - `git status --short > /tmp/h5h_git_status_pre.out`
+     - `git diff --name-only > /tmp/h5h_diff_name_pre.out`
+   - 任务边界：禁止修改业务代码文件；仅允许修改：
+     - `docs/review/H5H_TEST_REVIEW.md`（新建）
      - `TASK.md`（仅反馈区追加）
-   - 若发现任务边界外业务代码脏改风险，立即停止并回填唯一阻塞原因。
+   - 若发现任务边界外业务代码脏改导致无法审查，立即停止并回填唯一阻塞原因。
 
-2. 准备目录并产出最小形式化规格
-   - 创建目录（若不存在）：
-     - `mkdir -p docs/formal tests/formal`
-   - 新建并填写 `docs/formal/H5I_SPEC.md`，至少包含：
-     - 状态变量定义（lock owner/epoch、retry counter、crc meta state）。
-     - 关键转移（acquire/release、timeout/retry、crc invalidate/publish）。
-     - 不变量（至少 4 条）：
-       - 无锁序反转导致死锁。
-       - 非 `ETIMEDOUT` 错误不进入重试分支。
-       - CRC `VALID` 仅在 publish 后可见。
-       - recover commit 成功路径不会跳过一致性检查。
+2. 建立测试资产清单与覆盖映射
+   - 对 `tests/scripts` 与 `tests/formal` 执行静态盘点，产出：
+     - `/tmp/h5h_test_inventory.out`（脚本清单、入口命令、目标能力、依赖环境）
+     - `/tmp/h5h_assertion_matrix.out`（每个关键脚本的“断言项 -> 覆盖目标 -> 失败信号 -> 潜在漏检”映射）
+   - 覆盖范围至少包括：
+     - `test_read_miss_rollback.sh`
+     - `test_read_miss_rollback_stress.sh`
+     - `test_recovery_auto.sh`
+     - `test_backpressure_guard.sh`
+     - `test_crc32_guard.sh`
 
-3. 产出可执行模型检查 PoC
-   - 新建 `tests/formal/h5i_model_check.py`（有界状态探索器），并新建 `tests/formal/README.md`（运行说明）。
-   - 运行并留档：
-     - `python3 tests/formal/h5i_model_check.py > /tmp/h5i_model_check.out 2>&1`
-   - 模型输出至少包含键（键名不可改）：
-     - `H5I_MODEL_CHECK_PASS=<0|1>`
-     - `H5I_STATE_SPACE_SIZE=<int>`
-     - `H5I_STATE_SPACE_MIN_OK=<0|1>`（`H5I_STATE_SPACE_SIZE>=20` 时为 `1`）
-     - `H5I_INVARIANTS_CHECKED=<int>`
-     - `H5I_TRANSITIONS_DEFINED=<int>`
-     - `H5I_TRANSITIONS_COVERED=<int>`
-     - `H5I_TRANSITIONS_DEFINED_MIN_OK=<0|1>`（`H5I_TRANSITIONS_DEFINED>=4` 时为 `1`）
-     - `H5I_TRANSITION_COVERAGE_OK=<0|1>`（`DEFINED>0` 且 `COVERED == DEFINED` 时为 `1`）
-     - `H5I_COUNTEREXAMPLE_COUNT=<int>`
+3. 执行测试代码质量审查（仅静态审查 + 语法校验）
+   - 对第 2 步覆盖脚本进行逐项审查，最少输出以下四类发现：
+     - 覆盖盲区（Coverage Gap）
+     - 断言有效性问题（Assertion Weakness）
+     - 并发窗口风险（Concurrency Window）
+     - 假阳性/假阴性风险（False Positive/False Negative）
+   - 每条发现必须绑定文件路径与行号证据。
+   - 执行并留档语法校验：
+     - `bash -n tests/scripts/test_read_miss_rollback.sh`
+     - `bash -n tests/scripts/test_read_miss_rollback_stress.sh`
+     - `bash -n tests/scripts/test_recovery_auto.sh`
+     - `bash -n tests/scripts/test_backpressure_guard.sh`
+     - `bash -n tests/scripts/test_crc32_guard.sh`
+     - 统一输出到 `/tmp/h5h_syntax_check.out`。
 
-4. 形成实现可追溯映射与决策
-   - 产出 `/tmp/h5i_traceability.out`，必须满足：
-     - 每条不变量均有对应映射条目（脚本/marker/日志证据点），或显式标注 `GAP`。
-     - 汇总键（键名不可改）：
-       - `H5I_TRACE_TOTAL_INVARIANTS=<int>`
-       - `H5I_TRACE_MAPPED_COUNT=<int>`
-       - `H5I_TRACE_GAP_COUNT=<int>`
-       - `H5I_TRACE_COMPLETE=<0|1>`（`MAPPED_COUNT + GAP_COUNT == TOTAL_INVARIANTS` 时为 `1`）
-       - `H5I_TRACE_INV_ALIGNED=<0|1>`（`H5I_TRACE_TOTAL_INVARIANTS == H5I_INVARIANTS_CHECKED` 时为 `1`）
-       - `H5I_TRACE_MEANINGFUL=<0|1>`（`TRACE_COMPLETE=1` 且 `MAPPED_COUNT>=2` 且 `GAP_COUNT<TOTAL_INVARIANTS` 时为 `1`）
-   - 产出 `/tmp/h5i_decision.out`，至少包含键（键名不可改）：
-     - `H5I_EVIDENCE_COMPLETE=<0|1>`
-     - `H5I_SPEC_COMPLETE=<0|1>`
-     - `H5I_MODEL_CHECK_PASS=<0|1>`
-     - `H5I_STATE_SPACE_MIN_OK=<0|1>`
-     - `H5I_TRANSITIONS_DEFINED_MIN_OK=<0|1>`
-     - `H5I_TRANSITION_COVERAGE_OK=<0|1>`
-     - `H5I_COUNTEREXAMPLE_COUNT=<int>`
-     - `H5I_TRACE_COMPLETE=<0|1>`
-     - `H5I_TRACE_INV_ALIGNED=<0|1>`
-     - `H5I_TRACE_MEANINGFUL=<0|1>`
-     - `H5I_READY_FOR_VALIDATOR=<0|1>`
-     - `H5I_RECOMMENDATION=<KEEP_PILOT|EXPAND_SCOPE|BLOCKED_ENV>`
-     - `H5I_DECISION_CONSISTENT=<0|1>`
-     - `H5I_MIN_ACTION=<...>`
-   - 决策一致性硬约束（必须满足）：
-      - 若 `H5I_MODEL_CHECK_PASS=1`，则 `H5I_COUNTEREXAMPLE_COUNT=0`。
-      - 若 `H5I_COUNTEREXAMPLE_COUNT>0`，则 `H5I_RECOMMENDATION!=KEEP_PILOT`。
-      - 若 `H5I_STATE_SPACE_MIN_OK=0` 或 `H5I_TRANSITIONS_DEFINED_MIN_OK=0` 或 `H5I_TRANSITION_COVERAGE_OK=0`，则 `H5I_RECOMMENDATION!=KEEP_PILOT`。
-      - 若 `H5I_TRACE_MEANINGFUL=0` 或 `H5I_TRACE_INV_ALIGNED=0`，则 `H5I_RECOMMENDATION!=KEEP_PILOT`。
-      - 若 `H5I_RECOMMENDATION=KEEP_PILOT`，则必须同时满足：
-        - `H5I_MODEL_CHECK_PASS=1`
-        - `H5I_COUNTEREXAMPLE_COUNT=0`
-        - `H5I_STATE_SPACE_MIN_OK=1`
-        - `H5I_TRANSITIONS_DEFINED_MIN_OK=1`
-        - `H5I_TRANSITION_COVERAGE_OK=1`
-        - `H5I_TRACE_INV_ALIGNED=1`
-        - `H5I_TRACE_MEANINGFUL=1`
-   - `H5I_DECISION_CONSISTENT` 计算规则（可复算，禁止主观填写）：
-      - 令 A=`(H5I_MODEL_CHECK_PASS==1 -> H5I_COUNTEREXAMPLE_COUNT==0)`；
-      - 令 B=`(H5I_COUNTEREXAMPLE_COUNT>0 -> H5I_RECOMMENDATION!=KEEP_PILOT)`；
-      - 令 C=`((H5I_STATE_SPACE_MIN_OK==0 || H5I_TRANSITIONS_DEFINED_MIN_OK==0 || H5I_TRANSITION_COVERAGE_OK==0) -> H5I_RECOMMENDATION!=KEEP_PILOT)`；
-      - 令 D=`((H5I_TRACE_MEANINGFUL==0 || H5I_TRACE_INV_ALIGNED==0) -> H5I_RECOMMENDATION!=KEEP_PILOT)`；
-      - 令 E=`(H5I_RECOMMENDATION==KEEP_PILOT -> H5I_MODEL_CHECK_PASS==1 && H5I_COUNTEREXAMPLE_COUNT==0 && H5I_STATE_SPACE_MIN_OK==1 && H5I_TRANSITIONS_DEFINED_MIN_OK==1 && H5I_TRANSITION_COVERAGE_OK==1 && H5I_TRACE_INV_ALIGNED==1 && H5I_TRACE_MEANINGFUL==1)`；
-      - 当且仅当 `A && B && C && D && E` 为真时，`H5I_DECISION_CONSISTENT=1`，否则为 `0`。
+4. 产出可执行审查报告与放行建议
+   - 新建 `docs/review/H5H_TEST_REVIEW.md`，至少包含：
+     - 审查范围与方法
+     - 覆盖地图（脚本 -> 目标能力 -> 当前结论）
+     - 发现清单（按严重级别分组，含路径/行号/影响）
+     - 可执行修复清单（P0/P1/P2，给出最小动作）
+     - `H6` 放行建议与前置条件
+   - 产出 `/tmp/h5h_decision.out`，键名不可改：
+     - `H5H_REVIEW_COMPLETE=<0|1>`
+     - `H5H_TOTAL_FINDINGS=<int>`
+     - `H5H_P0_COUNT=<int>`
+     - `H5H_ACTIONABLE_FIXES=<int>`
+     - `H5H_BLOCKERS_FOR_H6=<int>`
+     - `H5H_READY_FOR_VALIDATOR=<0|1>`
+     - `H5H_RECOMMENDATION=<PROCEED_H6A|BLOCK_H6|BLOCKED_ENV>`
+     - `H5H_DECISION_CONSISTENT=<0|1>`
+   - 决策一致性硬约束：
+     - 若 `H5H_BLOCKERS_FOR_H6>0`，则 `H5H_RECOMMENDATION!=PROCEED_H6A`。
+     - 若 `H5H_RECOMMENDATION=PROCEED_H6A`，则必须满足：`H5H_REVIEW_COMPLETE=1`、`H5H_P0_COUNT=0`、`H5H_BLOCKERS_FOR_H6=0`、`H5H_ACTIONABLE_FIXES>=1`。
+     - 当且仅当以上硬约束满足时，`H5H_DECISION_CONSISTENT=1`。
 
-5. 提交优先收口与字段回填
+5. 提交与封板回填
    - 优先路径：形成原子提交，仅允许暂存：
-     - `docs/formal/H5I_SPEC.md`
-     - `tests/formal/h5i_model_check.py`
-     - `tests/formal/README.md`
+     - `docs/review/H5H_TEST_REVIEW.md`
      - `TASK.md`（仅反馈区追加）
    - 留档：
-     - `git status --short > /tmp/h5i_git_status_post.out`
-     - `git diff --name-only > /tmp/h5i_diff_name_post.out`
+     - `git status --short > /tmp/h5h_git_status_post.out`
+     - `git diff --name-only > /tmp/h5h_diff_name_post.out`
      - 若提交成功：
-       - `git log --oneline -n 5 > /tmp/h5i_git_log_post.out`
-       - `git show --name-only --oneline -n 1 > /tmp/h5i_last_commit_files.out`
-
-6. 在反馈区回填提交与封板字段（键名不可改）
-   - `PATCH_APPLIED=<0|1>`
-   - `COMMIT_CREATED=<0|1>`
-   - `COMMIT_HASH=<hash|N/A>`
-   - `SEAL_MODE=<NONE|SPLIT_COMMIT|ANNOTATED_SEAL>`
-   - `CARRYOVER_FILES=<comma-separated|NONE>`
-   - `RELEASE_DECISION=<COMMITTED|SEALED_BLOCKED|BLOCKED_ENV|BLOCKED_SPEC>`
+       - `git log --oneline -n 5 > /tmp/h5h_git_log_post.out`
+       - `git show --name-only --oneline -n 1 > /tmp/h5h_last_commit_files.out`
+   - 在反馈区回填字段（键名不可改）：
+     - `PATCH_APPLIED=<0|1>`
+     - `COMMIT_CREATED=<0|1>`
+     - `COMMIT_HASH=<hash|N/A>`
+     - `SEAL_MODE=<NONE|SPLIT_COMMIT|ANNOTATED_SEAL>`
+     - `CARRYOVER_FILES=<comma-separated|NONE>`
+     - `RELEASE_DECISION=<COMMITTED|SEALED_BLOCKED|BLOCKED_ENV|BLOCKED_SPEC>`
 
 ## 验收标准
-- [ ] 必交证据文件存在且可读：`/tmp/h5i_git_status_pre.out`、`/tmp/h5i_diff_name_pre.out`、`/tmp/h5i_model_check.out`、`/tmp/h5i_traceability.out`、`/tmp/h5i_decision.out`、`/tmp/h5i_git_status_post.out`、`/tmp/h5i_diff_name_post.out`；若走提交路径还需 `/tmp/h5i_git_log_post.out`、`/tmp/h5i_last_commit_files.out`。
-- [ ] 仓库内必须新增/更新：`docs/formal/H5I_SPEC.md`、`tests/formal/h5i_model_check.py`、`tests/formal/README.md`。
-- [ ] 模型检查输出必须满足：`H5I_INVARIANTS_CHECKED>=4`、`H5I_STATE_SPACE_SIZE>=20`、`H5I_STATE_SPACE_MIN_OK=1`、`H5I_TRANSITIONS_DEFINED>=4`、`H5I_TRANSITIONS_DEFINED_MIN_OK=1`、`H5I_TRANSITION_COVERAGE_OK=1`、`H5I_MODEL_CHECK_PASS=1`、`H5I_COUNTEREXAMPLE_COUNT=0`。
-- [ ] 可追溯映射完整性必须满足：`H5I_TRACE_COMPLETE=1`、`H5I_TRACE_TOTAL_INVARIANTS>=4`、`H5I_TRACE_TOTAL_INVARIANTS==H5I_INVARIANTS_CHECKED`、`H5I_TRACE_INV_ALIGNED=1`、`H5I_TRACE_MAPPED_COUNT>=2`、`H5I_TRACE_GAP_COUNT<H5I_TRACE_TOTAL_INVARIANTS`、`H5I_TRACE_MEANINGFUL=1`。
-- [ ] 决策一致性必须满足：`H5I_DECISION_CONSISTENT=1`，且 `H5I_RECOMMENDATION` 与模型结果满足第 4 步硬约束。
+- [ ] 必交证据文件存在且可读：`/tmp/h5h_git_status_pre.out`、`/tmp/h5h_diff_name_pre.out`、`/tmp/h5h_test_inventory.out`、`/tmp/h5h_assertion_matrix.out`、`/tmp/h5h_syntax_check.out`、`/tmp/h5h_decision.out`、`/tmp/h5h_git_status_post.out`、`/tmp/h5h_diff_name_post.out`；若提交成功还需 `/tmp/h5h_git_log_post.out`、`/tmp/h5h_last_commit_files.out`。
+- [ ] 仓库内必须新增/更新：`docs/review/H5H_TEST_REVIEW.md`。
+- [ ] 审查报告必须包含：覆盖地图、严重级别分组发现清单、可执行修复清单（P0/P1/P2）、`H6` 放行建议。
+- [ ] 发现清单不少于 8 条，且每条都包含文件路径与行号证据。
+- [ ] 决策字段满足一致性：`H5H_REVIEW_COMPLETE=1`、`H5H_READY_FOR_VALIDATOR=1`、`H5H_DECISION_CONSISTENT=1`。
+- [ ] 若 `H5H_RECOMMENDATION=PROCEED_H6A`，则必须满足 `H5H_P0_COUNT=0` 且 `H5H_BLOCKERS_FOR_H6=0`。
 - [ ] 任务边界满足：不得修改业务代码文件。
-- [ ] `H5I_EVIDENCE_COMPLETE=1` 且 `H5I_READY_FOR_VALIDATOR=1`。
-
-## 提交与封板回填字段（必填，键名不可改）
-- `PATCH_APPLIED=<0|1>`
-- `COMMIT_CREATED=<0|1>`
-- `COMMIT_HASH=<hash|N/A>`
-- `SEAL_MODE=<NONE|SPLIT_COMMIT|ANNOTATED_SEAL>`
-- `CARRYOVER_FILES=<comma-separated|NONE>`
-- `RELEASE_DECISION=<COMMITTED|SEALED_BLOCKED|BLOCKED_ENV|BLOCKED_SPEC>`
-
-## 回填一致性规则
-- [ ] 若 `COMMIT_CREATED=1`，则 `COMMIT_HASH` 必须有效且 `SEAL_MODE=NONE`。
-- [ ] 若 `COMMIT_CREATED=0` 且 `PATCH_APPLIED=1`，则 `SEAL_MODE!=NONE` 且 `CARRYOVER_FILES!=NONE`。
-- [ ] 若 `RELEASE_DECISION=COMMITTED`，必须可由 `git show --name-only <COMMIT_HASH>` 审计。
-- [ ] 若 `RELEASE_DECISION=SEALED_BLOCKED`，必须在反馈区给出阻塞原因与下一最小动作。
-- [ ] 若 `RELEASE_DECISION=BLOCKED_SPEC`，需标注冲突条款并按契约冲突流程分流。
 
 ---
 ## Worker 反馈区
-**@Worker：请在任务结束后，将执行结果、命令输出或错误日志追加 (Append) 到此分隔线下方。**
+**@Worker：请在你的任务结束后，将执行结果、命令行输出或错误日志追加 (Append) 到此分隔线下方。**

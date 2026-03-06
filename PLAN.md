@@ -105,7 +105,7 @@
     - [x] H5.f.1: 仅做封板最小修复（不改业务代码）：补齐 `SEALED_BLOCKED` 的阻塞原因、hunk 归属与下一最小动作，完成 Validator 快速复核后再恢复 `H5.f` 放行判定。（已完成：`H5F1_VALIDATOR_READY=1`、`H5F1_READY_FOR_VALIDATOR=1`）
   - [x] H5.g: 明确并固化“不做环境变量化”的常量清单（`S3 multipart min part size`、`owner tag`、`virtual fd start`）；在文档与代码注释中标注“协议/安全边界，禁止运行时覆盖”。（已完成：Validator 通过，`H5G_READY_FOR_VALIDATOR=1`）
   - [x] H5.g.1: 按“提交与封板闸门”完成 `CARRYOVER_FILES` 收口（优先原子提交；若不可提交则输出 hunk 归属与下一最小动作），清理 `src/worker/s3_worker.cpp`、`src/tools/tachyon_recover.cpp`、`src/shim/shim.cpp` 的未提交状态。（已完成：`COMMIT_CREATED=1`、`COMMIT_HASH=f7ad573c43429858cdd8d4fa95fcf887b5e1d980`）
-  - [ ] H5.i: 形式化规格 + 模型检查试点（先覆盖 `per-file lock/recover retry/CRC 发布时序` 的最小状态机），输出不变量、反例轨迹与落地建议。（并行任务，不替代 `H5.h`）
+  - [x] H5.i: 形式化规格 + 模型检查试点（先覆盖 `per-file lock/recover retry/CRC 发布时序` 的最小状态机），输出不变量、反例轨迹与落地建议。（已完成：`H5I_MODEL_CHECK_PASS=1`、`H5I_STATE_SPACE_SIZE=2716`、`H5I_TRANSITIONS_COVERED=16/16`、`H5I_TRACE_MEANINGFUL=1`、提交 `c77df15f5d87329268787c6bb889ffe023cfdb41`）
   - [ ] H5.h: 进入 `H6` 前完成测试代码全面 review（覆盖面、断言有效性、脚本并发窗口、假阳性/假阴性风险），并输出可执行修复清单。（通过后回填 `H5` 主节点为 `[x]`）
 - [!] H6: 完成连续稳定性窗口审计（建议 24~48 小时）并出具是否解除 G1/G2/G3 阻塞的结论。（阻塞：依赖 `H5.h` 先通过）
   - [!] H6.a: 完成稳定性窗口预检与短窗审计（构建 + 最小回归 + 指标留档），输出是否具备进入 `H6.b` 长窗审计的前置条件。（阻塞：依赖 `H5.h`）

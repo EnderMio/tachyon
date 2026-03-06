@@ -516,3 +516,38 @@
 ### 19.4 与 H3/H4 语义边界的耦合约束
 - 参数环境变量化不得改变 `recover commit` 重试边界，仍保持“仅 `ETIMEDOUT` 触发重试”。
 - 不得扩大 Per-File Lock 临界区，不得引入无限重试。
+
+## 20. H5.i 形式化规格与模型检查最小契约（来自 2026-03-06 21:11 CST 验收）
+
+### 20.1 最小状态机覆盖边界
+- 试点模型必须至少显式建模三类状态：
+  - Per-file 锁状态（owner/epoch/租约/超时）。
+  - Recover 重试状态（仅 `ETIMEDOUT` 进入 retry 分支）。
+  - CRC 元数据状态（`UNKNOWN/INVALID/VALID` 的发布时序）。
+- 试点模型必须覆盖关键转移集合：
+  - `acquire/release`
+  - `timeout/retry`
+  - `crc_invalidate/publish`
+- 本轮基线结果：
+  - `H5I_STATE_SPACE_SIZE=2716`
+  - `H5I_TRANSITIONS_DEFINED=16`
+  - `H5I_TRANSITIONS_COVERED=16`
+
+### 20.2 协议级不变量（H5.i 固定口径）
+- 无锁序反转导致死锁（锁获取顺序可达图无循环阻塞反例）。
+- 非 `ETIMEDOUT` 错误不进入重试分支（保持 fail-fast 语义）。
+- CRC `VALID` 仅在 publish 后可见（禁止“写前即 VALID”）。
+- recover commit 成功路径不可跳过一致性检查。
+- 本轮检查结果：`H5I_INVARIANTS_CHECKED=4`、`H5I_COUNTEREXAMPLE_COUNT=0`、`H5I_MODEL_CHECK_PASS=1`。
+
+### 20.3 决策一致性与追溯映射约束
+- 试点结论必须满足“可复算一致性”，禁止主观打分；`H5I_DECISION_CONSISTENT` 由 A/B/C/D/E 逻辑蕴含自动判定。
+- 每条不变量必须有实现追溯映射或显式 `GAP`，且满足：
+  - `H5I_TRACE_COMPLETE=1`
+  - `H5I_TRACE_INV_ALIGNED=1`
+  - `H5I_TRACE_MEANINGFUL=1`
+- 仅当模型通过、覆盖达标、追溯有意义同时成立时，才允许 `H5I_RECOMMENDATION=KEEP_PILOT`。
+
+### 20.4 使用边界与后续扩展纪律
+- H5.i 结论定位为“协议一致性 PoC 证据增强项”，不替代 `H5.h` 测试代码审查闸门，也不单独触发 `H6`/`G1` 解锁。
+- 当前模型为有界探索（`max_depth=9`）；若后续用于更高强度门禁，必须先扩展状态空间深度与故障注入维度，再更新放行阈值。
