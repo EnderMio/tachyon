@@ -551,3 +551,20 @@
 ### 20.4 使用边界与后续扩展纪律
 - H5.i 结论定位为“协议一致性 PoC 证据增强项”，不替代 `H5.h` 测试代码审查闸门，也不单独触发 `H6`/`G1` 解锁。
 - 当前模型为有界探索（`max_depth=9`）；若后续用于更高强度门禁，必须先扩展状态空间深度与故障注入维度，再更新放行阈值。
+
+## 21. H5.h 测试放行契约（来自 2026-03-06 21:45 CST 验收）
+
+### 21.1 H6 前置质量闸门（硬约束）
+- `H5.h` 完成后若结论为 `H5H_RECOMMENDATION=BLOCK_H6`，则禁止进入 `H6.a/H6.b`，必须先完成修复分支并复验通过。
+- 当前固定阻塞项（P0）：
+  - `tests/scripts/test_recovery_auto.sh`：recover 成功后不得只校验“对象存在”，必须补齐“对象内容一致性”断言（至少长度 + 摘要/字节一致性）。
+  - `tests/scripts/test_backpressure_guard.sh`：release/timeout 判定必须与本次写请求上下文绑定（`RUN_ID + WRITE_TARGET + request_tag`），禁止无关日志事件触发通过。
+
+### 21.2 降低误判的最小加强项（P1 入口）
+- 在进入 `H6` 前，至少落地 1 项 P1 修复，优先：
+  - `tests/scripts/test_read_miss_rollback_stress.sh` 增加 per-round marker 机审（`__FIRST_READ_FAILED=1`、`__CMP_OK=1`、PASS marker）后再计入 `PASS_COUNT`。
+- 该约束用于降低“单轮脚本误返回 0 导致压测聚合假绿”的假阴性风险。
+
+### 21.3 调度落地规则
+- Supervisor 在 `PLAN.md` 中将修复分支显式建树（`H5.j/H5.k/H5.l`），并将 `H6` 阻塞原因从“未 review”切换为“P0/P1 修复未完成”。
+- Validator 对 `H6` 放行审查时，需明确复核上述契约是否闭环，不允许仅以“语法通过 + RC=0”替代质量闸门。
