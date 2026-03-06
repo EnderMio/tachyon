@@ -52,18 +52,78 @@ for round in $(seq 1 "${ROUNDS}"); do
   rc=$?
   set -e
 
-  if [[ "${rc}" -eq 0 ]]; then
-    PASS_COUNT=$((PASS_COUNT + 1))
-    result="PASS"
-  elif [[ "${rc}" -eq 77 ]]; then
+  first_read_ok=0
+  grep_ok=0
+  cmp_ok=0
+  pass_line_ok=0
+  pass_line_source="none"
+  marker_ok=0
+  marker_reason="UNSET"
+  result="FAIL"
+
+  if grep -Fq "__FIRST_READ_FAILED=1" "${round_log}"; then
+    first_read_ok=1
+  fi
+  if grep -Fq "__GREP_OK=1" "${round_log}"; then
+    grep_ok=1
+  fi
+  if grep -Fq "__CMP_OK=1" "${round_log}"; then
+    cmp_ok=1
+  fi
+  if grep -Fq "[ReadMiss-Rollback] PASS" "${round_log}"; then
+    pass_line_ok=1
+    pass_line_source="canonical"
+  elif grep -Fq "READ_MISS rollback validation: PASS" "${round_log}"; then
+    # Backward-compatible PASS marker while upstream marker wording converges.
+    pass_line_ok=1
+    pass_line_source="legacy"
+  fi
+
+  if [[ "${rc}" -eq 77 ]]; then
     SKIP_COUNT=$((SKIP_COUNT + 1))
     result="SKIP"
+    marker_reason="RC77_SKIP"
+  elif [[ "${rc}" -eq 0 ]]; then
+    missing_markers=()
+    if [[ "${first_read_ok}" -ne 1 ]]; then
+      missing_markers+=("__FIRST_READ_FAILED=1")
+    fi
+    if [[ "${grep_ok}" -ne 1 ]]; then
+      missing_markers+=("__GREP_OK=1")
+    fi
+    if [[ "${cmp_ok}" -ne 1 ]]; then
+      missing_markers+=("__CMP_OK=1")
+    fi
+    if [[ "${pass_line_ok}" -ne 1 ]]; then
+      missing_markers+=("[ReadMiss-Rollback] PASS")
+    fi
+
+    if [[ "${#missing_markers[@]}" -eq 0 ]]; then
+      marker_ok=1
+      marker_reason="MARKER_COMPLETE"
+      PASS_COUNT=$((PASS_COUNT + 1))
+      result="PASS"
+    else
+      FAIL_COUNT=$((FAIL_COUNT + 1))
+      marker_reason="MISSING_MARKERS_$(IFS=,; echo "${missing_markers[*]}")"
+      result="FAIL"
+    fi
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     result="FAIL"
+    marker_reason="RC_${rc}"
   fi
 
-  echo "[read_miss_rollback_stress] round=${round}/${ROUNDS} key=${key} rc=${rc} result=${result}"
+  echo "__STRESS_ROUND_${round}_RC=${rc}"
+  echo "__STRESS_ROUND_${round}_FIRST_READ_FAILED=${first_read_ok}"
+  echo "__STRESS_ROUND_${round}_GREP_OK=${grep_ok}"
+  echo "__STRESS_ROUND_${round}_CMP_OK=${cmp_ok}"
+  echo "__STRESS_ROUND_${round}_PASS_MARKER_OK=${pass_line_ok}"
+  echo "__STRESS_ROUND_${round}_PASS_MARKER_SOURCE=${pass_line_source}"
+  echo "__STRESS_ROUND_${round}_MARKER_OK=${marker_ok}"
+  echo "__STRESS_ROUND_${round}_MARKER_REASON=${marker_reason}"
+  echo "__STRESS_ROUND_${round}_RESULT=${result}"
+  echo "[read_miss_rollback_stress] round=${round}/${ROUNDS} key=${key} rc=${rc} marker_ok=${marker_ok} result=${result} reason=${marker_reason}"
 done
 
 echo "__STRESS_PASS=${PASS_COUNT}"
