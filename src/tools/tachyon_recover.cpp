@@ -802,6 +802,12 @@ int main(int argc, char** argv) {
 
         SharedMemoryManager shm(config.shm_name, config.pool_size);
         auto* sb = static_cast<SuperBlock*>(shm.get_base());
+        if (shm.is_creator()) {
+            std::cerr << "[Recover] Shared memory missing; formatting fresh layout before command."
+                      << std::endl;
+            format_shared_memory(shm.get_base());
+            sb = static_cast<SuperBlock*>(shm.get_base());
+        }
         if (sb->magic != TACHYON_MAGIC) {
             std::cerr << "Error: Invalid Shared Memory Magic! (Is it formatted?)" << std::endl;
             return 1;
