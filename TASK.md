@@ -17,9 +17,21 @@
      - `rg --files tests Testing > /tmp/h5h_test_file_list.out`
      - `printf '%s\n' run_cfitsio_test.sh >> /tmp/h5h_test_file_list.out`
      - `sort -u /tmp/h5h_test_file_list.out -o /tmp/h5h_test_file_list.out`
-   - 对清单中的 shell 脚本执行语法检查并留档：
-     - 输出文件：`/tmp/h5h_bash_n.out`
-     - 每个脚本记录格式：`__BASH_N|<file>|RC=<int>`。
+   - 固定核心脚本集合（必须全部出现在覆盖矩阵中）：
+     - `tests/scripts/test_read_miss_rollback.sh`
+     - `tests/scripts/test_read_miss_rollback_stress.sh`
+     - `tests/scripts/test_recovery_auto.sh`
+     - `tests/scripts/test_backpressure_guard.sh`
+     - `run_cfitsio_test.sh`
+   - 对清单中的 `.sh` 脚本执行语法检查并留档：
+     - 输出明细：`/tmp/h5h_bash_n.out`
+     - 输出汇总：`/tmp/h5h_bash_n_summary.out`
+     - 明细每行格式：`__BASH_N|<file>|RC=<int>`
+     - 汇总至少包含：
+       - `H5H_BASH_N_TARGET_COUNT=<int>`
+       - `H5H_BASH_N_CHECKED_COUNT=<int>`
+       - `H5H_BASH_N_FAILED_COUNT=<int>`
+       - `H5H_BASH_N_COMPLETE=<0|1>`（`CHECKED_COUNT == TARGET_COUNT` 时为 `1`）
 
 3. 全面 review 与风险分级（核心）
    - 产出覆盖矩阵：`/tmp/h5h_coverage_matrix.out`，至少包含以下列（可用 `|` 分隔）：
@@ -31,15 +43,39 @@
      - `H5H_P0_COUNT=<int>`
      - `H5H_P1_COUNT=<int>`
      - 每条风险的“证据 + 影响 + 最小修复动作”。
-   - 产出放行决策：`/tmp/h5h_decision.out`，至少包含键（键名不可改）：
+
+4. 最小运行态取证（用于并发窗口/假阴性判断）
+   - 执行最小样本并留档：
+     - `READ_MISS_MODE=gating bash tests/scripts/test_read_miss_rollback.sh > /tmp/h5h_runtime_read_miss_single.out 2>&1`
+     - `READ_MISS_STRESS_ROUNDS=2 bash tests/scripts/test_read_miss_rollback_stress.sh > /tmp/h5h_runtime_read_miss_stress.out 2>&1`
+     - `source tachyon.env && bash tests/scripts/test_recovery_auto.sh > /tmp/h5h_runtime_recovery_auto.out 2>&1`
+   - 汇总输出：`/tmp/h5h_runtime_sample.out`，至少包含：
+     - `H5H_RUNTIME_SAMPLE_DONE=<0|1>`
+     - `H5H_RUNTIME_RC_READ_MISS_SINGLE=<int>`
+     - `H5H_RUNTIME_RC_READ_MISS_STRESS=<int>`
+     - `H5H_RUNTIME_RC_RECOVERY_AUTO=<int>`
+
+5. 放行决策与一致性约束
+   - 产出决策文件：`/tmp/h5h_decision.out`，至少包含键（键名不可改）：
      - `H5H_EVIDENCE_COMPLETE=<0|1>`
      - `H5H_REVIEW_SCOPE_COMPLETE=<0|1>`
+     - `H5H_CORE_SCRIPT_COVERAGE_OK=<0|1>`
+     - `H5H_BASH_N_COMPLETE=<0|1>`
+     - `H5H_RUNTIME_SAMPLE_DONE=<0|1>`
      - `H5H_READY_FOR_H6A=<0|1>`
      - `H5H_BLOCK_REASON=<NONE|INSUFFICIENT_COVERAGE|ASSERTION_GAP|FLAKY_WINDOW|INSUFFICIENT_EVIDENCE>`
+     - `H5H_P0_BLOCKING_ENFORCED=<0|1>`
      - `H5H_MIN_ACTION=<...>`
      - `H5H_READY_FOR_VALIDATOR=<0|1>`
+   - 一致性硬约束（必须满足）：
+     - 若 `H5H_P0_COUNT>0`，则 `H5H_READY_FOR_H6A=0` 且 `H5H_BLOCK_REASON!=NONE`。
+     - 若 `H5H_READY_FOR_H6A=1`，则必须同时满足：
+       - `H5H_P0_COUNT=0`
+       - `H5H_CORE_SCRIPT_COVERAGE_OK=1`
+       - `H5H_BASH_N_COMPLETE=1`
+       - `H5H_REVIEW_SCOPE_COMPLETE=1`
 
-4. 结果一致性自检与回填
+6. 结果一致性自检与回填
    - 执行并留档：
      - `git status --short > /tmp/h5h_git_status_post.out`
      - `git diff --name-only > /tmp/h5h_diff_name_post.out`
@@ -59,9 +95,11 @@
      - `RELEASE_DECISION=SEALED_BLOCKED`
 
 ## 验收标准
-- [ ] 证据文件齐全且可读：`/tmp/h5h_git_status_pre.out`、`/tmp/h5h_diff_name_pre.out`、`/tmp/h5h_test_file_list.out`、`/tmp/h5h_bash_n.out`、`/tmp/h5h_coverage_matrix.out`、`/tmp/h5h_risk_register.out`、`/tmp/h5h_decision.out`、`/tmp/h5h_git_status_post.out`、`/tmp/h5h_diff_name_post.out`。
-- [ ] 覆盖矩阵至少覆盖 5 个核心测试入口，并对每个入口给出 `ASSERTION_TARGET/KEY_MARKERS/BLIND_SPOT`。
+- [ ] 证据文件齐全且可读：`/tmp/h5h_git_status_pre.out`、`/tmp/h5h_diff_name_pre.out`、`/tmp/h5h_test_file_list.out`、`/tmp/h5h_bash_n.out`、`/tmp/h5h_bash_n_summary.out`、`/tmp/h5h_coverage_matrix.out`、`/tmp/h5h_risk_register.out`、`/tmp/h5h_runtime_read_miss_single.out`、`/tmp/h5h_runtime_read_miss_stress.out`、`/tmp/h5h_runtime_recovery_auto.out`、`/tmp/h5h_runtime_sample.out`、`/tmp/h5h_decision.out`、`/tmp/h5h_git_status_post.out`、`/tmp/h5h_diff_name_post.out`。
+- [ ] 覆盖矩阵必须覆盖 5 个核心测试入口：`test_read_miss_rollback.sh`、`test_read_miss_rollback_stress.sh`、`test_recovery_auto.sh`、`test_backpressure_guard.sh`、`run_cfitsio_test.sh`。
+- [ ] `H5H_BASH_N_COMPLETE=1` 且 `H5H_BASH_N_TARGET_COUNT == H5H_BASH_N_CHECKED_COUNT`。
 - [ ] 风险清单必须包含分级计数（`H5H_P0_COUNT/H5H_P1_COUNT`）与可执行最小修复动作。
+- [ ] 决策一致性必须成立：`H5H_P0_BLOCKING_ENFORCED=1`，且 `H5H_READY_FOR_H6A` 与 `H5H_BLOCK_REASON` 满足第 5 步硬约束。
 - [ ] `H5H_EVIDENCE_COMPLETE=1` 且 `H5H_READY_FOR_VALIDATOR=1`。
 - [ ] 任务边界满足：不得新增业务代码与测试代码改动（允许 `TASK.md` 仅追加反馈）。
 
