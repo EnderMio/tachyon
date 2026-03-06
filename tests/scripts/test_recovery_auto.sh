@@ -25,6 +25,8 @@ LOG_DIR="/tmp/tachyon_recovery_auto/${RUN_ID}"
 mkdir -p "${LOG_DIR}"
 WORKER_LOG="${LOG_DIR}/tachyon_recovery_auto_worker.log"
 DD_LOG="${LOG_DIR}/tachyon_recovery_auto_dd.log"
+EXPECTED_SOURCE_FILE="${LOG_DIR}/tachyon_recovery_auto_expected.bin"
+RECOVERED_OBJECT_FILE="${LOG_DIR}/tachyon_recovery_auto_recovered.bin"
 TACHYON_SHM_NAME="tachyon_shm_pool_${RUN_ID}"
 export TACHYON_SHM_NAME
 SHM_OBJECT_NAME="${TACHYON_SHM_NAME#/}"
@@ -167,6 +169,20 @@ wait_for_pid_exit_with_timeout() {
   return 0
 }
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${path}" | awk '{print $1}'
+    return 0
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${path}" | awk '{print $1}'
+    return 0
+  fi
+  echo "[Recovery-Auto] ERROR: neither sha256sum nor shasum is available for content hash verification." >&2
+  return 1
+}
+
 verify_s3_object_exists() {
   local bucket object_key endpoint
   bucket="${S3_BUCKET:-tachyon-data}"
@@ -219,6 +235,114 @@ delete_s3_object() {
       --key "${object_key}" >/dev/null
 
   echo "[Recovery-Auto] Deleted S3 object via awscli: s3://${bucket}/${object_key}"
+}
+
+fetch_s3_content_length() {
+  local bucket object_key endpoint content_length
+  bucket="${S3_BUCKET:-tachyon-data}"
+  object_key="${TARGET_FILE#/}"
+  endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
+  if [[ "${endpoint}" != http://* && "${endpoint}" != https://* ]]; then
+    endpoint="http://${endpoint}"
+  fi
+
+  if command -v aws >/dev/null 2>&1; then
+    content_length="$(AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" \
+      AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" \
+      AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" \
+      aws --endpoint-url "${endpoint}" s3api head-object \
+        --bucket "${bucket}" \
+        --key "${object_key}" \
+        --query ContentLength \
+        --output text 2>/dev/null || true)"
+  elif command -v curl >/dev/null 2>&1; then
+    content_length="$(curl -fsS -I "${endpoint}/${bucket}/${object_key}" 2>/dev/null \
+      | tr -d '\r' \
+      | awk -F': *' 'tolower($1)=="content-length" {print $2}' \
+      | tail -n1)"
+  else
+    echo "[Recovery-Auto] ERROR: neither awscli nor curl is available for content-length verification." >&2
+    return 1
+  fi
+
+  if [[ ! "${content_length}" =~ ^[0-9]+$ ]]; then
+    echo "[Recovery-Auto] ERROR: invalid content-length from object store: '${content_length}'." >&2
+    return 1
+  fi
+  printf '%s\n' "${content_length}"
+}
+
+download_s3_object() {
+  local dest_path="$1"
+  local bucket object_key endpoint
+  bucket="${S3_BUCKET:-tachyon-data}"
+  object_key="${TARGET_FILE#/}"
+  endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
+  if [[ "${endpoint}" != http://* && "${endpoint}" != https://* ]]; then
+    endpoint="http://${endpoint}"
+  fi
+
+  if command -v aws >/dev/null 2>&1; then
+    AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" \
+    AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" \
+    AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" \
+      aws --endpoint-url "${endpoint}" s3 cp \
+        "s3://${bucket}/${object_key}" \
+        "${dest_path}" >/dev/null
+    return 0
+  fi
+
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS "${endpoint}/${bucket}/${object_key}" -o "${dest_path}"
+    return 0
+  fi
+
+  echo "[Recovery-Auto] ERROR: neither awscli nor curl is available for object download." >&2
+  return 1
+}
+
+verify_recovered_content_matches_expected() {
+  local expected_path="$1"
+  local recovered_path="$2"
+  local expected_len recovered_len expected_hash recovered_hash
+  if [[ ! -f "${expected_path}" ]]; then
+    echo "__CONTENT_LENGTH_MATCH=0"
+    echo "__CONTENT_HASH_MATCH=0"
+    echo "__CONTENT_ASSERT_OK=0"
+    echo "[Recovery-Auto] ERROR: expected source file missing: ${expected_path}" >&2
+    return 1
+  fi
+
+  expected_len="$(wc -c < "${expected_path}" | tr -d '[:space:]')"
+  recovered_len="$(fetch_s3_content_length)"
+  echo "__CONTENT_LENGTH_EXPECTED=${expected_len}"
+  echo "__CONTENT_LENGTH_RECOVERED=${recovered_len}"
+  if [[ "${expected_len}" != "${recovered_len}" ]]; then
+    echo "__CONTENT_LENGTH_MATCH=0"
+    echo "__CONTENT_HASH_MATCH=0"
+    echo "__CONTENT_ASSERT_OK=0"
+    echo "[Recovery-Auto] ERROR: recovered object length mismatch (expected=${expected_len}, recovered=${recovered_len})." >&2
+    return 1
+  fi
+  echo "__CONTENT_LENGTH_MATCH=1"
+
+  rm -f "${recovered_path}" || true
+  download_s3_object "${recovered_path}"
+  expected_hash="$(sha256_file "${expected_path}")"
+  recovered_hash="$(sha256_file "${recovered_path}")"
+  echo "__CONTENT_HASH_EXPECTED=${expected_hash}"
+  echo "__CONTENT_HASH_RECOVERED=${recovered_hash}"
+  if [[ "${expected_hash}" != "${recovered_hash}" ]]; then
+    echo "__CONTENT_HASH_MATCH=0"
+    echo "__CONTENT_ASSERT_OK=0"
+    echo "[Recovery-Auto] ERROR: recovered object hash mismatch." >&2
+    return 1
+  fi
+
+  echo "__CONTENT_HASH_MATCH=1"
+  echo "__CONTENT_ASSERT_OK=1"
+  echo "__CONTENT_ASSERTION_PASSED=1"
+  echo "[Recovery-Auto] 内容一致性校验通过"
 }
 
 require_env S3_ENDPOINT
@@ -284,8 +408,25 @@ if ! [[ "${dirty_orphans}" =~ ^[0-9]+$ ]] || (( dirty_orphans != 1 )); then
 fi
 echo "[Recovery-Auto] Dirty orphan files detected: ${dirty_orphans}"
 
-"${RECOVER_BIN}" recover-orphans
+recover_output="$("${RECOVER_BIN}" recover-orphans 2>&1)"
+printf '%s\n' "${recover_output}"
+expected_source_len="$(printf '%s\n' "${recover_output}" | sed -n 's/.*expected_size=\([0-9][0-9]*\).*/\1/p' | tail -n1)"
+if [[ ! "${expected_source_len}" =~ ^[0-9]+$ ]] || (( expected_source_len <= 0 )); then
+  expected_source_len="$(printf '%s\n' "${recover_output}" | sed -n 's/.*Recovered orphan file: .* (\([0-9][0-9]*\) bytes).*/\1/p' | tail -n1)"
+fi
+if [[ ! "${expected_source_len}" =~ ^[0-9]+$ ]] || (( expected_source_len <= 0 )); then
+  echo "[Recovery-Auto] ERROR: unable to derive expected source length from recover-orphans output." >&2
+  exit 1
+fi
+head -c "${expected_source_len}" /dev/zero > "${EXPECTED_SOURCE_FILE}"
+expected_source_len_actual="$(wc -c < "${EXPECTED_SOURCE_FILE}" | tr -d '[:space:]')"
+if [[ "${expected_source_len_actual}" != "${expected_source_len}" ]]; then
+  echo "[Recovery-Auto] ERROR: expected source file length mismatch (expected=${expected_source_len}, actual=${expected_source_len_actual})." >&2
+  exit 1
+fi
+echo "__EXPECTED_SOURCE_LENGTH=${expected_source_len_actual}"
 verify_s3_object_exists
+verify_recovered_content_matches_expected "${EXPECTED_SOURCE_FILE}" "${RECOVERED_OBJECT_FILE}"
 if [[ "${RECOVERY_AUTO_CLEANUP_S3}" == "1" ]]; then
   delete_s3_object
 fi
