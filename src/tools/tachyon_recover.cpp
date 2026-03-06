@@ -31,8 +31,6 @@
 #include "core/ring_buffer.hpp"
 #include "core/shm_manager.hpp"
 
-constexpr uint64_t kPerFileLockTimeoutNs = PerFileLockTuning::kRecover.timeout_ns;
-constexpr uint64_t kPerFileWriteLeaseNs = PerFileLockTuning::kRecover.lease_ns;
 constexpr uint64_t kRecoverPerFileOwnerTag = 0x5245434F56455200ULL; // "RECOVER"
 constexpr int kRecoverOrphansCommitRetryMax = 2;
 constexpr uint64_t kRecoverOrphansCommitBackoffBaseMs = 25ULL;
@@ -56,6 +54,153 @@ bool parse_obs_env_flag(const char* value) {
 bool lock_obs_enabled() {
     static const bool enabled = parse_obs_env_flag(std::getenv("TACHYON_LOCK_OBS_ENABLE"));
     return enabled;
+}
+
+const PerFileLockTuning::ResolvedPerFileLockTiming& recover_lock_timing() {
+    return PerFileLockTuning::RecoverRuntime();
+}
+
+enum class RecoverCommitRetrySource : uint8_t {
+    kDefault = 0,
+    kEnv = 1,
+};
+
+const char* recover_commit_retry_source_to_cstr(RecoverCommitRetrySource source) {
+    return source == RecoverCommitRetrySource::kEnv ? "env" : "default";
+}
+
+struct RecoverCommitRetryConfig {
+    int retry_max;
+    uint64_t backoff_base_ms;
+    RecoverCommitRetrySource source;
+};
+
+bool parse_recover_retry_max_env(const char* env_name, int* out_value) {
+    if (!env_name || !out_value) {
+        return false;
+    }
+
+    const char* raw = std::getenv(env_name);
+    if (!raw) {
+        return false;
+    }
+    if (raw[0] == '\0' || raw[0] == '-') {
+        std::cerr << "[Recover][CommitRetry] event=invalid_env key=" << env_name
+                  << " raw=" << (raw[0] == '\0' ? "<EMPTY>" : raw)
+                  << " reason=empty_or_negative" << std::endl;
+        return false;
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(raw, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || parsed < 0 ||
+        parsed > static_cast<long long>(std::numeric_limits<int>::max())) {
+        std::cerr << "[Recover][CommitRetry] event=invalid_env key=" << env_name
+                  << " raw=" << raw
+                  << " reason=parse_or_range" << std::endl;
+        return false;
+    }
+
+    *out_value = static_cast<int>(parsed);
+    return true;
+}
+
+bool parse_recover_backoff_ms_env(const char* env_name, uint64_t* out_value) {
+    if (!env_name || !out_value) {
+        return false;
+    }
+
+    const char* raw = std::getenv(env_name);
+    if (!raw) {
+        return false;
+    }
+    if (raw[0] == '\0' || raw[0] == '-') {
+        std::cerr << "[Recover][CommitRetry] event=invalid_env key=" << env_name
+                  << " raw=" << (raw[0] == '\0' ? "<EMPTY>" : raw)
+                  << " reason=empty_or_negative" << std::endl;
+        return false;
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(raw, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || parsed == 0ULL) {
+        std::cerr << "[Recover][CommitRetry] event=invalid_env key=" << env_name
+                  << " raw=" << raw
+                  << " reason=parse_or_range" << std::endl;
+        return false;
+    }
+
+    *out_value = static_cast<uint64_t>(parsed);
+    return true;
+}
+
+const RecoverCommitRetryConfig& recover_commit_retry_config() {
+    static const RecoverCommitRetryConfig cfg = []() {
+        constexpr const char* kRetryMaxEnv = "TACHYON_RECOVER_COMMIT_RETRY_MAX";
+        constexpr const char* kBackoffEnv = "TACHYON_RECOVER_COMMIT_BACKOFF_BASE_MS";
+
+        int retry_max = kRecoverOrphansCommitRetryMax;
+        uint64_t backoff_base_ms = kRecoverOrphansCommitBackoffBaseMs;
+
+        const bool retry_env_present = std::getenv(kRetryMaxEnv) != nullptr;
+        const bool backoff_env_present = std::getenv(kBackoffEnv) != nullptr;
+
+        bool retry_from_env = false;
+        bool backoff_from_env = false;
+        bool invalid_env = false;
+
+        if (retry_env_present) {
+            if (parse_recover_retry_max_env(kRetryMaxEnv, &retry_max)) {
+                retry_from_env = true;
+            } else {
+                invalid_env = true;
+            }
+        }
+        if (backoff_env_present) {
+            if (parse_recover_backoff_ms_env(kBackoffEnv, &backoff_base_ms)) {
+                backoff_from_env = true;
+            } else {
+                invalid_env = true;
+            }
+        }
+
+        if (invalid_env) {
+            std::cerr << "[Recover][CommitRetry] event=fallback_to_default"
+                      << " retry_max=" << kRecoverOrphansCommitRetryMax
+                      << " backoff_base_ms=" << kRecoverOrphansCommitBackoffBaseMs
+                      << std::endl;
+            return RecoverCommitRetryConfig{
+                kRecoverOrphansCommitRetryMax,
+                kRecoverOrphansCommitBackoffBaseMs,
+                RecoverCommitRetrySource::kDefault,
+            };
+        }
+
+        const bool any_env = retry_from_env || backoff_from_env;
+        return RecoverCommitRetryConfig{
+            retry_max,
+            backoff_base_ms,
+            any_env ? RecoverCommitRetrySource::kEnv : RecoverCommitRetrySource::kDefault,
+        };
+    }();
+    return cfg;
+}
+
+void print_recover_runtime_settings() {
+    const auto& lock_timing = recover_lock_timing();
+    const auto& retry_cfg = recover_commit_retry_config();
+    std::cout << "[Recover][PerFileLock] component=recover"
+              << " timeout_ms=" << PerFileLockTuning::ns_to_ms(lock_timing.timeout_ns)
+              << " lease_ms=" << PerFileLockTuning::ns_to_ms(lock_timing.lease_ns)
+              << " source=" << PerFileLockTuning::timing_source_to_cstr(lock_timing.source)
+              << std::endl;
+    std::cout << "[Recover][CommitRetry] component=recover"
+              << " retry_max=" << retry_cfg.retry_max
+              << " backoff_base_ms=" << retry_cfg.backoff_base_ms
+              << " source=" << recover_commit_retry_source_to_cstr(retry_cfg.source)
+              << std::endl;
 }
 
 uint64_t elapsed_wait_ms(const std::chrono::steady_clock::time_point& begin) {
@@ -345,8 +490,8 @@ bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
 
     if (lock_table->try_acquire_write(meta_offset,
                                       recover_lock_owner_session_id(sb),
-                                      kPerFileLockTimeoutNs,
-                                      kPerFileWriteLeaseNs,
+                                      recover_lock_timing().timeout_ns,
+                                      recover_lock_timing().lease_ns,
                                       out_guard)) {
         return true;
     }
@@ -745,7 +890,8 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
     PerFileWriteGuard commit_guard;
     int commit_lock_errno = 0;
     bool commit_lock_acquired = false;
-    for (int retry_idx = 0; retry_idx <= kRecoverOrphansCommitRetryMax; ++retry_idx) {
+    const RecoverCommitRetryConfig& retry_cfg = recover_commit_retry_config();
+    for (int retry_idx = 0; retry_idx <= retry_cfg.retry_max; ++retry_idx) {
         if (acquire_per_file_write_guard_with_obs(
                 lock_table,
                 sb,
@@ -754,25 +900,25 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
                 filename,
                 "recover_orphans_commit",
                 retry_idx,
-                kRecoverOrphansCommitRetryMax,
+                retry_cfg.retry_max,
                 &commit_guard)) {
             commit_lock_acquired = true;
             break;
         }
 
         commit_lock_errno = errno;
-        if (commit_lock_errno != ETIMEDOUT || retry_idx == kRecoverOrphansCommitRetryMax) {
+        if (commit_lock_errno != ETIMEDOUT || retry_idx == retry_cfg.retry_max) {
             break;
         }
 
         const uint64_t backoff_ms =
-            kRecoverOrphansCommitBackoffBaseMs * static_cast<uint64_t>(retry_idx + 1);
+            retry_cfg.backoff_base_ms * static_cast<uint64_t>(retry_idx + 1);
         emit_recover_commit_retry_obs(
             sb,
             filename,
             meta_offset,
             retry_idx,
-            kRecoverOrphansCommitRetryMax,
+            retry_cfg.retry_max,
             backoff_ms,
             "retry",
             commit_lock_errno);
@@ -858,6 +1004,7 @@ int main(int argc, char** argv) {
 
     try {
         const auto& config = TachyonConfig::Get();
+        print_recover_runtime_settings();
 
         SharedMemoryManager shm(config.shm_name, config.pool_size);
         auto* sb = static_cast<SuperBlock*>(shm.get_base());

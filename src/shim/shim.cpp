@@ -47,6 +47,11 @@
 #ifdef TACHYON_BUILD_SHIM
 extern "C" {
 
+namespace {
+const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timing();
+void print_shim_lock_timing();
+}
+
 // ==========================================
 // 2. 全局上下文 (Singleton)
 // 管理共享内存的生命周期
@@ -66,6 +71,7 @@ struct TachyonShimContext {
     TachyonShimContext() {
         try {
             auto& config = TachyonConfig::Get();
+            print_shim_lock_timing();
             shm = std::make_unique<SharedMemoryManager>(config.shm_name, config.pool_size);
 
             // 如果我是创建者，我必须负责格式化
@@ -183,10 +189,21 @@ private:
 };
 
 namespace {
-constexpr uint64_t kPerFileLockTimeoutNs = PerFileLockTuning::kShim.timeout_ns;
-constexpr uint64_t kPerFileWriteLeaseNs = PerFileLockTuning::kShim.lease_ns;
 constexpr uint64_t kDefaultBackpressureWaitTimeoutMs = 3000ULL;
 thread_local uint32_t g_allocator_lock_depth = 0;
+
+const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timing() {
+    return PerFileLockTuning::ShimRuntime();
+}
+
+void print_shim_lock_timing() {
+    const auto& timing = shim_lock_timing();
+    fprintf(stderr,
+            "[Shim][PerFileLock] component=shim timeout_ms=%llu lease_ms=%llu source=%s\n",
+            static_cast<unsigned long long>(PerFileLockTuning::ns_to_ms(timing.timeout_ns)),
+            static_cast<unsigned long long>(PerFileLockTuning::ns_to_ms(timing.lease_ns)),
+            PerFileLockTuning::timing_source_to_cstr(timing.source));
+}
 
 class ShimAllocatorLockGuard {
 public:
@@ -249,7 +266,7 @@ bool acquire_per_file_read_guard(PerFileRWLockTable* lock_table,
     }
     if (lock_table->try_acquire_read(meta_offset,
                                      handle->session_id,
-                                     kPerFileLockTimeoutNs,
+                                     shim_lock_timing().timeout_ns,
                                      out_guard)) {
         return true;
     }
@@ -270,8 +287,8 @@ bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
     }
     if (lock_table->try_acquire_write(meta_offset,
                                       handle->session_id,
-                                      kPerFileLockTimeoutNs,
-                                      kPerFileWriteLeaseNs,
+                                      shim_lock_timing().timeout_ns,
+                                      shim_lock_timing().lease_ns,
                                       out_guard)) {
         return true;
     }

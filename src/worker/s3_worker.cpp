@@ -80,8 +80,6 @@ constexpr int kEvictionTickMs = 100;
 constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
 constexpr uint64_t kS3MultipartMinPartSize = 5ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kPerFileLockTimeoutNs = PerFileLockTuning::kWorker.timeout_ns;
-constexpr uint64_t kPerFileWriteLeaseNs = PerFileLockTuning::kWorker.lease_ns;
 constexpr uint64_t kWorkerPerFileOwnerTag = 0x574F524B45520000ULL; // "WORKER"
 
 thread_local uint32_t g_worker_allocator_lock_depth = 0;
@@ -103,6 +101,19 @@ bool parse_obs_env_flag(const char* value) {
 bool lock_obs_enabled() {
     static const bool enabled = parse_obs_env_flag(std::getenv("TACHYON_LOCK_OBS_ENABLE"));
     return enabled;
+}
+
+const PerFileLockTuning::ResolvedPerFileLockTiming& worker_lock_timing() {
+    return PerFileLockTuning::WorkerRuntime();
+}
+
+void print_worker_lock_timing() {
+    const auto& timing = worker_lock_timing();
+    std::cout << "[Worker][PerFileLock] component=worker"
+              << " timeout_ms=" << PerFileLockTuning::ns_to_ms(timing.timeout_ns)
+              << " lease_ms=" << PerFileLockTuning::ns_to_ms(timing.lease_ns)
+              << " source=" << PerFileLockTuning::timing_source_to_cstr(timing.source)
+              << std::endl;
 }
 
 uint64_t elapsed_wait_ms(const std::chrono::steady_clock::time_point& begin) {
@@ -569,8 +580,8 @@ bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
 
     if (lock_table->try_acquire_write(meta_offset,
                                       worker_lock_owner_session_id(sb),
-                                      kPerFileLockTimeoutNs,
-                                      kPerFileWriteLeaseNs,
+                                      worker_lock_timing().timeout_ns,
+                                      worker_lock_timing().lease_ns,
                                       out_guard)) {
         return true;
     }
@@ -2853,6 +2864,7 @@ int main() {
 
     try {
         auto& config = TachyonConfig::Get(); 
+        print_worker_lock_timing();
         
         std::cout << "[Worker] Connecting to Shared Memory..." << std::endl;
         SharedMemoryManager shm(config.shm_name, config.pool_size);
