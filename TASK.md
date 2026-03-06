@@ -15,7 +15,9 @@
      - `TASK.md`（仅反馈区追加）
    - 若发现任务边界外业务代码脏改风险，立即停止并回填唯一阻塞原因。
 
-2. 产出最小形式化规格
+2. 准备目录并产出最小形式化规格
+   - 创建目录（若不存在）：
+     - `mkdir -p docs/formal tests/formal`
    - 新建并填写 `docs/formal/H5I_SPEC.md`，至少包含：
      - 状态变量定义（lock owner/epoch、retry counter、crc meta state）。
      - 关键转移（acquire/release、timeout/retry、crc invalidate/publish）。
@@ -36,16 +38,30 @@
      - `H5I_COUNTEREXAMPLE_COUNT=<int>`
 
 4. 形成实现可追溯映射与决策
-   - 产出 `/tmp/h5i_traceability.out`，至少包含：
-     - 每条不变量 -> 对应现有脚本/marker/日志证据点的映射。
-     - 每条未覆盖点 -> 下一最小动作。
+   - 产出 `/tmp/h5i_traceability.out`，必须满足：
+     - 每条不变量均有对应映射条目（脚本/marker/日志证据点），或显式标注 `GAP`。
+     - 汇总键（键名不可改）：
+       - `H5I_TRACE_TOTAL_INVARIANTS=<int>`
+       - `H5I_TRACE_MAPPED_COUNT=<int>`
+       - `H5I_TRACE_GAP_COUNT=<int>`
+       - `H5I_TRACE_COMPLETE=<0|1>`（`MAPPED_COUNT + GAP_COUNT == TOTAL_INVARIANTS` 时为 `1`）
    - 产出 `/tmp/h5i_decision.out`，至少包含键（键名不可改）：
      - `H5I_EVIDENCE_COMPLETE=<0|1>`
      - `H5I_SPEC_COMPLETE=<0|1>`
      - `H5I_MODEL_CHECK_PASS=<0|1>`
+     - `H5I_COUNTEREXAMPLE_COUNT=<int>`
+     - `H5I_TRACE_COMPLETE=<0|1>`
      - `H5I_READY_FOR_VALIDATOR=<0|1>`
      - `H5I_RECOMMENDATION=<KEEP_PILOT|EXPAND_SCOPE|BLOCKED_ENV>`
+     - `H5I_DECISION_CONSISTENT=<0|1>`
      - `H5I_MIN_ACTION=<...>`
+   - 决策一致性硬约束（必须满足）：
+     - 若 `H5I_MODEL_CHECK_PASS=1`，则 `H5I_COUNTEREXAMPLE_COUNT=0`。
+     - 若 `H5I_COUNTEREXAMPLE_COUNT>0`，则 `H5I_RECOMMENDATION!=KEEP_PILOT`。
+     - 若 `H5I_RECOMMENDATION=KEEP_PILOT`，则必须同时满足：
+       - `H5I_MODEL_CHECK_PASS=1`
+       - `H5I_COUNTEREXAMPLE_COUNT=0`
+       - `H5I_TRACE_COMPLETE=1`
 
 5. 提交优先收口与字段回填
    - 优先路径：形成原子提交，仅允许暂存：
@@ -71,7 +87,9 @@
 ## 验收标准
 - [ ] 必交证据文件存在且可读：`/tmp/h5i_git_status_pre.out`、`/tmp/h5i_diff_name_pre.out`、`/tmp/h5i_model_check.out`、`/tmp/h5i_traceability.out`、`/tmp/h5i_decision.out`、`/tmp/h5i_git_status_post.out`、`/tmp/h5i_diff_name_post.out`；若走提交路径还需 `/tmp/h5i_git_log_post.out`、`/tmp/h5i_last_commit_files.out`。
 - [ ] 仓库内必须新增/更新：`docs/formal/H5I_SPEC.md`、`tests/formal/h5i_model_check.py`、`tests/formal/README.md`。
-- [ ] 模型检查输出满足：`H5I_INVARIANTS_CHECKED>=4`、`H5I_STATE_SPACE_SIZE>0`。
+- [ ] 模型检查输出必须满足：`H5I_INVARIANTS_CHECKED>=4`、`H5I_STATE_SPACE_SIZE>0`、`H5I_MODEL_CHECK_PASS=1`、`H5I_COUNTEREXAMPLE_COUNT=0`。
+- [ ] 可追溯映射完整性必须满足：`H5I_TRACE_COMPLETE=1` 且 `H5I_TRACE_TOTAL_INVARIANTS>=4`。
+- [ ] 决策一致性必须满足：`H5I_DECISION_CONSISTENT=1`，且 `H5I_RECOMMENDATION` 与模型结果满足第 4 步硬约束。
 - [ ] 任务边界满足：不得修改业务代码文件。
 - [ ] `H5I_EVIDENCE_COMPLETE=1` 且 `H5I_READY_FOR_VALIDATOR=1`。
 
