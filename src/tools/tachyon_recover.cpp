@@ -26,12 +26,13 @@
 #include "core/config.hpp"
 #include "core/file_crc32.hpp"
 #include "core/layout.hpp"
+#include "core/per_file_lock_tuning.hpp"
 #include "core/per_file_rwlock.hpp"
 #include "core/ring_buffer.hpp"
 #include "core/shm_manager.hpp"
 
-constexpr uint64_t kPerFileLockTimeoutNs = 250ULL * 1000ULL * 1000ULL;
-constexpr uint64_t kPerFileWriteLeaseNs = 500ULL * 1000ULL * 1000ULL;
+constexpr uint64_t kPerFileLockTimeoutNs = PerFileLockTuning::kRecover.timeout_ns;
+constexpr uint64_t kPerFileWriteLeaseNs = PerFileLockTuning::kRecover.lease_ns;
 constexpr uint64_t kRecoverPerFileOwnerTag = 0x5245434F56455200ULL; // "RECOVER"
 constexpr int kRecoverOrphansCommitRetryMax = 2;
 constexpr uint64_t kRecoverOrphansCommitBackoffBaseMs = 25ULL;

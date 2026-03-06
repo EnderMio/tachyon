@@ -53,6 +53,7 @@
 #include "core/file_registry.hpp"
 #include "core/file_crc32.hpp"
 #include "core/per_file_rwlock.hpp"
+#include "core/per_file_lock_tuning.hpp"
 #include "core/backpressure.hpp"
 
 std::atomic<bool> g_running{true};
@@ -79,8 +80,8 @@ constexpr int kEvictionTickMs = 100;
 constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
 constexpr uint64_t kS3MultipartMinPartSize = 5ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kPerFileLockTimeoutNs = 250ULL * 1000ULL * 1000ULL;
-constexpr uint64_t kPerFileWriteLeaseNs = 500ULL * 1000ULL * 1000ULL;
+constexpr uint64_t kPerFileLockTimeoutNs = PerFileLockTuning::kWorker.timeout_ns;
+constexpr uint64_t kPerFileWriteLeaseNs = PerFileLockTuning::kWorker.lease_ns;
 constexpr uint64_t kWorkerPerFileOwnerTag = 0x574F524B45520000ULL; // "WORKER"
 
 thread_local uint32_t g_worker_allocator_lock_depth = 0;

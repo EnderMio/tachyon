@@ -24,6 +24,7 @@
 #include "core/file_registry.hpp"
 #include "core/layout.hpp"
 #include "core/per_file_rwlock.hpp"
+#include "core/per_file_lock_tuning.hpp"
 #include "core/file_crc32.hpp"
 #include "core/backpressure.hpp"
 
@@ -182,8 +183,8 @@ private:
 };
 
 namespace {
-constexpr uint64_t kPerFileLockTimeoutNs = 250ULL * 1000ULL * 1000ULL; // 250ms
-constexpr uint64_t kPerFileWriteLeaseNs = 500ULL * 1000ULL * 1000ULL;  // 500ms
+constexpr uint64_t kPerFileLockTimeoutNs = PerFileLockTuning::kShim.timeout_ns;
+constexpr uint64_t kPerFileWriteLeaseNs = PerFileLockTuning::kShim.lease_ns;
 constexpr uint64_t kDefaultBackpressureWaitTimeoutMs = 3000ULL;
 thread_local uint32_t g_allocator_lock_depth = 0;
 
