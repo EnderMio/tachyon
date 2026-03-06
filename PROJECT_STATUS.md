@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-05 16:04 CST
-状态: YELLOW（Phase H: H0 已验收并切换 H1；Phase G 拆分继续门禁冻结）
+更新时间: 2026-03-06 16:59 CST
+状态: YELLOW（Phase H: H1/H2/H3 已完成；`H3.b` 已完成 20 轮收敛并达到 `READY_FOR_H4`，当前执行 `H4` 参数复核；Phase G 维持门禁冻结；Phase I/J 已建树待执行；`S3Factory` 清理已纳入未来 Phase K）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -34,11 +34,32 @@
 - G0 阶段结论：Phase G 启动门槛已达成，但在“低延迟/长尾”新要求下，G1~G3 改为受门禁约束推进。
 - 新增决策：将“Per-File Lock 长尾延迟收敛”提升为 P0（Phase H），先建立 SLO/观测/门禁，再解除 G1~G3 阻塞。
 - Phase H 的 H0 已完成验收：长尾 SLO、统一 marker/schema、H1 最小改动边界已形成并通过 Validator 复核；当前切换至 H1 实施阶段。
+- H1.2 当前仍未通过 5 轮稳定性门槛；H1.2.b 产出的 `DD_PID` 回收补丁在 H1.2.c 中仅消除锁超时信号，但未恢复稳定通过。
+- H1.2.c 验收已被 Validator 驳回：5 轮结果仅 `2/5` 通过，失败轮核心信号转为 `recover-orphans summary: recovered=0, failed=1` 与 `[RECOVER_ORPHAN_PRECHECK][CRC32] MISMATCH`。
+- H1.2.d 已通过：唯一主根因收敛为“`shim_fwrite` 写入中断窗口导致 CRC 元数据可能保留旧 `VALID` 快照”。
+- H1.2.e 功能口径已通过（5/5 `PASS`，`recovered=1, failed=0`）；该轮边界驳回项已在 H1.2.e.1 中收敛（脚本零差异、改单因子合规）。
+- H1.2.e.1 验收被驳回：边界证据通过，但最终组 5 轮中出现 1 轮 `Failed to acquire per-file lock for commit: Connection timed out`，未满足“5/5 全绿”门禁；Validator 提权同快照可复验 5/5 通过，判定存在环境/时序敏感的间歇性风险。
+- H1.2.e.2 调度策略已升级为“根因闭环三步”：先做 A/B/C 对照复验（因果分离），再补锁路径可观测埋点，最后输出唯一根因与修复入口决策；不再将“单次 5/20 轮通过率”作为单一放行依据。
+- H1.2.e.2.a 已通过 A/B/C 三组 20 轮对照并完成唯一归因：B 组（仅加 `DD_PID TERM+wait` 屏障）`20/20`、`lock_timeout=0`，显著优于 A 组 `18/20` 与 C 组 `15/20`，当前主根因为“测试并发窗口”。
+- H1.2.e.2.b 已通过：Worker/Recover `recover-orphans commit` 锁路径 `obs_v1` 字段已补齐 `meta_offset/owner_session/lock_epoch/wait_ms/timeout`，并在最小样本中命中“等待+成功+timeout”三路径证据。
+- H1.2.e.2.c 已通过：基于 e.2.a/e.2.b 证据输出唯一根因判定“测试脚本并发窗口主因”，修复入口明确切换到 H2（先脚本侧收敛，再回到 H1.3 边界兼容证据）。
+- H2 已放行：`tests/scripts/test_recovery_auto.sh` 已落地 `dd` 屏障 + marker + fail-fast，提权执行面 20 轮回归 `__CMD_RC=0` 且坏信号 0 命中；按人工澄清口径“Step3 允许在 Step1 基线上新增 `tests/scripts/test_recovery_auto.sh`”判定通过。
+- H1.3.b 已通过：`src/shim/shim.cpp`“写前失效 CRC 元数据、写后发布 CRC 元数据”补丁完成基线/静态/构建/CRC 护栏/5 轮烟测验证，且已完成单文件原子提交（`dc3ef20`）。
+- Phase H 的 H1 已完成收口：观测埋点与兼容证据已闭环，执行入口切换到 H3（recover commit 路径有限重试 + 退避）。
+- H3 首轮验收被驳回：功能回归与构建均通过，但 `H3.a` 兼容证据缺口仍存在（`[Upload][FSYNC]=0`、`[Stats]=0`、`obs_v1=0`），当前转入 H3.a 采集口径诊断分支。
+- H3.a.1 诊断链已完成（`H3.a.1.a -> H3.a.1.b.2` 全部通过），唯一归因已固定为 `ROOT_CAUSE=ENV_BLOCKED`。
+- H3.a.2.a 已通过：三阶段 `/dev/shm` 快照 + worker 运行态 SHM 证据 + marker 扫描齐全，判定矩阵唯一命中 `MATRIX_STATS_VIEW_DRIFT=1`，决策为 `H3A2A_DECISION=READY_FOR_H3A2B`。
+- H3.a.2.b 已完成流程验收：证据完整（`H3A2B_EVIDENCE_COMPLETE=1`）且决策唯一（`H3A2B_DECISION=BLOCKED_ENV`），阻塞子因为 `H3A2B_SUBCAUSE=ALIGNED_STATS_FAILED`；对齐/默认 `stats` 路径均报 `Invalid Shared Memory Magic`，marker 三件套仍未形成命中闭环。
+- H3.a.2.c 已完成同轮闭环运行验证：`H3A2C_EVIDENCE_COMPLETE=1`、`H3A2C_ROOT_CAUSE=FORMAT_ENTRY_MISSING`、`H3A2C_PATCH_APPLIED=1`、`H3A2C_DECISION=READY_FOR_H3B`，且 aligned/default `stats` 均 `RC=0`，`Invalid Shared Memory Magic` 在 aligned 路径已清除。
+- `H3.a.2.d` 已通过：hunk 归属映射完整且唯一（4/4），`H3A2D_EVIDENCE_COMPLETE=1`、`H3A2D_HUNK_MAP_UNIQUE=1`、`H3A2D_AUDIT_SEALED=1`，并复验 `__H3A2D_STATS_ALIGNED_RC=0`、`__H3A2D_STATS_DEFAULT_RC=0`、`__H3A2D_ALIGNED_MAGIC_CLEARED=1`。
+- 封板结论：`H3A2D_RELEASE_DECISION=READY_FOR_H3B`，模板字段为 `PATCH_APPLIED=1`、`COMMIT_CREATED=0`、`SEAL_MODE=ANNOTATED_SEAL`、`RELEASE_DECISION=SEALED_BLOCKED`，满足“未提交但已封板”流程约束。
+- `H3.b` 已通过：本轮在“无新增业务代码改动”前提下完成 20 轮收敛复验（`H3B_TOTAL_ROUNDS=20`、`H3B_PASS_ROUNDS=20`、`H3B_FAIL_ROUNDS=0`），并确认 `recover commit` 重试语义满足“仅 `ETIMEDOUT` 触发”（`H3B_ETIMEDOUT_RETRY_ONLY=1`），阶段决策为 `H3B_RELEASE_DECISION=READY_FOR_H4`。
+- `S3Factory` 当前为事实弃用状态（仓内无调用点，Worker/Recover 已各自使用 `*_from_config` 构造 S3 client）；已登记为未来工程债任务 `K1`，待 H2~H5 门禁后处理。
 
 ## 2. 基线与版本锚点
 - 不可变基线 Tag: `v0.5.0-read-miss-stable`
 - Tag 指向提交: `cfeb740488df4480d01b9df6cf8c27ce880685de`
-- 当前主线提交: `591456c feat(test-isolation): isolate shm/object lifecycle and harden worker cleanup paths`
+- 当前主线提交: `dc3ef20 fix(shim): invalidate crc metadata before first write`
 
 ## 3. 已完成里程碑
 - READ_MISS 测试体系收口：
@@ -83,11 +104,14 @@
 - 回归风险：现有 CRC 回归脚本已覆盖“通过 + 失配快失败”主干场景，但尚未覆盖高并发多文件交叉写入下的 CRC 元数据竞争。
 - 可维护性风险：`s3_worker.cpp` 职责过载（上传管线/缓存策略/read-miss/主循环耦合于单文件），继续在 F2/F3 期间叠加改动会放大冲突与回归定位成本。
 - 复验环境风险：背压验证依赖真实 `/dev/shm`；未提权环境可能触发 `shm_open failed: Permission denied` 并造成假阴性。
-- 稳定性风险：`recover-orphans` 在与后台 `dd` 并发窗口中仍可能出现 `per-file lock timeout (ETIMEDOUT)` 抖动，当前可通过重试恢复，但需在后续测试/实现中收敛。
-- 指标风险：H0 已给出 SLO 与 schema 草案，但 H1 埋点尚未落地，当前仍无法产出真实 `lock_wait_ms` 分位统计与 `timeout_rate` 趋势数据。
+- 稳定性风险：`H3.b` 虽已 20/20 通过，但 `H4` 参数窗口（`timeout/lease`）尚未收敛，`ETIMEDOUT` 仍可能在高竞争窗口间歇出现。
+- 指标风险：`obs_v1` 字段已补齐，但尚缺 H4/H5 后的分位统计基线（`retry_success_rate`、`timeout_rate`）长期样本。
 - 调度流程风险：若将会话易变文件误判为“越界脏文件”并强制清理，会引入无效扰动并偏离主目标；已明确这类文件仅观测、不清理、不作为 F3 阻塞条件。
-- 时间窗风险：`48 小时内无 P0/P1 回归` 仍需继续滚动观察；在新门禁策略下，G1 启动还需满足 H0/H1 前置条件。
+- 时间窗风险：`48 小时内无 P0/P1 回归` 仍需继续滚动观察；当前策略要求先完成 H3~H5 再解锁 G1，避免并行扰动判读。
 - 当前回归风险：主链路脚本已恢复全绿，剩余风险集中在锁竞争长尾波动与大文件 CRC32 写放大。
+- 当前阻塞风险：H1/H2/H3 已收口；当前阻塞集中在 H4/H5 尚未完成，导致 G1/G2/G3 继续冻结。
+- 审计延续风险：当前为 `ANNOTATED_SEAL` 形态且尚未拆分提交，若后续继续叠加同文件改动，审计复杂度会再次上升。
+- 代码卫生风险：`src/core/s3_factory.hpp` 处于无调用状态，若长期保留且不标注语义，可能造成配置口径漂移与维护认知负担。
 
 ## 6. 正式判定规则
 - 正式验收环境仅限非沙盒宿主机（可访问 `host.orb.internal` 且具备真实 `/dev/shm`）。
@@ -98,11 +122,15 @@
 ## 7. 当前工作区状态
 - 已提交最新调度提交：`b7baec8 feat: accept phase E3 and dispatch E4 crc32 task`
 - 当前存在未提交变更：会话易变文件（`.centaur*`、`CODE_MAP.md`、`LESSONS.md`）随运行更新；工作区同时存在 F3 相关源码与调度文档变更。
-- 当前处于 Phase H 执行窗口：H0 已完成，正在推进 H1（最小观测埋点），完成后再解锁 Phase G 拆分任务。
+- 当前处于 Phase H 执行窗口：H0/H1/H2/H3 已完成，当前执行 `H4` 参数复核并继续推进 H5/H6 门禁收敛。
 
 ## 8. 下一阶段工作
-- Phase H 优先顺序（P0）：H0（SLO+口径，已完成）-> H1（埋点）-> H2（测试收敛）-> H3（重试退避）-> H4（参数复核）-> H5（门禁脚本）-> H6（稳定性窗口审计）。
-- Phase G 解锁顺序：H0/H1 完成后放行 G1；H2~H5 通过后再放行 G2/G3。
+- Phase H 优先顺序（P0）：H0/H1/H2（已完成）-> H3.a.2.c（运行闭环已完成，`READY_FOR_H3B`）-> H3.a.2.d（已完成，审计封板通过）-> H3.b（已完成，`READY_FOR_H4`）-> H4（当前执行：参数复核）-> H5（门禁脚本）-> H6（稳定性窗口审计）。
+- H1 执行闭环：H1.1（已完成）-> H1.2 系列（历史分支归档）-> H2（已放行）-> H1.3.b（已完成并提交 `dc3ef20`）。
+- Phase G 解锁顺序：当前策略先完成 H3~H5 再放行 G1；G2/G3 仍依赖 H2~H5 全通过。
+- Phase I（Proposal 5.3）后续顺序：缓存策略基线 -> 最小淘汰原型 -> 预取原型 -> Prometheus 指标 -> 回归脚本。
+- Phase J（`v1.0.0` 毕业门禁）后续顺序：混沌并发回归 -> 长稳审计 -> Benchmark 报告 -> 发布决议。
+- Phase K（工程债与代码卫生）后续顺序：`K1/S3Factory` 处理（弃用标注或删除二选一）-> 回归验证 -> 文档化影响面。
 - 为背压阶段补充验证基线：新增“高水位触发阻塞、低水位解除阻塞、超时快失败”三类固定 marker。
 - `s3_worker.cpp` 拆分策略：满足 G0 门槛后启动 Phase G，顺序为 `worker_s3_bootstrap.*` -> `worker_upload_pipeline.*` -> `worker_cache_policy.*`，最后收敛主文件为事件循环壳层。
 - 在重要合并前固定执行：
@@ -449,3 +477,523 @@
   - `PLAN.md` 中 H0 由 `[ ]` 调整为 `[x]`，并保持 G1 为门禁阻塞（待 H1 完成后再解锁）。
   - 将 H0 的 SLO/schema/实施边界提炼沉淀到 `DESIGN.md`，作为后续 H1~H5 统一实现约束。
   - 下一派工切换至 H1（最小观测埋点实现 + 低开销开关 + 样例日志 + 回归验证）。
+
+## 40. 本轮 Supervisor 验收记录（2026-03-05 16:33 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 16:19:25 CST）与 Validator 报告（2026-03-05 16:31:38 CST），最终结论为 `驳回`。
+- H1 验收判定：
+  - 通过项：`obs_v1` 追加式格式与字段覆盖满足要求，且已见 Worker/Recover 样例与旧前缀 grep 证据。
+  - 不通过项 1：同文件中混入 H1 边界外行为变更（`maybe_notify_backpressure_gate_open`、`per_file_lock_table.set_enabled(true)`），不满足“纯观测补丁”边界。
+  - 不通过项 2：最小回归 `source tachyon.env && bash tests/scripts/test_recovery_auto.sh` 出现同命令 `RC=1` 与 `RC=0` 抖动，存在稳定性风险。
+  - 不通过项 3：工作区存在任务边界外变更，无法形成“仅目标源码文件 + TASK.md 追加”的干净交付视图。
+- 全局风险与技术债登记：
+  - 长尾稳定性风险：`recover-orphans commit` 仍可触发 `per-file lock timeout`，需在 H1 修复后继续通过 H2/H3/H4 收敛。
+  - 交付边界风险：当前工作区历史改动较多，后续验收必须强制附带显式边界证据（目标文件级 diff 与 grep 证据）。
+- 调度动作：
+  - `PLAN.md` 中 H1 由 `[ ]` 调整为 `[!]`。
+  - 在 H1 下新增 H1.1/H1.2/H1.3 三个子任务，执行顺序为“纯观测收敛 -> 5 轮稳定复验 -> 边界兼容复核”。
+  - 下一派工切换至 H1.1（先把本轮交付收敛为纯观测补丁，再进入稳定性复验）。
+- 架构知识沉淀：
+  - 本轮无新增架构/协议级设计结论，`DESIGN.md` 不做追加。
+
+## 41. 本轮 Supervisor 验收记录（2026-03-05 16:58 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 16:49:58 +0800）与 Validator 报告（2026-03-05 16:57:01 +0800），最终结论为 `驳回`。
+- H1.2 验收判定：
+  - 不通过项：连续 5 轮稳定性条件被第 2 轮直接打破（Round2: `RC=1`、`__CMD_RC=1`、未命中 `[Recovery-Auto] PASS`）。
+  - 通过项：失败证据留档完整（`/tmp/h1_2_recovery_auto_round2.out`、`/tmp/h1_2_recovery_auto_round2_grep.out`），已明确出现 `Failed to acquire per-file lock for commit`，且未见 `MISMATCH/CRC32 size mismatch`。
+  - 通过项：边界合规，本轮未见业务源码越界改动（交付集中在 `TASK.md` 追加与日志证据）。
+- 全局风险与技术债登记：
+  - `recover-orphans commit` 锁超时仍为主阻塞，当前证据仅能定位到“并发窗口/锁状态残留”层级，尚未收敛到唯一根因。
+  - 在未完成失败现场复盘前，继续直接跑 5 轮复验只会放大噪声，不具备验收价值。
+- 调度动作：
+  - `PLAN.md` 中 H1.2 由 `[ ]` 调整为 `[!]`，并新增 H1.2.a/H1.2.b 诊断分支。
+  - 下一派工切换至 H1.2.a：先固定失败现场证据口径并确认故障是否稳定落在 `recover-orphans commit` 路径，再进入根因假设阶段。
+- 架构知识沉淀：
+  - 本轮 Worker 反馈未新增架构/协议级设计结论，`DESIGN.md` 无需追加。
+
+## 42. 本轮 Supervisor 调度记录（2026-03-05 17:13 CST）
+- 触发背景：人工指令要求“将 `PLAN.md` 优化同步进 `PROJECT_STATUS.md`，并覆写 `TASK.md` 下发 `H1.2.a`”。
+- 同步结果：
+  - 已将计划树优化同步到状态面：记录 `H1.2.c` 闭环节点、`Phase I`（Proposal 5.3）与 `Phase J`（`v1.0.0` 毕业门禁）新增路径。
+  - 已更新“下一阶段工作”顺序，明确 `H1.2.a -> H1.2.b -> H1.2.c -> H1.3` 的执行链路。
+- 派工结果：
+  - 已整文件覆写 `TASK.md`，当前任务保持为 `H1.2.a`（失败现场复盘取证），并维持“仅追加反馈、禁止改业务代码与测试脚本”的边界约束。
+- 架构知识沉淀：
+  - 本轮为调度与计划同步，无新增架构/协议级设计结论，`DESIGN.md` 不追加。
+
+## 43. 本轮 Supervisor 验收记录（2026-03-05 17:22 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 17:17:30 +0800）与 Validator 报告（2026-03-05 17:21:36 +0800），最终结论为 `通过`。
+- H1.2.a 验收判定：
+  - 通过项：已提供 1~6 轮完整证据（日志路径、`RC`、`__CMD_RC`、`[Recovery-Auto] PASS` 命中情况）。
+  - 通过项：失败轮次明确为 Round6，关键上下文齐全：`Failed to acquire per-file lock for commit`、`meta_offset=284032`、`recover-orphans summary: recovered=0, failed=1`。
+  - 通过项：已输出且仅输出 1 条根因假设，并归类为“测试并发窗口”。
+  - 通过项：边界合规，本轮仅 `TASK.md` 追加，未修改业务代码与测试脚本。
+- 全局风险与技术债登记：
+  - 当前根因仍停留在“并发窗口”层级，尚未完成代码路径级唯一闭环；在 H1.2.b 完成前禁止直接进入修复或重跑 5 轮复验。
+- 调度动作：
+  - `PLAN.md` 中 H1.2.a 由 `[ ]` 调整为 `[x]`，P0 关键路径推进至 H1.2.b。
+  - 下一派工切换至 H1.2.b：基于 H1.2.a 证据做唯一根因假设与最小修复建议（仅诊断，不改业务代码）。
+- 架构知识沉淀：
+  - 本轮 Worker 反馈未新增架构/协议级设计结论，`DESIGN.md` 无需追加。
+
+## 44. 本轮 Supervisor 验收记录（2026-03-05 17:43 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 17:29:25 CST）与 Validator 报告（2026-03-05 17:34:47 CST），最终结论为 `通过`。
+- H1.2.b 验收判定：
+  - 通过项：已基于既有留档日志给出稳定事实基线，失败稳定落点为 Round6 的 `recover-orphans commit`，关键信号包含 `meta_offset=284032` 与 `recovered=0, failed=1`。
+  - 通过项：已提供 >=8 条静态证据（实际 14 条），覆盖测试脚本并发时序、recover precheck/release/commit 锁路径、shim 写锁路径与锁参数一致性。
+  - 通过项：仅输出 1 条唯一根因并完成排他性说明；归类为“测试并发窗口”，排除“参数口径问题/实现路径问题”。
+  - 通过项：已给出 1 套最小外科修复建议（`tests/scripts/test_recovery_auto.sh` 在 Step6 前显式回收 `DD_PID`）及 5 轮复验计划草案；本轮未改业务代码或测试脚本。
+- 全局风险与技术债登记：
+  - 根因闭环已进入“高可信假设”阶段，但在 H1.2.c 补丁实证完成前仍保留验证风险。
+  - 当前核心风险收敛为单点时序：`dd` 与 `recover-orphans commit` 的锁竞争窗口。
+- 调度动作：
+  - `PLAN.md` 中 H1.2.b 由 `[ ]` 调整为 `[x]`，P0 关键路径推进至 H1.2.c。
+  - 下一派工切换至 H1.2.c：实施 `test_recovery_auto.sh` 单点最小修复并执行连续 5 轮复验，按 `__CMD_RC/PASS/锁超时信号` 判定。
+- 架构知识沉淀：
+  - 本轮结论属于故障归因与测试时序修复建议，未新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 45. 本轮 Supervisor 验收记录（2026-03-05 18:04 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 17:53:22 CST）与 Validator 报告（2026-03-05 18:01:51 CST），最终结论为 `驳回`。
+- H1.2.c 验收判定：
+  - 通过项：补丁边界合规（仅 `tests/scripts/test_recovery_auto.sh` 新增 `DD_PID` 的 `TERM + wait + 清空` 三行），`bash -n` 为 0。
+  - 不通过项：连续 5 轮门禁未通过（Worker 结果 `1,0,1,1,1`；Validator 独立复现实测 `0,1,1,0,1`），均未达到“5/5 全绿”。
+  - 关键信号：锁超时关键词（`Failed to acquire per-file lock` / `Connection timed out`）未命中，但失败轮稳定出现 `recover-orphans summary: recovered=0, failed=1`，并伴随 `[RECOVER_ORPHAN_PRECHECK][CRC32] MISMATCH`。
+  - 结论：H1.2.b 的根因假设仅覆盖“锁竞争症状”，未覆盖当前一致性失败主因，禁止直接重跑补绿。
+- 全局风险与技术债登记：
+  - 风险主轴已从“提交锁超时”转为“precheck/commit 一致性时序不稳定”；若不先做单因子诊断，继续试错补丁会放大噪声并破坏归因可信度。
+  - 当前工作区仍含 `tests/scripts/test_recovery_auto.sh` 未提交变更，后续验收需强制提供“改单因子 -> 逐轮证据 -> 首失败轮解释”链路。
+- 调度动作：
+  - `PLAN.md` 中 H1.2.c 由 `[ ]` 调整为 `[!]`，并新增 H1.2.d/H1.2.e 分支。
+  - 下一派工切换至 H1.2.d：先完成单因子静态诊断与唯一根因假设，再进入替代最小补丁回合。
+- 架构知识沉淀：
+  - 本轮新增信息以运行态失败证据与调度决策为主，未新增架构/协议级规范，`DESIGN.md` 不追加。
+
+## 46. 本轮 Supervisor 验收记录（2026-03-05 18:24 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 18:13:35 CST）与 Validator 报告（2026-03-05 18:27:58 CST），最终结论为 `通过`。
+- H1.2.d 验收判定：
+  - 通过项：已按 10 份历史日志给出逐轮证据表，覆盖 `RC/__CMD_RC/PASS/recovered,failed/锁超时信号`，且失败签名一致收敛到 `recovered=0, failed=1`。
+  - 通过项：已给出且仅给出 1 条主根因，明确为“`shim_fwrite` 写入中断窗口下 CRC 元数据可能保留旧 `VALID` 快照”，并排除了“锁超时主因”“纯环境抖动主因”“worker 并发上传主因”。
+  - 通过项：已输出 1 套替代最小补丁方案（`src/shim/shim.cpp` 的“先失效 CRC、后发布 CRC”语义）与 H1.2.e 连续 5 轮复验模板。
+  - 边界合规：本轮仅在 `TASK.md` 反馈区追加，无业务代码与测试脚本修改。
+- 全局风险与技术债登记：
+  - 失败轮日志未直接出现 `CRC32 MISMATCH` 明文，当前根因主要由静态链路与失败签名支撑；H1.2.e 必须保留 `2>&1` 全量留档用于最终闭环。
+  - H1.2 仍为阻塞态，需在 H1.2.e 达成“5/5 全绿”后再恢复主线门禁。
+- 调度动作：
+  - `PLAN.md` 中 H1.2.d 由 `[ ]` 调整为 `[x]`，P0 关键路径推进至 H1.2.e。
+  - 覆写 `TASK.md` 下发 H1.2.e：在 `src/shim/shim.cpp` 实施替代最小补丁并执行连续 5 轮复验，按 `RC/__CMD_RC/PASS/recovered,failed/错误信号` 统一判定。
+- 架构知识沉淀：
+  - 已将“写路径崩溃安全 CRC 发布语义（先失效、后发布）”提炼追加到 `DESIGN.md`，作为后续 recover/precheck 语义基线。
+
+## 47. 本轮 Supervisor 验收记录（2026-03-05 18:40 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 18:35:20 +0800）与 Validator 报告（2026-03-05 18:38:41 +0800），最终结论为 `驳回`。
+- H1.2.e 验收判定：
+  - 通过项：连续 5 轮功能口径全部满足（`__ROUND_RC=0`、`__CMD_RC=0`、`[Recovery-Auto] PASS`、`recover-orphans summary: recovered=1, failed=0`），且未检出 `CRC32 MISMATCH`/`Failed to acquire per-file lock`/`Connection timed out`。
+  - 不通过项：交付边界违约，当前快照仍存在 `tests/scripts/test_recovery_auto.sh` 改动，未满足任务契约“仅 `src/shim/shim.cpp` + `TASK.md`”。
+  - 结论：本轮失败属于流程边界问题而非功能问题；禁止直接按“功能通过”放行。
+- 全局风险与技术债登记：
+  - 边界治理风险：若不先清理/隔离残留脚本改动，后续 H1 验收将持续出现“功能通过但流程驳回”的重复失败。
+  - 验收可信度风险：在脏工作区下运行复验，会削弱“改单因子 -> 证据闭环”的可审计性。
+- 调度动作：
+  - `PLAN.md` 中 H1.2.e 由 `[ ]` 调整为 `[!]`，并新增 H1.2.e.1（边界收敛 + 5 轮复验）作为唯一前置分支。
+  - 覆写 `TASK.md` 下发 H1.2.e.1：先完成 `tests/scripts/test_recovery_auto.sh` 残留改动隔离，再在“仅 `src/shim/shim.cpp` + `TASK.md`”范围内复跑 5 轮并提交双证据。
+- 架构知识沉淀：
+  - 本轮新增信息为流程边界治理结论，不涉及新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 48. 本轮 Supervisor 验收记录（2026-03-05 19:02 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 18:50:46 CST）与 Validator 报告（2026-03-05 18:59:30 CST），最终结论为 `驳回`。
+- H1.2.e.1 验收判定：
+  - 通过项：边界收敛达标，`tests/scripts/test_recovery_auto.sh` 与 `HEAD` 零差异（`__SCRIPT_DIFF_EMPTY=1`），且目标约束文件只剩 `src/shim/shim.cpp`。
+  - 通过项：`src/shim/shim.cpp` 语义保持 H1.2.e 最小补丁（写前失效 CRC 元数据、写后发布 CRC 元数据），`bash -n` 与 `cmake --build build --target tachyon_shim -j` 均通过。
+  - 不通过项：Worker 最终组 5 轮结果为 `4/5`，Round3 出现 `Failed to acquire per-file lock for commit: Connection timed out`，同轮 `recover-orphans summary: recovered=0, failed=1`。
+  - 结论：本轮失败已从“交付边界问题”转为“间歇性稳定性问题”，不得按功能通过直接放行。
+- 全局风险与技术债登记：
+  - 运行面敏感风险：Validator 提权同快照可复验 5/5 全绿，而 Worker 同执行面存在 `4/5` 结果，说明当前仍缺少跨轮次统计稳定性证据。
+  - 收敛策略风险：若继续沿用单次 5 轮门禁，容易被偶发时序放大；需扩展样本窗口并固定证据结构后再做放行判断。
+- 调度动作：
+  - `PLAN.md` 中 H1.2.e.1 由 `[ ]` 调整为 `[!]`，并新增 H1.2.e.2（同执行面 20 轮稳定性复验）作为唯一前置分支。
+  - 覆写 `TASK.md` 下发 H1.2.e.2：在一致执行面完成 20 轮复验与分桶统计；若存在失败，必须提交首失败轮上下文与唯一归因，作为后续 H2/H3 决策输入。
+- 架构知识沉淀：
+  - 本轮新增信息以稳定性证据和调度门禁为主，未新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 49. 本轮 Supervisor 调度记录（2026-03-05 19:18 CST）
+- 触发背景：人工复核指出“`tests/scripts/test_recovery_auto.sh` 的改动可能属于未提交有效补丁，而非纯残留”；需纠正“边界越界”与“技术有效性”的口径混淆。
+- 调整结论：
+  - 保留流程结论：在 `H1.2.e` 验收上下文中，该脚本改动确属边界外改动，故流程驳回成立。
+  - 修正技术结论：边界外不等于无价值；该改动可能对并发窗口有缓解作用，但尚未形成根因级闭环证据。
+- 调度动作：
+  - 已将 `PLAN.md` 的 `H1.2.e.2` 重构为 `H1.2.e.2.a~c` 三步：A/B/C 对照复验 -> 锁路径仅日志埋点 -> 唯一根因判定与修复入口决策。
+  - 已覆写 `TASK.md` 下发 `H1.2.e.2.a`，要求先完成同执行面因果分离证据，禁止直接进入业务修复。
+- 架构知识沉淀：
+  - 本轮新增信息为调度口径与诊断路径重构，不涉及新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 50. 本轮 Supervisor 验收记录（2026-03-05 19:54 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 19:42:27 CST）与 Validator 报告（2026-03-05 19:50:14 CST），最终结论为 `通过`。
+- H1.2.e.2.a 验收判定：
+  - 通过项：A/B/C 三组各 20 轮日志齐全且命名规范（`/tmp/h1_2e2a_{A|B|C}_r1..r20.out`）。
+  - 通过项：三组逐轮表与组级汇总字段完整，包含 `__ROUND_RC/__CMD_RC/PASS/recovered,failed/lock_timeout_hits/CRC32_MISMATCH_hits/__DD_ALIVE_BEFORE_RECOVER`。
+  - 通过项：唯一主根因判定成立且可由对照数据直接支撑；B 组仅加 `DD_PID TERM+wait` 屏障即达到 `PASS=20/20`、`LOCK_TIMEOUT_ROUNDS=0`，显著优于 A 组 `18/20` 与 C 组 `15/20`。
+  - 边界合规：仓库内 `tests/scripts/test_recovery_auto.sh` 未产生持久化改动，本轮交付集中在 `/tmp` 临时脚本与日志、`TASK.md` 追加反馈。
+- 全局风险与技术债登记：
+  - 当前“测试并发窗口主因”已完成因果分离，但尚缺锁路径字段级可观测证据（`meta_offset/owner_session/lock_epoch/wait_ms/timeout`）用于排除次级实现路径风险。
+  - 非提权执行面仍可能触发 `shm_open failed: Permission denied`，后续 e.2.b 验收需继续固定为可访问 SHM 的执行口径。
+- 调度动作：
+  - `PLAN.md` 中 `H1.2.e.2.a` 由 `[ ]` 调整为 `[x]`，`H1.2.e.2` 保持 `[!]`，并推进至 `H1.2.e.2.b`。
+  - 覆写 `TASK.md` 下发 `H1.2.e.2.b`：在不改变失败语义前提下补充 recover commit 锁路径可观测埋点并完成最小样本验证。
+- 架构知识沉淀：
+  - 本轮新增信息以对照实验与归因结论为主，未新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 51. 本轮 Supervisor 验收记录（2026-03-05 20:32 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 20:26:47 CST）与 Validator 报告（2026-03-05 20:30:17 CST），最终结论为 `通过`。
+- H1.2.e.2.b 验收判定：
+  - 通过项：观测补丁边界合规，变更集中在 `src/worker/s3_worker.cpp` 与 `src/tools/tachyon_recover.cpp` 的 `obs_v1` 字段扩展与只读锁快照，未改变返回码/错误码/重试策略/锁顺序。
+  - 通过项：`obs_v1` 已稳定包含 `meta_offset/owner_session/lock_epoch/wait_ms/timeout`，最小样本 `N=3` 证据文件齐全（`/tmp/h1_2e2b_r1..r3.out`、`/tmp/h1_2e2b_r1..r3_obsgrep.out`）。
+  - 通过项：锁路径覆盖成立，在 `recover_orphans_commit op=per_file_write_lock` 中同时命中“等待+成功+timeout”三路径（r1 命中 `timeout=1`，r2/r3 命中 `timeout=0`）。
+  - 边界合规：`git diff --name-only -- src/worker/s3_worker.cpp src/tools/tachyon_recover.cpp` 与 Worker/Validator 报告一致，仅两目标文件发生本轮任务相关变更。
+- 全局风险与技术债登记：
+  - 运行面约束仍存在：沙箱执行面可复现 `shm_open failed: Permission denied`，后续 H1.2.e.2.c 取证需继续固定“可访问 `/dev/shm` 的执行面”。
+  - 可观测语义风险：`recover_orphans_upload` 场景可见 `owner_session=0` 样本，当前判定为观测时序现象；若后续用于统计归因，需补充“0 值语义”说明以避免误读。
+- 调度动作：
+  - `PLAN.md` 中 `H1.2.e.2.b` 由 `[ ]` 调整为 `[x]`，`H1.2.e.2` 保持 `[!]`，并推进至 `H1.2.e.2.c`。
+  - 覆写 `TASK.md` 下发 `H1.2.e.2.c`：基于 e.2.a + e.2.b 证据输出唯一根因判定与最小修复入口决策（脚本窗口 or 锁实现路径二选一）。
+- 架构知识沉淀：
+  - 本轮新增信息以观测字段补齐与验证证据为主，未新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 52. 本轮 Supervisor 验收记录（2026-03-05 20:47 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 20:30:00 CST）与 Validator 报告（2026-03-05 20:44:25 CST），最终结论为 `通过`。
+- H1.2.e.2.c 验收判定：
+  - 通过项：已完成三条基线检查并原样回填（含 `source tachyon.env` 空输出说明、目标 diff 范围与完整 diff 片段）。
+  - 通过项：证据表满足结构化要求（>=8 条），且同时覆盖 `e.2.a`（A/B/C 对照）与 `e.2.b`（字段级观测）来源。
+  - 通过项：唯一根因判定明确且排他性论证充分，结论为“测试脚本并发窗口主因”，并对“锁实现路径主因”给出 >=3 条反证。
+  - 通过项：修复入口决策已二选一落到 `H2`，并给出最小补丁方案、回归命令与通过判据；同时明确“本轮不直接进入 H1.3”。
+- 全局风险与技术债登记：
+  - H2 尚未落地前，`recovery_auto` 在并发时序下仍存在间歇性 `commit lock timeout` 回归风险。
+  - `obs_v1` 的 `owner_session=0` 语义仍需在后续统计文档中补充说明，避免误读为锁状态损坏。
+- 调度动作：
+  - `PLAN.md` 中 `H1.2.e.2.c` 由 `[ ]` 调整为 `[x]`，`H1.2.e.2` 由 `[!]` 调整为 `[x]`。
+  - `H1.3` 调整为 `[!]`（等待 H2 的 20 轮零超时证据），并将下一执行任务切换至 `H2`。
+  - 覆写 `TASK.md` 下发 H2：仅修改 `tests/scripts/test_recovery_auto.sh` 收敛并发窗口并完成 20 轮回归。
+- 架构知识沉淀：
+  - 本轮新增信息以根因归因与调度决策为主，未新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 53. 本轮 Supervisor 调度记录（2026-03-05 20:59 CST）
+- 触发背景：人工指令“将 `S3Factory` 纳入未来 PLAN”。
+- 上轮验收读取：`TASK.md` 尾部未出现新的 Worker 追加反馈；当前 `H2` 任务仍在执行窗口，验收状态维持“待回报”。
+- 调度动作：
+  - 已在 `PLAN.md` 新增 `Phase K`，并登记 `K1`：处理 `S3Factory` 事实弃用状态（`deprecated` 标注或删除二选一）。
+  - `K1` 设为阻塞后置任务（依赖 `H2~H5` 收敛后执行），避免对当前长尾稳定性主线造成扰动。
+  - 当前执行任务保持不变：继续推进 `H2`，不切换 `TASK.md` 目标。
+- 全局风险与技术债登记：
+  - 已补充“`S3Factory` 无调用导致的代码卫生风险”，后续在 `K1` 中统一收敛并提交影响面证据。
+- 架构知识沉淀：
+  - 本轮新增信息为工程债调度决策，不涉及新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 54. 本轮 Supervisor 验收记录（2026-03-05 21:32 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 21:16:20 CST）与 Validator 报告（2026-03-05 21:30:53 CST），最终结论为 `驳回（契约冲突阻塞）`。
+- H2 验收判定：
+  - 通过项：`tests/scripts/test_recovery_auto.sh` 已落地 `TERM+wait` 屏障、`__DD_BARRIER_APPLIED`/`__DD_ALIVE_BEFORE_RECOVER` marker 与 fail-fast；`bash -n` 返回 0。
+  - 通过项：提权执行面 20 轮回归全部 `__CMD_RC=0`，坏信号（`Failed to acquire per-file lock for commit`、`Connection timed out`、`__DD_BARRIER_APPLIED=0`、`__DD_ALIVE_BEFORE_RECOVER=1`）均 0 命中。
+  - 不通过项：原任务“Step3 输出与 Step1 第二条输出逐字一致”与“允许脚本改动”在字面上不可同时成立，当前快照表现为 Step3=Step1+`tests/scripts/test_recovery_auto.sh`，因此未满足旧口径。
+- 全局风险与技术债登记：
+  - 新增验收契约风险：若不先统一边界判定口径，将反复出现“技术通过但流程驳回”。
+  - 运行面风险保持：沙箱下仍可能触发 `shm_open failed: Permission denied`，正式复验需固定可访问 `/dev/shm` 的执行面。
+- 调度动作：
+  - `PLAN.md` 中 `H2` 由 `[ ]` 调整为 `[!]`，并新增 `H2.a`（口径去歧义复验）与 `H2.b`（20 轮放行复验）。
+  - `H1.3` 继续保持 `[!]`，等待 H2 分支完成后解锁。
+  - 覆写 `TASK.md` 下发 `H2.a`，先收敛验收口径并给出可审计放行结论。
+- 架构知识沉淀：
+  - 本轮新增信息为验收流程与调度口径，不涉及新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 55. 本轮 Supervisor 决策记录（2026-03-05 21:43 CST）
+- 触发背景：人工明确“边界一致性”的真实语义为“仅允许在 `Step1` 基线上新增 `tests/scripts/test_recovery_auto.sh`”，不要求与 `Step1` 文本逐字相同。
+- 决策结论：
+  - `H2` 直接放行：既有证据已满足技术验收（屏障/marker/fail-fast、`bash -n`、提权 20 轮全绿、坏信号 0 命中）。
+  - `H2.a/H2.b` 调整为废弃分支（`[~]`），保留审计记录但不再执行重复复验。
+  - `H1.3` 解除等待状态并切换为当前执行任务。
+- 调度动作：
+  - `PLAN.md`：`H2 -> [x]`，`H2.a/H2.b -> [~]`，`H1.3 -> [ ]`。
+  - 覆写 `TASK.md` 下发 `H1.3`：要求提交边界一致性与旧 marker 兼容性证据。
+- 架构知识沉淀：
+  - 本轮变更属于验收口径澄清与调度状态切换，不涉及新增架构/协议规范，`DESIGN.md` 不追加。
+
+## 56. 本轮 Supervisor 验收记录（2026-03-05 21:53 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 21:48:04 CST）与 Validator 报告（2026-03-05 21:50:46 CST），最终结论为 `驳回`。
+- H1.3 验收判定：
+  - 通过项：`recovery_auto` 在可访问 `/dev/shm` 的执行面可复现 `__CMD_RC=0`，并命中 `[Recovery-Auto] PASS`、`__DD_BARRIER_APPLIED=1`、`__DD_ALIVE_BEFORE_RECOVER=0`。
+  - 通过项：边界一致性 R1/R2 成立；目标源码 diff 集合保持为 `src/worker/s3_worker.cpp`、`src/tools/tachyon_recover.cpp`，未新增本轮触碰记录。
+  - 不通过项：兼容证据缺项，`[Upload][FSYNC]` 与 `[Stats]` 未命中，`obs_v1|meta_offset=|owner_session=|lock_epoch=|wait_ms=|timeout=` 全部无命中。
+  - 不通过项：当前证据无法证明“旧前缀 + obs_v1 同轨可审计”在 `H1.3` 用例内成立，未满足验收标准第 3 条。
+- 全局风险与技术债登记：
+  - 新增兼容证据风险：若不先识别“命令覆盖不足 vs marker 回归退化”的唯一根因，直接重跑将重复失败且无法指导 H3/H4。
+  - 运行面约束维持：沙箱执行仍可能触发 `shm_open failed: Permission denied`，正式复验须固定可访问 `/dev/shm` 的执行面。
+- 调度动作：
+  - `PLAN.md` 中 `H1.3` 由 `[ ]` 调整为 `[!]`，并新增 `H1.3.a`（缺失 marker 诊断）与 `H1.3.b`（基于诊断的最小收口）分支。
+  - `TASK.md` 下一派工切换至 `H1.3.a`，先做静态+运行态根因诊断，不直接进入功能修补。
+- 架构知识沉淀：
+  - 本轮新增信息以验收证据与调度分支调整为主，未新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 57. 本轮 Supervisor 验收记录（2026-03-05 22:45 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 22:22:06 CST）与 Validator 报告（2026-03-05 22:42:00 CST），最终结论为 `通过`。
+- H1.3.b 验收判定：
+  - 通过项：已完成基线/静态/构建/CRC 护栏/5 轮烟测完整回填，提交判定唯一且为“建议提交=是”。
+  - 通过项：已存在且仅存在 1 个原子提交，提交哈希 `dc3ef20`，提交文件仅 `src/shim/shim.cpp`。
+  - 通过项：语义链路满足“写前 UNKNOWN、写后 VALID”，并经 validator 复现实验确认。
+  - 通过项：运行后边界复核成立，未出现任务边界外代码改动。
+- Proposal 对齐复核：
+  - 已复核 `proposal.md`，当前动作属于 Proposal 5.2 一致性护栏收口与 Phase H 长尾治理前置，不偏离既定方向。
+- 全局风险与技术债登记：
+  - 环境风险保持：沙箱执行面仍可能出现 `shm_open failed: Permission denied`，后续 H3/H4/H5 回归需固定在可访问 `/dev/shm` 的执行面。
+  - 长尾风险保持：`recover commit` 竞争窗口尚未通过“有限重试+退避”策略收敛，H3 仍是当前主阻塞项。
+- 调度动作：
+  - `PLAN.md` 已更新：`H1 -> [x]`、`H1.3 -> [x]`、`H1.3.b -> [x]`；`H1.3.a` 归档为 `[~]`；下一执行入口切换至 `H3`。
+  - 覆写 `TASK.md` 下发 H3：在 `recover commit` 路径实施最小“有限重试 + 退避”补丁并提交 20 轮回归证据。
+- 架构知识沉淀：
+  - 本轮新增信息以验证闭环与调度状态迁移为主，未新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 58. 本轮 Supervisor 验收记录（2026-03-05 23:36 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 23:12:28 CST）与 Validator 报告（2026-03-05 23:22:28 CST），最终结论为 `驳回`。
+- H3（H3.a + H3.b）验收判定：
+  - 通过项：`cmake --build build --target tachyon_recover -j` 通过；20 轮 `test_recovery_auto.sh` 全部 `RC=0` 且命中 `[Recovery-Auto] PASS`；未出现 `recover-orphans summary: recovered=0, failed=1`。
+  - 通过项：本轮补丁已在 `recover commit` 路径实现“仅 ETIMEDOUT 触发”的有限重试与退避，静态字段包含 `retry_idx/retry_max/backoff_ms/wait_ms/timeout`。
+  - 不通过项：`H3.a` 兼容证据不完整，20 轮统计中 `[Upload][FSYNC]=0`、`[Stats]=0`、`obs_v1=0`，且 `meta_offset/owner_session/lock_epoch/wait_ms/timeout` 未形成运行态命中证据。
+  - 不通过项：当前证据无法排除“采集盲区导致的假缺失”，故不得按功能通过直接放行 H3。
+- 全局风险与技术债登记：
+  - 证据口径风险：当前回归采集面未覆盖 marker 输出源，继续盲目重跑会重复出现“功能全绿但证据缺口”。
+  - 覆盖风险：20 轮未触发锁超时分支，有限重试/退避的运行态收敛样本仍不足。
+- 调度动作：
+  - `PLAN.md` 中 `H3` 与 `H3.a` 调整为 `[!]`，并新增 `H3.a.1`（映射诊断）与 `H3.a.2`（采集收口）分支后再进入 `H3.b`。
+  - 覆写 `TASK.md` 下发 `H3.a.1`：先完成“命令覆盖 -> 输出源 -> marker 产出”映射与唯一根因判定，不直接继续补丁重跑。
+- 架构知识沉淀：
+  - 已将“兼容 marker 采集契约（多输出源对齐 + 最低命中门槛）”提炼追加到 `DESIGN.md`，作为后续 H3/H4 验收共用约束。
+
+## 59. 本轮 Supervisor 验收记录（2026-03-05 23:42 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 23:32:07 +0800）与 Validator 报告（2026-03-05 23:36:58 +0800），最终结论为 `驳回`。
+- H3.a.1 验收判定：
+  - 通过项：已给出三类 marker（`[Upload][FSYNC]`、`[Stats]`、`obs_v1`）的“输出位置 + 触发条件 + 输出通道”映射，且可由源码与脚本复核。
+  - 通过项：已完成最小样本运行并回填检索结果（`__H3A1_SINGLE_RC=1`，主输出与 worker 日志均无 marker 命中）。
+  - 不通过项：唯一根因判定证据不足；最小样本在 `READY` 前即出现 `shm_open failed: Permission denied`，无法排除“运行未触发”因素。
+  - 不通过项：缺少 `TACHYON_LOCK_OBS_ENABLE` 前置留证，无法排除 `obs_v1` 开关未启用这一独立原因。
+- 全局风险与技术债登记：
+  - 环境阻塞风险：若 `/dev/shm` 权限未达标，继续执行 H3.a.2/H3.b 仅会产出“功能未触发”的假阴性。
+  - 证据唯一性风险：在“输出源盲区 + 开关状态未知 + 环境阻塞”三因素未拆解前，不得将 marker=0 固化为单一根因。
+- 调度动作：
+  - `PLAN.md` 中 `H3.a.1` 由 `[ ]` 调整为 `[!]`，并拆分 `H3.a.1.a`（证据前置）与 `H3.a.1.b`（唯一归因）；`H3.a.2`、`H3.b` 同步维持阻塞依赖。
+  - 覆写 `TASK.md` 下发 `H3.a.1.a`：先固定 `TACHYON_LOCK_OBS_ENABLE`、多输出源联合采集与独立 `tachyon_recover stats` 留档，再判定是否 `BLOCKED_ENV`。
+- 架构知识沉淀：
+  - 已将“marker 输出源映射 + 证据前置三联检查（开关值/多通道采集/环境阻塞）”提炼追加到 `DESIGN.md`，作为 H3.a 后续轮次的固定前置约束。
+
+## 60. 本轮 Supervisor 决策记录（2026-03-05 23:49 CST）
+- 触发背景：人工明确“与共享内存有关的都必须提权执行”。
+- 决策结论：
+  - 自本轮起，凡涉及 `/dev/shm`、`shm_open`、`TACHYON_SHM_NAME`、`test_recovery_auto.sh` 的命令，统一要求提权执行；非提权证据不计入验收。
+  - 将 `/dev/shm` 读写探针（`__SHM_RW_PROBE`）设为 H3.a 证据前置硬门槛；若探针失败需先切换提权执行面。
+  - 若提权后仍出现 `shm_open failed: Permission denied`，统一按 `BLOCKED_ENV` 回写阻塞，不得继续做功能根因归因。
+- 调度动作：
+  - 已同步更新 `PLAN.md` 的 `H3.a.1.a` 描述，明确“共享内存相关命令必须提权执行”。
+  - 已覆写 `TASK.md`，新增 `__SHM_RW_PROBE` 前置留证与提权执行面硬要求。
+- 架构知识沉淀：
+  - 已在 `DESIGN.md` 新增“共享内存提权执行硬规则”，作为 H3~H5 阶段统一约束。
+
+## 61. 本轮 Supervisor 验收记录（2026-03-06 11:43 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-05 23:53:50 CST）与 Validator 报告（2026-03-05 23:56:23 CST），最终结论为 `通过`。
+- H3.a.1.a 验收判定：
+  - 通过项：已回填 `__OBS_ENABLE=<UNSET>` 与 `__SHM_RW_PROBE=1`，满足“开关留证 + SHM 可访问性”前置要求。
+  - 通过项：最小样本运行成功，`__H3A1A_SINGLE_RC=0` 且主输出包含 `[Recovery-Auto] PASS`。
+  - 通过项：已执行多输出源联合采集（`/tmp/h3a1a_single.out` + `__LOG_DIR`），并回填 marker 命中结果；本轮仅命中 `[Recovery-Auto] PASS`，未命中 `[Upload][FSYNC]/obs_v1/shm_open failed`。
+  - 通过项：已独立留档 `tachyon_recover stats`（`__H3A1A_STATS_RC=0`），并命中 `[Stats]` 输出。
+  - 通过项：已输出且仅输出一个前置判定标签 `READY_FOR_H3A1B`。
+  - 通过项：本轮未见 Worker 越界修改业务代码证据（按 Worker/Validator 边界复核结论）。
+- 全局风险与技术债登记：
+  - 证据充分性风险仍在：`[Upload][FSYNC]` 与 `obs_v1(meta_offset/owner_session/lock_epoch/wait_ms/timeout)` 尚未形成运行态命中，当前仅可支持“进入唯一归因”，不足以直接放行 `H3.a.2/H3.b`。
+  - 工作区边界风险仍在：存在历史业务代码脏改（`src/tools/tachyon_recover.cpp`），后续轮次需继续执行“时间戳 + 目标文件 diff”边界监控。
+- 调度动作：
+  - `PLAN.md` 中 `H3.a.1.a` 由 `[ ]` 调整为 `[x]`，`H3.a.1` 维持 `[!]` 并推进到 `H3.a.1.b`。
+  - `PROJECT_STATUS.md` 已同步更新状态摘要与 Phase H 优先链路，执行入口切换为 `H3.a.1.b`。
+  - 覆写 `TASK.md` 下发 `H3.a.1.b`：基于统一证据输出唯一根因（三选一）并给出 `H3.a.2` 单路径收口方案。
+- 架构知识沉淀：
+  - 本轮反馈以证据核验与调度推进为主，未新增架构/协议级设计结论，`DESIGN.md` 不追加。
+
+## 62. 本轮 Supervisor 验收记录（2026-03-06 12:01 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 11:48:07 CST）与 Validator 报告（2026-03-06 11:58:31 CST），最终结论为 `驳回`。
+- H3.a.1.b 验收判定：
+  - 通过项：已在三选一范围内完成排他分析，并输出且仅输出 `ROOT_CAUSE=COLLECTOR_BLIND_SPOT`。
+  - 通过项：已给出 `H3.a.2` 单路径收口方案（命令顺序、marker 预期、放行判据、失败回写规则齐全）。
+  - 通过项：边界复核未发现本轮新增业务代码改动（以 Worker/Validator 共同结论为准）。
+  - 不通过项：首条验收“前置证据实值回填”未满足，`TASK.md` 中未出现 `__OBS_ENABLE`、`__SHM_RW_PROBE`、`__H3A1A_SINGLE_RC`、`__H3A1A_STATS_RC` 的锚定实值与 `READY_FOR_H3A1B` 来源证据。
+  - 不通过项：`OBS_SWITCH_DISABLED` 的排除仍缺本轮直接 marker 佐证，存在“文本提及替代证据”的伪通过风险。
+- 全局风险与技术债登记：
+  - 证据可信度风险：若不先补齐实值 marker，后续 `H3.a.2/H3.b` 的放行基础不成立。
+  - 归因稳定性风险：当前虽有 SHM 名错位证据支持 `COLLECTOR_BLIND_SPOT`，但缺少开关与前置 marker 的同轮锚定，唯一归因尚不可审计闭环。
+- 调度动作：
+  - `PLAN.md` 已将 `H3.a.1.b` 由 `[ ]` 调整为 `[!]`，并新增 `H3.a.1.b.1`（补前置实值证据）与 `H3.a.1.b.2`（基于实值证据重提唯一归因）两级分支。
+  - 关键路径更新为 `H3.a.1.a -> H3.a.1.b.1 -> H3.a.1.b.2 -> H3.a.2 -> H3.b -> H4 -> H5 -> H6`。
+  - `TASK.md` 下一派工切换为 `H3.a.1.b.1`，限定“仅补证据、不改业务代码”。
+- 架构知识沉淀：
+  - 本轮反馈以验收证据缺口与流程收口为主，不涉及新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 63. 本轮 Supervisor 验收记录（2026-03-06 12:28 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 12:14:21 +0800）与 Validator 报告（2026-03-06 12:25:46 +0800），最终结论为 `通过`。
+- H3.a.1.b.1 验收判定：
+  - 通过项：`TASK.md` 已回填并锚定实值 marker：`__OBS_ENABLE=<UNSET>`、`__SHM_RW_PROBE=1`、`__H3A1A_SINGLE_RC=0`、`__H3A1A_STATS_RC=1`，且有 `rg -n` 行号自检证据。
+  - 通过项：前置判定标签满足“二选一且仅一项”，本轮为 `BLOCKED_ENV`，并附 `BLOCKED_ENV_REASON=H3A1A_STATS_RC_NONZERO`。
+  - 通过项：边界复核显示 Worker 本轮仅追加 `TASK.md` 反馈，未新增业务代码改动；既有脏改按历史快照延续处理。
+  - 说明项：Worker 回填的部分命令文本存在转录异常（如空参数显示），但 Validator 在提权执行面复跑后得到一致关键结果，不构成本轮阻断。
+- 全局风险与技术债登记：
+  - 根因未闭环风险：`__H3A1A_STATS_RC=1` + `Invalid Shared Memory Magic` 仅说明当前 stats 口径异常，尚未在“三选一”框架内完成排他归因。
+  - 证据一致性风险：后续轮次须继续要求“命令文本与执行实况一致”以降低审计噪声。
+- 调度动作：
+  - `PLAN.md` 已更新：`H3.a.1.b.1` 由 `[ ]` 调整为 `[x]`，并将执行入口推进到 `H3.a.1.b.2`（保持 `H3.a.2/H3.b` 阻塞依赖不变）。
+  - `TASK.md` 下一派工切换为 `H3.a.1.b.2`：基于已锚定实值证据完成三选一排他归因，并输出 `H3.a.2` 单路径收口方案。
+- 架构知识沉淀：
+  - 本轮反馈以证据补齐与流程推进为主，不涉及新增架构/数据结构/协议规范，`DESIGN.md` 不追加。
+
+## 64. 本轮 Supervisor 验收记录（2026-03-06 13:49 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 16:52:00 +0800）与 Validator 报告（2026-03-06 13:42:35 +0800），最终结论为 `通过`。
+- H3.a.1.b.2 验收判定：
+  - 通过项：已回填 6 条固定证据基线（`__OBS_ENABLE=<UNSET>`、`__SHM_RW_PROBE=1`、`__H3A1A_SINGLE_RC=0`、`__H3A1A_STATS_RC=1`、`BLOCKED_ENV_REASON=H3A1A_STATS_RC_NONZERO`、`Invalid Shared Memory Magic`）。
+  - 通过项：已提交三选一排他判定表并且仅输出一个根因标签：`ROOT_CAUSE=ENV_BLOCKED`。
+  - 通过项：已给出 `H3.a.2` 单路径收口方案（命令顺序、目标 marker、放行判据、失败单标签回写规则齐全）。
+  - 通过项：边界复核已回填 `git status --short`；本轮 Worker 仅追加 `TASK.md`，未新增业务代码改动。
+- 全局风险与技术债登记：
+  - 环境阻塞风险仍为主阻塞：当前证据链显示 `stats` 通路可触达但对象格式/命名一致性异常，必须继续在提权执行面完成 `H3.a.2` 单路径复验。
+  - 工作区历史脏改仍存在（含 `src/tools/tachyon_recover.cpp`），后续轮次继续执行边界监控，避免误将历史改动计入当轮交付。
+- 调度动作：
+  - `PLAN.md` 已更新：`H3.a.1`、`H3.a.1.b`、`H3.a.1.b.2` 调整为 `[x]`，`H3.a.2` 由 `[!]` 解锁为 `[ ]`，作为下一执行入口。
+  - `TASK.md` 下一派工切换为 `H3.a.2`：按既定单路径在提权执行面完成最小复验并补齐 marker 证据；失败仅允许回写 `BLOCKED_ENV`。
+- 架构知识沉淀：
+  - 已将 `H3.a.1.b.2` 的排他归因与 `H3.a.2` 单路径执行契约提炼追加至 `DESIGN.md`，作为后续 H3/H4 轮次共用约束。
+
+## 65. 本轮 Supervisor 验收记录（2026-03-06 14:22 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 14:13:27 +0800）与 Validator 报告（2026-03-06 14:18:49 +0800），最终结论为 `驳回`。
+- H3.a.2 验收判定：
+  - 通过项：已提供提权执行面的关键返回码留证（`__PREP_RC=0`、`__H3A2_SINGLE_RC=0`、`__H3A2_STATS_RC=1`）。
+  - 通过项：失败回写纪律满足要求，Worker 仅回写单一阻塞标签 `BLOCKED_ENV`；边界复核未观察到新增业务代码改动。
+  - 不通过项：`tachyon_recover stats` 返回 `RC=1` 且报错 `Invalid Shared Memory Magic`，未满足放行前提。
+  - 不通过项：三类兼容 marker（`[Upload][FSYNC]`、`[Stats]`、`obs_v1(meta_offset/owner_session/lock_epoch/wait_ms/timeout)`）均未命中，无法为 `H3.b` 提供放行证据。
+- 全局风险与技术债登记：
+  - 环境阻塞仍是主风险：当前迹象显示 `test_recovery_auto` 与 `tachyon_recover stats` 可能未稳定落在同一有效 SHM 视图，导致 stats/marker 证据链断裂。
+  - 审计噪声风险延续：工作区存在历史业务代码脏改（含 `src/tools/tachyon_recover.cpp`），后续轮次仍需坚持“仅增量归因”边界复核。
+- 调度动作：
+  - `PLAN.md` 已更新：`H3.a.2` 由 `[ ]` 调整为 `[!]`，并新增 `H3.a.2.a`（SHM 名称/段生命周期一致性诊断）与 `H3.a.2.b`（基于诊断结论的单路径复验）分支。
+  - 当前关键路径切换为 `H3.a.2.a -> H3.a.2.b -> H3.b`，避免在证据口径失配状态下盲目重跑。
+  - `TASK.md` 下一派工切换为 `H3.a.2.a`：先在提权执行面完成 SHM 一致性归因，再决定是否恢复到 marker 补齐复验。
+- 架构知识沉淀：
+  - 本轮反馈以阻塞归因与执行面一致性诊断为主，未新增大段架构/协议设计结论，`DESIGN.md` 暂不追加。
+
+## 66. 本轮 Supervisor 调度记录（2026-03-06 14:27 CST）
+- 触发背景：人工确认“升级 H3.a.2.a 诊断覆盖”，避免再次出现“结论可判定但不可消解”的循环阻塞。
+- 上轮验收读取：
+  - `TASK.md` 尾部当前无新增 Worker/Validator 追加反馈；上一轮有效结论维持 `H3.a.2` 驳回与 `BLOCKED_ENV` 阻塞。
+- 调度动作：
+  - `PLAN.md` 已强化 `H3.a.2.a` 任务描述：要求三阶段 `/dev/shm` 快照（`pre/post_recovery/post_stats`）+ worker 运行态 SHM 证据 + 单标签决策矩阵。
+  - 覆写 `TASK.md` 下发增强版 `H3.a.2.a`：在原有提权单路径基础上，新增 inode/size/mtime 快照对照、worker 日志 SHM 锚点与“子因判定矩阵”硬门槛。
+  - 目标保持不变：先锁定唯一子因（`SHM_NAME_MISMATCH` / `SEGMENT_LIFECYCLE_GAP` / `STATS_VIEW_DRIFT`）再进入 `H3.a.2.b`，禁止直接补丁或盲目重跑补绿。
+- 全局风险与技术债登记：
+  - 若不补齐三阶段快照与运行态锚点，`SEGMENT_LIFECYCLE_GAP` 与 `STATS_VIEW_DRIFT` 仍可能被混判，导致阻塞反复复现。
+- 架构知识沉淀：
+  - 本轮仅为任务诊断口径加严，不涉及新增架构/协议设计结论，`DESIGN.md` 不追加。
+
+## 67. 本轮 Supervisor 调度记录（2026-03-06 14:33 CST）
+- 触发背景：人工要求“将 `TASK.md` 的审查发现落地”，并把更新同步到 Supervisor 记录，确保调度链路与任务正文一致。
+- 上轮验收读取：
+  - `TASK.md` 尾部无新增 Worker/Validator 反馈；当前有效状态维持 `H3.a.2 -> [!]`，执行入口仍为 `H3.a.2.a`。
+- 调度动作：
+  - 已覆写 `TASK.md`（增强版 `H3.a.2.a`），新增 `__SHM_RW_PROBE` 前置硬门槛，防止非有效提权执行面证据进入验收。
+  - 已将 worker 日志定位从“latest 推断”改为“pre/post 目录差集绑定本轮新增目录”，降低跨轮日志串扰风险。
+  - 已补充三类 `MATRIX_*` 的可执行判定规则，并将“证据不完整”显式分流为 `H3A2A_EVIDENCE_COMPLETE=0` + `H3A2A_SUBCAUSE=INSUFFICIENT_EVIDENCE`，避免被迫三选一误判。
+  - 已在 marker 扫描步骤加入 `__RG_RC` 留证并规避 grep 返回码中断，保证失败样本也可完整回填。
+- 全局风险与技术债登记：
+  - 若后续仍出现 `__WORKER_LOG_MISSING=1` 或 `__H3A2A_LOG_DIR=<UNSET>`，应优先视为证据链断裂而非功能根因，避免再次进入错误归因循环。
+- 架构知识沉淀：
+  - 本轮改动为任务执行与验收口径加固，不涉及新增架构/协议设计结论，`DESIGN.md` 不追加。
+
+## 68. 本轮 Supervisor 验收记录（2026-03-06 14:52 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 14:39:52 +0800）与 Validator 报告（2026-03-06 14:47:40 +0800），最终结论为 `通过`。
+- H3.a.2.a 验收判定：
+  - 通过项：提权执行面关键 marker 回填完整（`__SHM_RW_PROBE=1`、`__ENV_TACHYON_SHM_NAME=<UNSET>`、`__H3A2A_SINGLE_RC=0`、`__H3A2A_STATS_FIXED_RC=1`、`__H3A2A_STATS_DEFAULT_RC=1`）。
+  - 通过项：三阶段快照与差异文件齐全，`POST_RECOVERY -> POST_STATS` 未观察到同名段 inode 变化，支持“段生命周期稳定”结论。
+  - 通过项：worker 运行态 SHM 证据齐全（`__H3A2A_LOG_DIR` 已锚定，未命中 `__WORKER_LOG_MISSING=1`），且 marker 扫描文件包含 `__RG_RC=0`。
+  - 通过项：判定矩阵唯一命中成立（`H3A2A_EVIDENCE_COMPLETE=1`、`MATRIX_NAME_MISMATCH=0`、`MATRIX_LIFECYCLE_GAP=0`、`MATRIX_STATS_VIEW_DRIFT=1`），并输出单一决策 `H3A2A_DECISION=READY_FOR_H3A2B`。
+- 全局风险与技术债登记：
+  - `H3.a` 主阻塞尚未解除：当前仅完成子因定位，尚未在“运行态 SHM 名称对齐”后拿到 `[Upload][FSYNC]`、`[Stats]`、`obs_v1(...)` 的同轮命中证据。
+  - 审计边界风险延续：工作区历史业务代码脏改（含 `src/tools/tachyon_recover.cpp`）仍在，后续轮次继续执行“仅增量归因”边界监控。
+- 调度动作：
+  - `PLAN.md` 已更新：`H3.a.2.a` 由 `[ ]` 调整为 `[x]`，`H3.a.2` 维持 `[!]`，执行入口切换至 `H3.a.2.b`。
+  - 覆写 `TASK.md` 下发 `H3.a.2.b`：按 `H3.a.2.a` 最小消解动作，先从本轮 `recovery_auto` 提取 `__SHM_NAME` 并对齐 `TACHYON_SHM_NAME`，再执行 `stats` 与 marker 单路径复验。
+- 架构知识沉淀：
+  - 已将 `H3.a.2.a` 的“证据完整性门槛 + 三位判定矩阵 + H3.a.2.b 对齐复验契约”提炼追加到 `DESIGN.md`，作为 H3/H4 后续轮次复用约束。
+
+## 69. 本轮 Supervisor 验收记录（2026-03-06 15:17 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 15:04:28 +0800）与 Validator 报告（2026-03-06 15:14:37 +0800），最终结论为 `通过（任务完成但阻塞维持）`。
+- H3.a.2.b 验收判定：
+  - 通过项：提权执行面关键 marker 回填完整（`__SHM_RW_PROBE=1`、`__ENV_TACHYON_SHM_NAME=<UNSET>`、`__H3A2B_SINGLE_RC=0`、`__H3A2B_RUNTIME_SHM_NAME=<runtime_shm>`、`__H3A2B_STATS_ALIGNED_RC=1`、`__H3A2B_STATS_DEFAULT_RC=1`）。
+  - 通过项：日志绑定证据有效，`__H3A2B_LOG_DIR` 已锚定且未出现 `__H3A2B_LOG_DIR=<UNSET>`/`__WORKER_LOG_MISSING=1`。
+  - 通过项：marker 扫描证据齐全（`__RG_RC=0`），可审计判定三类 marker 未命中。
+  - 通过项：决策文件满足“唯一标签”约束，`H3A2B_EVIDENCE_COMPLETE=1`、`H3A2B_DECISION=BLOCKED_ENV`、`H3A2B_SUBCAUSE=ALIGNED_STATS_FAILED`。
+  - 不放行项：对齐与默认两条 `stats` 路径均报 `Error: Invalid Shared Memory Magic! (Is it formatted?)`，未满足 `READY_FOR_H3B` 前提。
+- 全局风险与技术债登记：
+  - 阻塞主因收敛为 `ALIGNED_STATS_FAILED`，并伴随 `Invalid Shared Memory Magic` 稳定复现；说明问题已从“SHM 名称对齐”收敛到“段格式化/attach-create/初始化时序”层面。
+  - 兼容证据风险仍在：`[Upload][FSYNC]`、`[Stats]`、`obs_v1(...)` 三件套未形成同轮命中，`H3.b` 继续冻结。
+  - 工作区历史业务脏改（含 `src/tools/tachyon_recover.cpp`）仍存在，后续轮次保持“仅增量归因”边界监控。
+- 调度动作：
+  - `PLAN.md` 已更新：`H3.a.2.b` 标记为 `[x]`，并新增 `H3.a.2.c` 作为下一执行入口；`H3.a/H3/H3.b` 维持 `[!]` 阻塞态。
+  - `TASK.md` 下一派工切换为 `H3.a.2.c`：限定“仅诊断不改业务代码”，在提权执行面锁定 `Invalid Shared Memory Magic` 唯一根因并回填最小消解动作。
+- 架构知识沉淀：
+  - 本轮反馈以阻塞归因与执行证据闭环为主，不含新增架构/协议设计稿，`DESIGN.md` 不追加。
+
+## 70. 本轮 Supervisor 调度记录（2026-03-06 15:28 CST）
+- 触发背景：人工明确要求“给下一轮 Worker 更多自主性，尽快解决当前阻塞”。
+- 调度策略调整：
+  - 将 `H3.a.2.c` 从“纯诊断任务”升级为“同轮闭环任务”：允许 Worker 在根因唯一且证据充分时，直接实施最小补丁并同轮复验。
+  - 仍保留硬约束：提权执行面、唯一根因标签、最小改动边界（文件数上限与目标文件白名单）、唯一决策标签。
+- 任务总线更新：
+  - 已覆写 `TASK.md`，新增 `H3A2C_PATCH_APPLIED=<0|1>` 与“修复前后对比留证”要求。
+  - 若证据不足仍必须回写 `BLOCKED_ENV`，并附“下一步最小动作”，禁止泛化为“继续排查”。
+- 风险控制：
+  - 自主性提升不等于放开边界：禁止大范围重构、禁止硬编码绕过、禁止任务外改动；Validator 仍按高风险闸门执行一票否决。
+
+## 71. 本轮 Supervisor 验收记录（2026-03-06 15:59 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 15:42:13 CST）与 Validator 更正报告（2026-03-06 15:58:12 CST），最终结论为 `需人工复核（功能通过，审计未闭环）`。
+- H3.a.2.c 验收判定：
+  - 通过项：同轮证据与运行结果满足放行硬门槛（`H3A2C_EVIDENCE_COMPLETE=1`、`H3A2C_ROOT_CAUSE=FORMAT_ENTRY_MISSING`、`H3A2C_DECISION=READY_FOR_H3B`、`__H3A2C_STATS_ALIGNED_RC=0`、`__H3A2C_ALIGNED_MAGIC_CLEARED=1`）。
+  - 通过项：提权复验中 aligned/default `stats` 均 `RC=0`，`Invalid Shared Memory Magic` 不再复现于 aligned 路径。
+  - 不放行项：`src/tools/tachyon_recover.cpp` 当前差异同时包含 creator 分支格式化修复与 `recover_orphans_commit` retry/obs 改动，`TASK.md` 未完成同文件 hunk 的来源归属与提交映射闭环。
+  - 不放行项：按 Validator 更正意见，风险焦点为“可审计映射缺口”而非“必须回退代码”。
+- 全局风险与技术债登记：
+  - 新增审计封板风险：若继续在未封板状态推进 H3.b，将导致后续验收无法区分“本轮新增改动”与“前序遗留差异”。
+  - 边界风险延续：当前工作区仍有历史业务脏改（`src/tools/tachyon_recover.cpp`），需继续执行“仅增量归因”策略。
+- 调度动作：
+  - `PLAN.md` 已更新：`H3.a.2.c` 调整为 `[!]`（`AUDIT_SEAL_PENDING`），新增下一入口 `H3.a.2.d`（审计封板任务），`H3.b` 继续阻塞依赖 `H3.a.2.d`。
+  - `TASK.md` 下一派工切换为 `H3.a.2.d`：不回退代码，先完成 hunk 来源归属、封板证据与最小复验，再输出唯一放行结论。
+- 架构知识沉淀：
+  - 已将“Recover creator 分支格式化先行契约”与“同文件多主题差异的审计封板规则”提炼追加到 `DESIGN.md`，供 H3/H4 后续轮次复用。
+
+## 72. 本轮 Supervisor 验收记录（2026-03-06 16:22 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 16:18:09 +0800）与 Validator 报告（2026-03-06 16:20:29 +0800），最终结论为 `通过`。
+- H3.a.2.d 验收判定：
+  - 通过项：必交证据文件齐全，且 `h3a2d_hunk_map.out` 对 `src/tools/tachyon_recover.cpp` 当前 diff 完成 4/4 hunk 唯一归属。
+  - 通过项：仅回填一个 `H3A2D_SEAL_MODE=B`，并落地到 `SEAL_MODE=ANNOTATED_SEAL`，流程一致性校验通过。
+  - 通过项：最小复验满足放行门槛（`__H3A2D_STATS_ALIGNED_RC=0`、`__H3A2D_STATS_DEFAULT_RC=0`、`__H3A2D_ALIGNED_MAGIC_CLEARED=1`）。
+  - 通过项：决策字段满足封板契约（`H3A2D_RELEASE_DECISION=READY_FOR_H3B`，`RELEASE_DECISION=SEALED_BLOCKED`）。
+- 全局风险与技术债登记：
+  - `COMMIT_CREATED=0`，当前仍为封板态（非提交态）；后续 `H3.b` 需持续执行“同文件增量归因”，避免审计边界再次混叠。
+  - `stats` 验证仍依赖提权执行面（`/dev/shm` 权限）；未提权环境会出现 `shm_open failed: Permission denied` 假阴性。
+- 调度动作：
+  - `PLAN.md` 已更新：`H3.a.2.d`、`H3.a.2.c`、`H3.a.2`、`H3.a` 标记为 `[x]`，`H3.b` 由 `[!]` 解锁为 `[ ]`，并切换为下一执行入口。
+  - `TASK.md` 下一派工切换为 `H3.b`：实施 recover commit 路径“仅 ETIMEDOUT 触发”的有限重试 + 退避最小补丁并完成 20 轮收敛验证。
+- 架构知识沉淀：
+  - 本轮以封板验收与调度推进为主，未新增架构/协议设计结论，`DESIGN.md` 不追加。
+
+## 73. 本轮 Supervisor 验收记录（2026-03-06 16:59 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-06 16:52:58 +0800）与 Validator 报告（2026-03-06 16:56:37 +0800），最终结论为 `通过`。
+- H3.b 验收判定：
+  - 通过项：必交证据文件齐全（`/tmp/h3b_git_status_pre.out`、`/tmp/h3b_diff_pre.out`、`/tmp/h3b_build.out`、`/tmp/h3b_rounds.out`、`/tmp/h3b_marker_scan.out`、`/tmp/h3b_decision.out`）。
+  - 通过项：20 轮收敛验证达标（`H3B_TOTAL_ROUNDS=20`、`H3B_PASS_ROUNDS=20`、`H3B_FAIL_ROUNDS=0`），且 marker 同轮命中成立（`__MARKER_SAME_RUN_COMPLETE=1`）。
+  - 通过项：`H3B_ETIMEDOUT_RETRY_ONLY=1` 已回填，语义满足“仅 `ETIMEDOUT` 触发重试，非 `ETIMEDOUT` 保持 fail-fast”。
+  - 通过项：边界复核通过，本轮无新增业务代码改动（`ACTUAL_CHANGED_FILES=NONE`），决策为 `H3B_RELEASE_DECISION=READY_FOR_H4`。
+- 全局风险与技术债登记：
+  - 验证执行面对 `/dev/shm` 权限敏感：沙箱内可复现 `shm_open failed: Permission denied`，正式验收仍需以提权执行面证据为准。
+  - `H4/H5` 尚未完成，`timeout/lease` 参数与长尾门禁尚未形成稳定阈值基线。
+- 调度动作：
+  - `PLAN.md` 已更新：`H3` 与 `H3.b` 标记为 `[x]`，执行入口推进为 `H4`。
+  - `TASK.md` 下一派工切换为 `H4`：复核并调优 `timeout/lease` 参数，提交参数依据与回归证据后再决定是否放行 `H5`。
+- 架构知识沉淀：
+  - 已将 H3.b 的“仅 `ETIMEDOUT` 触发重试 + 20 轮收敛证据口径 + H4 约束”提炼追加至 `DESIGN.md`。

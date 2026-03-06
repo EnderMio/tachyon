@@ -1,35 +1,61 @@
 # 当前任务 (Task)
 
 ## 任务背景
-`PLAN.md` 中 `Phase H (P0)` 的 `H0` 已验收完成，已形成长尾 SLO 与统一 `obs_v1` 观测口径。
-当前进入 `H1`：在不改变现有失败语义与脚本兼容性的前提下，为 Worker/Recover 的锁等待关键路径落地最小观测埋点，为后续 H2~H5 提供真实分位数据基础。
+`PLAN.md` 路径：`Phase H -> H4`。
+
+上一轮 `H3.b` 已通过验收：`H3B_TOTAL_ROUNDS=20`、`H3B_PASS_ROUNDS=20`、`H3B_FAIL_ROUNDS=0`，并确认 `recover commit` 路径满足“仅 `ETIMEDOUT` 触发重试”。当前进入 H4，目标是复核并最小调优 `timeout/lease` 参数，降低锁竞争长尾与 `ETIMEDOUT` 常态化风险，同时保持 H3 语义边界不回退。
 
 ## 执行步骤
-1. 仅在最小边界内改码（禁止越界）：
-   - 允许修改：`src/worker/s3_worker.cpp`、`src/tools/tachyon_recover.cpp`。
-   - 不允许修改：锁算法实现（如 `core/per_file_rwlock.hpp`）、事件协议、测试脚本断言逻辑。
-2. 在以下关键路径补齐 `obs_v1` 追加式 marker（保留旧前缀，不替换旧日志正文）：
-   - `worker/upload precheck`
-   - `worker/fsync/file_close precheck`（含 ack/reclaim 相关锁等待点）
-   - `recover/recover-orphans commit`（含 precheck/upload/commit 关键锁点）
-3. 埋点字段至少包含：
-   - `component`、`path`、`phase`、`op`、`meta_offset`、`wait_ms`、`retry_idx`、`retry_max`、`result`、`errno`。
-   - 锁等待耗时必须覆盖成功与失败两条路径，确保后续可计算分位数。
-4. 提供低开销开关并默认关闭：
-   - 建议使用环境变量开关（例如 `TACHYON_LOCK_OBS_ENABLE`），默认不输出新增字段或只输出最小必要字段。
-   - 开启后输出格式必须为追加段：`| obs_v1 key=value ...`。
-5. 完成本地验证并在反馈区给出证据：
-   - 构建验证：`cmake -S . -B build && cmake --build build -j`。
-   - 运行最小回归：`source tachyon.env && bash tests/scripts/test_recovery_auto.sh`（若环境受限需注明并给等价证据）。
-   - 提供样例日志（至少 3 行，覆盖 worker + recover，且包含 `obs_v1` 字段）。
-   - 提供兼容性证据：证明旧 marker 前缀（如 `[Upload][FSYNC]`、`[Recover]`、`[Stats]`）仍可 grep 命中。
+1. 基线留证（提权执行面）
+   - 回填并留档：`git status --short`、`git diff -- src/tools/tachyon_recover.cpp src/worker/s3_worker.cpp src/core/per_file_rwlock.hpp`。
+   - 产出文件：`/tmp/h4_git_status_pre.out`、`/tmp/h4_diff_pre.out`。
+2. 参数审计与依据输出（先诊断）
+   - 静态梳理当前 `timeout/lease` 参数来源、默认值、调用点与生效链路（至少覆盖 Worker/Recover 路径）。
+   - 输出“参数 -> 代码位置 -> 当前值 -> 风险判断 -> 是否建议调整”的结构化审计结果。
+   - 产出文件：`/tmp/h4_timeout_lease_audit.out`。
+3. 最小调优实施（仅在证据支撑下）
+   - 若审计结论显示需要调优，只允许最小外科改动，业务代码改动范围仅限：
+     - `src/tools/tachyon_recover.cpp`
+     - `src/worker/s3_worker.cpp`
+     - `src/core/per_file_rwlock.hpp`
+   - 若无需改动，必须在决策文件中明确 `H4_PATCH_APPLIED=0` 与理由。
+   - 严禁改变 H3 语义边界：
+     - 不得将重试扩展到非 `ETIMEDOUT`；
+     - 不得引入无限重试；
+     - 不得扩大锁临界区。
+4. 构建与 20 轮回归
+   - 至少执行：`cmake --build build -j`，留档 `/tmp/h4_build.out`。
+   - 提权执行面复跑：`source tachyon.env && bash tests/scripts/test_recovery_auto.sh` 共 20 轮，逐轮留证 `RC/__CMD_RC/[Recovery-Auto] PASS`。
+   - 产出文件：`/tmp/h4_rounds.out`。
+5. timeout/lease 效果统计与决策回填
+   - 基于本轮回归日志统计 `ETIMEDOUT` 相关信号（至少包含 `commit`/`precheck` 锁超时命中次数）。
+   - 产出文件：`/tmp/h4_timeout_stats.out`、`/tmp/h4_decision.out`。
+   - `/tmp/h4_decision.out` 至少包含：
+     - `H4_PATCH_APPLIED=<0|1>`
+     - `H4_TOTAL_ROUNDS=<int>`
+     - `H4_PASS_ROUNDS=<int>`
+     - `H4_FAIL_ROUNDS=<int>`
+     - `H4_TIMEOUT_HITS_COMMIT=<int>`
+     - `H4_TIMEOUT_HITS_PRECHECK=<int>`
+     - `H4_ETIMEDOUT_RETRY_ONLY_PRESERVED=<0|1>`
+     - `H4_RELEASE_DECISION=<READY_FOR_H5|BLOCKED_ENV|BLOCKED_IMPL>`
+     - `H4_MIN_ACTION=<若阻塞，下一步最小动作一句话>`
+     - `PATCH_APPLIED=<0|1>`
+     - `COMMIT_CREATED=<0|1>`
+     - `COMMIT_HASH=<hash|N/A>`
+     - `SEAL_MODE=<NONE|SPLIT_COMMIT|ANNOTATED_SEAL>`
+     - `CARRYOVER_FILES=<comma-separated|NONE>`
+     - `RELEASE_DECISION=<COMMITTED|SEALED_BLOCKED|BLOCKED_ENV|BLOCKED_SPEC>`
+6. 边界复核
+   - 回填“本轮实际改动文件清单 + 每个文件一句改动意图”。
+   - 严禁新增任务边界外业务代码改动。
 
 ## 验收标准
-- [ ] `src/worker/s3_worker.cpp` 与 `src/tools/tachyon_recover.cpp` 完成 H1 最小观测埋点，且默认低开销关闭，不改变既有错误码与控制流语义。
-- [ ] 新增日志采用 `| obs_v1 key=value` 追加式格式，字段覆盖 `wait_ms/result/errno` 与重试维度，且成功/失败路径均有观测。
-- [ ] 构建命令通过（`RC=0`），并提交最小回归或等价受限说明。
-- [ ] 提供样例日志与 grep 证据，证明“新增可观测字段可用 + 旧脚本锚点未破坏”。
-- [ ] 本轮改动边界符合任务要求（仅目标源码文件 + `TASK.md` 追加反馈）。
+- [ ] 已提交证据文件：`/tmp/h4_git_status_pre.out`、`/tmp/h4_diff_pre.out`、`/tmp/h4_timeout_lease_audit.out`、`/tmp/h4_build.out`、`/tmp/h4_rounds.out`、`/tmp/h4_timeout_stats.out`、`/tmp/h4_decision.out`。
+- [ ] 若发生业务代码改动，改动范围仅限 `src/tools/tachyon_recover.cpp`、`src/worker/s3_worker.cpp`、`src/core/per_file_rwlock.hpp`（`TASK.md` 仅允许追加反馈）。
+- [ ] `H4_TOTAL_ROUNDS=20` 且 `H4_PASS_ROUNDS=20` 且 `H4_FAIL_ROUNDS=0`；否则必须阻塞并给出唯一最小动作。
+- [ ] `H4_ETIMEDOUT_RETRY_ONLY_PRESERVED=1`（不得放宽到非 `ETIMEDOUT` 重试）。
+- [ ] 已回填提交与封板字段（键名不可改）：`PATCH_APPLIED`、`COMMIT_CREATED`、`COMMIT_HASH`、`SEAL_MODE`、`CARRYOVER_FILES`、`RELEASE_DECISION`。
 
 ---
 ## Worker 反馈区

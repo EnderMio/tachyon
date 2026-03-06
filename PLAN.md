@@ -1,6 +1,17 @@
 # PLAN
 
-更新时间: 2026-03-05 16:04 CST
+更新时间: 2026-03-06 16:59 CST
+
+## 状态图例
+- `[ ]` 待执行
+- `[x]` 已完成
+- `[!]` 阻塞（需先完成诊断/前置依赖）
+- `[~]` 废弃（明确不再执行）
+
+## 当前关键路径（P0）
+- `H1.2.e.2` 根因闭环、`H2` 测试侧收敛与 `H1.3.b` 证据收口已完成（`dc3ef20` 已原子提交 CRC 写前失效补丁）。
+- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4 -> H5 -> H6`（当前执行 H4：复核并调优 timeout/lease 参数，避免 `ETIMEDOUT` 常态化）
+- `G1` 维持门禁冻结（优先完成 `H3~H5` 的长尾收敛后再并行拆分）；`G2/G3` 在 `H2~H5` 通过后解锁
 
 ## Phase A: 基线稳定性（已完成）
 - [x] A1: `READ_MISS rollback` 单轮链路收口（`gating single` 通过）。
@@ -45,15 +56,60 @@
   - [x] G0.2: 静态诊断 `recovery_auto` 的 orphan precheck `expected_size != actual_size` 根因（`56623104` vs `57671680`），追踪尺寸来源与写入完成时序，输出最小补丁建议（仅分析，不改代码）。
   - [x] G0.3: 按 G0.1/G0.2 结论实施最小外科补丁并执行局部回归（`gating single` + `recovery_auto` 普通/cleanup 双分支已通过，功能口径达成）。
   - [x] G0.4: 在干净归因视图下完成 G0.3 改动范围一致性复核 + G0 全矩阵复验 + 失败信号审计（6/6 `RC=0`）；`per-file lock timeout` 抖动登记为后续稳定性观察项。
-- [!] G1: 低风险先拆 `worker_s3_bootstrap.*`（桶校验/错误码映射/S3->Registry 同步），要求行为零变更且编译通过。（阻塞：H1 未完成，统一观测埋点尚未落地）
+- [!] G1: 低风险先拆 `worker_s3_bootstrap.*`（桶校验/错误码映射/S3->Registry 同步），要求行为零变更且编译通过。（阻塞：当前 P0 先执行 `H3~H5` 长尾门禁收敛，避免并行引入额外扰动）
 - [!] G2: 主收益拆 `worker_upload_pipeline.*`（CRC 预检 + MPU 管线 + 提交/收敛），要求 Worker/Recover 失败语义与锁序约束不退化。（阻塞：H2~H5 未完成，当前禁止在无尾延迟门禁下推进）
 - [!] G3: 收尾拆 `worker_cache_policy.*`（预取/驱逐/紧急 flush/read-miss 相关策略），并将 `s3_worker.cpp` 收敛为主循环与事件分发壳层。（阻塞：依赖 G2 + H5 通过）
 
 ## Phase H: Per-File Lock 长尾延迟收敛（新增，优先级 P0）
 - [x] H0: 定义长尾 SLO 与观测口径（至少覆盖 `lock_wait_ms` 的 `p50/p95/p99/p99.9`、`timeout_rate`、`retry_success_rate`），形成统一 marker/schema 草案。
-- [ ] H1: 落地最小观测埋点（Worker/Recover 锁等待路径），并提供低开销开关与样例日志，保证不改变现有失败语义。
-- [ ] H2: 测试侧收窄并发窗口（`test_recovery_auto.sh`），减少 `dd` 与 recover commit 的无效竞争，提交前后对比证据。
-- [ ] H3: 在 recover commit 路径落地“有限重试 + 退避”最小补丁，确保可恢复且不放大临界区。
-- [ ] H4: 复核并调优 `timeout/lease` 参数，提交参数依据与回归结果，避免 `ETIMEDOUT` 常态化。
+- [x] H1: 落地最小观测埋点（Worker/Recover 锁等待路径），并提供低开销开关与样例日志，保证不改变现有失败语义。（已完成：`H2` 放行 + `H1.3.b` 证据收口闭环）
+  - [x] H1.1: 完成基线原子化收敛：将历史遗漏改动按功能拆分为 3 个 commit（`44fe9ea`、`fe051d1`、`2bf6a6e`），不再将其作为 H1 回退对象。
+  - [~] H1.2: 对 `source tachyon.env && bash tests/scripts/test_recovery_auto.sh` 进行连续 5 轮复验，要求 `RC=0` 全通过并保留每轮关键日志。（历史分支归档：`H2` 与 `H1.3.b` 已完成主线收口，不再作为执行入口）
+    - [x] H1.2.a: 先做失败现场复盘取证（同一执行面），固定输出“轮次/RC/__CMD_RC/PASS 命中/关键报错上下文/meta_offset”并确认失败是否稳定位于 `recover-orphans commit`。
+    - [x] H1.2.b: 基于 H1.2.a 证据输出唯一根因假设与最小修复建议（仅诊断，不改业务代码），明确归属为“测试并发窗口 / 参数口径 / 实现路径”中的哪一类。
+    - [~] H1.2.c: 在 H1.2.b 后执行单点最小修复并复跑连续 5 轮，提交逐轮 `RC/__CMD_RC/[Recovery-Auto] PASS` 证据，恢复 H1.2 的“5/5 全绿”验收口径。（历史归档：该分支被 H1.2.d/e/e.2 的替代路径覆盖）
+    - [x] H1.2.d: 对 H1.2.c 失败轮做单因子静态诊断，锁定 `recover-orphans summary: recovered=0, failed=1` 的唯一根因，并给出排他性证据（禁止直接重跑补绿）。
+    - [~] H1.2.e: 基于 H1.2.d 结论实施替代最小补丁并复跑连续 5 轮，提交逐轮 `RC/__CMD_RC/[Recovery-Auto] PASS/recovered=1,failed=0` 证据后再恢复 H1.2 门禁。（历史归档：已由 `H1.3.b` 的独立验证 + 提交收口）
+      - [~] H1.2.e.1: 清理/隔离 `tests/scripts/test_recovery_auto.sh` 残留改动并在“仅 `src/shim/shim.cpp` + `TASK.md`”范围内复跑 5 轮，提交边界与功能双证据后恢复 H1.2.e 放行条件。（历史归档：后续由 `H1.2.e.2` 根因闭环与 `H1.3.b` 提交验证覆盖）
+      - [x] H1.2.e.2: 对“脚本并发窗口 vs 锁实现”做根因闭环诊断（先对照、再埋点、后判定）。（已完成：e.2.c 判定“测试脚本并发窗口主因”，修复入口切换至 H2）
+        - [x] H1.2.e.2.a: 在同执行面完成 A/B/C 三组 20 轮对照复验（A=当前脚本；B=仅加 `DD_PID TERM+wait` 的临时脚本；C=validator 等效执行口径），统一输出逐轮 `__ROUND_RC/__CMD_RC/PASS/recovered,failed/锁超时` 统计与组间差异。
+        - [x] H1.2.e.2.b: 在不改变失败语义前提下补充 recover commit 锁路径可观测性（仅日志/指标），至少覆盖 `meta_offset/owner_session/lock_epoch/wait_ms/timeout`，并复跑最小样本验证日志有效。
+        - [x] H1.2.e.2.c: 基于 e.2.a + e.2.b 证据输出唯一根因判定与最小修复入口决策（测试脚本窗口 or 锁实现路径二选一），明确后续进入 H1.3（若已稳定）或 H2/H3（若需代码修复）。（已完成：唯一主因=测试脚本并发窗口；入口=H2；本轮不直接进入 H1.3）
+  - [x] H1.3: 提交边界与兼容性证据（仅目标源码文件 + `TASK.md` 追加；旧前缀 `[Upload][FSYNC]`、`[Recover]`、`[Stats]` grep 仍可命中）。（已完成：`H1.3.b` 验证通过并完成 `src/shim/shim.cpp` 原子提交）
+    - [~] H1.3.a: 针对 H1.3 缺失 marker 做静态+运行态诊断（不改业务代码/测试脚本），提交“命令覆盖 -> marker 产出”映射与唯一根因判定。（废弃：本轮通过 `src/shim/shim.cpp` 的最小补丁验证直接完成收口）
+    - [x] H1.3.b: 基于 H1.3.a 结论执行最小收口动作（最小修复或验收口径修订二选一），复跑并提交完整兼容证据。（已完成：`dc3ef20 fix(shim): invalidate crc metadata before first write`）
+- [x] H2: 测试侧收窄并发窗口（`test_recovery_auto.sh`），减少 `dd` 与 recover commit 的无效竞争，提交前后对比证据。（已放行：按澄清口径“Step3 = Step1 + tests/scripts/test_recovery_auto.sh（且不新增其它目标外文件）”验收通过）
+  - [~] H2.a: 修订并执行“边界一致性”无歧义复验（废弃：人工确认语义后已可直接按 H2 证据放行，无需重复复验）。
+  - [~] H2.b: 在 H2.a 口径下重跑 20 轮并提交最终放行证据（废弃：同上，已由 H2 既有 20 轮证据满足）。
+- [x] H3: 在 recover commit 路径落地“有限重试 + 退避”最小补丁，确保可恢复且不放大临界区，并补齐旧前缀兼容证据。（已完成：`H3B_TOTAL_ROUNDS=20`、`H3B_PASS_ROUNDS=20`、`H3B_FAIL_ROUNDS=0`、`H3B_ETIMEDOUT_RETRY_ONLY=1`、`H3B_RELEASE_DECISION=READY_FOR_H4`）
+  - [x] H3.a: 在 H3 回归命令中补齐并回填旧前缀/观测字段命中证据（`[Upload][FSYNC]`、`[Stats]`、`obs_v1` 字段）；若仍缺失，输出唯一根因并回写为阻塞结论（不盲目补绿）。（已完成：`H3.a.2.d` 封板验收通过并形成可审计映射）
+    - [x] H3.a.1: 先做“命令覆盖 -> 输出源 -> marker 产出”映射诊断（不改业务代码），明确 `[Upload][FSYNC]`、`[Stats]`、`obs_v1` 各自来源与当前回归采集盲区，并输出唯一根因。（已完成：`H3.a.1.b.2` 三选一排他归因收口，`ROOT_CAUSE=ENV_BLOCKED`）
+      - [x] H3.a.1.a: 先做证据前置校验（固定输出 `TACHYON_LOCK_OBS_ENABLE` + 多输出源联合采集 + 独立 `tachyon_recover stats` 留档；所有共享内存相关命令必须在可访问 `/dev/shm` 的提权执行面运行），并判定是否属于环境阻塞（`BLOCKED_ENV`）。（已完成：`__SHM_RW_PROBE=1`、`__H3A1A_SINGLE_RC=0`、`__H3A1A_STATS_RC=0`，判定 `READY_FOR_H3A1B`）
+      - [x] H3.a.1.b: 基于 H3.a.1.a 的统一证据，输出且仅输出 1 条唯一根因（采集盲区 / 开关未启用 / 环境阻塞 三选一），并给出 H3.a.2 单路径收口方案。（已完成：b.1 实值补证 + b.2 排他归因，结论 `ROOT_CAUSE=ENV_BLOCKED`）
+        - [x] H3.a.1.b.1: 仅补前置证据实值（提权执行面重跑并回填 `__OBS_ENABLE`、`__SHM_RW_PROBE`、`__H3A1A_SINGLE_RC`、`__H3A1A_STATS_RC` 与 `READY_FOR_H3A1B` 来源），不改业务代码。（已完成：`__OBS_ENABLE=<UNSET>`、`__SHM_RW_PROBE=1`、`__H3A1A_SINGLE_RC=0`、`__H3A1A_STATS_RC=1`，判定 `BLOCKED_ENV`）
+        - [x] H3.a.1.b.2: 基于 `H3.a.1.b.1` 的实值证据重提三选一排他分析，输出且仅输出 `ROOT_CAUSE=<...>`，并回填 `H3.a.2` 单路径收口方案。（已完成：排除 `COLLECTOR_BLIND_SPOT`/`OBS_SWITCH_DISABLED`，保留 `ENV_BLOCKED`，并给出 `H3.a.2` 单路径方案）
+    - [x] H3.a.2: 基于 H3.a.1.b 结论补齐采集口径并完成最小复验，要求至少一次命中 `[Upload][FSYNC]`、`[Stats]`、`obs_v1(meta_offset/owner_session/lock_epoch/wait_ms/timeout)`；若仍缺失则维持阻塞并输出唯一根因。（已完成：`H3.a.2.d` 封板通过，`READY_FOR_H3B` 放行条件满足）
+      - [x] H3.a.2.a: 在提权执行面定位并固化 `test_recovery_auto` 与 `tachyon_recover stats` 的 `TACHYON_SHM_NAME`/段生命周期一致性，必须补齐三阶段 `/dev/shm` 快照（pre/post_recovery/post_stats）+ worker 运行态 SHM 证据 + 单标签决策矩阵，输出唯一阻塞子因与最小消解动作（仅诊断，不改业务代码）。（已完成：`H3A2A_EVIDENCE_COMPLETE=1`，矩阵唯一命中 `MATRIX_STATS_VIEW_DRIFT=1`，决策 `H3A2A_DECISION=READY_FOR_H3A2B`）
+      - [x] H3.a.2.b: 基于 H3.a.2.a 结论重跑单路径复验并回填 marker，要求至少一次命中 `[Upload][FSYNC]`、`[Stats]`、`obs_v1(meta_offset/owner_session/lock_epoch/wait_ms/timeout)`；若任一缺失仅回写 `BLOCKED_ENV`。（已完成：`H3A2B_EVIDENCE_COMPLETE=1`，决策 `H3A2B_DECISION=BLOCKED_ENV`，子因 `H3A2B_SUBCAUSE=ALIGNED_STATS_FAILED`）
+      - [x] H3.a.2.c: 在提权执行面完成“三路诊断 + 同轮最小补丁 + 复验”，运行证据满足 `READY_FOR_H3B`；后续通过 `H3.a.2.d` 完成同文件多主题差异封板并解除审计阻塞。
+      - [x] H3.a.2.d: 在不回退代码前提下完成“同文件多主题差异”封板：按 hunk 给出来源归属（前序遗留/本轮新增）并形成可审计提交拆分方案或等效标注；复跑 H3.a.2.c 验收最小集后输出唯一放行结论。（已完成：证据齐全、hunk 唯一归属、`H3A2D_RELEASE_DECISION=READY_FOR_H3B`）
+  - [x] H3.b: 基于 H3.a.2 证据在 `recover commit` 路径实施“仅 ETIMEDOUT 触发”的有限重试 + 退避最小补丁，并完成 20 轮收敛验证。（已完成：本轮无新增业务代码改动，`READY_FOR_H4`）
+- [ ] H4: 复核并调优 `timeout/lease` 参数，提交参数依据与回归结果，避免 `ETIMEDOUT` 常态化。（当前执行入口）
 - [ ] H5: 建立长尾门禁回归（脚本化），把 `RC=0` 扩展为“功能通过 + 分位延迟阈值通过 + timeout 频率阈值通过”。
 - [ ] H6: 完成连续稳定性窗口审计（建议 24~48 小时）并出具是否解除 G1/G2/G3 阻塞的结论。
+
+## Phase I: Proposal 5.3 智能缓存与白盒可观测性（新增）
+- [ ] I1: 形成缓存策略基线设计（LRU/LFU 选型、热度定义、淘汰触发阈值、回收预算），并给出与现有 `read_miss/flush` 的兼容边界。
+- [ ] I2: 落地最小缓存淘汰原型（优先 LRU），要求不破坏现有一致性语义与锁序约束。
+- [ ] I3: 落地连续大文件异步预取（Prefetch）最小原型，提交命中率与尾延迟对比证据。
+- [ ] I4: 暴露 Prometheus 指标（延迟分位、队列深度、命中率、超时率、重试成功率），并保留现有文本 marker 兼容性。
+- [ ] I5: 新增缓存策略与预取回归脚本，覆盖“收益场景 + 负路径 + 回退路径”。
+
+## Phase J: 毕业门禁（v1.0.0 Criteria，对齐 PROPOSAL §6）
+- [ ] J1: 建立混沌并发回归（网络断连、进程随机 kill、并发读写冲突），输出固定判定报告模板。
+- [ ] J2: 完成长稳运行审计（建议 24h+），验收“100% 最终一致性 + 零内存泄漏”。
+- [ ] J3: 产出标准化 Benchmark 报告（同硬件下对比原生 S3 SDK 吞吐/延迟/CPU）。
+- [ ] J4: 发布前总验收（H/I/J 全通过）并形成 `v1.0.0` 发布决议清单。
+
+## Phase K: 工程债与代码卫生（未来任务）
+- [!] K1: 处理 `S3Factory` 事实弃用状态（当前无调用点）：在 `H2~H5` 长尾门禁收敛后执行“保留并标记 deprecated”或“删除并回归验证”二选一，并提交影响面清单与兼容性证据。（阻塞：避免在稳定性收敛窗口引入非关键路径扰动）

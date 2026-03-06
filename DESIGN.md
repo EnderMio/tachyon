@@ -1,6 +1,6 @@
 # DESIGN
 
-更新时间: 2026-03-05 16:04 CST
+更新时间: 2026-03-06 16:59 CST
 
 ## 1. Per-File RW-Lock 基础设施设计沉淀（来自 E1 验收）
 
@@ -329,3 +329,158 @@
   - 不改 `core/per_file_rwlock.hpp` 锁算法与 lease/timeout 机制。
   - 不改 ring-buffer 协议与 `main()` 事件顺序。
   - 不改 recover 语义级流程（如两阶段提交或大规模重写重试链路）。
+
+## 12. H1.2.d CRC 元数据时序根因沉淀（来自 H1.2.d 验收）
+
+### 12.1 唯一主根因
+- 在 `shim_fwrite` 写路径中，页面写入/`file_size` 推进与 CRC 元数据发布不是原子动作：
+  - 写入进行中若进程被 `SIGTERM/KILL` 中断，可能停留在“数据已变更但 CRC 元数据仍为旧 `VALID` 快照”状态。
+  - 随后 `recover-orphans` precheck 读取当前快照与旧 CRC 对比，触发一致性失败并表现为 `recover-orphans summary: recovered=0, failed=1`。
+
+### 12.2 崩溃安全语义约束
+- 写路径应遵循“先失效、后发布”：
+  1. 首次实际写入前立即执行 `invalidate_file_crc32_metadata(...)`。
+  2. 写入成功完成后再执行 `publish_file_crc32_metadata(...)`。
+- 约束目标：
+  - 崩溃/信号中断窗口下，CRC 状态最多降级为 `UNKNOWN`，不得保留旧 `VALID` 快照。
+  - recover/upload precheck 在 `UNKNOWN` 分支可走重算路径，避免把时序中断误判为稳定 `MISMATCH`。
+
+### 12.3 可接受副作用
+- 崩溃后首次 recover/upload 可能触发一次额外整文件 CRC 计算，带来短时性能成本。
+- 该成本优先级低于一致性正确性；在 H1.2.e 闭环前不引入增量 CRC 优化。
+
+## 13. H3.a 兼容 marker 采集契约（来自 H3 首轮驳回）
+
+### 13.1 驳回事实
+- H3 首轮中，功能指标已通过（构建通过、20 轮 `PASS`、无 `recovered=0, failed=1`），但兼容 marker 证据全部缺失：
+  - `[Upload][FSYNC]=0`
+  - `[Stats]=0`
+  - `obs_v1=0`（含 `meta_offset/owner_session/lock_epoch/wait_ms/timeout` 字段未命中）
+- 结论：当前问题优先级属于“观测采集口径缺失”，而非功能路径立即回退。
+
+### 13.2 采集面最小契约
+- H3/H4/H5 回归日志必须至少覆盖三类输出源，并在同一任务回填中给出命中证据：
+  1. 测试脚本标准输出（`[Recovery-Auto]` 主链路）
+  2. 上传路径输出（`[Upload][FSYNC]`）
+  3. recover/stats 输出（`[Stats]` 与 `obs_v1` 字段）
+- 若采集命令仅覆盖脚本标准输出，不能将 marker 缺失直接判定为“代码回归”。
+
+### 13.3 验收门槛（H3.a 固定）
+- 至少一次命中 `[Upload][FSYNC]`。
+- 至少一次命中 `[Stats]`。
+- 至少一次命中 `obs_v1` 且包含 `meta_offset/owner_session/lock_epoch/wait_ms/timeout`。
+- 任一项不达标时，必须输出且仅输出 1 条唯一根因，并将状态写回阻塞分支（禁止仅靠重跑补绿）。
+
+## 14. H3.a.1 marker 输出源映射与证据前置约束（来自 H3.a.1 驳回复盘）
+
+### 14.1 三类 marker 的稳定输出源
+- `[Upload][FSYNC]`：
+  - 主要由 `src/worker/s3_worker.cpp` 的 FSYNC 锁获取/失败路径输出；
+  - 运行时默认落在 worker 进程日志（`/tmp/tachyon_recovery_auto/<RUN_ID>/tachyon_recovery_auto_worker.log`），不保证出现在脚本主 stdout。
+- `[Stats]`：
+  - 由 `src/tools/tachyon_recover.cpp::show_stats(...)` 输出到 recover 进程 stdout；
+  - 在 `test_recovery_auto.sh` 中常被 `stats="$(stats_snapshot)"` 命令替换捕获，可能被脚本主输出“吞掉”。
+- `obs_v1`：
+  - Worker 与 Recover 两侧均可输出，但受 `TACHYON_LOCK_OBS_ENABLE` 开关控制；
+  - 未显式留证开关值时，不可将“obs_v1=0”直接判定为采集盲区或代码回归。
+
+### 14.2 证据前置三联检查（H3.a 固定前置）
+1. 输出并留档 `TACHYON_LOCK_OBS_ENABLE` 的实际值（含未设置场景）。
+2. 联合采集脚本主输出与 `__LOG_DIR` 对应的 worker 日志，禁止只 grep 单一文件。
+3. 独立执行 `./build/src/tachyon_recover stats 2>&1` 并单独留档，避免命令替换吞日志。
+
+### 14.3 判定优先级（避免伪“唯一根因”）
+- 若样本被 `shm_open failed: Permission denied` 提前打断，先判定 `BLOCKED_ENV`，暂停功能根因归因。
+- 仅当环境可运行且开关值已留证后，才允许在“采集盲区 / 开关未启用 / 代码回归”中做唯一根因二选一或三选一判定。
+
+### 14.4 共享内存提权执行硬规则
+- 凡涉及 `/dev/shm`、`shm_open`、`TACHYON_SHM_NAME`、`test_recovery_auto.sh` 的命令，必须在提权执行面运行；非提权执行结果不纳入验收证据。
+- 每轮需先做 `/dev/shm` 读写探针留证（示例 marker：`__SHM_RW_PROBE=1`）；若探针失败，必须先切换提权执行面再继续。
+- 若提权执行后仍命中 `shm_open failed: Permission denied`，按 `BLOCKED_ENV` 归类并暂停功能根因归因，不得继续推进 H3.a.2/H3.b。
+
+## 15. H3.a.1.b.2 排他归因与 H3.a.2 单路径执行契约（来自 H3.a.1.b.2 验收）
+
+### 15.1 三选一排他结论（固定口径）
+- 归因候选：`COLLECTOR_BLIND_SPOT`、`OBS_SWITCH_DISABLED`、`ENV_BLOCKED`。
+- 本轮唯一结论：`ROOT_CAUSE=ENV_BLOCKED`。
+- 排他依据：
+  - `__H3A1A_STATS_RC=1` 与 `Invalid Shared Memory Magic` 同时出现，指向共享内存对象可读但格式/命名一致性异常；
+  - `__OBS_ENABLE=<UNSET>` 仅能解释观测字段缺失，不能单独解释 stats 魔数校验失败；
+  - `__H3A1A_SINGLE_RC=0` 不能推翻 stats 读取链路的环境阻塞信号。
+
+### 15.2 H3.a.2 单路径执行协议（提权执行面）
+1. 预检与冲突段清理：`source tachyon.env` 后清理 `/dev/shm/tachyon_shm_pool`，留证 `__PREP_RC`。
+2. 基线链路：执行 `tests/scripts/test_recovery_auto.sh` 并留档，留证 `__H3A2_SINGLE_RC`。
+3. stats 链路：执行 `./build/src/tachyon_recover stats` 并留档，留证 `__H3A2_STATS_RC`。
+4. marker 断言：统一检索 `[Upload][FSYNC]`、`[Stats]`、`obs_v1(meta_offset/owner_session/lock_epoch/wait_ms/timeout)`。
+
+### 15.3 放行与失败回写纪律
+- 放行判据：
+  - `__H3A2_SINGLE_RC=0` 且 `__H3A2_STATS_RC=0`；
+  - 三类 marker 全部命中（可跨 recovery/stats 两份日志）。
+- 失败回写：任一判据不满足时，仅允许回写一个阻塞标签：`BLOCKED_ENV`。
+- 边界约束：H3.a.2 轮次默认不改业务代码，先完成证据口径闭环再进入 H3.b 补丁路径。
+
+## 16. H3.a.2.a 证据矩阵与 H3.a.2.b 对齐复验契约（来自 H3.a.2.a 验收）
+
+### 16.1 诊断结论与证据门槛
+- 本轮 `H3.a.2.a` 在提权执行面达成 `H3A2A_EVIDENCE_COMPLETE=1`，证据链包含：
+  - 三阶段 `/dev/shm` 快照（`pre/post_recovery/post_stats`）与差异文件；
+  - 本轮新增 worker 日志目录锚定（`pre/post logdir` 差集绑定）；
+  - fixed/default `stats` 双对照返回码与统一 marker 扫描（含 `__RG_RC`）。
+- 关键结果：
+  - `__H3A2A_SINGLE_RC=0`
+  - `__H3A2A_STATS_FIXED_RC=1`
+  - `__H3A2A_STATS_DEFAULT_RC=1`
+  - `Invalid Shared Memory Magic` 命中，`[Stats]`/`[Upload][FSYNC]`/`obs_v1(...)` 未命中。
+
+### 16.2 三位判定矩阵协议（固定规则）
+- 三个位仅允许“证据完整时唯一命中”：
+  - `MATRIX_NAME_MISMATCH`
+  - `MATRIX_LIFECYCLE_GAP`
+  - `MATRIX_STATS_VIEW_DRIFT`
+- 当 `__SHM_RW_PROBE=1`、worker 日志可用、关键 rc 回填完整时，三个位必须且仅有一位为 `1`。
+- 当上述前提任一不满足时，不允许强行三选一；必须回写：
+  - `H3A2A_EVIDENCE_COMPLETE=0`
+  - `H3A2A_DECISION=BLOCKED_ENV`
+  - `H3A2A_SUBCAUSE=INSUFFICIENT_EVIDENCE`
+- 本轮唯一命中为 `MATRIX_STATS_VIEW_DRIFT=1`，决策 `H3A2A_DECISION=READY_FOR_H3A2B`。
+
+### 16.3 H3.a.2.b 最小复验动作（单路径）
+- 先执行 `recovery_auto`，从其输出提取本轮 `__SHM_NAME`。
+- 将 `TACHYON_SHM_NAME` 显式对齐到该运行态值后再执行 `tachyon_recover stats`。
+- 与对照组（环境默认 `stats`）一起统一扫描三类 marker：
+  - `[Upload][FSYNC]`
+  - `[Stats]`
+  - `obs_v1(meta_offset/owner_session/lock_epoch/wait_ms/timeout)`
+- 放行仅在“对齐后 stats 成功 + 三类 marker 至少一次命中”时成立；否则维持 `BLOCKED_ENV`，禁止跳过对齐复验直接进入 H3.b。
+
+## 17. H3.a.2.c 修复契约与审计封板规则（来自 2026-03-06 15:58 CST Validator 更正）
+
+### 17.1 Recover creator 分支格式化先行契约
+- 在 `tachyon_recover` 中，当共享内存以 creator 身份新建时，必须先执行 `format_shared_memory(shm.get_base())`，再进行 `TACHYON_MAGIC` 校验。
+- 若先校验 magic 再格式化，会在“新建但未格式化”的合法场景触发伪失败（`Invalid Shared Memory Magic`），导致 `stats` 路径误报阻塞。
+- 该契约属于初始化时序约束，适用于 `stats` 与 recover 工具后续新增命令分支。
+
+### 17.2 同文件多主题差异的审计封板规则
+- 当同一文件 diff 同时承载“当前根因修复”与“其他主题改动”时，功能通过不等于可放行，必须先完成可审计映射闭环。
+- 允许的封板方式（二选一）：
+  1. 提交拆分：按主题拆分为独立 commit，做到“一提交一意图”。
+  2. 等效标注：在任务总线给出 hunk 级来源归属（前序遗留/本轮新增）与证据锚点，确保 Validator 可复核。
+- 封板完成前，阶段决策应维持 `AUDIT_SEAL_PENDING`，不得直接解锁后续功能任务（如 H3.b）。
+
+## 18. H3.b 收敛结论与 H4 约束（来自 2026-03-06 16:59 CST 验收）
+
+### 18.1 Recover commit 重试语义确认
+- H3.b 维持“仅 `ETIMEDOUT` 触发重试”的约束，不放宽到其他错误码。
+- 非 `ETIMEDOUT` 错误保持 fail-fast，不允许引入隐式重试掩盖真实失败信号。
+- 重试策略必须是有限次数，且不得扩大 `allocator_lock` 或 Per-File 锁临界区。
+
+### 18.2 收敛证据口径（H3.b 固定）
+- 20 轮回归必须满足：`H3B_TOTAL_ROUNDS=20`、`H3B_PASS_ROUNDS=20`、`H3B_FAIL_ROUNDS=0`。
+- marker 至少一次同轮命中：`[Upload][FSYNC]`、`[Stats]`、`obs_v1(meta_offset/owner_session/lock_epoch/wait_ms/timeout)`。
+- 决策字段应明确回填 `H3B_ETIMEDOUT_RETRY_ONLY=1` 与 `H3B_RELEASE_DECISION=READY_FOR_H4`。
+
+### 18.3 H4 参数调优边界
+- H4 允许复核/调优 `timeout/lease` 参数，但不得改变“仅 `ETIMEDOUT` 可重试”的协议边界。
+- H4 的参数结论必须提供“调参依据 + 回归结果”双证据，避免凭经验值直接放大超时窗口。
