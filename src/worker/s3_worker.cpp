@@ -62,12 +62,12 @@ void signal_handler(int) {
     g_running.store(false, std::memory_order_relaxed);
 }
 
-constexpr int kUploadRetryCount = 3;
-constexpr int kUploadRetryBaseDelayMs = 200;
-constexpr size_t kBackgroundFlushMinThreads = 10;
-constexpr size_t kBackgroundFlushMaxThreads = 16;
-constexpr int kBackgroundFlushDebounceMs = 200;
-constexpr unsigned kS3ClientMaxConnections = 64;
+constexpr int kDefaultUploadRetryCount = 3;
+constexpr int kDefaultUploadRetryBaseDelayMs = 200;
+constexpr size_t kDefaultBackgroundFlushMinThreads = 10;
+constexpr size_t kDefaultBackgroundFlushMaxThreads = 16;
+constexpr int kDefaultBackgroundFlushDebounceMs = 200;
+constexpr unsigned kDefaultS3ClientMaxConnections = 64;
 constexpr uint32_t kSpearMinConfidence = 2;
 constexpr uint32_t kSpearPrefetchPages = 4;
 constexpr double kSpearMinFreeHeadroomRatio = 0.30;
@@ -83,6 +83,216 @@ constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kWorkerPerFileOwnerTag = 0x574F524B45520000ULL; // "WORKER"
 
 thread_local uint32_t g_worker_allocator_lock_depth = 0;
+
+enum class WorkerEnvSource : uint8_t {
+    DEFAULT = 0,
+    ENV = 1
+};
+
+const char* worker_env_source_to_cstr(WorkerEnvSource source) {
+    return source == WorkerEnvSource::ENV ? "env" : "default";
+}
+
+template <typename T>
+struct WorkerRuntimeSetting {
+    T value;
+    WorkerEnvSource source;
+};
+
+struct WorkerRuntimeTuning {
+    WorkerRuntimeSetting<int> upload_retry_count;
+    WorkerRuntimeSetting<int> upload_retry_base_delay_ms;
+    WorkerRuntimeSetting<size_t> background_flush_min_threads;
+    WorkerRuntimeSetting<size_t> background_flush_max_threads;
+    WorkerRuntimeSetting<int> background_flush_debounce_ms;
+    WorkerRuntimeSetting<unsigned> s3_max_connections;
+};
+
+WorkerRuntimeTuning make_default_worker_runtime_tuning() {
+    return WorkerRuntimeTuning{
+        {kDefaultUploadRetryCount, WorkerEnvSource::DEFAULT},
+        {kDefaultUploadRetryBaseDelayMs, WorkerEnvSource::DEFAULT},
+        {kDefaultBackgroundFlushMinThreads, WorkerEnvSource::DEFAULT},
+        {kDefaultBackgroundFlushMaxThreads, WorkerEnvSource::DEFAULT},
+        {kDefaultBackgroundFlushDebounceMs, WorkerEnvSource::DEFAULT},
+        {kDefaultS3ClientMaxConnections, WorkerEnvSource::DEFAULT}
+    };
+}
+
+WorkerRuntimeTuning g_worker_runtime_tuning = make_default_worker_runtime_tuning();
+
+void log_worker_env_warning(const char* key, const std::string& raw, const std::string& reason) {
+    std::cerr << "[Worker][Config] WARNING: invalid env override"
+              << " key=" << (key ? key : "UNKNOWN")
+              << " raw=" << (raw.empty() ? "<EMPTY>" : raw)
+              << " reason=" << reason
+              << " fallback=default"
+              << std::endl;
+}
+
+std::string trim_copy(const char* raw) {
+    if (!raw) {
+        return std::string();
+    }
+
+    const std::string value(raw);
+    size_t begin = 0;
+    while (begin < value.size() &&
+           std::isspace(static_cast<unsigned char>(value[begin])) != 0) {
+        ++begin;
+    }
+    size_t end = value.size();
+    while (end > begin &&
+           std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
+        --end;
+    }
+    return value.substr(begin, end - begin);
+}
+
+bool parse_int64_strict(const std::string& raw, int64_t* value, std::string* reason) {
+    if (!value) {
+        if (reason) {
+            *reason = "internal null output pointer";
+        }
+        return false;
+    }
+    if (raw.empty()) {
+        if (reason) {
+            *reason = "empty value";
+        }
+        return false;
+    }
+
+    errno = 0;
+    char* end_ptr = nullptr;
+    const long long parsed = std::strtoll(raw.c_str(), &end_ptr, 10);
+    if (end_ptr == raw.c_str()) {
+        if (reason) {
+            *reason = "not an integer";
+        }
+        return false;
+    }
+    if (*end_ptr != '\0') {
+        if (reason) {
+            *reason = "contains non-integer suffix";
+        }
+        return false;
+    }
+    if (errno == ERANGE) {
+        if (reason) {
+            *reason = "integer out of range";
+        }
+        return false;
+    }
+
+    *value = static_cast<int64_t>(parsed);
+    return true;
+}
+
+template <typename T>
+WorkerRuntimeSetting<T> resolve_worker_integral_env(const char* key,
+                                                    T default_value,
+                                                    int64_t min_value,
+                                                    int64_t max_value) {
+    const char* raw_env = std::getenv(key);
+    if (!raw_env || raw_env[0] == '\0') {
+        return WorkerRuntimeSetting<T>{default_value, WorkerEnvSource::DEFAULT};
+    }
+
+    const std::string trimmed = trim_copy(raw_env);
+    int64_t parsed = 0;
+    std::string reason;
+    if (!parse_int64_strict(trimmed, &parsed, &reason)) {
+        log_worker_env_warning(key, raw_env, reason);
+        return WorkerRuntimeSetting<T>{default_value, WorkerEnvSource::DEFAULT};
+    }
+
+    if (parsed < min_value || parsed > max_value) {
+        std::ostringstream oss;
+        oss << "out_of_range[" << min_value << "," << max_value << "]";
+        log_worker_env_warning(key, raw_env, oss.str());
+        return WorkerRuntimeSetting<T>{default_value, WorkerEnvSource::DEFAULT};
+    }
+
+    return WorkerRuntimeSetting<T>{static_cast<T>(parsed), WorkerEnvSource::ENV};
+}
+
+WorkerRuntimeTuning resolve_worker_runtime_tuning() {
+    WorkerRuntimeTuning tuning = make_default_worker_runtime_tuning();
+
+    tuning.upload_retry_count = resolve_worker_integral_env<int>(
+        "TACHYON_UPLOAD_RETRY_COUNT",
+        kDefaultUploadRetryCount,
+        0,
+        std::numeric_limits<int>::max()
+    );
+    tuning.upload_retry_base_delay_ms = resolve_worker_integral_env<int>(
+        "TACHYON_UPLOAD_RETRY_BASE_DELAY_MS",
+        kDefaultUploadRetryBaseDelayMs,
+        1,
+        std::numeric_limits<int>::max()
+    );
+    tuning.background_flush_min_threads = resolve_worker_integral_env<size_t>(
+        "TACHYON_BACKGROUND_FLUSH_MIN_THREADS",
+        kDefaultBackgroundFlushMinThreads,
+        1,
+        std::numeric_limits<int>::max()
+    );
+    tuning.background_flush_max_threads = resolve_worker_integral_env<size_t>(
+        "TACHYON_BACKGROUND_FLUSH_MAX_THREADS",
+        kDefaultBackgroundFlushMaxThreads,
+        1,
+        std::numeric_limits<int>::max()
+    );
+    tuning.background_flush_debounce_ms = resolve_worker_integral_env<int>(
+        "TACHYON_BACKGROUND_FLUSH_DEBOUNCE_MS",
+        kDefaultBackgroundFlushDebounceMs,
+        1,
+        std::numeric_limits<int>::max()
+    );
+    tuning.s3_max_connections = resolve_worker_integral_env<unsigned>(
+        "TACHYON_S3_MAX_CONNECTIONS",
+        kDefaultS3ClientMaxConnections,
+        1,
+        std::numeric_limits<int>::max()
+    );
+
+    if (tuning.background_flush_max_threads.value < tuning.background_flush_min_threads.value) {
+        std::ostringstream reason;
+        reason << "must be >= TACHYON_BACKGROUND_FLUSH_MIN_THREADS("
+               << tuning.background_flush_min_threads.value
+               << ")";
+        log_worker_env_warning(
+            "TACHYON_BACKGROUND_FLUSH_MAX_THREADS",
+            trim_copy(std::getenv("TACHYON_BACKGROUND_FLUSH_MAX_THREADS")),
+            reason.str()
+        );
+        tuning.background_flush_min_threads =
+            WorkerRuntimeSetting<size_t>{kDefaultBackgroundFlushMinThreads, WorkerEnvSource::DEFAULT};
+        tuning.background_flush_max_threads =
+            WorkerRuntimeSetting<size_t>{kDefaultBackgroundFlushMaxThreads, WorkerEnvSource::DEFAULT};
+    }
+
+    return tuning;
+}
+
+template <typename T>
+void print_worker_runtime_setting(const char* key, const WorkerRuntimeSetting<T>& setting) {
+    std::cout << "[Worker][Config] component=worker"
+              << " key=" << key
+              << " value=" << setting.value
+              << " source=" << worker_env_source_to_cstr(setting.source)
+              << std::endl;
+}
+
+void print_worker_runtime_tuning(const WorkerRuntimeTuning& tuning) {
+    print_worker_runtime_setting("TACHYON_UPLOAD_RETRY_COUNT", tuning.upload_retry_count);
+    print_worker_runtime_setting("TACHYON_UPLOAD_RETRY_BASE_DELAY_MS", tuning.upload_retry_base_delay_ms);
+    print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_MIN_THREADS", tuning.background_flush_min_threads);
+    print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_MAX_THREADS", tuning.background_flush_max_threads);
+    print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_DEBOUNCE_MS", tuning.background_flush_debounce_ms);
+    print_worker_runtime_setting("TACHYON_S3_MAX_CONNECTIONS", tuning.s3_max_connections);
+}
 
 bool parse_obs_env_flag(const char* value) {
     if (!value || value[0] == '\0') {
@@ -1843,9 +2053,17 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             return true;
         }
 
-        for (int attempt = 0; attempt < kUploadRetryCount; ++attempt) {
+        const int retry_limit = g_worker_runtime_tuning.upload_retry_count.value;
+        const int retry_base_delay_ms = g_worker_runtime_tuning.upload_retry_base_delay_ms.value;
+        for (int attempt = 0; attempt < retry_limit; ++attempt) {
             if (attempt > 0) {
-                const int backoff_ms = kUploadRetryBaseDelayMs * (1 << attempt);
+                const int backoff_shift = std::min(attempt, 20);
+                const uint64_t scaled_delay_ms =
+                    static_cast<uint64_t>(retry_base_delay_ms) * (1ULL << backoff_shift);
+                const int backoff_ms = static_cast<int>(std::min<uint64_t>(
+                    scaled_delay_ms,
+                    static_cast<uint64_t>(std::numeric_limits<int>::max())
+                ));
                 std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
             }
 
@@ -2865,6 +3083,8 @@ int main() {
     try {
         auto& config = TachyonConfig::Get(); 
         print_worker_lock_timing();
+        g_worker_runtime_tuning = resolve_worker_runtime_tuning();
+        print_worker_runtime_tuning(g_worker_runtime_tuning);
         
         std::cout << "[Worker] Connecting to Shared Memory..." << std::endl;
         SharedMemoryManager shm(config.shm_name, config.pool_size);
@@ -2944,7 +3164,7 @@ int main() {
             clientConfig.scheme = Aws::Http::Scheme::HTTP;
         }
         clientConfig.useVirtualAddressing = config.s3_use_virtual_addressing;
-        clientConfig.maxConnections = kS3ClientMaxConnections;
+        clientConfig.maxConnections = g_worker_runtime_tuning.s3_max_connections.value;
 
         std::cout << "[Worker] Configuring S3 Client..." << std::endl;
 
@@ -2977,9 +3197,9 @@ int main() {
 
         const size_t hw_threads = std::thread::hardware_concurrency();
         const size_t background_threads = std::clamp<size_t>(
-            (hw_threads == 0 ? kBackgroundFlushMinThreads : hw_threads / 2),
-            kBackgroundFlushMinThreads,
-            kBackgroundFlushMaxThreads
+            (hw_threads == 0 ? g_worker_runtime_tuning.background_flush_min_threads.value : hw_threads / 2),
+            g_worker_runtime_tuning.background_flush_min_threads.value,
+            g_worker_runtime_tuning.background_flush_max_threads.value
         );
 
         std::mutex flush_debounce_mutex;
@@ -3038,7 +3258,8 @@ int main() {
                     std::lock_guard<std::mutex> guard(flush_debounce_mutex);
                     auto it = last_flush_time_by_meta.find(task.meta_offset);
                     if (it != last_flush_time_by_meta.end() &&
-                        (now - it->second) < std::chrono::milliseconds(kBackgroundFlushDebounceMs)) {
+                        (now - it->second) <
+                            std::chrono::milliseconds(g_worker_runtime_tuning.background_flush_debounce_ms.value)) {
                         return;
                     }
                     last_flush_time_by_meta[task.meta_offset] = now;
