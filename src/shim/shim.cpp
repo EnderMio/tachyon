@@ -150,6 +150,7 @@ const char* canonical_tachyon_path(const char* path) {
     return normalized;
 }
 
+// Protocol/security boundary: reserve virtual FD namespace to avoid host-FD collisions; runtime override is forbidden.
 constexpr int kVirtualFdStart = 10000;
 
 class VirtualFDPool {

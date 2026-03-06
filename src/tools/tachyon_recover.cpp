@@ -31,6 +31,7 @@
 #include "core/ring_buffer.hpp"
 #include "core/shm_manager.hpp"
 
+// Security boundary: owner tag domains lock ownership semantics; runtime override is forbidden.
 constexpr uint64_t kRecoverPerFileOwnerTag = 0x5245434F56455200ULL; // "RECOVER"
 constexpr int kRecoverOrphansCommitRetryMax = 2;
 constexpr uint64_t kRecoverOrphansCommitBackoffBaseMs = 25ULL;

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cctype>
+#include <cmath>
 #include <climits>
 #include <condition_variable>
 #include <cstddef>
@@ -78,8 +79,10 @@ constexpr uint32_t kSpearKeepWindowPages = 8;
 constexpr uint32_t kFallbackKeepWindowPages = 2;
 constexpr int kEvictionTickMs = 100;
 constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
+// Protocol boundary: multipart sizing follows S3 contract and must not be runtime-overridden.
 constexpr uint64_t kS3MultipartMinPartSize = 5ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
+// Security boundary: owner tag domains lock ownership semantics; runtime override is forbidden.
 constexpr uint64_t kWorkerPerFileOwnerTag = 0x574F524B45520000ULL; // "WORKER"
 
 thread_local uint32_t g_worker_allocator_lock_depth = 0;
@@ -108,6 +111,17 @@ struct WorkerRuntimeTuning {
     WorkerRuntimeSetting<unsigned> s3_max_connections;
 };
 
+struct WorkerCachePolicyReservedTuning {
+    WorkerRuntimeSetting<uint32_t> spear_min_confidence;
+    WorkerRuntimeSetting<uint32_t> spear_prefetch_pages;
+    WorkerRuntimeSetting<double> spear_min_free_headroom_ratio_pct;
+    WorkerRuntimeSetting<double> eviction_trigger_free_ratio_pct;
+    WorkerRuntimeSetting<double> eviction_target_free_ratio_pct;
+    WorkerRuntimeSetting<uint32_t> eviction_batch_pages;
+    WorkerRuntimeSetting<int> eviction_tick_ms;
+    WorkerRuntimeSetting<uint32_t> emergency_flush_max_files_per_pass;
+};
+
 WorkerRuntimeTuning make_default_worker_runtime_tuning() {
     return WorkerRuntimeTuning{
         {kDefaultUploadRetryCount, WorkerEnvSource::DEFAULT},
@@ -119,7 +133,22 @@ WorkerRuntimeTuning make_default_worker_runtime_tuning() {
     };
 }
 
+WorkerCachePolicyReservedTuning make_default_worker_cache_policy_reserved_tuning() {
+    return WorkerCachePolicyReservedTuning{
+        {kSpearMinConfidence, WorkerEnvSource::DEFAULT},
+        {kSpearPrefetchPages, WorkerEnvSource::DEFAULT},
+        {kSpearMinFreeHeadroomRatio * 100.0, WorkerEnvSource::DEFAULT},
+        {kEvictionTriggerFreeRatio * 100.0, WorkerEnvSource::DEFAULT},
+        {kEvictionTargetFreeRatio * 100.0, WorkerEnvSource::DEFAULT},
+        {kEvictionBatchPages, WorkerEnvSource::DEFAULT},
+        {kEvictionTickMs, WorkerEnvSource::DEFAULT},
+        {kEmergencyFlushMaxFilesPerPass, WorkerEnvSource::DEFAULT}
+    };
+}
+
 WorkerRuntimeTuning g_worker_runtime_tuning = make_default_worker_runtime_tuning();
+WorkerCachePolicyReservedTuning g_worker_cache_policy_reserved_tuning =
+    make_default_worker_cache_policy_reserved_tuning();
 
 void log_worker_env_warning(const char* key, const std::string& raw, const std::string& reason) {
     std::cerr << "[Worker][Config] WARNING: invalid env override"
@@ -189,6 +218,46 @@ bool parse_int64_strict(const std::string& raw, int64_t* value, std::string* rea
     return true;
 }
 
+bool parse_double_strict(const std::string& raw, double* value, std::string* reason) {
+    if (!value) {
+        if (reason) {
+            *reason = "internal null output pointer";
+        }
+        return false;
+    }
+    if (raw.empty()) {
+        if (reason) {
+            *reason = "empty value";
+        }
+        return false;
+    }
+
+    errno = 0;
+    char* end_ptr = nullptr;
+    const double parsed = std::strtod(raw.c_str(), &end_ptr);
+    if (end_ptr == raw.c_str()) {
+        if (reason) {
+            *reason = "not a number";
+        }
+        return false;
+    }
+    if (*end_ptr != '\0') {
+        if (reason) {
+            *reason = "contains non-numeric suffix";
+        }
+        return false;
+    }
+    if (errno == ERANGE || !std::isfinite(parsed)) {
+        if (reason) {
+            *reason = "floating-point out of range";
+        }
+        return false;
+    }
+
+    *value = parsed;
+    return true;
+}
+
 template <typename T>
 WorkerRuntimeSetting<T> resolve_worker_integral_env(const char* key,
                                                     T default_value,
@@ -215,6 +284,33 @@ WorkerRuntimeSetting<T> resolve_worker_integral_env(const char* key,
     }
 
     return WorkerRuntimeSetting<T>{static_cast<T>(parsed), WorkerEnvSource::ENV};
+}
+
+WorkerRuntimeSetting<double> resolve_worker_double_env(const char* key,
+                                                       double default_value,
+                                                       double min_value,
+                                                       double max_value) {
+    const char* raw_env = std::getenv(key);
+    if (!raw_env || raw_env[0] == '\0') {
+        return WorkerRuntimeSetting<double>{default_value, WorkerEnvSource::DEFAULT};
+    }
+
+    const std::string trimmed = trim_copy(raw_env);
+    double parsed = 0.0;
+    std::string reason;
+    if (!parse_double_strict(trimmed, &parsed, &reason)) {
+        log_worker_env_warning(key, raw_env, reason);
+        return WorkerRuntimeSetting<double>{default_value, WorkerEnvSource::DEFAULT};
+    }
+
+    if (parsed < min_value || parsed > max_value) {
+        std::ostringstream oss;
+        oss << "out_of_range[" << min_value << "," << max_value << "]";
+        log_worker_env_warning(key, raw_env, oss.str());
+        return WorkerRuntimeSetting<double>{default_value, WorkerEnvSource::DEFAULT};
+    }
+
+    return WorkerRuntimeSetting<double>{parsed, WorkerEnvSource::ENV};
 }
 
 WorkerRuntimeTuning resolve_worker_runtime_tuning() {
@@ -276,6 +372,61 @@ WorkerRuntimeTuning resolve_worker_runtime_tuning() {
     return tuning;
 }
 
+WorkerCachePolicyReservedTuning resolve_worker_cache_policy_reserved_tuning() {
+    WorkerCachePolicyReservedTuning tuning = make_default_worker_cache_policy_reserved_tuning();
+
+    tuning.spear_min_confidence = resolve_worker_integral_env<uint32_t>(
+        "TACHYON_SPEAR_MIN_CONFIDENCE",
+        kSpearMinConfidence,
+        0,
+        static_cast<int64_t>(std::numeric_limits<uint32_t>::max())
+    );
+    tuning.spear_prefetch_pages = resolve_worker_integral_env<uint32_t>(
+        "TACHYON_SPEAR_PREFETCH_PAGES",
+        kSpearPrefetchPages,
+        1,
+        static_cast<int64_t>(std::numeric_limits<uint32_t>::max())
+    );
+    tuning.spear_min_free_headroom_ratio_pct = resolve_worker_double_env(
+        "TACHYON_SPEAR_MIN_FREE_HEADROOM_RATIO_PCT",
+        kSpearMinFreeHeadroomRatio * 100.0,
+        0.0,
+        100.0
+    );
+    tuning.eviction_trigger_free_ratio_pct = resolve_worker_double_env(
+        "TACHYON_EVICTION_TRIGGER_FREE_RATIO_PCT",
+        kEvictionTriggerFreeRatio * 100.0,
+        0.0,
+        100.0
+    );
+    tuning.eviction_target_free_ratio_pct = resolve_worker_double_env(
+        "TACHYON_EVICTION_TARGET_FREE_RATIO_PCT",
+        kEvictionTargetFreeRatio * 100.0,
+        0.0,
+        100.0
+    );
+    tuning.eviction_batch_pages = resolve_worker_integral_env<uint32_t>(
+        "TACHYON_EVICTION_BATCH_PAGES",
+        kEvictionBatchPages,
+        1,
+        static_cast<int64_t>(std::numeric_limits<uint32_t>::max())
+    );
+    tuning.eviction_tick_ms = resolve_worker_integral_env<int>(
+        "TACHYON_EVICTION_TICK_MS",
+        kEvictionTickMs,
+        1,
+        std::numeric_limits<int>::max()
+    );
+    tuning.emergency_flush_max_files_per_pass = resolve_worker_integral_env<uint32_t>(
+        "TACHYON_EMERGENCY_FLUSH_MAX_FILES_PER_PASS",
+        kEmergencyFlushMaxFilesPerPass,
+        1,
+        static_cast<int64_t>(std::numeric_limits<uint32_t>::max())
+    );
+
+    return tuning;
+}
+
 template <typename T>
 void print_worker_runtime_setting(const char* key, const WorkerRuntimeSetting<T>& setting) {
     std::cout << "[Worker][Config] component=worker"
@@ -292,6 +443,43 @@ void print_worker_runtime_tuning(const WorkerRuntimeTuning& tuning) {
     print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_MAX_THREADS", tuning.background_flush_max_threads);
     print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_DEBOUNCE_MS", tuning.background_flush_debounce_ms);
     print_worker_runtime_setting("TACHYON_S3_MAX_CONNECTIONS", tuning.s3_max_connections);
+}
+
+template <typename T>
+void print_worker_cache_policy_reserved_setting(const char* key, const WorkerRuntimeSetting<T>& setting) {
+    std::cout << "[Worker][Config] component=worker"
+              << " group=cache_policy_reserved"
+              << " key=" << key
+              << " value=" << setting.value
+              << " source=" << worker_env_source_to_cstr(setting.source)
+              << std::endl;
+}
+
+void print_worker_cache_policy_reserved_tuning(const WorkerCachePolicyReservedTuning& tuning) {
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_SPEAR_MIN_CONFIDENCE",
+        tuning.spear_min_confidence);
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_SPEAR_PREFETCH_PAGES",
+        tuning.spear_prefetch_pages);
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_SPEAR_MIN_FREE_HEADROOM_RATIO_PCT",
+        tuning.spear_min_free_headroom_ratio_pct);
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_EVICTION_TRIGGER_FREE_RATIO_PCT",
+        tuning.eviction_trigger_free_ratio_pct);
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_EVICTION_TARGET_FREE_RATIO_PCT",
+        tuning.eviction_target_free_ratio_pct);
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_EVICTION_BATCH_PAGES",
+        tuning.eviction_batch_pages);
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_EVICTION_TICK_MS",
+        tuning.eviction_tick_ms);
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_EMERGENCY_FLUSH_MAX_FILES_PER_PASS",
+        tuning.emergency_flush_max_files_per_pass);
 }
 
 bool parse_obs_env_flag(const char* value) {
@@ -3085,6 +3273,8 @@ int main() {
         print_worker_lock_timing();
         g_worker_runtime_tuning = resolve_worker_runtime_tuning();
         print_worker_runtime_tuning(g_worker_runtime_tuning);
+        g_worker_cache_policy_reserved_tuning = resolve_worker_cache_policy_reserved_tuning();
+        print_worker_cache_policy_reserved_tuning(g_worker_cache_policy_reserved_tuning);
         
         std::cout << "[Worker] Connecting to Shared Memory..." << std::endl;
         SharedMemoryManager shm(config.shm_name, config.pool_size);
