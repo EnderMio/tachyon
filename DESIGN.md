@@ -1,6 +1,6 @@
 # DESIGN
 
-更新时间: 2026-03-06 16:59 CST
+更新时间: 2026-03-06 18:40 CST
 
 ## 1. Per-File RW-Lock 基础设施设计沉淀（来自 E1 验收）
 
@@ -484,3 +484,35 @@
 ### 18.3 H4 参数调优边界
 - H4 允许复核/调优 `timeout/lease` 参数，但不得改变“仅 `ETIMEDOUT` 可重试”的协议边界。
 - H4 的参数结论必须提供“调参依据 + 回归结果”双证据，避免凭经验值直接放大超时窗口。
+
+## 19. H5.d/H5.e Worker 参数环境变量化契约（来自 2026-03-06 18:37 CST 验收）
+
+### 19.1 参数集合与默认值（固定口径）
+- 上传重试参数：
+  - `TACHYON_UPLOAD_RETRY_COUNT`（默认 `3`）
+  - `TACHYON_UPLOAD_RETRY_BASE_DELAY_MS`（默认 `200`）
+- Worker 并发/连接参数：
+  - `TACHYON_BACKGROUND_FLUSH_MIN_THREADS`（默认 `10`）
+  - `TACHYON_BACKGROUND_FLUSH_MAX_THREADS`（默认 `16`）
+  - `TACHYON_BACKGROUND_FLUSH_DEBOUNCE_MS`（默认 `200`）
+  - `TACHYON_S3_MAX_CONNECTIONS`（默认 `64`）
+
+### 19.2 输入校验与回退规则
+- 非法输入不得导致崩溃，统一回退默认值并打印告警，告警至少包含 `key/raw/reason`。
+- 参数关系约束：
+  - `upload_retry_count >= 0`
+  - `upload_retry_base_delay_ms > 0`
+  - `background_flush_min_threads >= 1`
+  - `background_flush_max_threads >= background_flush_min_threads`
+  - `background_flush_debounce_ms > 0`
+  - `s3_max_connections >= 1`
+
+### 19.3 运行态可观测性契约
+- Worker 启动阶段必须打印一次生效值与来源，最小字段：`component`、`key`、`value`、`source=default|env`。
+- H5 默认/覆盖双轮验证的固定判据：
+  - 默认轮命中 6 项 `source=default` 且值为 `3/200/10/16/200/64`。
+  - 覆盖轮命中 6 项 `source=env` 且值与注入参数一致。
+
+### 19.4 与 H3/H4 语义边界的耦合约束
+- 参数环境变量化不得改变 `recover commit` 重试边界，仍保持“仅 `ETIMEDOUT` 触发重试”。
+- 不得扩大 Per-File Lock 临界区，不得引入无限重试。
