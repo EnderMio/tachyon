@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-03-06 20:50 CST
+更新时间: 2026-03-06 20:57 CST
 
 ## 状态图例
 - `[ ]` 待执行
@@ -95,7 +95,7 @@
       - [x] H3.a.2.d: 在不回退代码前提下完成“同文件多主题差异”封板：按 hunk 给出来源归属（前序遗留/本轮新增）并形成可审计提交拆分方案或等效标注；复跑 H3.a.2.c 验收最小集后输出唯一放行结论。（已完成：证据齐全、hunk 唯一归属、`H3A2D_RELEASE_DECISION=READY_FOR_H3B`）
   - [x] H3.b: 基于 H3.a.2 证据在 `recover commit` 路径实施“仅 ETIMEDOUT 触发”的有限重试 + 退避最小补丁，并完成 20 轮收敛验证。（已完成：本轮无新增业务代码改动，`READY_FOR_H4`）
 - [x] H4: 复核并调优 `timeout/lease` 参数，提交参数依据与回归结果，避免 `ETIMEDOUT` 常态化。（已完成：`H4_TOTAL_ROUNDS=20`、`H4_PASS_ROUNDS=20`、`H4_FAIL_ROUNDS=0`、`H4_TIMEOUT_HITS_COMMIT=0`、`H4_TIMEOUT_HITS_PRECHECK=0`、`H4_ETIMEDOUT_RETRY_ONLY_PRESERVED=1`、`H4_RELEASE_DECISION=READY_FOR_H5`）
-- [ ] H5: 建立长尾门禁回归（脚本化），把 `RC=0` 扩展为“功能通过 + 分位延迟阈值通过 + timeout 频率阈值通过”。（状态说明：`H5.h` 为入 `H6` 必过闸门；`H5.i` 为并行试点，不替代闸门）
+- [ ] H5: 建立长尾门禁回归（脚本化），把 `RC=0` 扩展为“功能通过 + 分位延迟阈值通过 + timeout 频率阈值通过”。（状态说明：`H5.h` 完成后再恢复 `H5` 主节点 `[x]`；`H5.i` 为并行试点，不替代闸门）
   - [x] H5.a: 增加 Per-File Lock 参数“环境变量可覆盖”入口（`worker/recover/shim`），默认值保持与集中配置一致，未设置环境变量时行为零变化。（已完成：6 个 lock 参数支持 env 覆盖，非法值回退默认）
   - [x] H5.b: 在 Worker/Recover/Shim 启动阶段打印 Per-File Lock 生效值（`timeout/lease` 与来源 `default|env`），并纳入 H5 回归留证。（已完成：三端均打印 component/timeout/lease/source）
   - [x] H5.c: 增加 `recover commit` 重试参数的环境变量可覆盖（`retry_max`、`backoff_base_ms`），并在 Recover 启动/命令入口打印生效值与来源（`default|env`）。（已完成：env 覆盖生效且默认兼容保持）
