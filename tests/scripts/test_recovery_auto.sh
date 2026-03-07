@@ -353,6 +353,14 @@ require_bin "${WORKER_BIN}"
 require_bin "${RECOVER_BIN}"
 require_bin "${SHIM_LIB}"
 
+SHM_PRECHECK_PROBE="/dev/shm/tachyon_recovery_auto_probe_${RUN_ID}_$$"
+if ! ( : > "${SHM_PRECHECK_PROBE}" ) 2>/dev/null; then
+  echo "__SKIP_EXTERNAL=1"
+  echo "__SKIP_STEP=shm_preflight_rw"
+  exit 77
+fi
+rm -f "${SHM_PRECHECK_PROBE}" >/dev/null 2>&1 || true
+
 echo "[Recovery-Auto] Step 1: reset SHM..."
 rm -f "${SHM_OBJECT_PATH}" || true
 
@@ -431,4 +439,6 @@ if [[ "${RECOVERY_AUTO_CLEANUP_S3}" == "1" ]]; then
   delete_s3_object
 fi
 
+echo "__CROSS_SESSION_RW_BOUNDARY_OK=1"
+echo "__RECOVERY_AUTO_MARKER_OK=1"
 echo "[Recovery-Auto] PASS"

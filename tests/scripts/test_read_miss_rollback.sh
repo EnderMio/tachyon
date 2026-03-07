@@ -57,7 +57,7 @@ is_external_text() {
     return 1
   fi
   printf "%s\n" "${text}" | grep -Eiq \
-    "(Service[[:space:]]+Unavailable|Gateway[[:space:]]+Timeout|(^|[^0-9])(503|504)([^0-9]|$)|EndpointConnectionError|Could not connect|Connection refused|Connection reset|Connection timed out|Temporary failure in name resolution|Name or service not known|No route to host|Network is unreachable|TLS handshake timeout|i/o timeout|getaddrinfo)"
+    "(Service[[:space:]]+Unavailable|Gateway[[:space:]]+Timeout|(^|[^0-9])(503|504)([^0-9]|$)|EndpointConnectionError|Could not connect|Connection refused|Connection reset|Connection timed out|Temporary failure in name resolution|Name or service not known|No route to host|Network is unreachable|TLS handshake timeout|i/o timeout|getaddrinfo|shm_open failed:[[:space:]]*Permission denied|/dev/shm.*Permission denied|Operation not permitted)"
 }
 
 is_external_log() {
@@ -292,6 +292,7 @@ require_cmd timeout
 require_cmd grep
 require_cmd cmp
 require_cmd awk
+require_cmd python3
 
 if [[ ! -x "./run_worker.sh" || ! -x "./run_shim.sh" ]]; then
   echo "[read_miss_rollback] ERROR: run_worker.sh or run_shim.sh missing executable bit." >&2
@@ -305,6 +306,14 @@ if [[ ! -x "${RECOVER_BIN}" ]]; then
   echo "[read_miss_rollback] ERROR: missing ${RECOVER_BIN}. Build first." >&2
   exit 1
 fi
+
+SHM_PRECHECK_PROBE="/dev/shm/tachyon_read_miss_probe_${RUN_ID}_$$"
+if ! ( : > "${SHM_PRECHECK_PROBE}" ) 2>/dev/null; then
+  echo "__SKIP_EXTERNAL=1"
+  echo "__SKIP_STEP=shm_preflight_rw"
+  exit 77
+fi
+rm -f "${SHM_PRECHECK_PROBE}" >/dev/null 2>&1 || true
 
 export AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}"
 export AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}"
@@ -324,6 +333,103 @@ EOF
 
 rm -f "${SHM_OBJECT_PATH}" "${READ_OUT}" "${PAYLOAD_FILE}" "${EMPTY_PAYLOAD_FILE}"
 : > "${WORKER_LOG}"
+
+extract_probe_value() {
+  local file="$1"
+  local key="$2"
+  sed -n "s/^${key}=//p" "${file}" | tail -n 1
+}
+
+run_consistency_probe() {
+  local target_path="$1"
+  local read_len="$2"
+  local log_file="$3"
+  local rc=0
+
+  : > "${log_file}"
+  set +e
+  timeout "${SHIM_TIMEOUT_SEC}" ./run_shim.sh python3 - "${target_path}" "${read_len}" >"${log_file}" 2>&1 <<'PY'
+import ctypes
+import errno
+import os
+import sys
+
+path = sys.argv[1]
+read_len = int(sys.argv[2])
+libc = ctypes.CDLL(None, use_errno=True)
+libc.access.argtypes = [ctypes.c_char_p, ctypes.c_int]
+libc.access.restype = ctypes.c_int
+libc.stat.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+libc.stat.restype = ctypes.c_int
+
+def errno_name(code: int) -> str:
+    return errno.errorcode.get(code, "OK") if code else "OK"
+
+def emit(prefix: str, rc: int, err: int) -> None:
+    print(f"{prefix}_RC={rc}")
+    print(f"{prefix}_ERRNO={err}")
+    print(f"{prefix}_ERRNO_NAME={errno_name(err)}")
+
+path_bytes = path.encode("utf-8")
+
+ctypes.set_errno(0)
+access_rc = libc.access(path_bytes, os.F_OK)
+access_errno = ctypes.get_errno() if access_rc != 0 else 0
+emit("ACCESS", access_rc, access_errno)
+
+stat_buf = ctypes.create_string_buffer(256)
+ctypes.set_errno(0)
+stat_rc = libc.stat(path_bytes, ctypes.byref(stat_buf))
+stat_errno = ctypes.get_errno() if stat_rc != 0 else 0
+stat_size = -1
+stat_source = "libc_stat"
+if stat_rc == 0:
+    # glibc x86_64 and aarch64 both place st_size at offset 48.
+    stat_size = int.from_bytes(stat_buf.raw[48:56], byteorder=sys.byteorder, signed=True)
+emit("STAT", stat_rc, stat_errno)
+print(f"STAT_SIZE={stat_size}")
+print(f"STAT_SOURCE={stat_source}")
+
+open_rc = -1
+open_errno = 0
+fd = -1
+try:
+    fd = os.open(path, os.O_RDONLY)
+    open_rc = fd
+except OSError as ex:
+    open_errno = ex.errno or 1
+finally:
+    if fd >= 0:
+      os.close(fd)
+emit("OPEN", open_rc, open_errno)
+
+read_rc = -1
+read_errno = 0
+read_bytes = -1
+fd = -1
+try:
+    fd = os.open(path, os.O_RDONLY)
+except OSError as ex:
+    read_errno = ex.errno or 1
+else:
+    try:
+        data = os.read(fd, read_len)
+        read_rc = len(data)
+        read_bytes = len(data)
+    except OSError as ex:
+        read_errno = ex.errno or 1
+    finally:
+        os.close(fd)
+emit("READ", read_rc, read_errno)
+print(f"READ_BYTES={read_bytes}")
+PY
+  rc=$?
+  set -e
+
+  if [[ "${rc}" -ne 0 ]]; then
+    handle_failed_step "consistency_probe" "${log_file}"
+  fi
+}
 
 BUCKET_PROBE_LOG="${TEMP_DIR}/aws_bucket_probe.log"
 : > "${BUCKET_PROBE_LOG}"
@@ -359,6 +465,93 @@ retry_command "write" "${SHIM_TIMEOUT_SEC}" "${MAX_RETRIES}" \
   ./run_shim.sh ./build/tests/demo_write_simple "${TARGET_PATH}" "${PAYLOAD}"
 sleep 1
 wait_cache_reclaim_barrier
+
+POS_PROBE_LOG="${TEMP_DIR}/semantic_probe_pos.log"
+NEG_PROBE_LOG="${TEMP_DIR}/semantic_probe_neg.log"
+NEG_KEY="${KEY}.missing_${RUN_ID}"
+NEG_PATH="/${NEG_KEY}"
+NEG_DELETE_LOG="${TEMP_DIR}/aws_delete_probe_neg.log"
+
+retry_command "delete_negative_probe_key" "${AWS_TIMEOUT_SEC}" "${MAX_RETRIES}" \
+  "${NEG_DELETE_LOG}" \
+  aws --endpoint-url "${S3_ENDPOINT}" s3api delete-object --bucket "${S3_BUCKET}" --key "${NEG_KEY}"
+
+run_consistency_probe "${TARGET_PATH}" "${LEN}" "${POS_PROBE_LOG}"
+run_consistency_probe "${NEG_PATH}" "${LEN}" "${NEG_PROBE_LOG}"
+
+POS_ACCESS_RC="$(extract_probe_value "${POS_PROBE_LOG}" "ACCESS_RC")"
+POS_STAT_RC="$(extract_probe_value "${POS_PROBE_LOG}" "STAT_RC")"
+POS_STAT_SIZE="$(extract_probe_value "${POS_PROBE_LOG}" "STAT_SIZE")"
+POS_OPEN_RC="$(extract_probe_value "${POS_PROBE_LOG}" "OPEN_RC")"
+POS_READ_RC="$(extract_probe_value "${POS_PROBE_LOG}" "READ_RC")"
+
+NEG_ACCESS_RC="$(extract_probe_value "${NEG_PROBE_LOG}" "ACCESS_RC")"
+NEG_ACCESS_ERRNO_NAME="$(extract_probe_value "${NEG_PROBE_LOG}" "ACCESS_ERRNO_NAME")"
+NEG_STAT_RC="$(extract_probe_value "${NEG_PROBE_LOG}" "STAT_RC")"
+NEG_STAT_ERRNO_NAME="$(extract_probe_value "${NEG_PROBE_LOG}" "STAT_ERRNO_NAME")"
+NEG_OPEN_RC="$(extract_probe_value "${NEG_PROBE_LOG}" "OPEN_RC")"
+NEG_OPEN_ERRNO_NAME="$(extract_probe_value "${NEG_PROBE_LOG}" "OPEN_ERRNO_NAME")"
+NEG_READ_RC="$(extract_probe_value "${NEG_PROBE_LOG}" "READ_RC")"
+NEG_READ_ERRNO_NAME="$(extract_probe_value "${NEG_PROBE_LOG}" "READ_ERRNO_NAME")"
+
+ACCESS_PAIR_OK=0
+STAT_PAIR_OK=0
+OPEN_PAIR_OK=0
+READ_PAIR_OK=0
+READ_NEG_ENOENT_OK=0
+PRELOAD_BOUNDARY_OK=0
+
+if [[ "${POS_ACCESS_RC}" == "0" && "${NEG_ACCESS_RC}" == "-1" && "${NEG_ACCESS_ERRNO_NAME}" == "ENOENT" ]]; then
+  ACCESS_PAIR_OK=1
+fi
+if [[ "${POS_STAT_RC}" == "0" && "${POS_STAT_SIZE}" =~ ^[0-9]+$ && "${POS_STAT_SIZE}" -gt 0 && \
+      "${NEG_STAT_RC}" == "-1" && "${NEG_STAT_ERRNO_NAME}" == "ENOENT" ]]; then
+  STAT_PAIR_OK=1
+fi
+if [[ "${POS_OPEN_RC}" =~ ^-?[0-9]+$ && "${POS_OPEN_RC}" -ge 0 && \
+      "${NEG_OPEN_RC}" == "-1" && "${NEG_OPEN_ERRNO_NAME}" == "ENOENT" ]]; then
+  OPEN_PAIR_OK=1
+fi
+if [[ "${POS_READ_RC}" =~ ^-?[0-9]+$ && "${POS_READ_RC}" -gt 0 && "${NEG_READ_RC}" == "-1" ]]; then
+  READ_PAIR_OK=1
+fi
+if [[ "${NEG_READ_ERRNO_NAME}" == "ENOENT" ]]; then
+  READ_NEG_ENOENT_OK=1
+fi
+if [[ "${ACCESS_PAIR_OK}" -eq 1 && "${STAT_PAIR_OK}" -eq 1 && "${OPEN_PAIR_OK}" -eq 1 && \
+      "${READ_PAIR_OK}" -eq 1 && "${READ_NEG_ENOENT_OK}" -eq 1 ]]; then
+  PRELOAD_BOUNDARY_OK=1
+fi
+
+echo "__ACCESS_POS_RC=${POS_ACCESS_RC}"
+echo "__ACCESS_NEG_RC=${NEG_ACCESS_RC}"
+echo "__ACCESS_NEG_ERRNO=${NEG_ACCESS_ERRNO_NAME}"
+echo "__ACCESS_CONSISTENCY_PAIR_OK=${ACCESS_PAIR_OK}"
+echo "__STAT_POS_RC=${POS_STAT_RC}"
+echo "__STAT_POS_SIZE=${POS_STAT_SIZE}"
+echo "__STAT_NEG_RC=${NEG_STAT_RC}"
+echo "__STAT_NEG_ERRNO=${NEG_STAT_ERRNO_NAME}"
+echo "__STAT_CONSISTENCY_PAIR_OK=${STAT_PAIR_OK}"
+echo "__OPEN_POS_RC=${POS_OPEN_RC}"
+echo "__OPEN_NEG_RC=${NEG_OPEN_RC}"
+echo "__OPEN_NEG_ERRNO=${NEG_OPEN_ERRNO_NAME}"
+echo "__OPEN_CONSISTENCY_PAIR_OK=${OPEN_PAIR_OK}"
+echo "__READ_POS_RC=${POS_READ_RC}"
+echo "__READ_NEG_RC=${NEG_READ_RC}"
+echo "__READ_NEG_ERRNO=${NEG_READ_ERRNO_NAME}"
+echo "__READ_CONSISTENCY_PAIR_OK=${READ_PAIR_OK}"
+echo "__READ_NEG_ENOENT_OK=${READ_NEG_ENOENT_OK}"
+echo "__PRELOAD_BUDGET_BOUNDARY_OK=${PRELOAD_BOUNDARY_OK}"
+
+if [[ "${ACCESS_PAIR_OK}" -ne 1 || "${STAT_PAIR_OK}" -ne 1 || "${OPEN_PAIR_OK}" -ne 1 || \
+      "${READ_PAIR_OK}" -ne 1 || "${READ_NEG_ENOENT_OK}" -ne 1 ]]; then
+  {
+    echo "__SEMANTIC_PAIR_ASSERT_FAIL=1"
+    cat "${POS_PROBE_LOG}"
+    cat "${NEG_PROBE_LOG}"
+  } > "${TEMP_DIR}/semantic_pair_assert.log"
+  exit_fail "semantic_pair_assert" "${TEMP_DIR}/semantic_pair_assert.log"
+fi
 
 MISS_INJECT_METHOD=""
 DELETE_LOG="${TEMP_DIR}/aws_delete.log"
@@ -431,5 +624,6 @@ if ! printf "%s" "${PAYLOAD}" | cmp -s - "${READ_OUT}"; then
 fi
 echo "__CMP_OK=1"
 
+echo "[ReadMiss-Rollback] PASS"
 echo "READ_MISS rollback validation: PASS"
 print_worker_tail

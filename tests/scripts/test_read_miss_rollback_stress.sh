@@ -37,11 +37,14 @@ fi
 PASS_COUNT=0
 FAIL_COUNT=0
 SKIP_COUNT=0
+KEY_MANIFEST="${STRESS_LOG_DIR}/keys_manifest.log"
+: > "${KEY_MANIFEST}"
 
 for round in $(seq 1 "${ROUNDS}"); do
   key="tachyon/read_miss_retry_stress_$(date +%s)_${round}_${RANDOM}.dat"
   payload="read_miss_retry_payload_round_${round}"
   round_log="${STRESS_LOG_DIR}/round_${round}.log"
+  echo "${key}" >> "${KEY_MANIFEST}"
 
   set +e
   timeout "${SINGLE_TIMEOUT_SEC}" env \
@@ -129,6 +132,14 @@ done
 echo "__STRESS_PASS=${PASS_COUNT}"
 echo "__STRESS_FAIL=${FAIL_COUNT}"
 echo "__STRESS_SKIP=${SKIP_COUNT}"
+UNIQUE_KEYS="$(sort -u "${KEY_MANIFEST}" | wc -l | tr -d '[:space:]')"
+HIGH_CARDINALITY_KEY_OK=0
+if [[ "${UNIQUE_KEYS}" == "${ROUNDS}" && "${FAIL_COUNT}" -eq 0 ]]; then
+  HIGH_CARDINALITY_KEY_OK=1
+fi
+echo "__STRESS_KEY_TOTAL=${ROUNDS}"
+echo "__STRESS_KEY_UNIQUE=${UNIQUE_KEYS}"
+echo "__HIGH_CARDINALITY_KEY_BOUNDARY_OK=${HIGH_CARDINALITY_KEY_OK}"
 echo "[read_miss_rollback_stress] summary: pass=${PASS_COUNT} fail=${FAIL_COUNT} skip=${SKIP_COUNT}"
 
 if [[ "${FAIL_COUNT}" -gt 0 ]]; then
