@@ -191,7 +191,12 @@ private:
 
 namespace {
 constexpr uint64_t kDefaultBackpressureWaitTimeoutMs = 3000ULL;
+constexpr uint64_t kUnknownRemoteFileSize = std::numeric_limits<uint64_t>::max();
 thread_local uint32_t g_allocator_lock_depth = 0;
+
+inline bool is_unknown_remote_file_size(uint64_t size) {
+    return size == kUnknownRemoteFileSize;
+}
 
 const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timing() {
     return PerFileLockTuning::ShimRuntime();
@@ -235,6 +240,83 @@ bool verify_per_file_lock_order() {
     fprintf(stderr,
             "[Shim] Lock order violation: attempted to wait per-file lock while allocator_lock held.\n");
     return false;
+}
+
+bool resolve_meta_offset(TachyonShimContext& ctx, TachyonHandle* handle, uint32_t* out_meta_offset);
+bool acquire_per_file_read_guard(PerFileRWLockTable* lock_table,
+                                 TachyonHandle* handle,
+                                 uint32_t meta_offset,
+                                 PerFileReadGuard* out_guard);
+void unpin_page_for_io(Page* page);
+
+uint32_t get_page_for_cursor(TachyonHandle* handle,
+                             bool allocate_if_missing,
+                             Page** out_page,
+                             size_t* out_offset_in_page);
+bool trigger_read_miss_and_wait(TachyonHandle* handle,
+                                Page* page,
+                                uint32_t page_offset,
+                                uint32_t meta_offset);
+
+bool resolve_readonly_meta_presence(TachyonShimContext& ctx, FileMeta* meta) {
+    if (!meta) {
+        errno = ENOENT;
+        return false;
+    }
+
+    if (!is_unknown_remote_file_size(meta->file_size)) {
+        return true;
+    }
+
+    TachyonHandle probe_handle(meta, ctx.sb->session_id.load(std::memory_order_acquire));
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(ctx, &probe_handle, &meta_offset)) {
+        return false;
+    }
+
+    PerFileRWLockTable lock_table(ctx.shm->get_base());
+    PerFileReadGuard read_guard;
+    if (!acquire_per_file_read_guard(&lock_table, &probe_handle, meta_offset, &read_guard)) {
+        return false;
+    }
+
+    if (!is_unknown_remote_file_size(meta->file_size)) {
+        return true;
+    }
+
+    Page* page = nullptr;
+    size_t offset_in_page = 0;
+    const uint32_t page_addr = get_page_for_cursor(&probe_handle, true, &page, &offset_in_page);
+    if (page_addr == TachyonConfig::NULL_OFFSET || !page) {
+        errno = ENOMEM;
+        return false;
+    }
+
+    const bool ok = trigger_read_miss_and_wait(&probe_handle, page, page_addr, meta_offset);
+    unpin_page_for_io(page);
+    if (ok) {
+        return true;
+    }
+
+    if (errno == EAGAIN) {
+        errno = ENOENT;
+    }
+    return false;
+}
+
+void rollback_readonly_registration(TachyonShimContext& ctx, FileMeta* meta) {
+    if (!meta || !meta->is_valid) {
+        return;
+    }
+
+    if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
+        ctx.allocator->deallocate_chain(meta->first_page_offset);
+    }
+    meta->first_page_offset = TachyonConfig::NULL_OFFSET;
+    meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+    meta->file_size = 0;
+    invalidate_file_crc32_metadata(meta);
+    ctx.registry->release_file(meta);
 }
 
 bool resolve_meta_offset(TachyonShimContext& ctx, TachyonHandle* handle, uint32_t* out_meta_offset) {
@@ -534,6 +616,44 @@ bool wait_until_ready(TachyonShimContext& ctx) {
     return true;
 }
 
+FileMeta* find_or_register_readonly_meta(TachyonShimContext& ctx, const char* normalized_path) {
+    FileMeta* meta = ctx.registry->find(normalized_path);
+    bool created_unknown_sentinel = false;
+    if (meta) {
+        if (resolve_readonly_meta_presence(ctx, meta)) {
+            return meta;
+        }
+        return nullptr;
+    }
+
+    // Preserve preload-budget lazy semantics, but immediately verify
+    // existence so missing keys never become visible through access/stat/open.
+    meta = ctx.registry->create_or_get(normalized_path);
+    if (meta) {
+        meta->file_size = kUnknownRemoteFileSize;
+        meta->first_page_offset = TachyonConfig::NULL_OFFSET;
+        meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+        invalidate_file_crc32_metadata(meta);
+        created_unknown_sentinel = true;
+    }
+
+    if (!meta) {
+        return nullptr;
+    }
+
+    if (!resolve_readonly_meta_presence(ctx, meta)) {
+        if (created_unknown_sentinel) {
+            rollback_readonly_registration(ctx, meta);
+        }
+        if (errno == 0) {
+            errno = ENOENT;
+        }
+        return nullptr;
+    }
+
+    return meta;
+}
+
 TachyonHandle* open_tachyon_handle(const char* path,
                                    bool create_or_write_mode,
                                    bool append_mode,
@@ -551,9 +671,12 @@ TachyonHandle* open_tachyon_handle(const char* path,
     const uint64_t current_sid = ctx.sb->session_id.load(std::memory_order_acquire);
     const char* normalized_path = canonical_tachyon_path(path);
 
-    FileMeta* meta = create_or_write_mode
-        ? ctx.registry->create_or_get(normalized_path)
-        : ctx.registry->find(normalized_path);
+    FileMeta* meta = nullptr;
+    if (create_or_write_mode) {
+        meta = ctx.registry->create_or_get(normalized_path);
+    } else {
+        meta = find_or_register_readonly_meta(ctx, normalized_path);
+    }
 
     if (!meta) {
         errno = create_or_write_mode ? EMFILE : ENOENT;
@@ -578,7 +701,7 @@ TachyonHandle* open_tachyon_handle(const char* path,
             }
 
             if (append_mode) {
-                handle->cursor = meta->file_size;
+                handle->cursor = is_unknown_remote_file_size(meta->file_size) ? 0 : meta->file_size;
             }
 
             if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
@@ -910,12 +1033,15 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
     size_t remaining = size;
     size_t page_size = TachyonConfig::Get().page_size;
 
-    // 1. 边界检查：不能超过文件逻辑大小
-    if (handle->cursor >= handle->meta->file_size) return 0;
-    
-    // 如果请求读超过文件末尾，截断 remaining
-    if (handle->cursor + remaining > handle->meta->file_size) {
-        remaining = handle->meta->file_size - handle->cursor;
+    const uint64_t initial_file_size = handle->meta->file_size;
+    if (!is_unknown_remote_file_size(initial_file_size)) {
+        // 1. 边界检查：不能超过文件逻辑大小
+        if (handle->cursor >= initial_file_size) return 0;
+
+        // 如果请求读超过文件末尾，截断 remaining
+        if (handle->cursor + remaining > initial_file_size) {
+            remaining = initial_file_size - handle->cursor;
+        }
     }
 
     while (remaining > 0) {
@@ -951,6 +1077,22 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
             s = page->state.load(std::memory_order_acquire);
         }
 
+        const uint64_t visible_file_size = handle->meta->file_size;
+        if (!is_unknown_remote_file_size(visible_file_size)) {
+            if (handle->cursor >= visible_file_size) {
+                unpin_page_for_io(page);
+                break;
+            }
+            const uint64_t bytes_left = visible_file_size - handle->cursor;
+            if (bytes_left == 0) {
+                unpin_page_for_io(page);
+                break;
+            }
+            if (bytes_left < remaining) {
+                remaining = static_cast<size_t>(bytes_left);
+            }
+        }
+
         // ---------------------------------------------------------
         // B. 鲁棒的数据拷贝 (Robust Data Copying)
         // ---------------------------------------------------------
@@ -960,6 +1102,10 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
         // 本次循环计划处理的总字节数 (受限于页边界)
         size_t space_in_page = page_size - offset_in_page;
         size_t to_process_total = std::min(remaining, space_in_page);
+        if (to_process_total == 0) {
+            unpin_page_for_io(page);
+            break;
+        }
 
         // 计算物理内存中实际有多少有效数据
         // 如果 offset_in_page 已经超过了 data_len，说明我们读到了页内的"空洞"区域
@@ -1010,7 +1156,12 @@ int shim_fseek(void* cookie, off64_t *offset, int whence) {
     switch (whence) {
         case SEEK_SET: target_pos = *offset; break;
         case SEEK_CUR: target_pos = (off64_t)handle->cursor + *offset; break;
-        case SEEK_END: target_pos = (off64_t)handle->meta->file_size + *offset; break;
+        case SEEK_END:
+            target_pos = (off64_t)(is_unknown_remote_file_size(handle->meta->file_size)
+                                        ? 0
+                                        : handle->meta->file_size) +
+                         *offset;
+            break;
         default: return -1;
     }
 
@@ -1459,7 +1610,7 @@ int access(const char* pathname, int mode) {
     }
 
     const char* normalized_path = canonical_tachyon_path(pathname);
-    FileMeta* meta = ctx.registry->find(normalized_path);
+    FileMeta* meta = find_or_register_readonly_meta(ctx, normalized_path);
     if (!meta) {
         errno = ENOENT;
         return -1;
@@ -1491,18 +1642,21 @@ int stat(const char* pathname, struct stat* statbuf) {
     }
 
     const char* normalized_path = canonical_tachyon_path(pathname);
-    FileMeta* meta = ctx.registry->find(normalized_path);
+    FileMeta* meta = find_or_register_readonly_meta(ctx, normalized_path);
     if (!meta) {
         errno = ENOENT;
         return -1;
     }
+    const uint64_t logical_file_size = is_unknown_remote_file_size(meta->file_size)
+        ? 0
+        : meta->file_size;
 
     std::memset(statbuf, 0, sizeof(*statbuf));
     statbuf->st_mode = static_cast<mode_t>(S_IFREG | 0644);
     statbuf->st_nlink = 1;
-    statbuf->st_size = static_cast<off_t>(meta->file_size);
+    statbuf->st_size = static_cast<off_t>(logical_file_size);
     statbuf->st_blksize = static_cast<blksize_t>(TachyonConfig::Get().page_size);
-    statbuf->st_blocks = static_cast<blkcnt_t>((meta->file_size + 511) / 512);
+    statbuf->st_blocks = static_cast<blkcnt_t>((logical_file_size + 511) / 512);
     return 0;
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)

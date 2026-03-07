@@ -34,6 +34,7 @@
 #include <aws/s3/model/ListObjectsV2Request.h>
 #include <aws/s3/model/ListObjectsV2Result.h>
 #include <aws/s3/model/HeadBucketRequest.h>
+#include <aws/s3/model/HeadObjectRequest.h>
 #include <aws/s3/model/CreateBucketRequest.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/http/HttpTypes.h>
@@ -84,6 +85,7 @@ constexpr uint64_t kS3MultipartMinPartSize = 5ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
 // Security boundary: owner tag domains lock ownership semantics; runtime override is forbidden.
 constexpr uint64_t kWorkerPerFileOwnerTag = 0x574F524B45520000ULL; // "WORKER"
+constexpr uint64_t kUnknownRemoteFileSize = std::numeric_limits<uint64_t>::max();
 
 thread_local uint32_t g_worker_allocator_lock_depth = 0;
 
@@ -3115,12 +3117,22 @@ bool ensure_bucket_exists(Aws::S3::S3Client& client,
 // 同步 S3 元数据到共享内存
 void sync_s3_to_registry(Aws::S3::S3Client& client, const std::string& bucket, FileRegistry& registry) {
     std::cout << "[Worker] Syncing metadata from S3 bucket: " << bucket << "..." << std::endl;
-    
+
+    // Reserve headroom for runtime writes/read-miss flows so startup preloading
+    // does not consume all FileRegistry slots and trigger EMFILE on new files.
+    const uint32_t max_files = TachyonConfig::Get().max_files;
+    const uint32_t reserve_slots = (max_files == 0)
+        ? 0
+        : std::min<uint32_t>(std::max<uint32_t>(64u, max_files / 4), max_files - 1);
+    const uint32_t preload_budget = max_files - reserve_slots;
+
     Aws::S3::Model::ListObjectsV2Request request;
     request.WithBucket(bucket.c_str());
 
     bool is_truncated = true;
     size_t count = 0;
+    size_t created_slots = 0;
+    bool preload_budget_hit = false;
 
     while (is_truncated) {
         auto outcome = client.ListObjectsV2(request);
@@ -3152,9 +3164,19 @@ void sync_s3_to_registry(Aws::S3::S3Client& client, const std::string& bucket, F
 
             int64_t size = obj.GetSize();
 
-            // 在注册表中创建或获取该文件
-            // 注意：create_or_get 内部有锁，是线程安全的
-            FileMeta* meta = registry.create_or_get(filename.c_str());
+            // 先查找已有条目，避免重复占用预算。
+            FileMeta* meta = registry.find(filename.c_str());
+            if (!meta) {
+                if (created_slots >= preload_budget) {
+                    preload_budget_hit = true;
+                    break;
+                }
+                // 在注册表中创建新文件条目；create_or_get 内部有锁，是线程安全的。
+                meta = registry.create_or_get(filename.c_str());
+                if (meta) {
+                    created_slots++;
+                }
+            }
             
             if (meta) {
                 // 【核心】只同步元数据，不分配数据页
@@ -3173,12 +3195,25 @@ void sync_s3_to_registry(Aws::S3::S3Client& client, const std::string& bucket, F
             }
         }
 
+        if (preload_budget_hit) {
+            break;
+        }
+
         is_truncated = result.GetIsTruncated();
         if (is_truncated) {
             request.SetContinuationToken(result.GetNextContinuationToken());
         }
     }
-    
+
+    if (preload_budget_hit) {
+        std::cout << "[Worker] Metadata preload budget reached; preserving runtime slots. "
+                  << "created_slots=" << created_slots
+                  << " preload_budget=" << preload_budget
+                  << " reserve_slots=" << reserve_slots
+                  << " max_files=" << max_files
+                  << std::endl;
+    }
+
     std::cout << "[Worker] Synced " << count << " files from S3." << std::endl;
 }
 
@@ -3214,18 +3249,60 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
             config.page_size
         );
     }
-    
+    const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
+
+    auto rollback_fetching_page = [&]() {
+        // 失败回退：仅允许 FETCHING -> ALLOCATED，避免覆盖并发方已经写入的新状态。
+        PageState expected = PageState::FETCHING;
+        if (page->state.compare_exchange_strong(
+                expected,
+                PageState::ALLOCATED,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            page->data_len = 0;
+        }
+    };
+
+    if (meta->file_size == kUnknownRemoteFileSize) {
+        Aws::S3::Model::HeadObjectRequest head_request;
+        head_request.SetBucket(bucket_name.c_str());
+        head_request.SetKey(key_name);
+
+        auto head_outcome = s3_client.HeadObject(head_request);
+        if (!head_outcome.IsSuccess()) {
+            std::cerr << "[Worker] S3 HeadObject Failed: " << head_outcome.GetError().GetMessage()
+                      << std::endl;
+            rollback_fetching_page();
+            return;
+        }
+
+        const auto content_length = head_outcome.GetResult().GetContentLength();
+        if (content_length < 0) {
+            std::cerr << "[Worker] Invalid HeadObject content length for " << key_name << std::endl;
+            rollback_fetching_page();
+            return;
+        }
+
+        meta->file_size = static_cast<uint64_t>(content_length);
+        if (meta->file_size == 0) {
+            page->data_len = 0;
+            const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
+            page->committed_epoch.store(current_epoch, std::memory_order_release);
+            page->state.store(PageState::READY, std::memory_order_release);
+            return;
+        }
+    }
+
     // 1. 计算 S3 Range
     uint64_t start_byte = page->file_offset;
     uint64_t end_byte = start_byte + config.page_size - 1;
     if (end_byte >= meta->file_size) end_byte = meta->file_size - 1;
-    
+
     // 2. 构造 S3 请求
     Aws::S3::Model::GetObjectRequest request;
     request.SetBucket(bucket_name.c_str());
-    const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
     request.SetKey(key_name);
-    
+
     std::stringstream range_ss;
     range_ss << "bytes=" << start_byte << "-" << end_byte;
     request.SetRange(range_ss.str().c_str());
@@ -3248,15 +3325,7 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
         // std::cout << "[Worker] Read miss resolved for " << key_name << " (" << bytes_read << " bytes)." << std::endl;
     } else {
         std::cerr << "[Worker] S3 GetObject Failed: " << outcome.GetError().GetMessage() << std::endl;
-        // 失败回退：仅允许 FETCHING -> ALLOCATED，避免覆盖并发方已经写入的新状态。
-        PageState expected = PageState::FETCHING;
-        if (page->state.compare_exchange_strong(
-                expected,
-                PageState::ALLOCATED,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-            page->data_len = 0;
-        }
+        rollback_fetching_page();
     }
 }
 
