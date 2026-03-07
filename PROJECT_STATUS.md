@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-06 23:27 CST
-状态: YELLOW（Phase H: H1/H2/H3/H4 与 `H5.a~H5.l` 已完成；当前执行 `H6.a`（稳定性窗口预检与短窗审计）；Phase G 维持门禁冻结；Phase I/J 已建树待执行；`S3Factory` 清理已纳入未来 Phase K）
+更新时间: 2026-03-07 17:14 CST
+状态: YELLOW（Phase H: H1/H2/H3/H4 与 `H5.a~H5.l` 已完成；`H6.b.1.a.2` 已完成并放行，当前执行 `H6.b.1.b`（1 小时等价审计）；Phase G 维持门禁冻结；Phase I/J 已建树待执行；`S3Factory` 清理已纳入未来 Phase K）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -60,7 +60,7 @@
 - 根据人工指令新增并行试点：`H5.i`（形式化规格 + 模型检查 PoC）已完成并通过 Validator，形成原子提交 `c77df15f5d87329268787c6bb889ffe023cfdb41`；该试点为证据增强项，不替代 `H5.h`。
 - `H5.h` 已完成并通过 Validator：提交 `75914a1be9c8368a76afc2787b57809312fc0b76`，`H5H_TOTAL_FINDINGS=8`、`H5H_P0_COUNT=2`、`H5H_RECOMMENDATION=BLOCK_H6`。
 - `H5.l` 已完成并通过 Validator：提交 `ea8343b6f450b120c9cb1388b681bfccb95192c7`，`__H5L_RUN_RC=0`、`__STRESS_PASS=10`、`__STRESS_FAIL=0`、逐轮 `__STRESS_ROUND_<N>_MARKER_OK=1`。
-- 当前执行入口切换为 `H6.a`（稳定性窗口预检与短窗审计）；`H6` 仍未完成，`G1/G2/G3` 继续冻结。
+- 当前执行入口为 `H6.b.1.b`（按 `H6B1_EQUIV_1H_V1` 执行 1 小时等价审计）；`H6` 仍未完成，`G1/G2/G3` 继续冻结。
 
 ## 2. 基线与版本锚点
 - 不可变基线 Tag: `v0.5.0-read-miss-stable`
@@ -131,10 +131,10 @@
 ## 7. 当前工作区状态
 - 已提交最新调度提交：`b7baec8 feat: accept phase E3 and dispatch E4 crc32 task`
 - 当前存在未提交变更：会话易变文件（`.centaur*`、`CODE_MAP.md`、`LESSONS.md`）随运行更新；工作区同时存在 F3 相关源码与调度文档变更。
-- 当前处于 Phase H 执行窗口：H0/H1/H2/H3/H4 与 `H5.a~H5.l` 已完成；当前执行 `H6.b`，推进“10 小时稳定性审计 -> G1/G2/G3 解锁结论”。
+- 当前处于 Phase H 执行窗口：H0/H1/H2/H3/H4 与 `H5.a~H5.l` 已完成；`H6.b.1.a.2` 已完成并放行，当前执行 `H6.b.1.b`，推进“先完成 1 小时等价审计 -> 再进入 `H6.b.2` 10 小时复核”。
 
 ## 8. 下一阶段工作
-- Phase H 优先顺序（P0）：H0/H1/H2（已完成）-> H3.a.2.c（运行闭环已完成，`READY_FOR_H3B`）-> H3.a.2.d（已完成，审计封板通过）-> H3.b（已完成，`READY_FOR_H4`）-> H4（已完成：`timeout/lease=500ms`）-> H5.a~H5.i（已完成）-> H5.h（已完成，结论 `BLOCK_H6`）-> H5.j/H5.k/H5.l（已完成）-> H6.a（已完成）-> H6.b（10 小时长窗审计，当前）。
+- Phase H 优先顺序（P0）：H0/H1/H2（已完成）-> H3.a.2.c（运行闭环已完成，`READY_FOR_H3B`）-> H3.a.2.d（已完成，审计封板通过）-> H3.b（已完成，`READY_FOR_H4`）-> H4（已完成：`timeout/lease=500ms`）-> H5.a~H5.i（已完成）-> H5.h（已完成，结论 `BLOCK_H6`）-> H5.j/H5.k/H5.l（已完成）-> H6.a（已完成）-> H6.b.1.a（已完成）-> H6.b.1.a.1（已完成，`BLOCKED_ENV`）-> H6.b.1.a.2（已完成，`PROCEED_H6B1B`）-> H6.b.1.b（当前）-> H6.b.2（10 小时复核）。
 - H1 执行闭环：H1.1（已完成）-> H1.2 系列（历史分支归档）-> H2（已放行）-> H1.3.b（已完成并提交 `dc3ef20`）。
 - Phase G 解锁顺序：当前策略为“先完成 `H5.j/H5.k/H5.l + H6.a/H6.b` 并形成稳定性结论再判定 G1 放行”；`H5.i` 作为并行证据增强项，不单独触发解锁；G2/G3 仍依赖 G1 与 H6 结论。
 - Phase I（Proposal 5.3）后续顺序：缓存策略基线 -> 最小淘汰原型 -> 预取原型 -> Prometheus 指标 -> 回归脚本。
@@ -1286,3 +1286,187 @@
   - `G1/G2/G3` 解锁前提不变，仍需基于 `H6.b` 的可审计证据作出决策。
 - 架构知识沉淀：
   - 本轮为调度参数调整，不涉及新增架构/协议设计结论，`DESIGN.md` 不追加。
+
+## 92. 本轮 Supervisor 验收记录（2026-03-07 11:58 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-07 00:02:38 +0800）与 Validator 报告（2026-03-07 11:48:42 +0800、11:55:13 +0800），最终结论为 `驳回`。
+- H6.b 验收判定：
+  - 通过项：证据文件齐全且可读，`/tmp/h6b_decision.out` 6 键唯一且字段一致，任务边界满足（未修改 `src/**`、`tests/scripts/**`），封板字段一致（`PATCH_APPLIED=1`、`COMMIT_CREATED=0`、`SEAL_MODE=ANNOTATED_SEAL`、`CARRYOVER_FILES=docs/review/H6B_LONG_WINDOW.md`）。
+  - 不通过项：核心目标“连续 10 小时长窗审计”未达成；`/tmp/h6b_metrics_summary.out` 显示 `H6B_WINDOW_DURATION_SEC=77`，低于 `H6B_WINDOW_TARGET_SEC=36000`，因此不能形成 `G1/G2/G3` 解锁依据。
+- 派工前硬检查（按封板闸门执行）：
+  - `git status --short` 显示当前业务代码无脏改；脏状态集中在文档/任务域（`M DESIGN.md`、`M TASK.md`、`?? docs/review/H6B_LONG_WINDOW.md` 等）。
+  - `git diff --name-only` 显示差异为 `DESIGN.md`、`TASK.md`（检查时点），未发现未封板业务代码改动。
+- 全局风险与技术债登记：
+  - 稳定性结论风险：当前仅短窗证据，不能外推低频抖动与长尾超时行为，继续冻结 `G1/G2/G3`。
+  - 执行面一致性风险：尽管提权复核已确认 `/dev/shm` 可写，但正式结论仍需基于“单次连续 10 小时同执行面”证据，避免多次短窗拼接误判。
+- 调度动作：
+  - `PLAN.md` 已更新：`H6.b` 标记为 `[!]`，新增 `H6.b.1`（`[ ]`）作为唯一下一入口（补齐 10 小时窗口，非盲重试）。
+  - `TASK.md` 下一派工将切换为 `H6.b.1`：在不改业务代码前提下补齐连续 10 小时审计并更新决策文件。
+- 架构知识沉淀：
+  - 本轮反馈以稳定性证据补齐为主，未新增协议级/数据结构级设计内容，`DESIGN.md` 不追加。
+
+## 93. 本轮 Supervisor 调度记录（2026-03-07 12:27 CST）
+- 触发背景：人工要求将当前派工改为“先值守 1 小时版本”，并明确“共享内存相关任务必须提权执行”；同时指出仅修改验收阈值不足以纠正执行行为偏差。
+- 上轮验收读取：
+  - 维持上一轮结论不变：`H6.b` 失败根因为仅完成 `77s` 单轮短窗，未形成连续窗口证据。
+- 调度动作：
+  - `PLAN.md` 已更新：
+    - `H6.b` 保持 `[!]`，阻塞原因改为“先完成 `H6.b.1` 的提权执行面 1 小时值守预演”。
+    - `H6.b.1` 调整为 `[ ]`：单次连续 `3600s` 值守 + 提权执行硬约束。
+    - 新增 `H6.b.2`（`[ ]`）：`H6.b.1` 通过后再补齐单次连续 `10h`（`36000s`）并形成最终 `G1/G2/G3` 解锁建议。
+  - `TASK.md` 已覆写为 `H6.b.1` 一小时值守版：
+    - 从“仅结果约束”升级为“执行框架 + 结果约束”双约束。
+    - 新增循环值守骨架（`while` 到时长门槛）与轮次强制留证（`round_summary` + `window_run` markers）。
+    - 新增提权执行面硬门槛：共享内存相关命令非提权证据无效，并要求留档 `H6B1_EXEC_PLANE=ESCALATED`。
+- 全局风险与技术债登记：
+  - 若只改验收阈值而不改执行框架，Worker 仍可能“跑完单轮即结束”，重复产出短窗证据。
+  - 一小时值守仅用于验证值守能力与执行面稳定，不直接解锁 `G1/G2/G3`；最终解锁仍取决于 `H6.b.2` 的 10 小时连续窗口。
+- 架构知识沉淀：
+  - 本轮为调度与执行契约收敛，不涉及新增架构/协议设计，`DESIGN.md` 不追加。
+
+## 94. 本轮 Supervisor 调度记录（2026-03-07 12:27 CST）
+- 触发背景：人工明确指出“分段/重复脚本执行会重置运行态，不能代表长时间稳定性”；要求设计真正正确的长时间测试。
+- 上轮结论修正：
+  - 取消“1 小时内循环执行五个测试脚本”的思路；该模式主要验证脚本可执行性，不满足运行态连续性目标。
+- 调度动作：
+  - `PLAN.md` 已收敛 `H6.b.1` 语义为：`单 Worker + 单 SHM + 单次连续 1 小时 soak`（提权执行面硬约束保持）。
+  - `TASK.md` 已覆写为长稳设计版：
+    - 删除“五脚本循环/重复 smoke”作为主负载。
+    - 强制一次 Worker 启动与单 SHM 连续窗口，不允许窗口内重启 Worker 或多段拼接。
+    - 主负载改为持续写读回环 + 周期 `recover stats` 采样，聚焦运行态连续性。
+    - 新增机审字段 `H6B1_WORKER_START_COUNT` 与 `H6B1_WORKER_RESTART_DETECTED`，用于判定是否出现运行态重置。
+- 全局风险与技术债登记：
+  - 1 小时 soak 仅验证“长稳执行方法正确 + 基础连续性”；不直接作为 `G1/G2/G3` 解锁依据。
+  - 最终解锁仍依赖 `H6.b.2` 的单次连续 10 小时窗口。
+- 架构知识沉淀：
+  - 本轮为测试方法学修正，不涉及新增业务架构协议，`DESIGN.md` 不追加。
+
+## 95. 本轮 Supervisor 调度记录（2026-03-07 12:27 CST）
+- 触发背景：人工明确要求“本轮不做预演/方法学验证；除时长外应与 H6 完全一致”。
+- 调度口径修正：
+  - 将 `H6.b.1` 从“预演验证”调整为“受时长约束的 H6 等价审计”。
+  - 明确“唯一区别是窗口时长=1小时（3600s）”；命令矩阵、指标口径、决策键、结论产物均与 `H6.b` 保持一致。
+- 调度动作：
+  - `PLAN.md` 已更新：`H6.b.1` 描述改为 H6 等价 1 小时审计；`H6.b.2` 保留为 10 小时补齐复核。
+  - `TASK.md` 已覆写：
+    - 删除“预演/方法学验证”措辞；
+    - 恢复 `H6.b` 一致命令矩阵与决策键（`H6B_*` 六键）；
+    - 保持共享内存相关命令“必须提权执行，非提权证据无效”的硬约束。
+- 全局风险与技术债登记：
+  - 1 小时窗口可作为受限时段下的 H6 等价观测样本，但对低频长尾风险覆盖仍弱于 10 小时窗口；`H6.b.2` 仍用于最终稳定性复核。
+- 架构知识沉淀：
+  - 本轮为调度口径回归，不新增架构协议内容，`DESIGN.md` 不追加。
+
+## 96. 本轮 Supervisor 调度记录（2026-03-07 13:41 CST）
+- 触发背景：针对 `H6.b.1` 语义反复，人工要求将“目标层/流程层/机审层”收敛为单一真相源，避免继续靠自然语言解释。
+- 闭环落地动作：
+  - `TASK.md` 已新增结构化契约块 `[CENTAUR_TASK_CONTRACT]`，固定 `CONTRACT_ID=H6B1_EQUIV_1H_V1`。
+  - 契约固定：
+    - 唯一允许差异为 `WINDOW_TARGET_SEC=3600`；
+    - `FINAL_UNLOCK_ALLOWED=0`；
+    - `H6.b.1` 仅允许 `H6B_RECOMMENDATION=PROCEED_H6B2|KEEP_BLOCKED|BLOCKED_ENV`；
+    - 状态机转移显式化（`SHM probe fail -> BLOCKED_ENV`、不达标 -> `KEEP_BLOCKED`、全部达标 -> `PROCEED_H6B2`），且 `H6B_READY_FOR_G123=0`；
+    - `UNLOCK_G1` 仅允许在 `H6.b.2` 形成。
+  - `PLAN.md` 已改为引用式口径：`H6.b.1` 语义以 `TASK.md` 契约 ID 为准，不再在看板重复重述细节语义。
+- 一致性修复：
+  - 已修正 `TASK.md` 内部冲突：`PROCEED_H6B2` 不再要求 `H6B_READY_FOR_G123=1`，避免与“本轮不允许最终解锁”冲突。
+  - 验收标准新增“契约一致性”硬条款，优先按契约机审。
+- 风险与后续：
+  - 若后续需调整 `H6.b.1` 判定语义，必须升级 `CONTRACT_ID`，并在 `PLAN/PROJECT_STATUS` 仅引用新 ID，禁止并行保留旧语义文本。
+
+## 97. 本轮 Supervisor 验收记录（2026-03-07 14:15 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-07 13:57:10 +0800，后续 14:04:02 勘误）与 Validator 报告（2026-03-07 14:11:58 +0800），最终结论为 `驳回（SEALED_BLOCKED）`。
+- `H6.b.1` 验收判定：
+  - 通过项：证据文件齐全且可读；契约 ID 与决策键一致；提权轨迹覆盖达标；强度门槛达标（`H6B_TOTAL_ROUNDS=5`、`H6B_STATS_SAMPLE_COUNT=6`）；任务边界满足（未修改 `src/**`、`tests/scripts/**`）；封板字段一致（`PATCH_APPLIED=1`、`COMMIT_CREATED=0`、`SEAL_MODE=ANNOTATED_SEAL`、`CARRYOVER_FILES=docs/review/H6B_LONG_WINDOW.md`）。
+  - 不通过项：核心目标未达成（`H6B_WINDOW_DURATION_SEC=384 < H6B_WINDOW_TARGET_SEC=3600`）；执行停止条件偏离“按时长门控停止”（固定轮次后结束）；`H6B_LOCK_WAIT_SAMPLE_COUNT=0` 导致 `H6B_MIN_REGRESSION_OK=0`，无法形成正向稳定性结论。
+- 全局风险与技术债登记：
+  - 执行框架风险：若继续按“固定轮次结束”执行，`H6.b.1` 会重复产出短窗证据，无法满足契约时长门槛。
+  - 指标口径风险：`wait_ms` 样本链路未打通会持续使回归判定位为失败，需先在诊断任务中完成采样链路修复与可审计留证。
+- 调度动作：
+  - `PLAN.md` 已更新：`H6.b.1` 标记为 `[!]`，新增分支 `H6.b.1.a`（诊断修复）与 `H6.b.1.b`（修复后重跑 1h 等价审计）；`H6.b.2` 依赖入口同步切换到 `H6.b.1.b`。
+  - `TASK.md` 下一派工切换为 `H6.b.1.a`，先完成“时长门控 + 采样链路”诊断修复，避免盲目重跑。
+- 架构知识沉淀：
+  - 本轮反馈聚焦执行门控与观测链路问题，不包含新增架构协议/数据结构设计，`DESIGN.md` 不追加。
+
+## 98. 本轮 Supervisor 验收记录（2026-03-07 15:43 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-07T07:17:30Z）与 Validator 报告（2026-03-07T07:37:49Z），最终结论为 `通过（SEALED_BLOCKED）`。
+- `H6.b.1.a` 验收判定：
+  - 通过项：14 个必交证据文件齐全且可读；时长门控成立（`H6B1A_WINDOW_DURATION_SEC=936 >= 900`、`H6B1A_STOP_REASON=duration_target_reached`）；停止规则可审计（`STOP_BASIS=duration_gate`）；任务边界满足（未修改 `src/**`、`tests/scripts/**`）；封板字段一致（`PATCH_APPLIED=1`、`COMMIT_CREATED=0`、`SEAL_MODE=ANNOTATED_SEAL`、`CARRYOVER_FILES=docs/review/H6B_LONG_WINDOW.md,TASK.md`）。
+  - 阻塞结论：`H6B1A_WAIT_SAMPLE_PIPELINE_OK=0`、`H6B1A_READY_FOR_H6B1B=0`、`H6B1A_RECOMMENDATION=KEEP_BLOCKED`；当前 `tachyon_recover stats` 样本中未出现 `wait_ms=<number>`，仅见 `timeout_ms/lease_ms/[Stats][Backpressure]` 字段。
+- 全局风险与技术债登记：
+  - 指标口径风险：若不先统一“锁等待样本键 + 提取规则”，后续 `H6.b.1.b` 1 小时重跑将高概率重复 `LOCK_WAIT_SAMPLE_COUNT=0` 的阻塞结论。
+  - 执行面约束风险：共享内存路径仍对执行面敏感；`/dev/shm` 相关命令需继续固定提权执行并保留命令轨迹审计。
+- 调度动作：
+  - `PLAN.md` 已更新：`H6.b.1.a` 标记为 `[x]`；新增 `H6.b.1.a.1`（`[ ]`，wait 指标口径收敛）；`H6.b.1.b` 调整为 `[!]`（依赖 `H6B1A1_READY_FOR_H6B1B=1`）。
+  - `TASK.md` 下一派工切换为 `H6.b.1.a.1`：先完成 wait 样本键收敛与提取规则定版，再决定是否放行 1 小时等价审计。
+- 架构知识沉淀：
+  - 本轮反馈以指标口径收敛与流程门禁为主，未新增大段架构/协议设计结论，`DESIGN.md` 不追加。
+
+## 99. 本轮 Supervisor 调度纠偏（2026-03-07 15:57 CST）
+- 触发背景：人工追问“为何没有 `wait` 指标”，确认当前阻塞并非“未设置参数”，而是“采样源误配”：执行链路将 `tachyon_recover stats` 输出误当作 `wait` 样本来源。
+- 纠偏结论：
+  - `wait_ms` 属于 `obs_v1` 观测字段，不属于 `stats` 主体输出；`timeout_ms/lease_ms` 为运行配置打印，不能替代锁等待实测值。
+  - `H6.b.1.a.1` 的关键工作应是“先固定样本语义，再做提取规则”，而不是继续扩大扫描范围。
+- 调度动作：
+  - `PLAN.md` 保持不变（任务节点仍为 `H6.b.1.a.1`）。
+  - `TASK.md` 已细化三项硬约束：
+    - 新增观测开关校验留证（`/tmp/h6b1a1_obs_switch.out`）；
+    - 明确 `wait` 样本仅认 `obs_v1.*wait_ms`，`stats` 输出不得充当 `wait` 样本；
+    - 新增 `source_contract` 证据与“非 `OBS_V1_WAIT_MS` 必须排他性论证”的验收条款。
+- 风险与后续：
+  - 若后续仍无法产出 `obs_v1.wait_ms`，必须在 `H6.b.1.a.1` 给出唯一阻塞子因（字段缺失/开关未生效/证据源错误三选一）并停止盲重跑 `H6.b.1.b`。
+
+## 100. 本轮 Supervisor 备忘（2026-03-07 16:00 CST）
+- 人工关注点登记：`250ms`（shim lock timeout）当前仅是 fail-fast 阈值，不是“基准延迟”或分位实测结论。
+- 当前结论：
+  - 在 `obs_v1.wait_ms` 分位证据未齐全前，不对“250ms 是否过高”做结论性判断，也不下发参数调优任务。
+  - 待 `H6.b.1.a.1` 完成并产出可审计 `lock_wait_ms(p50/p95/p99/p99.9)` 后，再组织专门讨论“是否需要下调/分组件差异化阈值”。
+- 触发条件（进入讨论）：
+  - `H6B1A1_WAIT_SAMPLE_PIPELINE_OK=1`
+  - 至少一个连续窗口可回算 `lock_wait_ms` 分位，并与 `DESIGN.md` 既定 SLO 阈值对照。
+
+## 101. 本轮 Supervisor 验收记录（2026-03-07 16:37 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-07 16:04:52 +0800，后续 16:05:24 更正）与 Validator 报告（2026-03-07 16:23:44 +0800），最终结论为 `通过（SEALED_BLOCKED）`。
+- `H6.b.1.a.1` 验收判定：
+  - 通过项：11 个必交证据文件齐全且可读，`/tmp/h6b1a1_decision.out` 为 6 键且各 1 次，任务边界满足（未修改 `src/**`、`tests/scripts/**`），封板字段一致（`PATCH_APPLIED=1`、`COMMIT_CREATED=0`、`SEAL_MODE=ANNOTATED_SEAL`、`CARRYOVER_FILES=docs/review/H6B_LONG_WINDOW.md,TASK.md`）。
+  - 通过项：`docs/review/H6B_LONG_WINDOW.md` 已追加 `H6.b.1.a.1` 小节，候选键扫描、最终采样口径与提取规则、放行建议三部分齐全，且与决策文件一致。
+  - 阻塞结论：`H6B1A1_SOURCE_KEY=OBS_V1_WAIT_MS`、`H6B1A1_EXTRACTION_RULE_OK=1`，但 `H6B1A1_SOURCE_EVIDENCE_OK=0`、`H6B1A1_WAIT_SAMPLE_PIPELINE_OK=0`、`H6B1A1_READY_FOR_H6B1B=0`、`H6B1A1_RECOMMENDATION=BLOCKED_ENV`。
+- 全局风险与技术债登记：
+  - 环境开关风险：观测开关仍为 `__OBS_ENABLE=<UNSET>`，导致 `obs_v1.*wait_ms` 未出现，当前 `H6.b.1.b` 仍无放行依据。
+  - 重跑失效风险：若不先做最小环境解阻，直接进入 `H6.b.1.b` 高概率重复 `LOCK_WAIT` 样本为 0 的阻塞结论。
+- 调度动作：
+  - `PLAN.md` 已更新：`H6.b.1.a.1` 标记为 `[x]`；新增 `H6.b.1.a.2`（`[ ]`，临时导出 `TACHYON_LOCK_OBS_ENABLE=1` 并重跑最小采样窗口）；`H6.b.1.b` 维持 `[!]`（依赖 `H6B1A2_READY_FOR_H6B1B=1`）。
+  - `TASK.md` 下一派工切换为 `H6.b.1.a.2`：先消解 `BLOCKED_ENV` 并验证 `obs_v1.*wait_ms` 样本链路，再决定是否放行 1 小时等价审计。
+- 架构知识沉淀：
+  - 本轮反馈以环境解阻与观测链路收口为主，不包含新增架构协议/数据结构设计，`DESIGN.md` 不追加。
+
+## 102. 本轮 Supervisor 调度微调（2026-03-07 16:54 CST）
+- 触发背景：人工明确反馈“当前推进过慢”，要求提升 Worker 自主性。
+- 调度策略调整（人类闸门生效）：
+  - 保持 `PLAN.md` 任务树不变（当前仍为 `H6.b.1.a.2`），不改变目标与边界；
+  - 将 `TASK.md` 从“命令驱动”改为“目标驱动 + 边界约束 + 证据硬约束”；
+  - 启用 `Autonomy-L1`：允许 Worker 在本轮内自主选择 A/B/C 执行路径、进行多次最小尝试并自行收敛分支，不再等待二次派工。
+- 不变项（防止越界）：
+  - 业务代码边界不变：仍禁止修改 `src/**`、`tests/scripts/**`；
+  - 决策口径不变：`wait` 样本仅认 `obs_v1.*wait_ms`；
+  - 验收格式不变：`/tmp/h6b1a2_decision.out` 六键唯一 + 提交/封板字段一致性。
+- 预期收益：
+  - 将“单轮诊断 + 二轮补充”压缩为“同轮自主收敛”，减少 Supervisor 往返调度开销；
+  - 在不降低审计强度的前提下，提高 `H6.b.1.a.2 -> H6.b.1.b` 的推进速度。
+- 架构知识沉淀：
+  - 本轮为执行策略调整，不涉及新增业务架构协议；`DESIGN.md` 不追加。
+
+## 103. 本轮 Supervisor 验收记录（2026-03-07 17:14 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-07T09:05:26Z）与 Validator 报告（2026-03-07T09:11:44Z），最终结论为 `通过（SEALED_BLOCKED）`。
+- `H6.b.1.a.2` 验收判定：
+  - 通过项：12 个必交证据文件齐全且可读；`/tmp/h6b1a2_decision.out` 为 6 键且各 1 次，键名与枚举值匹配。
+  - 通过项：放行联动条件满足（`H6B1A2_OBS_SWITCH_EFFECTIVE=1`、`H6B1A2_WAIT_SOURCE_EVIDENCE_OK=1`、`H6B1A2_WAIT_SAMPLE_PIPELINE_OK=1`、`H6B1A2_TOTAL_WAIT_SAMPLES=34`）。
+  - 通过项：任务边界满足（未修改 `src/**`、`tests/scripts/**`）；`docs/review/H6B_LONG_WINDOW.md` 已追加 `H6.b.1.a.2` 小节且与结论一致。
+  - 通过项：封板字段一致（`PATCH_APPLIED=1`、`COMMIT_CREATED=0`、`SEAL_MODE=ANNOTATED_SEAL`、`CARRYOVER_FILES=docs/review/H6B_LONG_WINDOW.md,TASK.md`、`RELEASE_DECISION=SEALED_BLOCKED`）。
+- 全局风险与技术债登记：
+  - 执行面依赖风险：沙箱执行面仍会触发 `shm_open failed: Permission denied`；`H6.b.1.b` 必须继续固定提权执行并保留命令轨迹审计。
+  - 流程风险：若跳过本轮封板收口直接推进后续功能，审计边界会混叠；本轮已按“先验收再原子提交”处理。
+- 调度动作：
+  - `PLAN.md` 已更新：`H6.b.1.a.2` 标记为 `[x]`；`H6.b.1.b` 调整为 `[ ]`（当前入口）；`H6.b.1` 从阻塞态切换到待执行态。
+  - `TASK.md` 下一派工切换为 `H6.b.1.b`：按 `CONTRACT_ID=H6B1_EQUIV_1H_V1` 执行单次连续 1 小时等价审计，输出 `H6B_RECOMMENDATION=PROCEED_H6B2|KEEP_BLOCKED|BLOCKED_ENV`。
+- 架构知识沉淀：
+  - 本轮反馈为执行面放行与流程收口，不包含新增架构协议/数据结构设计，`DESIGN.md` 不追加。
