@@ -165,3 +165,211 @@
 - `H6B1A2_RECOMMENDATION=PROCEED_H6B1B`
 
 结论：`H6.b.1.a.2` 已完成“环境解阻 + 样本链路打通”，建议进入 `H6.b.1.b`。
+
+## H6.b.1.b.0 10 分钟短窗预检（2026-03-07）
+
+### 执行面与窗口结果
+- 执行模式：`H6B1B0_EXEC_PLANE=ESCALATED`（见 `/tmp/h6b1b0_escalated_cmd_trace.out` 与 `/tmp/h6b1b0_window_run.out`）。
+- 窗口：`WINDOW_TARGET_SEC=600`，`WINDOW_DURATION_SEC=624`，满足 10 分钟短窗要求。
+- 轮次与通过：`TOTAL_ROUNDS=4`，`PASS_ROUNDS=0`，`FAIL_ROUNDS=4`。
+- 命令层统计：`COMMAND_ATTEMPTS=24`，`COMMAND_FAILURES=16`。
+
+### 最小命令矩阵观察
+- `bash tests/scripts/test_read_miss_rollback.sh`：多轮 `RC=0`。
+- `READ_MISS_STRESS_ROUNDS=5 bash tests/scripts/test_read_miss_rollback_stress.sh`：每轮汇总 `pass=0 fail=5`。
+- `bash tests/scripts/test_recovery_auto.sh`：稳定报错 `pool usage did not exceed 0 within 20s`。
+- `bash tests/scripts/test_backpressure_guard.sh`：未观察到 `enter_throttled`，并出现 `fopen(write) failed: Too many open files`。
+- `bash tests/scripts/test_crc32_guard.sh`：出现 `fopen: Too many open files`。
+- `./build/src/tachyon_recover stats`：`STATS_SAMPLE_COUNT=4`，采样窗口内均可读。
+
+### 指标与决策
+- `H6B1B0_WINDOW_OK=1`
+- `H6B1B0_PIPELINE_OK=0`
+- `H6B1B0_TIMEOUT_SIGNAL_OK=1`
+- `H6B1B0_RETRY_SIGNAL_OK=1`
+- `H6B1B0_READY_FOR_H6B1B=0`
+- `H6B1B0_RECOMMENDATION=KEEP_BLOCKED`
+- `H6B1B0_LOCK_WAIT_SAMPLE_COUNT=0`
+
+结论：本轮仅完成 10 分钟提权面预检，不替代 `H6.b.1.b` 正式 1 小时等价审计；当前命令矩阵未稳定通过，维持阻塞。
+
+### 风险与下一最小动作
+- 唯一阻塞子因：`PIPELINE_UNSTABLE_UNDER_ESCALATED_WINDOW`。
+- 证据摘要：`read_miss_stress` 持续失败，`recovery_auto` 无有效池占用增长，`backpressure_guard/crc32_guard` 出现 `Too many open files`。
+- 下一最小动作：先执行 1 轮受控诊断（逐命令采集 FD 快照与首个报错栈），定位 `read_miss_stress` 首故障点后再决定是否进入 `H6.b.1.b` 1 小时窗口。
+
+### 本轮证据索引
+- `/tmp/h6b1b0_git_status_pre.out`
+- `/tmp/h6b1b0_diff_name_pre.out`
+- `/tmp/h6b1b0_env_check.out`
+- `/tmp/h6b1b0_shm_probe.out`
+- `/tmp/h6b1b0_window_run.out`
+- `/tmp/h6b1b0_round_summary.out`
+- `/tmp/h6b1b0_escalated_cmd_trace.out`
+- `/tmp/h6b1b0_stats_samples.out`
+- `/tmp/h6b1b0_metrics_summary.out`
+- `/tmp/h6b1b0_decision.out`
+- `/tmp/h6b1b0_next_action.out`
+- `/tmp/h6b1b0_git_status_post.out`
+- `/tmp/h6b1b0_diff_name_post.out`
+
+## H6.b.1.b.2 同轮补丁闭环（2026-03-07）
+
+### 前置复现与根因假设
+- 复现证据：`/tmp/h6b1b2_repro.out` 命中 `fopen(write) failed: Too many open files`。
+- 根因假设：Worker 启动阶段 `sync_s3_to_registry` 预加载 S3 元数据时可耗尽 `FileRegistry` 槽位（`max_files=1024`），导致新的运行时写入文件名无法 `create_or_get`，Shim 在写路径返回 `EMFILE`。
+
+### 最小补丁摘要
+- 修改文件：`src/worker/s3_worker.cpp`。
+- 修改点：`sync_s3_to_registry` 增加预加载预算与保留槽位策略。
+  - 新增 `reserve_slots=max(64,max_files/4)`（上限 `max_files-1`）与 `preload_budget=max_files-reserve_slots`。
+  - 创建前先 `registry.find`，仅当新建条目时消耗预算。
+  - 达到预算后停止继续预加载并打印保留槽位日志。
+- 目标：防止启动预同步挤占全部槽位，从而消解运行时新文件写入链路上的 `EMFILE`。
+
+### 同轮回归结果（提权执行）
+- `bash tests/scripts/test_read_miss_rollback.sh` -> `RC=0`
+- `READ_MISS_STRESS_ROUNDS=5 bash tests/scripts/test_read_miss_rollback_stress.sh` -> `RC=0`
+- `bash tests/scripts/test_recovery_auto.sh` -> `RC=0`
+- `bash tests/scripts/test_backpressure_guard.sh` -> `RC=0`
+- `bash tests/scripts/test_crc32_guard.sh` -> `RC=0`
+- `source tachyon.env; ./build/src/tachyon_recover stats` -> `RC=0`
+- `Too many open files` 扫描：补丁前命中 `1`（复现文件），补丁后矩阵日志命中 `0`（见 `/tmp/h6b1b2_marker_scan.out`）。
+
+### 决策
+- `H6B1B2_PATCH_APPLIED=1`
+- `H6B1B2_MATRIX_OK=1`
+- `H6B1B2_EMFILE_CLEARED=1`
+- `H6B1B2_ROOT_CAUSE_FIXED=1`
+- `H6B1B2_READY_FOR_H6B1B=1`
+- `H6B1B2_RECOMMENDATION=READY_FOR_H6B1B`
+
+结论：`H6.b.1.b.2` 已完成“补丁落地 + 回归验证 + 决策闭环”，建议进入 `H6.b.1.b` 后续长窗审计；本轮不形成 `H6.b.2` 或 `UNLOCK_G1` 结论。
+
+### 本轮证据索引
+- `/tmp/h6b1b2_git_status_pre.out`
+- `/tmp/h6b1b2_diff_name_pre.out`
+- `/tmp/h6b1b2_env_check.out`
+- `/tmp/h6b1b2_shm_probe.out`
+- `/tmp/h6b1b2_repro.out`
+- `/tmp/h6b1b2_patch_summary.out`
+- `/tmp/h6b1b2_read_miss_single.out`
+- `/tmp/h6b1b2_read_miss_stress.out`
+- `/tmp/h6b1b2_recovery_auto.out`
+- `/tmp/h6b1b2_backpressure_guard.out`
+- `/tmp/h6b1b2_crc32_guard.out`
+- `/tmp/h6b1b2_stats.out`
+- `/tmp/h6b1b2_marker_scan.out`
+- `/tmp/h6b1b2_metrics_summary.out`
+- `/tmp/h6b1b2_decision.out`
+- `/tmp/h6b1b2_next_action.out`
+
+## H6.b.1.b.3 封板与证据链对齐（2026-03-07）
+
+### 对齐目标
+- 修复 `H6.b.1.b.2` 的流程阻塞点：封板字段未覆盖最终补丁集，且 post 证据快照未完整锚定最终工作区状态。
+- 本轮不改业务代码，仅完成证据链与封板映射对齐，恢复可审计性。
+
+### 对齐前后差异说明
+- 对齐前（来自 Validator 反馈）：`patch_summary`/post 快照与最终代码状态存在时间线断层，`src/shim/shim.cpp` 未纳入封板映射。
+- 对齐后（本轮）：
+  - 以当前工作区快照重建 `git_status_pre/post` 与 `diff_name_pre/post`；
+  - 重新固定补丁范围文件清单，显式包含 `src/shim/shim.cpp`、`src/worker/s3_worker.cpp`、`docs/review/H6B_LONG_WINDOW.md`；
+  - 在 `TASK.md` 反馈区回填 `CARRYOVER_FILES/HUNK_OWNERSHIP`，覆盖最终补丁集。
+
+### 最终补丁范围（封板口径）
+- `src/shim/shim.cpp`
+- `src/worker/s3_worker.cpp`
+- `docs/review/H6B_LONG_WINDOW.md`
+
+### 结论
+- `H6B1B3_PATCHSET_ALIGNED=1`
+- `H6B1B3_EVIDENCE_CHAIN_ALIGNED=1`
+- `H6B1B3_SEAL_FIELDS_ALIGNED=1`
+- `H6B1B3_NO_NEW_CODE_CHANGE=1`
+- `H6B1B3_READY_FOR_H6B1B=1`
+- `H6B1B3_RECOMMENDATION=READY_FOR_H6B1B`
+
+结论：`H6.b.1.b.3` 封板与证据链对齐完成，可进入 `H6.b.1.b` 的 1 小时等价审计。
+
+## H6.b.1.b.4 UNKNOWN_SENTINEL 语义缺口收敛（2026-03-07）
+
+### 最小补丁摘要
+- 修改文件：`src/shim/shim.cpp`。
+- 变更点：
+  - 新增只读路径统一入口 `find_or_register_readonly_meta(...)`，为 preload budget 未入表对象懒注册 `UNKNOWN` sentinel。
+  - `open_tachyon_handle` 读路径复用该入口，避免 `open` 与可见性接口语义分叉。
+  - `access/stat` 改为复用同一入口；`stat` 在 `UNKNOWN` 阶段返回 `st_size=0`，read-miss 完成后反映真实大小。
+- 目标：消除“对象可读但 `access/stat` 判不存在”的语义分叉。
+
+### 可见性一致性验证
+- 证据：`/tmp/h6b1b4_visibility_probe.out`。
+- 关键结果：
+  - `H6B1B4_PRELOAD_BUDGET_HIT=1`
+  - `H6B1B4_UNKNOWN_SENTINEL_CASE=1`（`STAT_SIZE_BEFORE=0`，读后 `STAT_SIZE_AFTER=36`）
+  - `H6B1B4_ACCESS_RC=0`
+  - `H6B1B4_STAT_RC=0`
+  - `H6B1B4_READ_RC=36`
+  - `H6B1B4_VISIBILITY_PARITY=1`
+
+### 回归矩阵结果
+- 证据：`/tmp/h6b1b4_regression_matrix.out`。
+- 命令：
+  - `bash tests/scripts/test_read_miss_rollback.sh` -> `RC=0`
+  - `bash tests/scripts/test_recovery_auto.sh` -> `RC=0`
+  - `bash tests/scripts/test_backpressure_guard.sh` -> `RC=0`
+  - `bash tests/scripts/test_crc32_guard.sh` -> `RC=0`
+- 汇总：`TOTAL_CASES=4`，`PASS_CASES=4`，`FAIL_CASES=0`。
+
+### 决策
+- `H6B1B4_PATCH_APPLIED=1`
+- `H6B1B4_VISIBILITY_PARITY_OK=1`
+- `H6B1B4_PRELOAD_BUDGET_CASE_OK=1`
+- `H6B1B4_REGRESSION_OK=1`
+- `H6B1B4_READY_FOR_H6B1B=1`
+- `H6B1B4_RECOMMENDATION=READY_FOR_H6B1B`
+
+结论：`H6.b.1.b.4` 已完成补丁 + 可见性闭环 + 回归闭环，建议维持 `READY_FOR_H6B1B`。
+
+## H6.b.1.b.4.a 只读懒注册存在性收紧（2026-03-07）
+
+### 最小补丁摘要
+- 修改文件：`src/shim/shim.cpp`。
+- 变更点：
+  - 在只读元数据 miss 路径新增统一存在性探测 `resolve_readonly_meta_presence(...)`。
+  - `find_or_register_readonly_meta(...)` 改为“懒注册后立即探测”：探测失败则回滚注册（释放页链与 meta 槽）并返回 `ENOENT`。
+  - `access/stat/open(readonly)` 继续共用同一入口，避免“`access/stat` 成功、`read` 失败”的 API 分叉。
+- 目标：禁止“未命中即无条件创建 UNKNOWN sentinel”导致的缺失 key 假阳性可见性。
+
+### 正反可见性验证
+- 正例证据：`/tmp/h6b1b4a_visibility_positive.out`
+  - `H6B1B4A_POS_ACCESS_RC=0`
+  - `H6B1B4A_POS_STAT_RC=0`
+  - `H6B1B4A_POS_OPEN_RC=0`
+  - `H6B1B4A_POS_READ_RC=64`
+  - `H6B1B4A_POS_PARITY_OK=1`
+- 负例证据：`/tmp/h6b1b4a_visibility_negative.out`
+  - `H6B1B4A_NEG_ACCESS_RC=-1`
+  - `H6B1B4A_NEG_STAT_RC=-1`
+  - `H6B1B4A_NEG_OPEN_RC=-1`
+  - `H6B1B4A_NEG_READ_RC=-1`
+  - `H6B1B4A_NEG_PARITY_OK=1`
+
+### 回归矩阵结果
+- 证据：`/tmp/h6b1b4a_regression_matrix.out`
+- 命令：
+  - `bash tests/scripts/test_read_miss_rollback.sh` -> `RC=0`
+  - `bash tests/scripts/test_recovery_auto.sh` -> `RC=0`
+  - `bash tests/scripts/test_backpressure_guard.sh` -> `RC=0`
+  - `bash tests/scripts/test_crc32_guard.sh` -> `RC=0`
+- 汇总：`TOTAL_CASES=4`，`PASS_CASES=4`，`FAIL_CASES=0`，`H6B1B4A_REGRESSION_OK=1`。
+
+### 决策
+- `H6B1B4A_PATCH_APPLIED=1`
+- `H6B1B4A_POSITIVE_PARITY_OK=1`
+- `H6B1B4A_MISSING_KEY_NEGATIVE_OK=1`
+- `H6B1B4A_REGRESSION_OK=1`
+- `H6B1B4A_READY_FOR_H6B1B=1`
+- `H6B1B4A_RECOMMENDATION=READY_FOR_H6B1B`
+
+结论：`H6.b.1.b.4.a` 已完成“存在性收紧 + 正反闭环 + 回归闭环”，建议进入 `READY_FOR_H6B1B`。

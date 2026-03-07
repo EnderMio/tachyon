@@ -1,6 +1,6 @@
 # DESIGN
 
-更新时间: 2026-03-06 18:40 CST
+更新时间: 2026-03-07 20:40 CST
 
 ## 1. Per-File RW-Lock 基础设施设计沉淀（来自 E1 验收）
 
@@ -568,3 +568,112 @@
 ### 21.3 调度落地规则
 - Supervisor 在 `PLAN.md` 中将修复分支显式建树（`H5.j/H5.k/H5.l`），并将 `H6` 阻塞原因从“未 review”切换为“P0/P1 修复未完成”。
 - Validator 对 `H6` 放行审查时，需明确复核上述契约是否闭环，不允许仅以“语法通过 + RC=0”替代质量闸门。
+
+## 22. H5.k 背压断言上下文绑定契约（来自 2026-03-06 22:41 CST 验收）
+
+### 22.1 判定绑定规则（硬约束）
+- `tests/scripts/test_backpressure_guard.sh` 中的 `release/timeout` 判定必须绑定本次写请求上下文三元组：
+  - `RUN_ID`
+  - `WRITE_TARGET`
+  - `request_tag`
+- 判定输入必须先经过三元组过滤，仅允许基于“本次请求命中的上下文行”做结论；禁止直接对全量日志做宽松 grep 判定。
+
+### 22.2 机审标记与失败语义
+- 成功路径必须输出上下文绑定断言通过标记：
+  - `__BP_CONTEXT_ASSERT_RESULT=上下文强绑定断言通过`
+  - `__BP_CONTEXT_ASSERT_PASS=1`
+- 失败路径必须输出失败标记并 `exit 1`：
+  - `__BP_CONTEXT_ASSERT_RESULT=上下文强绑定断言失败`
+  - `__BP_CONTEXT_ASSERT_FAIL=1`
+
+### 22.3 对 H6 放行审查的约束
+- `H6` 前置审查中，Validator 必须复核“命中三元组上下文 + `event=release|timeout` + 上下文断言 PASS”三联证据，不能仅以脚本 `RC=0` 作为放行条件。
+- 若执行面存在 `/dev/shm` 权限限制导致假阴性，须先切换到可访问 `/dev/shm` 的执行面再做契约判定。
+
+## 23. H5.l 压测逐轮 marker 闭环契约（来自 2026-03-06 23:25 CST 验收）
+
+### 23.1 PASS 计数硬约束
+- `tests/scripts/test_read_miss_rollback_stress.sh` 的单轮 `PASS` 计数必须满足“返回码与 marker 同轮闭环”：
+  - `rc=0`
+  - `__FIRST_READ_FAILED=1`
+  - `__GREP_OK=1`
+  - `__CMP_OK=1`
+  - PASS 文案命中（兼容 canonical/legacy）
+- 任一条件缺失时，该轮必须判定为失败且不可计入聚合 `PASS`。
+
+### 23.2 逐轮机审输出契约
+- 每轮必须输出最小机审字段：
+  - `__STRESS_ROUND_<N>_RC`
+  - `__STRESS_ROUND_<N>_FIRST_READ_FAILED`
+  - `__STRESS_ROUND_<N>_GREP_OK`
+  - `__STRESS_ROUND_<N>_CMP_OK`
+  - `__STRESS_ROUND_<N>_PASS_MARKER_OK`
+  - `__STRESS_ROUND_<N>_MARKER_OK`
+  - `__STRESS_ROUND_<N>_RESULT`
+- 聚合结果必须与逐轮字段一致（`__STRESS_PASS/__STRESS_FAIL/__STRESS_SKIP` 可由逐轮可复算）。
+
+### 23.3 文案兼容与后续收敛
+- 当前允许 PASS 文案双分支兼容（canonical/legacy）以避免脚本因日志文案迁移产生误判。
+- 后续若 single-run 脚本统一 canonical 文案，可删除 legacy fallback，但必须同步更新 `H6` 审查口径与回归脚本证据规则。
+
+## 24. FileRegistry 容量触顶与 `EMFILE` 语义契约（来自 2026-03-07 18:09 CST Validator 补充）
+
+### 24.1 故障链路定义（固定口径）
+- 当前实现中 `TACHYON_MAX_FILES=1024`（`tachyon.env`）是 FileRegistry 容量上限；触顶后新文件注册会失败（`file_free_head == NULL_OFFSET`）。
+- Shim 在 create/write 路径会将该类注册失败映射为 `EMFILE`，外显日志通常为 `Too many open files`。
+- Worker 启动阶段会执行 S3 对象到 FileRegistry 的批量同步；当同步后接近或达到上限时，新文件名写入会快速触发上述失败链路。
+
+### 24.2 触发条件判定（与时长解耦）
+- 该问题本质是容量阈值触发，不是“长任务专属问题”。
+- 触发近似条件：
+  - `已同步对象数 + 本轮新增唯一文件名数 >= TACHYON_MAX_FILES`。
+- 因此长窗审计仅提高触发概率；短窗也可能在“启动即接近上限”时立即触发。
+
+### 24.3 诊断与调度约束
+- 在 `H6` 稳定性审计中，出现 `Too many open files` 时必须先判定是否为 FileRegistry 触顶，不得直接等价为 OS 级 FD 泄漏。
+- 受控诊断最小证据集：
+  - 每条命令前的 FD 快照；
+  - `read_miss_stress` 首错误栈；
+  - worker 日志中的 `Synced <N> files from S3` 与失败时刻对齐证据。
+- 若容量触顶证据成立，应优先回写 `KEEP_BLOCKED` 并下发容量/生命周期根因任务；禁止直接推进 `H6.b.1.b` 1 小时等价审计盲重跑。
+
+## 25. Preload Budget 下对象可见性修复契约（来自 H6.b.1.b.2 同轮修复）
+
+### 25.1 问题定义（固定口径）
+- 当 Worker 启动阶段命中 metadata preload budget 时，部分已存在于 S3 的对象不会进入 SHM 元数据表。
+- 若后续读路径仅依赖已注册元数据，用户会看到“对象在 S3 存在，但 Tachyon 读返回 `ENOENT`”的功能性回退。
+
+### 25.2 读路径懒注册协议
+- `shim` 在只读打开路径 `find` 未命中时，允许执行 `create_or_get` 创建占位元数据，并将 `file_size` 标记为 `UNKNOWN_SENTINEL`。
+- `worker::handle_read_miss` 识别 `UNKNOWN_SENTINEL` 后必须先 `HeadObject` 获取真实 `ContentLength`，再执行 `GetObject` 读取并回填 `meta->file_size`。
+- 对空对象（`ContentLength=0`）可直接置 `READY + data_len=0`，但仍需完成元数据状态回填，避免后续路径重复误判。
+
+### 25.3 调用语义约束
+- `shim_fread` 在 `UNKNOWN_SENTINEL` 状态下不得提前按“已知 file_size”做 EOF 截断；需等待首轮 read-miss 回填真实大小后再按边界读取。
+- `access/stat/fseek(SEEK_END)` 对未知大小占位元数据必须执行保护分支，禁止泄露错误大小语义或产生伪成功。
+
+### 25.4 审计与放行规则
+- 命中 preload budget 时，回归必须验证“pre-existing key 可读 + 可被 recover list 观察到”（不再接受 `ENOENT`）。
+- 该修复属于可见性与读路径语义修复，不直接构成 `H6.b.2` 或 `UNLOCK_G1` 的放行依据。
+
+## 26. 只读懒注册存在性约束契约（来自 H6.b.1.b.4 Validator 驳回）
+
+### 26.1 问题定义（固定口径）
+- `find_or_register_readonly_meta` 若在 `find` 未命中后无条件 `create_or_get`，会让真实缺失对象被注册为 `UNKNOWN_SENTINEL`。
+- 当 `access/stat/open(readonly)` 共用该路径时，会出现“`access/stat` 成功但 `read` 失败”的假阳性可见性。
+
+### 26.2 协议约束（硬约束）
+- UNKNOWN sentinel 只允许在“存在性受控”前提下创建，至少满足以下之一：
+  - 命中 preload 索引/预算内对象集合；
+  - 远端存在性探测成功（例如 HEAD 成功）。
+- 对真实缺失对象，`access/stat/open(readonly)` 必须保持 `ENOENT`，不得通过懒注册兜底。
+
+### 26.3 调用路径一致性规则
+- `access/stat/open(readonly)` 必须共享同一存在性判定结果，禁止出现单 API 特判导致的语义分叉。
+- `read_miss` 仅负责“已确认存在对象”的大小回填与内容拉取，不承担“对象是否存在”的默认放行职责。
+
+### 26.4 测试与放行约束
+- 可见性回归必须同时包含：
+  - 正例：preload budget 命中对象的 `access/stat/open/read` 一致性；
+  - 负例：随机缺失 key 的 `access/stat/open/read` 一致性（预期统一 `ENOENT`/失败）。
+- 若负例出现“可见但不可读”，一票否决当前轮放行，不得进入 `H6.b.1.b` 长窗审计。
