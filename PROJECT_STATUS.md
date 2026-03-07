@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-07 17:14 CST
-状态: YELLOW（Phase H: H1/H2/H3/H4 与 `H5.a~H5.l` 已完成；`H6.b.1.a.2` 已完成并放行，当前执行 `H6.b.1.b`（1 小时等价审计）；Phase G 维持门禁冻结；Phase I/J 已建树待执行；`S3Factory` 清理已纳入未来 Phase K）
+更新时间: 2026-03-07 17:24 CST
+状态: YELLOW（Phase H: H1/H2/H3/H4 与 `H5.a~H5.l` 已完成；`H6.b.1.a.2` 已完成并放行，当前执行 `H6.b.1.b.0`（工作时段 10 分钟短窗预检）；Phase G 维持门禁冻结；Phase I/J 已建树待执行；`S3Factory` 清理已纳入未来 Phase K）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -60,7 +60,7 @@
 - 根据人工指令新增并行试点：`H5.i`（形式化规格 + 模型检查 PoC）已完成并通过 Validator，形成原子提交 `c77df15f5d87329268787c6bb889ffe023cfdb41`；该试点为证据增强项，不替代 `H5.h`。
 - `H5.h` 已完成并通过 Validator：提交 `75914a1be9c8368a76afc2787b57809312fc0b76`，`H5H_TOTAL_FINDINGS=8`、`H5H_P0_COUNT=2`、`H5H_RECOMMENDATION=BLOCK_H6`。
 - `H5.l` 已完成并通过 Validator：提交 `ea8343b6f450b120c9cb1388b681bfccb95192c7`，`__H5L_RUN_RC=0`、`__STRESS_PASS=10`、`__STRESS_FAIL=0`、逐轮 `__STRESS_ROUND_<N>_MARKER_OK=1`。
-- 当前执行入口为 `H6.b.1.b`（按 `H6B1_EQUIV_1H_V1` 执行 1 小时等价审计）；`H6` 仍未完成，`G1/G2/G3` 继续冻结。
+- 当前执行入口为 `H6.b.1.b.0`（工作时段短窗预检，验证执行面与证据链）；`H6` 仍未完成，`G1/G2/G3` 继续冻结。
 
 ## 2. 基线与版本锚点
 - 不可变基线 Tag: `v0.5.0-read-miss-stable`
@@ -131,10 +131,10 @@
 ## 7. 当前工作区状态
 - 已提交最新调度提交：`b7baec8 feat: accept phase E3 and dispatch E4 crc32 task`
 - 当前存在未提交变更：会话易变文件（`.centaur*`、`CODE_MAP.md`、`LESSONS.md`）随运行更新；工作区同时存在 F3 相关源码与调度文档变更。
-- 当前处于 Phase H 执行窗口：H0/H1/H2/H3/H4 与 `H5.a~H5.l` 已完成；`H6.b.1.a.2` 已完成并放行，当前执行 `H6.b.1.b`，推进“先完成 1 小时等价审计 -> 再进入 `H6.b.2` 10 小时复核”。
+- 当前处于 Phase H 执行窗口：H0/H1/H2/H3/H4 与 `H5.a~H5.l` 已完成；`H6.b.1.a.2` 已完成并放行，当前执行 `H6.b.1.b.0`，推进“先完成短窗预检 -> 再执行 `H6.b.1.b` 1 小时等价审计 -> 再进入 `H6.b.2` 10 小时复核”。
 
 ## 8. 下一阶段工作
-- Phase H 优先顺序（P0）：H0/H1/H2（已完成）-> H3.a.2.c（运行闭环已完成，`READY_FOR_H3B`）-> H3.a.2.d（已完成，审计封板通过）-> H3.b（已完成，`READY_FOR_H4`）-> H4（已完成：`timeout/lease=500ms`）-> H5.a~H5.i（已完成）-> H5.h（已完成，结论 `BLOCK_H6`）-> H5.j/H5.k/H5.l（已完成）-> H6.a（已完成）-> H6.b.1.a（已完成）-> H6.b.1.a.1（已完成，`BLOCKED_ENV`）-> H6.b.1.a.2（已完成，`PROCEED_H6B1B`）-> H6.b.1.b（当前）-> H6.b.2（10 小时复核）。
+- Phase H 优先顺序（P0）：H0/H1/H2（已完成）-> H3.a.2.c（运行闭环已完成，`READY_FOR_H3B`）-> H3.a.2.d（已完成，审计封板通过）-> H3.b（已完成，`READY_FOR_H4`）-> H4（已完成：`timeout/lease=500ms`）-> H5.a~H5.i（已完成）-> H5.h（已完成，结论 `BLOCK_H6`）-> H5.j/H5.k/H5.l（已完成）-> H6.a（已完成）-> H6.b.1.a（已完成）-> H6.b.1.a.1（已完成，`BLOCKED_ENV`）-> H6.b.1.a.2（已完成，`PROCEED_H6B1B`）-> H6.b.1.b.0（当前）-> H6.b.1.b（1 小时等价审计）-> H6.b.2（10 小时复核）。
 - H1 执行闭环：H1.1（已完成）-> H1.2 系列（历史分支归档）-> H2（已放行）-> H1.3.b（已完成并提交 `dc3ef20`）。
 - Phase G 解锁顺序：当前策略为“先完成 `H5.j/H5.k/H5.l + H6.a/H6.b` 并形成稳定性结论再判定 G1 放行”；`H5.i` 作为并行证据增强项，不单独触发解锁；G2/G3 仍依赖 G1 与 H6 结论。
 - Phase I（Proposal 5.3）后续顺序：缓存策略基线 -> 最小淘汰原型 -> 预取原型 -> Prometheus 指标 -> 回归脚本。
@@ -1470,3 +1470,15 @@
   - `TASK.md` 下一派工切换为 `H6.b.1.b`：按 `CONTRACT_ID=H6B1_EQUIV_1H_V1` 执行单次连续 1 小时等价审计，输出 `H6B_RECOMMENDATION=PROCEED_H6B2|KEEP_BLOCKED|BLOCKED_ENV`。
 - 架构知识沉淀：
   - 本轮反馈为执行面放行与流程收口，不包含新增架构协议/数据结构设计，`DESIGN.md` 不追加。
+
+## 104. 本轮 Supervisor 人类闸门微调（2026-03-07 17:24 CST）
+- 触发背景：人工提出“当前处于工作时段，不应阻塞在 1 小时长窗执行”。
+- 调度策略调整：
+  - 保持 `H6.b.1` 最终目标不变（仍需完成 `CONTRACT_ID=H6B1_EQUIV_1H_V1` 的 1 小时等价审计）。
+  - 新增前置任务 `H6.b.1.b.0`（10 分钟短窗预检）：仅验证提权执行面稳定性、证据链完整性与回填格式一致性，不替代正式 `H6.b.1.b`。
+  - `H6.b.1.b` 调整为依赖 `H6B1B0_RECOMMENDATION=READY_FOR_H6B1B` 后执行，避免在工作时段长时间占用执行窗口。
+- 风险与约束：
+  - `H6.b.1.b.0` 不产生解锁结论，不得映射为 `PROCEED_H6B2` 或 `UNLOCK_G1`。
+  - 若短窗预检失败，必须输出唯一阻塞子因与下一最小动作，禁止直接跳转到 1 小时任务盲重跑。
+- 架构知识沉淀：
+  - 本轮为执行节奏微调，不涉及新增架构协议/数据结构设计，`DESIGN.md` 不追加。
