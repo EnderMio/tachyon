@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-03-07 17:24 CST
+更新时间: 2026-03-07 21:19 CST
 
 ## 状态图例
 - `[ ]` 待执行
@@ -10,7 +10,7 @@
 
 ## 当前关键路径（P0）
 - `H1.2.e.2` 根因闭环、`H2` 测试侧收敛与 `H1.3.b` 证据收口已完成（`dc3ef20` 已原子提交 CRC 写前失效补丁）。
-- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4(已完成, timeout=lease=500ms + 20/20通过 + timeout命中0) -> H5.a/H5.b/H5.c(已完成) -> H5.d/H5.e(已完成) -> H5.f(已完成:SEAL_PATCH_VERIFIED) -> H5.g(已完成:NON_ENV_CONSTANTS_LOCKED) -> H5.g.1(已完成:COMMITTED/f7ad573) -> H5.i(已完成:FORMAL_POC/c77df15) -> H5.h(已完成:TEST_REVIEW/75914a1) -> H5.j(已完成:CONTENT_ASSERT/475e298) -> H5.k(已完成:REQUEST_CONTEXT_BIND/d0ee25f) -> H5.l(已完成:STRESS_MARKER_GATE/ea8343b) -> H6.a(已完成:SHORT_WINDOW_AUDIT/a4202cb) -> H6.b(稳定性门禁) -> H6.c(unit/internal integration 后置评估) -> J3(benchmarks 评估与报告)`（当前执行 H6.b.1.b.0：10 分钟短窗预检，白天先验证执行面与证据链）
+- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4(已完成, timeout=lease=500ms + 20/20通过 + timeout命中0) -> H5.a/H5.b/H5.c(已完成) -> H5.d/H5.e(已完成) -> H5.f(已完成:SEAL_PATCH_VERIFIED) -> H5.g(已完成:NON_ENV_CONSTANTS_LOCKED) -> H5.g.1(已完成:COMMITTED/f7ad573) -> H5.i(已完成:FORMAL_POC/c77df15) -> H5.h(已完成:TEST_REVIEW/75914a1) -> H5.j(已完成:CONTENT_ASSERT/475e298) -> H5.k(已完成:REQUEST_CONTEXT_BIND/d0ee25f) -> H5.l(已完成:STRESS_MARKER_GATE/ea8343b) -> H6.a(已完成:SHORT_WINDOW_AUDIT/a4202cb) -> H6.b(稳定性门禁) -> H6.c(unit/internal integration 后置评估) -> J3(benchmarks 评估与报告)`（当前执行 H6.b.1.b.5：测试体系加固，补齐 `access/stat/open/read` 一致性机审断言与边界场景）
 - `G1/G2/G3` 维持门禁冻结（`H6` 稳定性窗口尚未完成；需通过 `H6.a/H6.b` 后再评估解锁，`unit/internal integration` 与 `benchmarks` 评估后置）
 
 ## Phase A: 基线稳定性（已完成）
@@ -112,13 +112,19 @@
   - [x] H5.l: 修复至少 1 项 P1（优先 `test_read_miss_rollback_stress.sh` per-round marker 校验），提交“降低假阳性/假阴性”的可审计证据。（已完成：提交 `ea8343b6f450b120c9cb1388b681bfccb95192c7`，Validator 通过，`H5L_RECOMMENDATION=PROCEED_H6A`）
 - [ ] H6: 完成连续稳定性窗口审计（建议 10 小时）并出具是否解除 G1/G2/G3 阻塞的结论。（`H6.a` 已通过并放行 `H6.b`；不以前置要求 `unit/internal integration/benchmarks` 全量评估）
   - [x] H6.a: 完成稳定性窗口预检与短窗审计（构建 + 最小回归 + 指标留档），输出是否具备进入 `H6.b` 长窗审计的前置条件。（已完成：提交 `a4202cb000d01b57a0c2f0f1964c007fb0da8da7`，`H6A_RECOMMENDATION=PROCEED_H6B`）
-  - [!] H6.b: 在 `H6.a` 放行后执行连续 10 小时审计，提交分位延迟/timeout/retry 汇总与 `G1/G2/G3` 解锁建议。（阻塞：`H6.b.1.b` 尚未完成，当前先执行 `H6.b.1.b.0` 短窗预检）
-    - [!] H6.b.1: 在同一提权执行面执行“受时长约束的 H6 等价审计”（目标 `3600s`），语义以 `TASK.md` 的 `[CENTAUR_TASK_CONTRACT] CONTRACT_ID=H6B1_EQUIV_1H_V1` 为准；共享内存相关命令必须提权执行，非提权证据无效。（阻塞：待 `H6.b.1.b.0` 通过后进入正式 1h 审计）
+  - [!] H6.b: 在 `H6.a` 放行后执行连续 10 小时审计，提交分位延迟/timeout/retry 汇总与 `G1/G2/G3` 解锁建议。（阻塞：`H6.b.1.b` 尚未完成，当前先完成 `H6.b.1.b.5` 测试体系加固）
+    - [!] H6.b.1: 在同一提权执行面执行“受时长约束的 H6 等价审计”（目标 `3600s`），语义以 `TASK.md` 的 `[CENTAUR_TASK_CONTRACT] CONTRACT_ID=H6B1_EQUIV_1H_V1` 为准；共享内存相关命令必须提权执行，非提权证据无效。（阻塞：`H6.b.1.b.5` 未完成）
       - [x] H6.b.1.a: 先完成“时长门控 + 采样链路”诊断修复（不改 `src/**`、`tests/scripts/**`）：显式证明停止条件为 `now-start>=TARGET_SEC`（`H6.b.1.b` 中为 `3600`），并修复 `wait_ms` 样本提取口径；输出最小复验证据与阻塞/放行结论。（已完成：`H6B1A_WINDOW_DURATION_SEC=936`、`H6B1A_STOP_REASON=duration_target_reached`、`H6B1A_RECOMMENDATION=KEEP_BLOCKED`）
       - [x] H6.b.1.a.1: 在不改 `src/**`、`tests/scripts/**` 前提下完成“wait 指标键口径收敛”：定位 `tachyon_recover stats` 可稳定提取的锁等待样本键（`wait_ms` 或等价替代键），更新提取规则与机审说明，并给出 `H6B1A1_READY_FOR_H6B1B=<0|1>` 决策。（已完成：`H6B1A1_SOURCE_KEY=OBS_V1_WAIT_MS`、`H6B1A1_EXTRACTION_RULE_OK=1`、`H6B1A1_READY_FOR_H6B1B=0`、`H6B1A1_RECOMMENDATION=BLOCKED_ENV`）
       - [x] H6.b.1.a.2: 在不改 `src/**`、`tests/scripts/**` 前提下执行最小环境解阻：执行链路内临时导出 `TACHYON_LOCK_OBS_ENABLE=1`，重跑最小采样窗口并仅校验 `obs_v1.*wait_ms` 产出，输出 `H6B1A2_READY_FOR_H6B1B=<0|1>`。（已完成：`H6B1A2_OBS_SWITCH_EFFECTIVE=1`、`H6B1A2_WAIT_SOURCE_EVIDENCE_OK=1`、`H6B1A2_WAIT_SAMPLE_PIPELINE_OK=1`、`H6B1A2_READY_FOR_H6B1B=1`、`H6B1A2_RECOMMENDATION=PROCEED_H6B1B`）
-      - [ ] H6.b.1.b.0: 工作时段短窗预检（目标 `600s`）：在不改 `src/**`、`tests/scripts/**` 前提下，先验证提权执行面稳定性与证据链完整性，输出 `H6B1B0_RECOMMENDATION=READY_FOR_H6B1B|KEEP_BLOCKED|BLOCKED_ENV`。（当前入口）
-      - [!] H6.b.1.b: 在 `H6.b.1.a.2` 放行后，按 `CONTRACT_ID=H6B1_EQUIV_1H_V1` 重跑单次连续 1 小时等价审计，输出 `H6B_RECOMMENDATION=PROCEED_H6B2|KEEP_BLOCKED|BLOCKED_ENV`。（阻塞：待 `H6B1B0_RECOMMENDATION=READY_FOR_H6B1B`）
+      - [x] H6.b.1.b.0: 工作时段短窗预检（目标 `600s`）：在不改 `src/**`、`tests/scripts/**` 前提下，先验证提权执行面稳定性与证据链完整性，输出 `H6B1B0_RECOMMENDATION=READY_FOR_H6B1B|KEEP_BLOCKED|BLOCKED_ENV`。（已完成：`WINDOW_DURATION_SEC=624`、`H6B1B0_RECOMMENDATION=KEEP_BLOCKED`、`UNIQUE_BLOCKER_SUBCAUSE=PIPELINE_UNSTABLE_UNDER_ESCALATED_WINDOW`）
+      - [~] H6.b.1.b.1: 纯诊断型任务（逐命令 FD 快照 + 首错栈）。（废弃：根据人类闸门“禁止纯诊断任务，改为同轮修复闭环”）
+      - [x] H6.b.1.b.2: 同轮完成 `EMFILE/PIPELINE_UNSTABLE` 根因修复并复验（允许修改 `src/**` 与必要测试脚本），已完成“补丁 + 命令矩阵回归 + 决策文件”一体化交付；流程缺口已由 `H6.b.1.b.3` 封板对齐任务补齐。
+      - [x] H6.b.1.b.3: 仅做封板与证据链对齐（不改业务代码）：重建 post 快照与补丁范围证据，回填 `CARRYOVER_FILES/HUNK_OWNERSHIP` 覆盖 `src/shim/shim.cpp` 与 `src/worker/s3_worker.cpp`，输出 `READY_FOR_H6B1B|KEEP_BLOCKED` 决策。（已完成：`H6B1B3_RECOMMENDATION=READY_FOR_H6B1B`）
+      - [x] H6.b.1.b.4: 修复 UNKNOWN_SENTINEL 可见性缺口（允许修改 `src/**` 与必要测试脚本）。（已完成：通过 `H6.b.1.b.4.a` 收敛存在性约束，Validator 负例补测通过，`READY_FOR_H6B1B`）
+        - [x] H6.b.1.b.4.a: 最小外科修复“只读懒注册存在性约束”：`access/stat/open(readonly)` 仅在 preload 命中或远端存在性确认后创建 UNKNOWN sentinel；真实缺失对象必须保持 `ENOENT`，并补齐“随机缺失 key 负例”机审与决策文件闭环。（已完成：`H6B1B4A_RECOMMENDATION=READY_FOR_H6B1B`）
+      - [ ] H6.b.1.b.5: 测试体系加固（语义一致性与边界场景）：将“`access/stat/open/read` 一致性”升级为机审断言，补齐 preload budget/高基数/跨会话场景回归，修复“只看 RC/PASS 不看语义一致性”的缺口。（当前入口）
+      - [!] H6.b.1.b: 在 `H6.b.1.a.2` 放行后，按 `CONTRACT_ID=H6B1_EQUIV_1H_V1` 重跑单次连续 1 小时等价审计，输出 `H6B_RECOMMENDATION=PROCEED_H6B2|KEEP_BLOCKED|BLOCKED_ENV`。（阻塞：待 `H6.b.1.b.5` 结论为 `READY_FOR_H6B1B`）
     - [ ] H6.b.2: 在 `H6.b.1.b` 后补齐单次连续 10 小时窗口（目标 `36000s`），用于最终稳定性复核与解锁确认（仅 `H6.b.2` 可形成 `UNLOCK_G1` 结论）。
   - [ ] H6.c: 在 `H6.b` 后执行 `unit/internal integration` 代码与用例评估，输出覆盖缺口、误报/漏报风险与最小修复清单。（后置任务，不阻塞 `H6` 门禁结论）
 
