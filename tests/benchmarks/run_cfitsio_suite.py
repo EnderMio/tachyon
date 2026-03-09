@@ -51,6 +51,11 @@ RUSAGE_FIELD_NAMES = (
     "involuntary_ctx_switches",
 )
 
+STRACE_CATEGORY_NAMES = ("open", "read", "write", "seek", "fsync", "close")
+STRACE_CATEGORY_FIELD_NAMES = tuple(
+    f"strace_{category}_count" for category in STRACE_CATEGORY_NAMES
+)
+
 
 @dataclass(frozen=True)
 class ProcessRusage:
@@ -114,6 +119,12 @@ class ResultRow:
     strace_capture_status: Optional[str]
     strace_total_calls: Optional[int]
     strace_total_errors: Optional[int]
+    strace_open_count: Optional[int]
+    strace_read_count: Optional[int]
+    strace_write_count: Optional[int]
+    strace_seek_count: Optional[int]
+    strace_fsync_count: Optional[int]
+    strace_close_count: Optional[int]
     status: str
     error: str
     app_user_cpu_seconds: Optional[float] = None
@@ -491,6 +502,75 @@ def process_rusage_fields(prefix: str, rusage: Optional[ProcessRusage]) -> Dict[
     }
 
 
+def optional_int(value: Any) -> Optional[int]:
+    if value in (None, ""):
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def strace_category_count(summary: Optional[Dict[str, Any]], category: str) -> Optional[int]:
+    if summary is None:
+        return None
+
+    candidates: List[Dict[str, Any]] = [summary]
+    for key in (
+        "syscall_category_counts",
+        "syscall_categories",
+        "category_counts",
+        "categories",
+        "classified_counts",
+    ):
+        nested = summary.get(key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+
+    for candidate in candidates:
+        for key in (f"strace_{category}_count", f"{category}_count", category):
+            value = candidate.get(key)
+            if isinstance(value, dict):
+                for nested_key in ("count", "calls", "total_calls"):
+                    parsed = optional_int(value.get(nested_key))
+                    if parsed is not None:
+                        return parsed
+                continue
+            parsed = optional_int(value)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def strace_category_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Optional[int]]:
+    return {
+        f"strace_{category}_count": strace_category_count(summary, category)
+        for category in STRACE_CATEGORY_NAMES
+    }
+
+
+def strace_summary_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Optional[Any]]:
+    if summary is None:
+        return {
+            "strace_capture_status": None,
+            "strace_total_calls": None,
+            "strace_total_errors": None,
+            **strace_category_fields(None),
+        }
+    return {
+        "strace_capture_status": summary.get("status"),
+        "strace_total_calls": optional_int(summary.get("total_calls")),
+        "strace_total_errors": optional_int(summary.get("total_errors")),
+        **strace_category_fields(summary),
+    }
+
+
 def apply_process_rusage(
     row: ResultRow,
     app_rusage: Optional[ProcessRusage],
@@ -609,6 +689,7 @@ def result_columns() -> List[str]:
         "strace_capture_status",
         "strace_total_calls",
         "strace_total_errors",
+        *STRACE_CATEGORY_FIELD_NAMES,
         "status",
         "error",
     ]
@@ -659,6 +740,12 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_capture_status is None else row.strace_capture_status,
         "" if row.strace_total_calls is None else str(row.strace_total_calls),
         "" if row.strace_total_errors is None else str(row.strace_total_errors),
+        "" if row.strace_open_count is None else str(row.strace_open_count),
+        "" if row.strace_read_count is None else str(row.strace_read_count),
+        "" if row.strace_write_count is None else str(row.strace_write_count),
+        "" if row.strace_seek_count is None else str(row.strace_seek_count),
+        "" if row.strace_fsync_count is None else str(row.strace_fsync_count),
+        "" if row.strace_close_count is None else str(row.strace_close_count),
         row.status,
         row.error,
     ]
@@ -730,9 +817,7 @@ def failed_row(
         reopen_ok=None,
         keyword_ok=None,
         data_ok=None,
-        strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
-        strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
-        strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+        **strace_summary_fields(strace_summary),
         status="failed",
         error=error,
     )
@@ -788,9 +873,7 @@ def result_row_from_parsed(
         reopen_ok=parse_optional_int(parsed, "reopen_ok"),
         keyword_ok=parse_optional_int(parsed, "keyword_ok"),
         data_ok=parse_optional_int(parsed, "data_ok"),
-        strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
-        strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
-        strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+        **strace_summary_fields(strace_summary),
         status="ok",
         error="",
     )
@@ -973,6 +1056,7 @@ def run_single(
                 "elapsed_wall_seconds": elapsed_wall_seconds,
                 "parsed_result": parsed,
                 "hdu_switch_count": None if parsed is None else parse_optional_int(parsed, "hdu_switch_count"),
+                **strace_summary_fields(strace_summary),
                 "strace_summary": strace_summary,
                 **process_rusage_fields("app", app_rusage),
                 **process_rusage_fields("worker", worker_rusage),
@@ -1019,9 +1103,7 @@ def build_dry_run_rows(
             reopen_ok=None,
             keyword_ok=None,
             data_ok=None,
-            strace_capture_status=None,
-            strace_total_calls=None,
-            strace_total_errors=None,
+            **strace_summary_fields(None),
             status="dry_run",
             error="",
         )
