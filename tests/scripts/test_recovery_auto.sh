@@ -21,6 +21,8 @@ RUN_TS="$(date +%Y%m%d_%H%M%S)"
 RUN_ID="${RECOVERY_AUTO_RUN_ID:-${RUN_TS}_$$_${RANDOM}}"
 TARGET_FILE="${RECOVERY_AUTO_TARGET_FILE:-/tachyon/recovery_auto_${RUN_ID}.dat}"
 RECOVERY_AUTO_CLEANUP_S3="${RECOVERY_AUTO_CLEANUP_S3:-0}"
+RECOVERY_AUTO_LOCAL_ARTIFACT_CLEANUP="${RECOVERY_AUTO_LOCAL_ARTIFACT_CLEANUP:-1}"
+RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS="${RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS:-0}"
 LOG_DIR="/tmp/tachyon_recovery_auto/${RUN_ID}"
 mkdir -p "${LOG_DIR}"
 WORKER_LOG="${LOG_DIR}/tachyon_recovery_auto_worker.log"
@@ -37,6 +39,7 @@ echo "__LOG_DIR=${LOG_DIR}"
 echo "__SHM_NAME=${TACHYON_SHM_NAME}"
 echo "__TARGET_FILE=${TARGET_FILE}"
 echo "__CLEANUP_S3=${RECOVERY_AUTO_CLEANUP_S3}"
+echo "__LOCAL_ARTIFACT_CLEANUP_DEFAULT_ON=1"
 
 require_env() {
   local name="$1"
@@ -47,6 +50,8 @@ require_env() {
 }
 
 cleanup() {
+  local local_artifact_cleanup_executed=0
+  local local_artifact_keep_reason="NONE"
   if [[ -n "${DD_PID}" ]]; then
     kill -9 "${DD_PID}" >/dev/null 2>&1 || true
     wait "${DD_PID}" 2>/dev/null || true
@@ -56,6 +61,18 @@ cleanup() {
     wait "${WORKER_PID}" 2>/dev/null || true
   fi
   rm -f "${SHM_OBJECT_PATH}" >/dev/null 2>&1 || true
+
+  if [[ "${RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS}" == "1" ]]; then
+    local_artifact_keep_reason="RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS=1"
+  elif [[ "${RECOVERY_AUTO_LOCAL_ARTIFACT_CLEANUP}" != "1" ]]; then
+    local_artifact_keep_reason="RECOVERY_AUTO_LOCAL_ARTIFACT_CLEANUP=0"
+  else
+    rm -f "${EXPECTED_SOURCE_FILE}" "${RECOVERED_OBJECT_FILE}" >/dev/null 2>&1 || true
+    local_artifact_cleanup_executed=1
+  fi
+
+  echo "__LOCAL_ARTIFACT_CLEANUP_EXECUTED=${local_artifact_cleanup_executed}"
+  echo "__LOCAL_ARTIFACT_CLEANUP_KEEP_REASON=${local_artifact_keep_reason}"
 }
 trap cleanup EXIT
 
