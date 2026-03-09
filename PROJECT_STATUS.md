@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-09 13:38 CST
-状态: YELLOW（`H6.b.2.1` 已验收通过并给出 `H6B21_RECOMMENDATION=READY_FOR_H6B2_PRE`；当前切换 `H6.b.2.pre` 执行并行短窗预检矩阵；`H6.b.2` 最终解锁结论未出，Phase G 继续冻结）
+更新时间: 2026-03-09 16:04 CST
+状态: YELLOW（`H6.b.2.pre` 已人工验收通过并给出 `H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A`；当前切换 `H6.b.2.a` 固化终局单会话执行模型；本轮独立 Validator 由人类跳过，验收暂由 Supervisor 证据审查兜底；`H6.b.2` 最终解锁结论未出，Phase G 继续冻结）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -23,6 +23,9 @@
 - 调度策略保持“停止清理易变文件，静态分析先行”，F3 路径已按 `F3.2 -> F3.3 -> F3.4` 顺序完成收口。
 - `src/worker/s3_worker.cpp` 当前规模约 `3099` 行（约 `115 KB`），已判定达到可维护性红线；采用“条件触发拆分”策略：先完成 F1~F3 稳定背压语义，再启动 Phase G 分步拆分。
 - `H6.b.2.1` 已完成验收：单会话观测链路已补齐，`single_session_soak` 短窗补证恢复非零样本（锁等待 `81`、benchmark `9`），并已将 canonical 机审文件回刷到最新补丁结果；当前结论为 `H6B21_RECOMMENDATION=READY_FOR_H6B2_PRE`。
+- `H6.b.2.pre` 已由 Supervisor 基于 `/tmp/h6b2pre_*` 证据人工验收通过：`decision.out` 10 键齐全、`schema_check` 为 `SCHEMA_PASS=1`、4 个 lane 的 `window/decision/metrics/status` 四件套齐全，最终结论为 `H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A`。
+- `H6.b.2.pre` 的 `retry_sensitivity` 语义已收敛：在 `single_session_soak` 中只验证 runtime surface / wiring（`[Recover][CommitRetry] ... source=env` 参数落盘），真正的 commit-retry 行为性验证后移到 `H6.b.2.c`，避免在 preflight 混入故障注入语义。
+- 用户在当前 TASK 之外自行推进并提交了 `a6de142`（延后 shim CRC 刷新至 flush 路径）与 `3b56a70`（将 BACKGROUND MPU 上传收敛到显式同步屏障）；Worker 报告显示 `256MiB` workload 已不再出现 `benchmark: Connection timed out`。由于本轮跳过独立 Validator，该组代码变更暂记为“已提交、待后续回归抽查”的侧向收益，不改变 `H6.b.2` 主线门禁结论。
 - 已审阅用户提供的 `/tmp/h6b2_prep_20260308_192329_2646051` 草案目录；其中 `lane_plan.csv` 作为时长唯一事实源、对象存储可达性 preflight、per-lane quartet 产物、`decision_keys.allowlist`、`THRESHOLD_PROFILE_ID` 与 `BLOCKED_ENV` 回流模板等要点，已被吸收进 `H6.b.2.pre / H6.b.2.b` 当前调度口径。
 - F3.2 已完成静态分析验收：已确认 `notify_open` 缺失的首要风险为“Shim/Worker 双写 gate_state + marker 语义不统一”，并沉淀出最小修复建议（skip 原因可观测 + Shim 补齐统一 `notify_open` marker + 配置边界校验）。
 - F3.3.a 已通过：复现命令已固化，连续 3 轮均稳定观测到 `event=enter_throttled + event=timeout`，且命令层面无 `Bad file descriptor`/`SyntaxError`。
@@ -1886,3 +1889,22 @@
   - `PROJECT_STATUS.md` 本轮保留 YELLOW，不改变阶段结论，只提升 `H6.b.2.pre` 的可执行精度与 Validator 可复算性。
 - 新增风险登记：
   - `docs/review/H6B_LONG_WINDOW.md` 仍未镜像 `H6.b.2.pre / H6.b.2.b` 新口径；当前视为文档一致性债，不阻塞本轮执行，但应在 `H6.b.2.b` 前补齐。
+
+## 129. 本轮 Supervisor 验收与调度记录（2026-03-09 16:04 CST）
+- `TASK.md` 尾部检查结果：用户为提速自行操作 Worker 并跳过独立 Validator；当前可采信的最新主线结果是 `H6.b.2.pre` 的最终证据集已稳定落到 `/tmp/h6b2pre_*`。
+- `H6.b.2.pre` 验收判定：
+  - 通过项：`/tmp/h6b2pre_decision.out` 严格 10 键且各 1 次，键集与 `/tmp/h6b2pre_decision_keys.allowlist` 完全一致；`/tmp/h6b2pre_schema_check.out` 为 `SCHEMA_PASS=1`。
+  - 通过项：`/tmp/h6b2pre_lane_matrix.tsv` 显示 `baseline / lock_sensitivity / backpressure_sensitivity / retry_sensitivity` 共 4 个 lane，均 `rc=0`、`recommendation=COMPLETED`、`lock_sample_count=207`、`bench_sample_count=23`、`timeout_or_fail_count=0`。
+  - 通过项：4 个 lane 的 `window/decision/metrics/status` 四件套均存在，且产物前缀未串线。
+  - 结论：本轮按人工验收放行 `H6.b.2.pre -> H6.b.2.a`，但明确记录“独立 Validator 缺席”。
+- 边界偏移登记：
+  - Worker 在当前 TASK 之外又推进了性能/超时修复，并已有提交 `a6de142`、`3b56a70`、`521271d`；该组改动不影响 `H6.b.2.pre` 通过判定，但说明执行面已出现“跨任务并行推进”。
+  - 当前按事实回填收益与风险，不将其追溯改写为上一轮 TASK 的正式验收对象。
+- 调度动作：
+  - `PLAN.md` 已更新：`H6.b.2.pre` 标记为 `[x]`，`H6.b.2` 当前入口切换为 `H6.b.2.a`。
+  - `TASK.md` 下一派工切换为 `H6.b.2.a`：固化终局长窗必须使用 `single_session_soak` 的执行模型与 guard，并同步修正文档口径。
+- 全局风险与技术债登记：
+  - 本轮未执行独立 Validator；后续凡涉及 `a6de142` / `3b56a70` 的稳定性结论，需在 `H6.b.2.b` 前至少补一次针对性回归抽查。
+  - `docs/review/H6B_LONG_WINDOW.md` 仍落后于当前执行口径，应并入 `H6.b.2.a` 同轮修正。
+- 架构知识沉淀：
+  - 已将 `retry_sensitivity` 的 runtime-surface 边界以及 `BACKGROUND` 上传必须避开前台写锁竞争的约束追加到 `DESIGN.md`。

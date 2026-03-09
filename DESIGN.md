@@ -877,3 +877,17 @@
 ### 35.4 `BLOCKED_ENV` 回流契约
 - 若 `H6.b.2.pre` 或 `H6.b.2.b` 命中 `ENOSPC`、`RC77`、`SHM_RW_PROBE_OK=0`、`S3_REACHABLE=0` 或 `TMP_BUDGET_OK=0`，该轮应直接归类 `BLOCKED_ENV`，不得伪装为功能失败。
 - 环境阻塞后的下一轮应优先下发“环境解阻最小任务”，且默认禁止修改 `src/**`；只有环境问题排净后，才允许返回功能性长窗审计主线。
+
+## 36. H6.b.2.pre retry 语义与 BACKGROUND 上传边界（来自 2026-03-09 Worker 报告，Supervisor 人工验收）
+
+### 36.1 `retry_sensitivity` 仅验证 runtime surface，不承担故障注入语义
+- 在 `H6.b.2.pre` 的 `single_session_soak` 语义下，`retry_sensitivity` 的目标不是触发真实 `recover-orphans` commit-retry 行为，而是验证 retry 参数是否已通过运行时表面正确接线。
+- 正向证据口径固定为：从 `round_*_single_session_health.log` 中解析 `[Recover][CommitRetry]` runtime marker，并验证 `source=env`、`retry_max=<注入值>`、`backoff_base_ms=<注入值>` 与 lane 注入值一致。
+- 若上述 marker 与参数一致，则 `retry_sensitivity` 可在 `H6.b.2.pre` 记为通过；不得因为该 lane 未执行故障注入而记为 `UNSUPPORTED_KNOB`。
+- 真正的 commit-retry 行为性验证（包括失败注入、重试成功率、回退语义）统一后移到 `H6.b.2.c`，避免把 preflight 与 chaos/fault-injection 混为一谈。
+
+### 36.2 `BACKGROUND` 上传不得与前台写路径竞争同一把写锁
+- `WRITE_PAGE` 触发的 `BACKGROUND` 路径可以负责调度/聚合/标记待上传工作，但不应在普通后台回调里直接进入 `upload_file_to_s3()` 的实际 MPU 上传流程。
+- 原因：若 `BACKGROUND` 上传与前台 shim `write()` 竞争同一把 per-file write lock，前台 `250ms` 超时会先于后台 `500ms` 锁等待失败，从而把后台 flush 干扰放大为用户态 `benchmark: Connection timed out`。
+- 与写路径竞争隔离后的固定口径是：真实上传收敛到显式同步屏障（`FSYNC`、`FILE_CLOSE`、`EMERGENCY_FLUSH`），普通 `WRITE_PAGE` 背景路径只保留“可延后”的预处理职责。
+- 本条来自 `a6de142` / `3b56a70` 相关诊断与回归证据；由于该轮未经过独立 Validator，后续长窗前仍需至少一次针对性抽查，但架构边界本身已可作为后续实现与审查的固定口径。
