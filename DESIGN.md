@@ -965,3 +965,19 @@
 ### 40.3 环境阻塞与功能阻塞的分流口径
 - `single_session_soak` 的正向 smoke 仍可能受 `/dev/shm` 权限约束影响；若沙箱内报 `shm_open failed: Permission denied`，但提权后同一 smoke `RC=0` 且健康 marker 成立，应将其归类为 `BLOCKED_ENV` 证据，而非脚本缺陷。
 - 因此，`H6.b.2.c` / `H6.b.2.b` 后续若沿用该入口，必须先检查 `/dev/shm` 可写性、对象存储可达性与 `/tmp` 预算，再决定是否继续诊断功能层失败。
+
+## 41. H6.b.2.c `kill worker` 故障注入合同（来自 2026-03-09 Worker/Validator 双验收）
+
+### 41.1 注入时机必须晚于健康态建立
+- `kill worker` 不能发生在启动前伪失败阶段；注入器只能在 `heartbeat.log` 已建立、watchdog 已进入 `HEALTHY_*`、且 `status.env` 已出现 `LAST_EVENT=...single_session:done:ok=1` 后才允许执行。
+- `worker.pid` 是注入目标的唯一文件锚点；所有 fault-injection 行为都应围绕该 PID 进行，而不是依赖临时 `pgrep` 或对话态记忆。
+
+### 41.2 固定证据链必须可由文件快照复盘
+- runner 必须同时回填 `worker.pid`、`fault_injection.status.env`、`WORKER_EXIT_REASON`，使后续审查者能够从文件系统直接判断“是否已注入、注入对象是谁、退出原因是什么”。
+- watchdog 必须对“runner 仍在，但 worker 已消失且故障注入已 arm/命中”的场景输出明确告警；当前固定告警语义为 `ALERT_WORKER_EXIT`，并在 `watchdog.status.env` / `watchdog.log` 中留下 `fault_injected_worker_exit:<pid>` 一类 marker。
+- 最小正反对照已收敛为：baseline 路径保持 `HEALTHY_IDLE`，`kill worker` 路径转入 `ALERT_WORKER_EXIT`；若两者无法区分，则故障注入 gate 不得放行。
+
+### 41.3 结论上限与环境分流口径
+- `H6.b.2.c` 的合法结论词表只允许 `READY_FOR_H6B2_B`、`KEEP_BLOCKED`、`BLOCKED_ENV`；该任务永远不能越级产出 `UNLOCK_G1`。
+- 若沙箱内仍因 `/dev/shm` / 共享内存权限导致 `single_session_soak` 伪失败，而提权同参复跑通过，则应继续归类为执行面 `BLOCKED_ENV`，不是 fault-injection 契约缺陷。
+- 因此，`H6.b.2.b` 复用该入口前，应先确认 `/dev/shm` 可写性、对象存储可达性和 `/tmp` 预算，再解释功能层结果。

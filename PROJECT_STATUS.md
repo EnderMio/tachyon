@@ -1977,3 +1977,19 @@
   - `H6.b.2.c` 仍是前置故障注入 gate，结论上限只能是 `READY_FOR_H6B2_B|KEEP_BLOCKED|BLOCKED_ENV`，不得替代 `H6.b.2.b` 的 `UNLOCK_G1` 判定。
 - 架构知识沉淀：
   - 已将 `H6.b.2.b.0` 验收后的健康态 marker、`/dev/null` sink fail-fast 语义以及环境阻塞/功能阻塞分流口径追加到 `DESIGN.md` 第 40 节。
+
+## 135. 本轮 Supervisor 验收与调度记录（2026-03-09 18:36 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-09 18:21 CST）与 Validator 报告（2026-03-09 18:31 CST），综合结论为 `通过（READY_FOR_H6B2_B；执行态为 SEALED_BLOCKED）`。
+- `H6.b.2.c` 验收判定：
+  - 通过项：`/tmp/h6b2c_fault_plan.out`、`/tmp/h6b2c_baseline_smoke.out`、`/tmp/h6b2c_kill_worker_smoke.out`、`/tmp/h6b2c_decision.out`、`/tmp/h6b2c_schema_check.out` 齐全且可读。
+  - 通过项：`/tmp/h6b2c_decision.out` 严格 7 键且各 1 次，最终为 `H6B2C_RECOMMENDATION=READY_FOR_H6B2_B`；联动条件 `H6B2C_FAULT_INJECTION_OK=1`、`H6B2C_FAIL_FAST_OK=1`、`H6B2C_ERROR_PROPAGATION_OK=1`、`H6B2C_WATCHDOG_ALERT_OK=1`、`H6B2C_ENV_BLOCKED=0` 全部满足。
+  - 通过项：提权 baseline smoke 命中 `__BASELINE_RC=0`、`__BASELINE_WATCHDOG_STATE=HEALTHY_IDLE`、`__BASELINE_LAST_EVENT=finalized:KEEP_BLOCKED`；提权 `kill worker` smoke 命中 `__KILL_FAULT_RESULT=KILLED`、`__KILL_WORKER_EXIT_REASON=FAULT_INJECTED_KILL_WORKER`、`__KILL_WATCHDOG_STATE=ALERT_WORKER_EXIT`、`__KILL_WATCHDOG_LAST_ALERT=fault_injected_worker_exit:3402418`。
+  - 通过项：修改边界受控，仅涉及 `tests/scripts/run_h6b2_10h_window.sh`、`tests/scripts/h6b2_watchdog.sh`、新增 `tests/scripts/h6b2_fault_injector.sh`、`docs/review/H6B_LONG_WINDOW.md`；Validator 已确认封板字段一致。
+- 调度动作：
+  - `PLAN.md` 已更新：`H6.b.2.c` 标记为 `[x]`，`H6.b.2` 当前入口切换为 `H6.b.2.b`。
+  - `TASK.md` 下一派工切换为 `H6.b.2.b`：执行终局单次连续 `36000s` 稳态窗口，并按阈值画像输出 `UNLOCK_G1|KEEP_BLOCKED|BLOCKED_ENV` 结论。
+- 全局风险与技术债登记：
+  - `single_session_soak` 路径仍依赖可写 `/dev/shm`；若沙箱内复现 `shm_open failed: Permission denied`，应优先归类为执行面约束，再决定是否提权复跑。
+  - `H6.b.2.b` 仍是当前主线唯一可形成 `UNLOCK_G1` 的节点；`H6.b.2.c` 的通过仅说明 fail-fast / 错误传播 / watchdog 告警链路可审，不得替代终局长窗结论。
+- 架构知识沉淀：
+  - 已将 `kill worker` 注入的 arm 条件、`worker.pid -> fault_injection.status.env -> watchdog ALERT_WORKER_EXIT` 证据链、以及 `BLOCKED_ENV` 分流口径追加到 `DESIGN.md` 第 41 节。

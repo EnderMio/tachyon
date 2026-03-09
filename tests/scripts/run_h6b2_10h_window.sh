@@ -29,6 +29,7 @@ SINGLE_SESSION_BENCH_ENABLE="${H6B2_SINGLE_SESSION_BENCH_ENABLE:-1}"
 SINGLE_SESSION_BENCH_TIMEOUT="${H6B2_SINGLE_SESSION_BENCH_TIMEOUT:-120}"
 SINGLE_SESSION_BENCH_TOTAL_BYTES="${H6B2_SINGLE_SESSION_BENCH_TOTAL_BYTES:-8388608}"
 SINGLE_SESSION_BENCH_WORKLOAD="${H6B2_SINGLE_SESSION_BENCH_WORKLOAD:-sequential}"
+FAULT_INJECT_MODE="${H6B2_FAULT_INJECT_MODE:-none}" # none|kill_worker
 
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 RUN_ID="${H6B2_RUN_ID:-h6b2_${RUN_TS}_$$_${RANDOM}}"
@@ -47,6 +48,7 @@ DECISION_FILE="${RUN_DIR}/decision.out"
 WAIT_SAMPLES_FILE="${RUN_DIR}/lock_wait_samples_ms.log"
 BENCH_SAMPLES_FILE="${RUN_DIR}/bench_samples.log"
 PID_FILE="${RUN_DIR}/runner.pid"
+WORKER_PID_FILE="${RUN_DIR}/worker.pid"
 SINK_PREFLIGHT_FILE="${RUN_DIR}/sink_preflight.env"
 WATCHDOG_TRACE_LOG="${RUN_DIR}/watchdog.log"
 WATCHDOG_ALERT_LOG="${RUN_DIR}/watchdog_alert.log"
@@ -54,11 +56,15 @@ WATCHDOG_STATUS_FILE="${RUN_DIR}/watchdog.status.env"
 WATCHDOG_PID_FILE="${RUN_DIR}/watchdog.pid"
 WATCHDOG_STDOUT_LOG="${RUN_DIR}/watchdog.stdout.log"
 WATCHDOG_STDERR_LOG="${RUN_DIR}/watchdog.stderr.log"
+FAULT_INJECTION_LOG="${RUN_DIR}/fault_injection.log"
+FAULT_INJECTION_STATUS_FILE="${RUN_DIR}/fault_injection.status.env"
+FAULT_INJECTOR_PID_FILE="${RUN_DIR}/fault_injector.pid"
 
 touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
   "${SUMMARY_LOG}" "${WAIT_SAMPLES_FILE}" "${BENCH_SAMPLES_FILE}" \
   "${WATCHDOG_TRACE_LOG}" "${WATCHDOG_ALERT_LOG}" "${WATCHDOG_STATUS_FILE}" \
-  "${WATCHDOG_STDOUT_LOG}" "${WATCHDOG_STDERR_LOG}"
+  "${WATCHDOG_STDOUT_LOG}" "${WATCHDOG_STDERR_LOG}" \
+  "${FAULT_INJECTION_LOG}" "${FAULT_INJECTION_STATUS_FILE}"
 echo "$$" > "${PID_FILE}"
 
 HEARTBEAT_INTERVAL_SEC="${H6B2_HEARTBEAT_INTERVAL_SEC:-5}"
@@ -69,9 +75,29 @@ STDOUT_SINK_TARGET='UNKNOWN'
 STDERR_SINK_TARGET='UNKNOWN'
 SINK_PREFLIGHT_OK=0
 SINK_PREFLIGHT_REASON='UNSET'
+WORKER_PID='UNSET'
+WORKER_EXIT_REASON='NOT_STARTED'
+FAULT_INJECTION_REQUESTED=0
+FAULT_INJECTION_TRIGGERED=0
+FAULT_INJECTION_PHASE='DISABLED'
+FAULT_INJECTION_RESULT='DISABLED'
+FAULT_INJECTION_REASON='not_requested'
+FINAL_RECOMMENDATION='UNSET'
+
+if [[ "${FAULT_INJECT_MODE}" == 'kill_worker' ]]; then
+  FAULT_INJECTION_REQUESTED=1
+  FAULT_INJECTION_PHASE='ARMED'
+  FAULT_INJECTION_RESULT='ARMED'
+  FAULT_INJECTION_REASON='waiting_for_post_round_healthy_state'
+fi
 
 if [[ "${EXEC_MODEL}" != "short_matrix_loop" && "${EXEC_MODEL}" != "single_session_soak" ]]; then
   echo "[H6B2] ERROR: unsupported H6B2_EXEC_MODEL='${EXEC_MODEL}' (allowed: short_matrix_loop|single_session_soak)." >&2
+  exit 2
+fi
+
+if [[ "${FAULT_INJECT_MODE}" != 'none' && "${FAULT_INJECT_MODE}" != 'kill_worker' ]]; then
+  echo "[H6B2] ERROR: unsupported H6B2_FAULT_INJECT_MODE='${FAULT_INJECT_MODE}' (allowed: none|kill_worker)." >&2
   exit 2
 fi
 
@@ -119,9 +145,46 @@ resolve_fd_target() {
   printf '%s\n' "${raw_target}"
 }
 
+read_kv_file() {
+  local file="$1"
+  local key="$2"
+  local fallback="$3"
+  local value
+  value="$(awk -F '=' -v k="${key}" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "${file}" 2>/dev/null)"
+  if [[ -z "${value}" ]]; then
+    value="${fallback}"
+  fi
+  printf '%s\n' "${value}"
+}
+
+sync_fault_injection_state() {
+  FAULT_INJECTION_PHASE="$(read_kv_file "${FAULT_INJECTION_STATUS_FILE}" 'PHASE' "${FAULT_INJECTION_PHASE}")"
+  FAULT_INJECTION_RESULT="$(read_kv_file "${FAULT_INJECTION_STATUS_FILE}" 'RESULT' "${FAULT_INJECTION_RESULT}")"
+  FAULT_INJECTION_REASON="$(read_kv_file "${FAULT_INJECTION_STATUS_FILE}" 'REASON' "${FAULT_INJECTION_REASON}")"
+  FAULT_INJECTION_TRIGGERED="$(read_kv_file "${FAULT_INJECTION_STATUS_FILE}" 'TRIGGERED' "${FAULT_INJECTION_TRIGGERED}")"
+}
+
+write_fault_injection_status() {
+  cat > "${FAULT_INJECTION_STATUS_FILE}.tmp" <<EOF_FAULT
+RUN_ID=${RUN_ID}
+RUN_DIR=${RUN_DIR}
+MODE=${FAULT_INJECT_MODE}
+REQUESTED=${FAULT_INJECTION_REQUESTED}
+TRIGGERED=${FAULT_INJECTION_TRIGGERED}
+PHASE=${FAULT_INJECTION_PHASE}
+RESULT=${FAULT_INJECTION_RESULT}
+REASON=${FAULT_INJECTION_REASON}
+WORKER_PID_FILE=${WORKER_PID_FILE}
+WORKER_PID=${WORKER_PID}
+WATCHDOG_STATUS_FILE=${WATCHDOG_STATUS_FILE}
+EOF_FAULT
+  mv "${FAULT_INJECTION_STATUS_FILE}.tmp" "${FAULT_INJECTION_STATUS_FILE}"
+}
+
 write_bootstrap_status() {
   local state="$1"
   local last_event="$2"
+  sync_fault_injection_state
   cat > "${STATUS_FILE}.tmp" <<EOF_BOOTSTRAP
 RUN_ID=${RUN_ID}
 STATE=${state}
@@ -133,10 +196,19 @@ TRACE_LOG=${TRACE_LOG}
 HEARTBEAT_LOG=${HEARTBEAT_LOG}
 PID_FILE=${PID_FILE}
 WATCHDOG_PID_FILE=${WATCHDOG_PID_FILE}
+WORKER_PID_FILE=${WORKER_PID_FILE}
+WORKER_PID=${WORKER_PID}
 SINK_PREFLIGHT_OK=${SINK_PREFLIGHT_OK}
 SINK_PREFLIGHT_REASON=${SINK_PREFLIGHT_REASON}
 STDOUT_SINK_TARGET=${STDOUT_SINK_TARGET}
 STDERR_SINK_TARGET=${STDERR_SINK_TARGET}
+FAULT_INJECTION_MODE=${FAULT_INJECT_MODE}
+FAULT_INJECTION_STATUS_FILE=${FAULT_INJECTION_STATUS_FILE}
+FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
+FAULT_INJECTION_REASON=${FAULT_INJECTION_REASON}
+FAULT_INJECTION_TRIGGERED=${FAULT_INJECTION_TRIGGERED}
+WORKER_EXIT_REASON=${WORKER_EXIT_REASON}
+FINAL_RECOMMENDATION=${FINAL_RECOMMENDATION}
 LAST_EVENT=${last_event}
 EOF_BOOTSTRAP
   mv "${STATUS_FILE}.tmp" "${STATUS_FILE}"
@@ -234,6 +306,39 @@ launch_watchdog() {
   log "watchdog_started pid=${watchdog_pid} trace=${WATCHDOG_TRACE_LOG} status=${WATCHDOG_STATUS_FILE}"
 }
 
+launch_fault_injector() {
+  local injector_pid
+  if [[ "${FAULT_INJECT_MODE}" != 'kill_worker' ]]; then
+    write_fault_injection_status
+    return 0
+  fi
+
+  write_fault_injection_status
+  nohup bash "${ROOT_DIR}/tests/scripts/h6b2_fault_injector.sh" "${RUN_DIR}" \
+    >> "${FAULT_INJECTION_LOG}" 2>&1 < /dev/null &
+  injector_pid="$!"
+  printf '%s\n' "${injector_pid}" > "${FAULT_INJECTOR_PID_FILE}"
+  log "fault_injection_armed mode=${FAULT_INJECT_MODE} injector_pid=${injector_pid} target_pid_file=${WORKER_PID_FILE}"
+}
+
+single_session_worker_alive() {
+  local worker_pid="$1"
+  if [[ -z "${worker_pid}" ]] || ! [[ "${worker_pid}" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  kill -0 "${worker_pid}" >/dev/null 2>&1
+}
+
+allow_watchdog_fault_capture() {
+  local settle_sec
+  settle_sec=$((WATCHDOG_INTERVAL_SEC + 1))
+  if (( settle_sec < 2 )); then
+    settle_sec=2
+  fi
+  log "fault_injection_settle_wait=${settle_sec}s"
+  sleep "${settle_sec}"
+}
+
 guard_exec_model_contract() {
   if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]] && [[ "${RUN_PURPOSE}" != 'preflight_precheck' ]]; then
     log '__H6B2_MODEL_GUARD_REJECT=1'
@@ -281,6 +386,7 @@ write_status() {
   local state="$1"
   local last_event="$2"
   local now elapsed remaining
+  sync_fault_injection_state
   now="$(date +%s)"
   elapsed=$((now - START_EPOCH))
   remaining=$((TARGET_SEC - elapsed))
@@ -299,6 +405,8 @@ TRACE_LOG=${TRACE_LOG}
 HEARTBEAT_LOG=${HEARTBEAT_LOG}
 PID_FILE=${PID_FILE}
 WATCHDOG_PID_FILE=${WATCHDOG_PID_FILE}
+WORKER_PID_FILE=${WORKER_PID_FILE}
+WORKER_PID=${WORKER_PID}
 START_EPOCH=${START_EPOCH}
 START_UTC=${START_UTC}
 TARGET_SEC=${TARGET_SEC}
@@ -320,6 +428,13 @@ SINK_PREFLIGHT_OK=${SINK_PREFLIGHT_OK}
 SINK_PREFLIGHT_REASON=${SINK_PREFLIGHT_REASON}
 STDOUT_SINK_TARGET=${STDOUT_SINK_TARGET}
 STDERR_SINK_TARGET=${STDERR_SINK_TARGET}
+FAULT_INJECTION_MODE=${FAULT_INJECT_MODE}
+FAULT_INJECTION_STATUS_FILE=${FAULT_INJECTION_STATUS_FILE}
+FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
+FAULT_INJECTION_REASON=${FAULT_INJECTION_REASON}
+FAULT_INJECTION_TRIGGERED=${FAULT_INJECTION_TRIGGERED}
+WORKER_EXIT_REASON=${WORKER_EXIT_REASON}
+FINAL_RECOMMENDATION=${FINAL_RECOMMENDATION}
 EOF_STATUS
   mv "${STATUS_FILE}.tmp" "${STATUS_FILE}"
 }
@@ -832,16 +947,28 @@ run_single_session_soak() {
 
   ./build/src/tachyon_worker >"${worker_log}" 2>&1 &
   worker_pid="$!"
+  WORKER_PID="${worker_pid}"
+  WORKER_EXIT_REASON='RUNNING'
+  printf '%s\n' "${worker_pid}" > "${WORKER_PID_FILE}"
+  write_fault_injection_status
 
   if ! wait_for_worker_ready_single_session "${worker_pid}" "${worker_log}" 15; then
     LAST_CLASS='BLOCKED_ENV'
     LAST_CASE='single_session_boot'
     LAST_RC=1
     LAST_LOG="${worker_log}"
+    WORKER_EXIT_REASON='READY_TIMEOUT_OR_EARLY_EXIT'
+    FAULT_INJECTION_REASON='worker_failed_before_fault_gate'
+    write_fault_injection_status
     kill -9 "${worker_pid}" >/dev/null 2>&1 || true
     wait "${worker_pid}" 2>/dev/null || true
     return 1
   fi
+
+  WORKER_EXIT_REASON='READY'
+  write_fault_injection_status
+  write_status 'RUNNING' 'single_session:worker_ready'
+  launch_fault_injector
 
   while true; do
     local now_epoch elapsed target_reached round_ok
@@ -855,6 +982,28 @@ run_single_session_soak() {
     if (( target_reached == 1 )); then
       FINAL_SUCCESS_ROUND=1
       break
+    fi
+
+    sync_fault_injection_state
+    if ! single_session_worker_alive "${worker_pid}"; then
+      LAST_CASE='single_session_worker'
+      LAST_LOG="${FAULT_INJECTION_LOG}"
+      if [[ "${FAULT_INJECTION_RESULT}" == 'KILLED' ]]; then
+        LAST_CLASS='FAULT_INJECTED'
+        LAST_RC=137
+        WORKER_EXIT_REASON='FAULT_INJECTED_KILL_WORKER'
+      else
+        LAST_CLASS='WORKER_EXIT'
+        LAST_RC=1
+        WORKER_EXIT_REASON='WORKER_PID_EXITED_UNEXPECTEDLY'
+      fi
+      write_fault_injection_status
+      log "single_session worker missing before round start class=${LAST_CLASS} reason=${WORKER_EXIT_REASON}"
+      write_status 'RUNNING' "single_session:worker_missing:${WORKER_EXIT_REASON}"
+      if [[ "${LAST_CLASS}" == 'FAULT_INJECTED' ]]; then
+        allow_watchdog_fault_capture
+      fi
+      return 1
     fi
 
     ROUND=$((ROUND + 1))
@@ -876,7 +1025,13 @@ run_single_session_soak() {
     LAST_RC="${rc}"
     if [[ "${rc}" -ne 0 ]]; then
       round_ok=0
-      klass="$(classify_failure "${rc}" "${single_case_log}")"
+      sync_fault_injection_state
+      if [[ "${FAULT_INJECTION_RESULT}" == 'KILLED' ]]; then
+        klass='FAULT_INJECTED'
+        WORKER_EXIT_REASON='FAULT_INJECTED_KILL_WORKER'
+      else
+        klass="$(classify_failure "${rc}" "${single_case_log}")"
+      fi
       LAST_CLASS="${klass}"
       CASE_FAILURES=$((CASE_FAILURES + 1))
       echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=${rc} CLASS=${klass} LOG=${single_case_log}" >> "${SUMMARY_LOG}"
@@ -930,6 +1085,16 @@ run_single_session_soak() {
       log "round=${ROUND} model=single_session_soak result=FAIL"
       if [[ "${LAST_CLASS}" == 'BLOCKED_ENV' ]]; then
         write_status 'RUNNING' "round=${ROUND}:single_session:blocked_env"
+        WORKER_EXIT_REASON='BLOCKED_ENV'
+        write_fault_injection_status
+        kill -9 "${worker_pid}" >/dev/null 2>&1 || true
+        wait "${worker_pid}" 2>/dev/null || true
+        return 1
+      fi
+      if [[ "${LAST_CLASS}" == 'FAULT_INJECTED' ]]; then
+        write_status 'RUNNING' "round=${ROUND}:single_session:fault_injected"
+        write_fault_injection_status
+        allow_watchdog_fault_capture
         kill -9 "${worker_pid}" >/dev/null 2>&1 || true
         wait "${worker_pid}" 2>/dev/null || true
         return 1
@@ -940,6 +1105,8 @@ run_single_session_soak() {
     sleep "${SINGLE_SESSION_LOOP_INTERVAL_SEC}"
   done
 
+  WORKER_EXIT_REASON='NORMAL_COMPLETION'
+  write_fault_injection_status
   kill -9 "${worker_pid}" >/dev/null 2>&1 || true
   wait "${worker_pid}" 2>/dev/null || true
   return 0
@@ -951,6 +1118,7 @@ finalize_and_exit() {
   local wait_p50 wait_p95 wait_p99 wait_p999 lock_timeout_rate_ppm
   local bench_read_mbps bench_write_mbps bench_read_iops bench_write_iops
   local wait_source bench_source effective_recommendation nonzero_gate_hit nonzero_gate_enforced
+  sync_fault_injection_state
   end_epoch="$(date +%s)"
   end_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   duration=$((end_epoch - START_EPOCH))
@@ -979,6 +1147,7 @@ finalize_and_exit() {
   if (( nonzero_gate_hit == 1 )) && [[ "${effective_recommendation}" != 'ABORTED' && "${effective_recommendation}" != 'BLOCKED_BUILD' ]]; then
     effective_recommendation='KEEP_BLOCKED'
   fi
+  FINAL_RECOMMENDATION="${effective_recommendation}"
 
   cat > "${DECISION_FILE}" <<EOF_DECISION
 H6B2_RUN_ID=${RUN_ID}
@@ -1015,6 +1184,13 @@ H6B2_BENCH_READ_IOPS=${bench_read_iops}
 H6B2_BENCH_WRITE_IOPS=${bench_write_iops}
 H6B2_NONZERO_GATE_ENFORCED=${nonzero_gate_enforced}
 H6B2_NONZERO_GATE_HIT=${nonzero_gate_hit}
+H6B2_WORKER_PID_FILE=${WORKER_PID_FILE}
+H6B2_WORKER_EXIT_REASON=${WORKER_EXIT_REASON}
+H6B2_FAULT_INJECTION_MODE=${FAULT_INJECT_MODE}
+H6B2_FAULT_INJECTION_REQUESTED=${FAULT_INJECTION_REQUESTED}
+H6B2_FAULT_INJECTION_TRIGGERED=${FAULT_INJECTION_TRIGGERED}
+H6B2_FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
+H6B2_FAULT_INJECTION_REASON=${FAULT_INJECTION_REASON}
 lock_wait_sample_count=${wait_count}
 lock_wait_sample_source=${wait_source}
 lock_wait_p50_ms=${wait_p50}
@@ -1037,6 +1213,7 @@ EOF_DECISION
 
   LAST_CLASS='DONE'
   LAST_EVENT="finalized:${effective_recommendation}"
+  write_fault_injection_status
   write_status 'COMPLETED' "${LAST_EVENT}"
   log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
   log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"
@@ -1070,6 +1247,7 @@ require_cmd sort
 require_cmd readlink
 
 record_sink_preflight
+write_fault_injection_status
 write_bootstrap_status 'BOOTSTRAP' 'startup_artifacts_created'
 if [[ "${SINK_PREFLIGHT_OK}" -ne 1 ]]; then
   cat > "${DECISION_FILE}" <<EOF_SINK_FAIL

@@ -14,9 +14,11 @@ STDERR_LOG="${RUN_DIR}/stderr.log"
 HEARTBEAT_LOG="${RUN_DIR}/heartbeat.log"
 STATUS_FILE="${RUN_DIR}/status.env"
 PID_FILE="${RUN_DIR}/runner.pid"
+WORKER_PID_FILE="${RUN_DIR}/worker.pid"
 WATCHDOG_TRACE_LOG="${RUN_DIR}/watchdog.log"
 WATCHDOG_ALERT_LOG="${RUN_DIR}/watchdog_alert.log"
 WATCHDOG_STATUS_FILE="${RUN_DIR}/watchdog.status.env"
+FAULT_INJECTION_STATUS_FILE="${RUN_DIR}/fault_injection.status.env"
 POLL_SEC="${H6B2_WATCHDOG_INTERVAL_SEC:-5}"
 STALE_SEC="${H6B2_WATCHDOG_STALE_SEC:-20}"
 
@@ -32,6 +34,18 @@ status_value() {
   local fallback="$2"
   local value
   value="$(awk -F '=' -v k="${key}" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "${STATUS_FILE}" 2>/dev/null)"
+  if [[ -z "${value}" ]]; then
+    value="${fallback}"
+  fi
+  printf '%s\n' "${value}"
+}
+
+file_value() {
+  local file="$1"
+  local key="$2"
+  local fallback="$3"
+  local value
+  value="$(awk -F '=' -v k="${key}" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "${file}" 2>/dev/null)"
   if [[ -z "${value}" ]]; then
     value="${fallback}"
   fi
@@ -83,6 +97,12 @@ WATCHDOG_STDERR_BYTES=${stderr_bytes}
 WATCHDOG_TRACE_BYTES=${trace_bytes}
 RUNNER_STATE=${runner_state}
 RUNNER_LAST_EVENT=${last_event}
+WATCHDOG_LAST_ALERT=${last_alert}
+WORKER_PID_FILE=${WORKER_PID_FILE}
+WORKER_PID=${worker_pid}
+WORKER_PID_ALIVE=${worker_pid_alive}
+FAULT_INJECTION_STATUS_FILE=${FAULT_INJECTION_STATUS_FILE}
+FAULT_INJECTION_RESULT=${fault_result}
 EOF_STATUS
   mv "${WATCHDOG_STATUS_FILE}.tmp" "${WATCHDOG_STATUS_FILE}"
 }
@@ -92,6 +112,9 @@ prev_stderr=0
 prev_trace=0
 last_state='INIT'
 last_alert=''
+worker_pid=''
+worker_pid_alive=0
+fault_result='NONE'
 
 mkdir -p "${RUN_DIR}"
 : >> "${WATCHDOG_TRACE_LOG}"
@@ -103,11 +126,18 @@ while true; do
   last_event="$(status_value LAST_EVENT unknown)"
   sink_ok="$(status_value SINK_PREFLIGHT_OK 0)"
   sink_reason="$(status_value SINK_PREFLIGHT_REASON UNKNOWN)"
+  exec_model="$(status_value EXEC_MODEL UNKNOWN)"
   runner_pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
   pid_alive=0
   if [[ -n "${runner_pid}" ]] && [[ "${runner_pid}" =~ ^[0-9]+$ ]] && kill -0 "${runner_pid}" >/dev/null 2>&1; then
     pid_alive=1
   fi
+  worker_pid="$(cat "${WORKER_PID_FILE}" 2>/dev/null || true)"
+  worker_pid_alive=0
+  if [[ -n "${worker_pid}" ]] && [[ "${worker_pid}" =~ ^[0-9]+$ ]] && kill -0 "${worker_pid}" >/dev/null 2>&1; then
+    worker_pid_alive=1
+  fi
+  fault_result="$(file_value "${FAULT_INJECTION_STATUS_FILE}" 'RESULT' 'NONE')"
 
   stdout_bytes="$(file_size "${STDOUT_LOG}")"
   stderr_bytes="$(file_size "${STDERR_LOG}")"
@@ -130,6 +160,15 @@ while true; do
     state='ALERT_SINK'
     detail="sink_preflight_failed:${sink_reason}"
     alert="sink_preflight_failed:${sink_reason}"
+  elif [[ "${exec_model}" == 'single_session_soak' ]] && [[ "${runner_state}" == 'RUNNING' ]] && (( pid_alive == 1 )) && [[ -n "${worker_pid}" ]] && (( worker_pid_alive == 0 )); then
+    state='ALERT_WORKER_EXIT'
+    if [[ "${fault_result}" == 'KILLED' ]]; then
+      detail="fault_injected_worker_exit:${worker_pid}"
+      alert="fault_injected_worker_exit:${worker_pid}"
+    else
+      detail="worker_pid_exited:${worker_pid}"
+      alert="worker_pid_exited:${worker_pid}"
+    fi
   elif (( pid_alive == 1 )) && (( heartbeat_age >= 0 )) && (( heartbeat_age <= STALE_SEC )); then
     if (( log_growth == 1 )); then
       state='HEALTHY_RUNNING'

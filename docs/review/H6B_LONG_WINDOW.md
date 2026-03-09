@@ -448,3 +448,17 @@
 
 ### 结论
 - 本轮仅补齐 `H6.b.2` 长窗启动观测、sink guard 与 watchdog 护栏，不形成 `H6.b.2.c` / `H6.b.2.b` 的通过结论。
+
+## H6.b.2.c `kill worker` 最小故障注入 gate（2026-03-09）
+
+### 注入时机与入口
+- `tests/scripts/run_h6b2_10h_window.sh` 新增 `H6B2_FAULT_INJECT_MODE=kill_worker`，仅在 `single_session_soak` 路径下生效。
+- 注入器 `tests/scripts/h6b2_fault_injector.sh` 会等待 `heartbeat.log` 已开始追加、`watchdog.status.env` 进入 `HEALTHY_*`、且 `status.env:LAST_EVENT` 已到达 `single_session:done:ok=1` 后再执行 `kill -9 worker.pid`，避免把启动前失败误记成故障注入成功。
+
+### 文件证据与判据
+- 主脚本新增 `worker.pid`、`fault_injection.log`、`fault_injection.status.env`，并把 `FAULT_INJECTION_*` / `WORKER_EXIT_REASON` 回填到 `status.env` 与 `decision.out`。
+- `tests/scripts/h6b2_watchdog.sh` 新增对 `worker.pid` 与 `fault_injection.status.env` 的观测；当 runner 仍存活但 worker 消失时，会进入 `ALERT_WORKER_EXIT`，若命中注入则细化为 `fault_injected_worker_exit:<pid>`。
+- 因此本轮可以用 `heartbeat.log`、`status.env`、`watchdog.status.env`、`watchdog.log`、`watchdog_alert.log`、`fault_injection.status.env` 组成“worker 被杀 -> watchdog 告警 -> runner 受控退出/给出 KEEP_BLOCKED 或 BLOCKED_ENV”完整证据链。
+
+### 结论边界
+- `H6.b.2.c` 只验证 fail-fast、错误传播与 watchdog 告警收口；即使 smoke 成功，也只能给出 `READY_FOR_H6B2_B|KEEP_BLOCKED|BLOCKED_ENV`，不能越级替代 `H6.b.2.b` 的 10 小时单会话终局结论，更不能形成 `UNLOCK_G1`。
