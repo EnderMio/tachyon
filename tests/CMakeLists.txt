@@ -66,6 +66,9 @@ tachyon_add_standalone_test(test_alloc internal/test_alloc.cpp)
 # 并发压力测试
 tachyon_add_standalone_test(test_concurrency internal/test_concurrency.cpp)
 
+# FSYNC ACK 串行化模型验证
+tachyon_add_standalone_test(test_fsync_ack_serialization internal/test_fsync_ack_serialization.cpp)
+
 # 共享内存基础验证 (如果有的话)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/internal/test_shm.cpp")
     tachyon_add_standalone_test(test_shm internal/test_shm.cpp)

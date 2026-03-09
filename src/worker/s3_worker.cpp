@@ -1036,6 +1036,48 @@ bool acquire_per_file_write_guard_with_obs(PerFileRWLockTable* lock_table,
     return acquired;
 }
 
+bool acquire_per_file_write_guard_with_obs_retry(PerFileRWLockTable* lock_table,
+                                                 const SuperBlock* sb,
+                                                 uint32_t meta_offset,
+                                                 const char* reason_tag,
+                                                 const char* legacy_tag,
+                                                 const char* phase,
+                                                 const std::string& path,
+                                                 int retry_max,
+                                                 int retry_backoff_ms,
+                                                 PerFileWriteGuard* out_guard) {
+    const int capped_retry_max = std::max(0, retry_max);
+    const int capped_retry_backoff_ms = std::max(0, retry_backoff_ms);
+    for (int retry_idx = 0; retry_idx <= capped_retry_max; ++retry_idx) {
+        if (acquire_per_file_write_guard_with_obs(
+                lock_table,
+                sb,
+                meta_offset,
+                reason_tag,
+                legacy_tag,
+                phase,
+                path,
+                retry_idx,
+                capped_retry_max,
+                out_guard)) {
+            return true;
+        }
+
+        if (retry_idx >= capped_retry_max || errno != ETIMEDOUT) {
+            return false;
+        }
+
+        if (capped_retry_backoff_ms > 0) {
+            const int shift = std::min(retry_idx, 10);
+            const int backoff_ms = capped_retry_backoff_ms * (1 << shift);
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+        } else {
+            std::this_thread::yield();
+        }
+    }
+    return false;
+}
+
 bool is_valid_page_offset(const SuperBlock* sb, uint32_t page_offset) {
     const uint64_t start = page_desc_area_start(sb);
     const uint64_t end = start + static_cast<uint64_t>(sb->total_pages) * sizeof(Page);
@@ -1157,6 +1199,37 @@ bool file_has_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMe
 
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
         if (page_has_unflushed_writes(page)) {
+            return true;
+        }
+        current = page->next_offset;
+    }
+
+    return false;
+}
+
+bool file_has_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during pin scan." << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return false;
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset in pin scan: " << current << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return false;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page->pin_count.load(std::memory_order_acquire) != 0) {
             return true;
         }
         current = page->next_offset;
@@ -3588,9 +3661,11 @@ int main() {
                     bool has_active_upload = false;
                     bool is_file_dirty = false;
                     const std::string fsync_obs_path = meta->filename;
+                    constexpr int kFsyncPrecheckRetryMax = 2;
+                    constexpr int kFsyncPrecheckRetryBackoffMs = 10;
                     {
                         PerFileWriteGuard fsync_guard;
-                        if (!acquire_per_file_write_guard_with_obs(
+                        if (!acquire_per_file_write_guard_with_obs_retry(
                                 &per_file_lock_table,
                                 sb,
                                 meta_offset,
@@ -3598,8 +3673,8 @@ int main() {
                                 "FSYNC",
                                 "fsync_precheck",
                                 fsync_obs_path,
-                                0,
-                                0,
+                                kFsyncPrecheckRetryMax,
+                                kFsyncPrecheckRetryBackoffMs,
                                 &fsync_guard)) {
                             success = false;
                             sync_errno = errno;
@@ -3683,9 +3758,11 @@ int main() {
                     bool has_active_upload = false;
                     bool reclaimed_pages = false;
                     const std::string file_close_obs_path = meta->filename;
+                    constexpr int kFileClosePrecheckRetryMax = 2;
+                    constexpr int kFileClosePrecheckRetryBackoffMs = 10;
                     {
                         PerFileWriteGuard close_guard;
-                        if (!acquire_per_file_write_guard_with_obs(
+                        if (!acquire_per_file_write_guard_with_obs_retry(
                                 &per_file_lock_table,
                                 sb,
                                 meta_offset,
@@ -3693,8 +3770,8 @@ int main() {
                                 "FILE_CLOSE",
                                 "file_close_precheck",
                                 file_close_obs_path,
-                                0,
-                                0,
+                                kFileClosePrecheckRetryMax,
+                                kFileClosePrecheckRetryBackoffMs,
                                 &close_guard)) {
                             std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for precheck: "
                                       << std::strerror(errno)
@@ -3769,10 +3846,14 @@ int main() {
                                 file_has_dirty_pages(shm, sb, meta);
                             const bool still_active_upload =
                                 static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
-                            if (still_dirty || still_active_upload) {
+                            const bool still_pinned =
+                                (meta->first_page_offset != TachyonConfig::NULL_OFFSET) &&
+                                file_has_pinned_pages(shm, sb, meta);
+                            if (still_dirty || still_active_upload || still_pinned) {
                                 std::cerr << "[Upload][FILE_CLOSE] Skip reclaim due to pending dirty state"
                                           << " (dirty=" << still_dirty
-                                          << ", active_upload=" << still_active_upload << ")." << std::endl;
+                                          << ", active_upload=" << still_active_upload
+                                          << ", pinned=" << still_pinned << ")." << std::endl;
                                 continue;
                             }
 

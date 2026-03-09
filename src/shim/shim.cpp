@@ -113,6 +113,15 @@ struct TachyonHandle {
     TachyonHandle(FileMeta* m, uint64_t sid) : meta(m), cursor(0), session_id(sid) {}
 };
 
+constexpr uint64_t kShimPerFileOwnerTag = 0x5348494D00000000ULL; // "SHIM"
+
+uint64_t shim_lock_owner_session_id(const TachyonHandle* handle) {
+    if (!handle) {
+        return kShimPerFileOwnerTag;
+    }
+    return handle->session_id ^ kShimPerFileOwnerTag;
+}
+
 bool is_tachyon_intercept_path(const char* path) {
     if (!path) return false;
 
@@ -292,6 +301,8 @@ bool resolve_readonly_meta_presence(TachyonShimContext& ctx, FileMeta* meta) {
         return false;
     }
 
+    // Do not hold per-file read lock while waiting for remote read-miss completion.
+    read_guard.release();
     const bool ok = trigger_read_miss_and_wait(&probe_handle, page, page_addr, meta_offset);
     unpin_page_for_io(page);
     if (ok) {
@@ -369,7 +380,7 @@ bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
         return false;
     }
     if (lock_table->try_acquire_write(meta_offset,
-                                      handle->session_id,
+                                      shim_lock_owner_session_id(handle),
                                       shim_lock_timing().timeout_ns,
                                       shim_lock_timing().lease_ns,
                                       out_guard)) {
@@ -1023,28 +1034,39 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
     }
 
     PerFileRWLockTable lock_table(ctx.shm->get_base());
-    PerFileReadGuard read_guard;
-    if (!acquire_per_file_read_guard(&lock_table, handle, meta_offset, &read_guard)) {
-        return -1;
-    }
 
     size_t bytes_read = 0;
     char* dst = buf;
     size_t remaining = size;
     size_t page_size = TachyonConfig::Get().page_size;
 
-    const uint64_t initial_file_size = handle->meta->file_size;
-    if (!is_unknown_remote_file_size(initial_file_size)) {
-        // 1. 边界检查：不能超过文件逻辑大小
-        if (handle->cursor >= initial_file_size) return 0;
+    {
+        PerFileReadGuard initial_read_guard;
+        if (!acquire_per_file_read_guard(&lock_table, handle, meta_offset, &initial_read_guard)) {
+            return -1;
+        }
 
-        // 如果请求读超过文件末尾，截断 remaining
-        if (handle->cursor + remaining > initial_file_size) {
-            remaining = initial_file_size - handle->cursor;
+        const uint64_t initial_file_size = handle->meta->file_size;
+        if (!is_unknown_remote_file_size(initial_file_size)) {
+            // 1. 边界检查：不能超过文件逻辑大小
+            if (handle->cursor >= initial_file_size) return 0;
+
+            // 如果请求读超过文件末尾，截断 remaining
+            if (handle->cursor + remaining > initial_file_size) {
+                remaining = initial_file_size - handle->cursor;
+            }
         }
     }
 
     while (remaining > 0) {
+        PerFileReadGuard read_guard;
+        if (!acquire_per_file_read_guard(&lock_table, handle, meta_offset, &read_guard)) {
+            if (bytes_read > 0) {
+                return bytes_read;
+            }
+            return -1;
+        }
+
         Page* page = nullptr;
         size_t offset_in_page = 0;
 
@@ -1065,12 +1087,24 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
         
         // 如果页还没准备好，触发下载并等待
         if (s == PageState::ALLOCATED || s == PageState::FETCHING) {
+            // Release read lock before waiting on remote fetch to avoid writer starvation.
+            read_guard.release();
             fprintf(stderr, "[Shim] Read Miss! Triggering download for page at offset %lu\n", page->file_offset);
             if (!trigger_read_miss_and_wait(handle, page, page_addr, meta_offset)) {
                 // 下载失败 (可能是 S3 404 或者网络错误)
                 // 此时 errno 已经被 trigger 函数设置了
                 unpin_page_for_io(page);
-                return -1; 
+                if (bytes_read > 0) {
+                    return bytes_read;
+                }
+                return -1;
+            }
+            if (!acquire_per_file_read_guard(&lock_table, handle, meta_offset, &read_guard)) {
+                unpin_page_for_io(page);
+                if (bytes_read > 0) {
+                    return bytes_read;
+                }
+                return -1;
             }
             // 等待回来后，状态必为 READY，重新加载状态以防万一
             // (虽然 trigger 保证了 READY，但防御性编程不嫌多)
@@ -1177,9 +1211,15 @@ int shim_fseek(void* cookie, off64_t *offset, int whence) {
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
-static int shim_fsync_handle_locked(TachyonHandle* handle,
-                                    TachyonShimContext& ctx,
-                                    uint32_t meta_offset) {
+static int shim_queue_fsync_request_locked(TachyonHandle* handle,
+                                           TachyonShimContext& ctx,
+                                           uint32_t meta_offset,
+                                           uint32_t* out_req_seq) {
+    if (!out_req_seq) {
+        errno = EINVAL;
+        return -1;
+    }
+
     const uint32_t req_seq =
         handle->meta->sync_request_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
 
@@ -1190,6 +1230,66 @@ static int shim_fsync_handle_locked(TachyonHandle* handle,
         }
     }
 
+    *out_req_seq = req_seq;
+    return 0;
+}
+
+static bool shim_has_fsync_inflight(TachyonHandle* handle) {
+    if (!handle || !handle->meta) {
+        return false;
+    }
+    const uint32_t req_seq = handle->meta->sync_request_seq.load(std::memory_order_acquire);
+    const uint32_t ack_seq = handle->meta->sync_ack_seq.load(std::memory_order_acquire);
+    return ack_seq < req_seq;
+}
+
+static int shim_wait_no_fsync_inflight(TachyonHandle* handle,
+                                       TachyonShimContext& ctx) {
+    while (shim_has_fsync_inflight(handle)) {
+        if (ctx.sb->state.load(std::memory_order_acquire) == SharedMemoryState::CORRUPTED ||
+            ctx.sb->session_id.load(std::memory_order_acquire) != handle->session_id) {
+            errno = ECONNRESET;
+            return -1;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return 0;
+}
+
+static int shim_queue_fsync_request_serialized(TachyonHandle* handle,
+                                               TachyonShimContext& ctx,
+                                               uint32_t meta_offset,
+                                               uint32_t* out_req_seq) {
+    if (!out_req_seq) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    while (true) {
+        if (shim_wait_no_fsync_inflight(handle, ctx) != 0) {
+            return -1;
+        }
+
+        PerFileRWLockTable lock_table(ctx.shm->get_base());
+        PerFileWriteGuard write_guard;
+        if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
+            return -1;
+        }
+
+        // Re-check under write lock: another writer may have queued between the no-inflight
+        // check and lock acquisition.
+        if (shim_has_fsync_inflight(handle)) {
+            std::this_thread::yield();
+            continue;
+        }
+
+        return shim_queue_fsync_request_locked(handle, ctx, meta_offset, out_req_seq);
+    }
+}
+
+static int shim_wait_fsync_ack(TachyonHandle* handle,
+                               TachyonShimContext& ctx,
+                               uint32_t req_seq) {
     while (true) {
         const uint32_t ack_seq = handle->meta->sync_ack_seq.load(std::memory_order_acquire);
         if (ack_seq >= req_seq) {
@@ -1238,13 +1338,12 @@ int shim_fsync_handle(TachyonHandle* handle) {
         return -1;
     }
 
-    PerFileRWLockTable lock_table(ctx.shm->get_base());
-    PerFileWriteGuard write_guard;
-    if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
+    uint32_t req_seq = 0;
+    if (shim_queue_fsync_request_serialized(handle, ctx, meta_offset, &req_seq) != 0) {
         return -1;
     }
 
-    return shim_fsync_handle_locked(handle, ctx, meta_offset);
+    return shim_wait_fsync_ack(handle, ctx, req_seq);
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
@@ -1272,12 +1371,16 @@ int shim_fclose(void* cookie) {
                 if (!resolve_meta_offset(ctx, handle, &meta_offset)) {
                     sync_rc = -1;
                 } else {
-                    PerFileRWLockTable lock_table(ctx.shm->get_base());
-                    PerFileWriteGuard write_guard;
-                    if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
+                    uint32_t req_seq = 0;
+                    bool fsync_queued = false;
+                    if (shim_queue_fsync_request_serialized(handle, ctx, meta_offset, &req_seq) != 0) {
                         sync_rc = -1;
                     } else {
-                        sync_rc = shim_fsync_handle_locked(handle, ctx, meta_offset);
+                        fsync_queued = true;
+                    }
+
+                    if (fsync_queued) {
+                        sync_rc = shim_wait_fsync_ack(handle, ctx, req_seq);
 
                         // 2. 推送 FILE_CLOSE 事件到 Ring Buffer
                         // 这是一个“同步屏障”事件，绝不能丢失。
