@@ -2,7 +2,7 @@
 
 ## 任务背景
 `PLAN.md` 当前入口仍为 `H6.b.2.a`。上一轮 `H6.b.2.pre` 已人工验收通过，当前不再扩展新取证面；本轮只做一件事：把 `H6.b.2.b` 的终局执行入口锁死为 `single_session_soak`，并确保 `short_matrix_loop` 只能留在 preflight/precheck。
-本任务已按人类要求压缩为 guard-only 最小版：只保留必要脚本 guard、最小 smoke 和文档同步，不再要求额外的大量快照/矩阵汇总。
+按最新调度，`H6.b.2` 的执行顺序已调整为 `H6.b.2.a -> H6.b.2.c -> H6.b.2.b -> H6.b.2.d`：10h 长窗被后移为最终调度项，因此本轮仍只做 guard-only 最小任务。
 
 ## 执行步骤
 1. 先做一次最小静态审计，并输出 `/tmp/h6b2a_guard_summary.out`，说明三点即可：
