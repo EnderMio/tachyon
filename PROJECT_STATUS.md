@@ -1993,3 +1993,18 @@
   - `H6.b.2.b` 仍是当前主线唯一可形成 `UNLOCK_G1` 的节点；`H6.b.2.c` 的通过仅说明 fail-fast / 错误传播 / watchdog 告警链路可审，不得替代终局长窗结论。
 - 架构知识沉淀：
   - 已将 `kill worker` 注入的 arm 条件、`worker.pid -> fault_injection.status.env -> watchdog ALERT_WORKER_EXIT` 证据链、以及 `BLOCKED_ENV` 分流口径追加到 `DESIGN.md` 第 41 节。
+
+
+## 136. 本轮 Supervisor 计划调整记录（2026-03-09 19:00 CST）
+- `TASK.md` 尾部检查结果：当前仍停留在 Supervisor 刚下发的 `H6.b.2.b` 任务正文，尚无新的 Worker/Validator 追加反馈；因此本轮属于‘依据人类排班约束改派’，不是对 `H6.b.2.b` 的执行验收。
+- 排班输入：按人类当前说明，正式无人值守长窗更适合在 `2026-03-10 00:00` 之后启动；`2026-03-09` 当前时段距离该窗口仍约 5 小时。若现在直接启动 `36000s` 长窗，会占用人类在实验室的可操作时间，收益低于先做 review / rehearsal。
+- 计划调整：
+  - 在 `H6.b.2.b` 前新增 `H6.b.2.b.pre`，用于对照 `实验设计与指标清单.md` 做指标/证据覆盖审计，明确 `H6.b.2.b` 今晚必须具备的指标集合，以及可后置到 `H6.c/J3` 的论文级指标。
+  - 在 `H6.b.2.b` 前新增 `H6.b.2.b.smoke`，用于执行一次 5 分钟同路径 rehearsal，只验证发车链路、落盘与 decision 收口，不替代终局 `36000s` 结论。
+  - `PLAN.md` 当前入口从 `H6.b.2.b` 切换为 `H6.b.2.b.pre`；执行顺序调整为 `a -> b.0 -> c -> b.pre -> b.smoke -> b -> d`。
+- 指标边界（来自 `实验设计与指标清单.md` 的本轮收敛口径）：
+  - 今晚 `H6.b.2.b` 必须优先锁定：`P95`、`P99`、`LATENCY_VOLATILITY`、`TIMEOUT_RATE`、`RETRY_SUCCESS_RATE`、`LOCK_WAIT_SAMPLE_COUNT`、`BENCH_SAMPLE_COUNT`、`WATCHDOG_FINAL_STATE`、`STATUS_LAST_EVENT`、`THRESHOLD_PROFILE_ID`、`THRESHOLD_DIFF_NOTE`。
+  - 可后置到 `H6.c/J3`：正式 `G2=SHM-only` 对照组、`strace -c`/CPU/context switch 系统层面板、队列长度分布、`READ_MISS/Range GET/UploadPart/U/W` 全量机制层面板、自动出图/环境指纹 pipeline。
+- 调度动作：
+  - `TASK.md` 下一派工应改写为 `H6.b.2.b.pre`，先完成 review 和 launch checklist 固化，再进入 `H6.b.2.b.smoke`。
+  - 在 `H6.b.2.b.pre` / `H6.b.2.b.smoke` 完成前，不建议启动正式 `H6.b.2.b` 长窗。
