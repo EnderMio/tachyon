@@ -6,6 +6,8 @@ import csv
 import datetime as dt
 import os
 import pathlib
+import resource
+import signal
 import shutil
 import subprocess
 import sys
@@ -23,10 +25,8 @@ from run_thesis_final_suite import (
     parse_result_line,
     parse_strace_summary,
     resolve_path,
-    run_cmd,
     shell_join,
     start_worker,
-    stop_worker,
     utc_iso,
     utc_now,
     write_case_log,
@@ -39,6 +39,23 @@ from run_thesis_final_suite import (
 WORKLOADS = ("create", "update")
 BACKENDS = ("native_posix", "shm_only", "tachyon")
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
+
+RUSAGE_FIELD_NAMES = (
+    "user_cpu_seconds",
+    "system_cpu_seconds",
+    "maxrss_kib",
+    "voluntary_ctx_switches",
+    "involuntary_ctx_switches",
+)
+
+
+@dataclass(frozen=True)
+class ProcessRusage:
+    user_cpu_seconds: float
+    system_cpu_seconds: float
+    maxrss_kib: int
+    voluntary_ctx_switches: int
+    involuntary_ctx_switches: int
 
 
 @dataclass
@@ -78,6 +95,16 @@ class ResultRow:
     strace_total_errors: Optional[int]
     status: str
     error: str
+    app_user_cpu_seconds: Optional[float] = None
+    app_system_cpu_seconds: Optional[float] = None
+    app_maxrss_kib: Optional[int] = None
+    app_voluntary_ctx_switches: Optional[int] = None
+    app_involuntary_ctx_switches: Optional[int] = None
+    worker_user_cpu_seconds: Optional[float] = None
+    worker_system_cpu_seconds: Optional[float] = None
+    worker_maxrss_kib: Optional[int] = None
+    worker_voluntary_ctx_switches: Optional[int] = None
+    worker_involuntary_ctx_switches: Optional[int] = None
 
 
 def default_run_id(ts: dt.datetime) -> str:
@@ -157,8 +184,116 @@ def remove_if_exists(path: str) -> None:
         pass
 
 
+def _maxrss_kib(raw_maxrss: int) -> int:
+    if sys.platform == "darwin":
+        return int((raw_maxrss + 1023) // 1024)
+    return int(raw_maxrss)
+
+
+def process_rusage_from_struct(rusage: resource.struct_rusage) -> ProcessRusage:
+    return ProcessRusage(
+        user_cpu_seconds=float(rusage.ru_utime),
+        system_cpu_seconds=float(rusage.ru_stime),
+        maxrss_kib=_maxrss_kib(int(rusage.ru_maxrss)),
+        voluntary_ctx_switches=int(rusage.ru_nvcsw),
+        involuntary_ctx_switches=int(rusage.ru_nivcsw),
+    )
+
+
+def process_rusage_fields(prefix: str, rusage: Optional[ProcessRusage]) -> Dict[str, Optional[Any]]:
+    if rusage is None:
+        return {f"{prefix}_{name}": None for name in RUSAGE_FIELD_NAMES}
+    return {
+        f"{prefix}_user_cpu_seconds": rusage.user_cpu_seconds,
+        f"{prefix}_system_cpu_seconds": rusage.system_cpu_seconds,
+        f"{prefix}_maxrss_kib": rusage.maxrss_kib,
+        f"{prefix}_voluntary_ctx_switches": rusage.voluntary_ctx_switches,
+        f"{prefix}_involuntary_ctx_switches": rusage.involuntary_ctx_switches,
+    }
+
+
+def apply_process_rusage(
+    row: ResultRow,
+    app_rusage: Optional[ProcessRusage],
+    worker_rusage: Optional[ProcessRusage],
+) -> ResultRow:
+    for key, value in process_rusage_fields("app", app_rusage).items():
+        setattr(row, key, value)
+    for key, value in process_rusage_fields("worker", worker_rusage).items():
+        setattr(row, key, value)
+    return row
+
+
+def wait_process_with_rusage(proc: subprocess.Popen) -> tuple[int, Optional[ProcessRusage]]:
+    if hasattr(os, "wait4"):
+        while True:
+            try:
+                _, status, rusage = os.wait4(proc.pid, 0)
+                returncode = os.waitstatus_to_exitcode(status)
+                proc.returncode = returncode
+                return returncode, process_rusage_from_struct(rusage)
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                break
+
+    returncode = proc.wait()
+    return returncode, None
+
+
+def run_cmd_with_rusage(
+    cmd: Sequence[str],
+    cwd: pathlib.Path,
+    stdout_log: pathlib.Path,
+    stderr_log: pathlib.Path,
+    env: Optional[Dict[str, str]] = None,
+) -> tuple[subprocess.CompletedProcess, Optional[ProcessRusage]]:
+    stdout_log.parent.mkdir(parents=True, exist_ok=True)
+    stderr_log.parent.mkdir(parents=True, exist_ok=True)
+    with stdout_log.open("w") as stdout_fp, stderr_log.open("w") as stderr_fp:
+        proc = subprocess.Popen(
+            list(cmd),
+            cwd=str(cwd),
+            env=env,
+            stdout=stdout_fp,
+            stderr=stderr_fp,
+        )
+        returncode, rusage = wait_process_with_rusage(proc)
+
+    return (
+        subprocess.CompletedProcess(
+            args=list(cmd),
+            returncode=returncode,
+            stdout=stdout_log.read_text(encoding="utf-8", errors="replace"),
+            stderr=stderr_log.read_text(encoding="utf-8", errors="replace"),
+        ),
+        rusage,
+    )
+
+
+def stop_worker_with_rusage(proc: subprocess.Popen) -> Optional[ProcessRusage]:
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        pass
+
+    try:
+        _, rusage = wait_process_with_rusage(proc)
+        return rusage
+    finally:
+        log_fp = getattr(proc, "_tachyon_log_fp", None)
+        if log_fp is not None:
+            try:
+                log_fp.close()
+            except Exception:
+                pass
+
+
 def result_columns() -> List[str]:
-    return [
+    columns = [
         "timestamp_utc",
         "backend",
         "workload",
@@ -195,10 +330,13 @@ def result_columns() -> List[str]:
         "status",
         "error",
     ]
+    for prefix in ("app", "worker"):
+        columns.extend(f"{prefix}_{name}" for name in RUSAGE_FIELD_NAMES)
+    return columns
 
 
 def row_to_csv(row: ResultRow) -> List[Any]:
-    return [
+    values = [
         row.timestamp_utc,
         row.backend,
         row.workload,
@@ -239,6 +377,25 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         row.status,
         row.error,
     ]
+    for prefix in ("app", "worker"):
+        values.extend(
+            [
+                ""
+                if getattr(row, f"{prefix}_user_cpu_seconds") is None
+                else f"{getattr(row, f'{prefix}_user_cpu_seconds'):.6f}",
+                ""
+                if getattr(row, f"{prefix}_system_cpu_seconds") is None
+                else f"{getattr(row, f'{prefix}_system_cpu_seconds'):.6f}",
+                "" if getattr(row, f"{prefix}_maxrss_kib") is None else str(getattr(row, f"{prefix}_maxrss_kib")),
+                ""
+                if getattr(row, f"{prefix}_voluntary_ctx_switches") is None
+                else str(getattr(row, f"{prefix}_voluntary_ctx_switches")),
+                ""
+                if getattr(row, f"{prefix}_involuntary_ctx_switches") is None
+                else str(getattr(row, f"{prefix}_involuntary_ctx_switches")),
+            ]
+        )
+    return values
 
 
 def failed_row(
@@ -368,6 +525,13 @@ def run_single(
     metrics_log = logs_dir / f"{log_stem}.metrics.json"
     strace_log = logs_dir / f"{log_stem}.strace_summary.log"
     strace_summary: Optional[Dict[str, Any]] = None
+    app_rusage: Optional[ProcessRusage] = None
+    worker_rusage: Optional[ProcessRusage] = None
+    actual_cmd: Optional[List[str]] = None
+    proc: Optional[subprocess.CompletedProcess] = None
+    parsed: Optional[Dict[str, str]] = None
+    elapsed_wall_seconds: Optional[float] = None
+    row: Optional[ResultRow] = None
 
     try:
         demo_cmd = [
@@ -398,7 +562,7 @@ def run_single(
             cleanup_environment(repo_root)
             worker_proc = start_worker(repo_root, worker_log, env=extra_env)
             if worker_proc.poll() is not None:
-                return failed_row(
+                row = failed_row(
                     timestamp,
                     backend,
                     workload,
@@ -406,6 +570,7 @@ def run_single(
                     args,
                     f"worker exited early with code {worker_proc.returncode}",
                 )
+                return apply_process_rusage(row, app_rusage, worker_rusage)
             cmd = [str(repo_root / "run_shim.sh"), *demo_cmd]
         else:
             cmd = demo_cmd
@@ -418,38 +583,21 @@ def run_single(
 
         write_case_log(command_log, shell_join(actual_cmd) + "\n")
         started = time.monotonic()
-        proc = run_cmd(actual_cmd, cwd=repo_root, env=extra_env)
+        proc, app_rusage = run_cmd_with_rusage(
+            actual_cmd,
+            cwd=repo_root,
+            env=extra_env,
+            stdout_log=stdout_log,
+            stderr_log=stderr_log,
+        )
         elapsed_wall_seconds = time.monotonic() - started
-        write_case_log(stdout_log, proc.stdout)
-        write_case_log(stderr_log, proc.stderr)
         if args.capture_strace_summary:
             strace_summary = parse_strace_summary(strace_log)
 
         parsed = parse_result_line(proc.stdout)
-        if parsed:
-            write_json(
-                metrics_log,
-                {
-                    "backend": backend,
-                    "workload": workload,
-                    "target_path": target_path,
-                    "config": {
-                        "image_bytes": args.image_bytes,
-                        "block_bytes": args.block_bytes,
-                        "header_update_interval_bytes": args.header_update_interval_bytes,
-                        "flush_interval_ops": args.flush_interval_ops,
-                        "update_bytes": args.update_bytes,
-                        "update_count": args.update_count,
-                        "seed": args.seed,
-                        "reopen_wait_ms": args.reopen_wait_ms,
-                    },
-                    "parsed_result": parsed,
-                    "strace_summary": strace_summary,
-                },
-            )
 
         if proc.returncode != 0:
-            return failed_row(
+            row = failed_row(
                 timestamp,
                 backend,
                 workload,
@@ -459,8 +607,9 @@ def run_single(
                 elapsed_seconds=elapsed_wall_seconds,
                 strace_summary=strace_summary,
             )
+            return apply_process_rusage(row, app_rusage, worker_rusage)
         if not parsed:
-            return failed_row(
+            row = failed_row(
                 timestamp,
                 backend,
                 workload,
@@ -470,6 +619,7 @@ def run_single(
                 elapsed_seconds=elapsed_wall_seconds,
                 strace_summary=strace_summary,
             )
+            return apply_process_rusage(row, app_rusage, worker_rusage)
 
         row = result_row_from_parsed(
             timestamp=timestamp,
@@ -482,9 +632,9 @@ def run_single(
         )
         if row.elapsed_seconds is None:
             row.elapsed_seconds = elapsed_wall_seconds
-        return row
+        return apply_process_rusage(row, app_rusage, worker_rusage)
     except Exception as exc:  # pylint: disable=broad-except
-        return failed_row(
+        row = failed_row(
             timestamp,
             backend,
             workload,
@@ -493,9 +643,37 @@ def run_single(
             str(exc),
             strace_summary=strace_summary,
         )
+        return apply_process_rusage(row, app_rusage, worker_rusage)
     finally:
         if worker_proc is not None:
-            stop_worker(worker_proc)
+            worker_rusage = stop_worker_with_rusage(worker_proc)
+            if row is not None:
+                apply_process_rusage(row, app_rusage, worker_rusage)
+        write_json(
+            metrics_log,
+            {
+                "backend": backend,
+                "workload": workload,
+                "command": actual_cmd,
+                "returncode": None if proc is None else proc.returncode,
+                "target_path": target_path,
+                "config": {
+                    "image_bytes": args.image_bytes,
+                    "block_bytes": args.block_bytes,
+                    "header_update_interval_bytes": args.header_update_interval_bytes,
+                    "flush_interval_ops": args.flush_interval_ops,
+                    "update_bytes": args.update_bytes,
+                    "update_count": args.update_count,
+                    "seed": args.seed,
+                    "reopen_wait_ms": args.reopen_wait_ms,
+                },
+                "elapsed_wall_seconds": elapsed_wall_seconds,
+                "parsed_result": parsed,
+                "strace_summary": strace_summary,
+                **process_rusage_fields("app", app_rusage),
+                **process_rusage_fields("worker", worker_rusage),
+            },
+        )
 
 
 def build_dry_run_rows(
