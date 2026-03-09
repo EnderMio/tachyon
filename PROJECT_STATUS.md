@@ -2008,3 +2008,17 @@
 - 调度动作：
   - `TASK.md` 下一派工应改写为 `H6.b.2.b.pre`，先完成 review 和 launch checklist 固化，再进入 `H6.b.2.b.smoke`。
   - 在 `H6.b.2.b.pre` / `H6.b.2.b.smoke` 完成前，不建议启动正式 `H6.b.2.b` 长窗。
+
+
+## 137. 本轮 Supervisor 计划精简记录（2026-03-09 19:15 CST）
+- `TASK.md` 尾部检查结果：当前仍停留在 Supervisor 刚下发的 `H6.b.2.b.pre` 任务正文，尚无新的 Worker/Validator 追加反馈；因此本轮属于‘依据人类精简要求做的计划重构’，不是对 `H6.b.2.b.pre` 的执行验收。
+- 精简动作：
+  - 将 `H6.b.2.b.pre` 与 `H6.b.2.b.smoke` 合并为统一的 `H6.b.2.b.ready`，保持‘先 review，后视情况进入 5 分钟 rehearsal’的两阶段内部顺序，但不再拆成两个独立节点。
+  - 将 `H6.b.2.d` 并入 `H6.b.2.b`，使终局 `36000s` 长窗在完成后直接承担最终 decision 收口职责，避免重复写一轮总结节点。
+  - 将 `H6.c.2/H6.c.3/H6.c.4` 收缩为统一的 `H6.c.2`，作为‘实验产品化蓝图’规划节点；保留 `H6.c.1` 独立存在，因为 `G2=SHM-only` 定义问题仍是结构性前置条件。
+- 调度动作：
+  - `PLAN.md` 当前入口从 `H6.b.2.b.pre` 切换为 `H6.b.2.b.ready`；执行顺序收敛为 `a -> b.0 -> c -> b.ready -> b`。
+  - `TASK.md` 下一派工应改写为 `H6.b.2.b.ready`，在同一轮里完成指标/证据 review、launch checklist 固化，以及条件满足时的 5 分钟同路径 rehearsal。
+- 原则不变：
+  - `H6.b.2.b.ready` 仍然只是夜间正式长窗前的 readiness gate，结论上限仍然只能是 `READY_FOR_H6B2_B|KEEP_BLOCKED|BLOCKED_ENV`。
+  - `H6.b.2.b` 仍是当前主线上唯一允许产出 `UNLOCK_G1` 的节点。
