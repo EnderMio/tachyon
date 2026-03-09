@@ -7,12 +7,15 @@ import datetime as dt
 import os
 import pathlib
 import re
+import resource
+import signal
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from run_thesis_final_suite import (
     build_artifacts,
@@ -23,10 +26,8 @@ from run_thesis_final_suite import (
     parse_result_line,
     parse_strace_summary,
     resolve_path,
-    run_cmd,
     shell_join,
     start_worker,
-    stop_worker,
     utc_iso,
     utc_now,
     write_case_log,
@@ -107,6 +108,16 @@ class ResultRow:
     transformed_reopen_ok: Optional[int]
     data_ok: Optional[int]
     relative_speedup: Optional[float]
+    app_user_cpu_seconds: Optional[float]
+    app_system_cpu_seconds: Optional[float]
+    app_maxrss_kib: Optional[int]
+    app_voluntary_ctx_switches: Optional[int]
+    app_involuntary_ctx_switches: Optional[int]
+    worker_user_cpu_seconds: Optional[float]
+    worker_system_cpu_seconds: Optional[float]
+    worker_maxrss_kib: Optional[int]
+    worker_voluntary_ctx_switches: Optional[int]
+    worker_involuntary_ctx_switches: Optional[int]
     strace_capture_status: Optional[str]
     strace_total_calls: Optional[int]
     strace_total_errors: Optional[int]
@@ -218,6 +229,124 @@ def remove_if_exists(path: str) -> None:
         pass
 
 
+def normalize_maxrss_kib(value: int) -> int:
+    if sys.platform == "darwin":
+        return int(value / 1024)
+    return int(value)
+
+
+def rusage_to_metrics(rusage: Optional[resource.struct_rusage]) -> Optional[Dict[str, Any]]:
+    if rusage is None:
+        return None
+    return {
+        "user_cpu_seconds": round(float(rusage.ru_utime), 6),
+        "system_cpu_seconds": round(float(rusage.ru_stime), 6),
+        "maxrss_kib": normalize_maxrss_kib(int(rusage.ru_maxrss)),
+        "voluntary_ctx_switches": int(rusage.ru_nvcsw),
+        "involuntary_ctx_switches": int(rusage.ru_nivcsw),
+    }
+
+
+def wait_status_to_returncode(status: int) -> int:
+    if os.WIFSIGNALED(status):
+        return -os.WTERMSIG(status)
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    return 1
+
+
+def drain_pipe(stream: Any, chunks: List[bytes]) -> None:
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                return
+            chunks.append(chunk)
+    finally:
+        stream.close()
+
+
+def run_cmd_with_rusage(
+    cmd: Sequence[str],
+    cwd: pathlib.Path,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[subprocess.CompletedProcess, Optional[Dict[str, Any]]]:
+    proc = subprocess.Popen(
+        list(cmd),
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    stdout_chunks: List[bytes] = []
+    stderr_chunks: List[bytes] = []
+    stdout_thread = threading.Thread(target=drain_pipe, args=(proc.stdout, stdout_chunks))
+    stderr_thread = threading.Thread(target=drain_pipe, args=(proc.stderr, stderr_chunks))
+    stdout_thread.start()
+    stderr_thread.start()
+
+    _, status, rusage = os.wait4(proc.pid, 0)
+    stdout_thread.join()
+    stderr_thread.join()
+
+    returncode = wait_status_to_returncode(status)
+    proc.returncode = returncode
+    stdout = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+    stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(list(cmd), returncode, stdout, stderr), rusage_to_metrics(rusage)
+
+
+def close_worker_log(proc: subprocess.Popen) -> None:
+    log_fp = getattr(proc, "_tachyon_log_fp", None)
+    if log_fp is not None:
+        try:
+            log_fp.close()
+        except Exception:
+            pass
+
+
+def stop_worker_with_rusage(proc: subprocess.Popen) -> Optional[Dict[str, Any]]:
+    if proc.returncode is None:
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+
+        try:
+            _, status, rusage = os.wait4(proc.pid, 0)
+            proc.returncode = wait_status_to_returncode(status)
+            close_worker_log(proc)
+            return rusage_to_metrics(rusage)
+        except ChildProcessError:
+            pass
+
+    close_worker_log(proc)
+    return None
+
+
+def apply_rusage_to_row(
+    row: ResultRow,
+    app_rusage: Optional[Dict[str, Any]],
+    worker_rusage: Optional[Dict[str, Any]],
+) -> None:
+    row.app_user_cpu_seconds = None if app_rusage is None else app_rusage.get("user_cpu_seconds")
+    row.app_system_cpu_seconds = None if app_rusage is None else app_rusage.get("system_cpu_seconds")
+    row.app_maxrss_kib = None if app_rusage is None else app_rusage.get("maxrss_kib")
+    row.app_voluntary_ctx_switches = None if app_rusage is None else app_rusage.get("voluntary_ctx_switches")
+    row.app_involuntary_ctx_switches = None if app_rusage is None else app_rusage.get("involuntary_ctx_switches")
+    row.worker_user_cpu_seconds = None if worker_rusage is None else worker_rusage.get("user_cpu_seconds")
+    row.worker_system_cpu_seconds = None if worker_rusage is None else worker_rusage.get("system_cpu_seconds")
+    row.worker_maxrss_kib = None if worker_rusage is None else worker_rusage.get("maxrss_kib")
+    row.worker_voluntary_ctx_switches = None if worker_rusage is None else worker_rusage.get("voluntary_ctx_switches")
+    row.worker_involuntary_ctx_switches = None if worker_rusage is None else worker_rusage.get("involuntary_ctx_switches")
+
+
 def result_columns() -> List[str]:
     return [
         "timestamp_utc",
@@ -249,6 +378,16 @@ def result_columns() -> List[str]:
         "transformed_reopen_ok",
         "data_ok",
         "relative_speedup",
+        "app_user_cpu_seconds",
+        "app_system_cpu_seconds",
+        "app_maxrss_kib",
+        "app_voluntary_ctx_switches",
+        "app_involuntary_ctx_switches",
+        "worker_user_cpu_seconds",
+        "worker_system_cpu_seconds",
+        "worker_maxrss_kib",
+        "worker_voluntary_ctx_switches",
+        "worker_involuntary_ctx_switches",
         "strace_capture_status",
         "strace_total_calls",
         "strace_total_errors",
@@ -288,6 +427,16 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.transformed_reopen_ok is None else str(row.transformed_reopen_ok),
         "" if row.data_ok is None else str(row.data_ok),
         "" if row.relative_speedup is None else f"{row.relative_speedup:.6f}",
+        "" if row.app_user_cpu_seconds is None else f"{row.app_user_cpu_seconds:.6f}",
+        "" if row.app_system_cpu_seconds is None else f"{row.app_system_cpu_seconds:.6f}",
+        "" if row.app_maxrss_kib is None else str(row.app_maxrss_kib),
+        "" if row.app_voluntary_ctx_switches is None else str(row.app_voluntary_ctx_switches),
+        "" if row.app_involuntary_ctx_switches is None else str(row.app_involuntary_ctx_switches),
+        "" if row.worker_user_cpu_seconds is None else f"{row.worker_user_cpu_seconds:.6f}",
+        "" if row.worker_system_cpu_seconds is None else f"{row.worker_system_cpu_seconds:.6f}",
+        "" if row.worker_maxrss_kib is None else str(row.worker_maxrss_kib),
+        "" if row.worker_voluntary_ctx_switches is None else str(row.worker_voluntary_ctx_switches),
+        "" if row.worker_involuntary_ctx_switches is None else str(row.worker_involuntary_ctx_switches),
         "" if row.strace_capture_status is None else row.strace_capture_status,
         "" if row.strace_total_calls is None else str(row.strace_total_calls),
         "" if row.strace_total_errors is None else str(row.strace_total_errors),
@@ -489,6 +638,16 @@ def failed_row(
         transformed_reopen_ok=None,
         data_ok=None,
         relative_speedup=None,
+        app_user_cpu_seconds=None,
+        app_system_cpu_seconds=None,
+        app_maxrss_kib=None,
+        app_voluntary_ctx_switches=None,
+        app_involuntary_ctx_switches=None,
+        worker_user_cpu_seconds=None,
+        worker_system_cpu_seconds=None,
+        worker_maxrss_kib=None,
+        worker_voluntary_ctx_switches=None,
+        worker_involuntary_ctx_switches=None,
         strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
         strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
         strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
@@ -560,6 +719,16 @@ def result_row_from_parsed(
         transformed_reopen_ok=first_present_int(parsed, "transformed_reopen_ok"),
         data_ok=first_present_int(parsed, "data_ok"),
         relative_speedup=first_present_float(parsed, "relative_speedup", "speedup"),
+        app_user_cpu_seconds=None,
+        app_system_cpu_seconds=None,
+        app_maxrss_kib=None,
+        app_voluntary_ctx_switches=None,
+        app_involuntary_ctx_switches=None,
+        worker_user_cpu_seconds=None,
+        worker_system_cpu_seconds=None,
+        worker_maxrss_kib=None,
+        worker_voluntary_ctx_switches=None,
+        worker_involuntary_ctx_switches=None,
         strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
         strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
         strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
@@ -668,6 +837,8 @@ def run_single(
     remove_if_exists(paths.transformed_path)
 
     worker_proc: Optional[subprocess.Popen] = None
+    app_rusage: Optional[Dict[str, Any]] = None
+    worker_rusage: Optional[Dict[str, Any]] = None
     extra_env = backend_env(backend)
     log_stem = case_log_stem(backend, workload)
     worker_log = logs_dir / f"{log_stem}.worker.log"
@@ -677,13 +848,19 @@ def run_single(
     metrics_log = logs_dir / f"{log_stem}.metrics.json"
     strace_log = logs_dir / f"{log_stem}.strace_summary.log"
     strace_summary: Optional[Dict[str, Any]] = None
+    actual_cmd: Optional[List[str]] = None
+    elapsed_wall_seconds: Optional[float] = None
+    proc: Optional[subprocess.CompletedProcess] = None
+    parsed: Optional[Dict[str, str]] = None
+    result_parser = "none"
+    row: Optional[ResultRow] = None
 
     try:
         if backend in ("tachyon", "shm_only"):
             cleanup_environment(repo_root)
             worker_proc = start_worker(repo_root, worker_log, env=extra_env)
             if worker_proc.poll() is not None:
-                return failed_row(
+                row = failed_row(
                     timestamp,
                     backend,
                     workload,
@@ -693,65 +870,104 @@ def run_single(
                     height=height,
                     flush_interval_rows=flush_interval_rows,
                 )
+        if row is None:
+            actual_cmd = actual_command(
+                repo_root=repo_root,
+                bench_bin=bench_bin,
+                backend=backend,
+                workload=workload,
+                paths=paths,
+                width=width,
+                height=height,
+                flush_interval_rows=flush_interval_rows,
+                capture_strace_summary=capture_strace_summary,
+                strace_log=strace_log,
+            )
+            write_case_log(command_log, shell_join(actual_cmd) + "\n")
 
-        actual_cmd = actual_command(
-            repo_root=repo_root,
-            bench_bin=bench_bin,
-            backend=backend,
-            workload=workload,
-            paths=paths,
-            width=width,
-            height=height,
-            flush_interval_rows=flush_interval_rows,
-            capture_strace_summary=capture_strace_summary,
-            strace_log=strace_log,
-        )
-        write_case_log(command_log, shell_join(actual_cmd) + "\n")
+            started = time.monotonic()
+            proc, app_rusage = run_cmd_with_rusage(actual_cmd, cwd=repo_root, env=extra_env)
+            elapsed_wall_seconds = time.monotonic() - started
+            write_case_log(stdout_log, proc.stdout)
+            write_case_log(stderr_log, proc.stderr)
 
-        started = time.monotonic()
-        proc = run_cmd(actual_cmd, cwd=repo_root, env=extra_env)
-        elapsed_wall_seconds = time.monotonic() - started
-        write_case_log(stdout_log, proc.stdout)
-        write_case_log(stderr_log, proc.stderr)
+            if capture_strace_summary:
+                strace_summary = parse_strace_summary(strace_log)
 
-        if capture_strace_summary:
-            strace_summary = parse_strace_summary(strace_log)
-
-        result_parser = "none"
-        parsed = parse_result_line_for_case(proc.stdout, backend, workload)
-        if parsed is not None:
-            result_parser = "result_line"
-        else:
-            parsed = parse_legacy_stdout(proc.stdout, backend, workload)
+            parsed = parse_result_line_for_case(proc.stdout, backend, workload)
             if parsed is not None:
-                result_parser = "legacy_stdout"
+                result_parser = "result_line"
+            else:
+                parsed = parse_legacy_stdout(proc.stdout, backend, workload)
+                if parsed is not None:
+                    result_parser = "legacy_stdout"
 
-        write_json(
-            metrics_log,
-            {
-                "backend": backend,
-                "workload": workload,
-                "command": actual_cmd,
-                "returncode": proc.returncode,
-                "width": width,
-                "height": height,
-                "flush_interval_rows": flush_interval_rows,
-                "baseline_source_path": paths.baseline_source_path,
-                "target_source_path": paths.target_source_path,
-                "target_transformed_path": paths.target_transformed_path,
-                "result_parser": result_parser,
-                "parsed_result": parsed,
-                "strace_summary": strace_summary,
-            },
-        )
-
-        if proc.returncode != 0:
-            return failed_row(
+            if proc.returncode != 0:
+                row = failed_row(
+                    timestamp,
+                    backend,
+                    workload,
+                    paths,
+                    f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}",
+                    width=width,
+                    height=height,
+                    flush_interval_rows=flush_interval_rows,
+                    result_parser=result_parser,
+                    elapsed_seconds=elapsed_wall_seconds,
+                    strace_summary=strace_summary,
+                )
+            elif parsed is None:
+                row = failed_row(
+                    timestamp,
+                    backend,
+                    workload,
+                    paths,
+                    f"missing RESULT line and legacy FITS-Bench line; stdout={proc.stdout[-400:]}",
+                    width=width,
+                    height=height,
+                    flush_interval_rows=flush_interval_rows,
+                    elapsed_seconds=elapsed_wall_seconds,
+                    strace_summary=strace_summary,
+                )
+            else:
+                row = result_row_from_parsed(
+                    timestamp=timestamp,
+                    backend=backend,
+                    workload=workload,
+                    paths=paths,
+                    parsed=parsed,
+                    width=width,
+                    height=height,
+                    flush_interval_rows=flush_interval_rows,
+                    result_parser=result_parser,
+                    strace_summary=strace_summary,
+                )
+                if row.elapsed_seconds is None:
+                    row.elapsed_seconds = elapsed_wall_seconds
+    except Exception as exc:  # pylint: disable=broad-except
+        write_case_log(stderr_log, f"{exc}\n")
+        if row is None:
+            row = failed_row(
                 timestamp,
                 backend,
                 workload,
                 paths,
-                f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}",
+                str(exc),
+                width=width,
+                height=height,
+                flush_interval_rows=flush_interval_rows,
+                strace_summary=strace_summary,
+            )
+    finally:
+        if worker_proc is not None:
+            worker_rusage = stop_worker_with_rusage(worker_proc)
+        if row is None:
+            row = failed_row(
+                timestamp,
+                backend,
+                workload,
+                paths,
+                "case completed without producing a row",
                 width=width,
                 height=height,
                 flush_interval_rows=flush_interval_rows,
@@ -759,51 +975,34 @@ def run_single(
                 elapsed_seconds=elapsed_wall_seconds,
                 strace_summary=strace_summary,
             )
-        if parsed is None:
-            return failed_row(
-                timestamp,
-                backend,
-                workload,
-                paths,
-                f"missing RESULT line and legacy FITS-Bench line; stdout={proc.stdout[-400:]}",
-                width=width,
-                height=height,
-                flush_interval_rows=flush_interval_rows,
-                elapsed_seconds=elapsed_wall_seconds,
-                strace_summary=strace_summary,
+        apply_rusage_to_row(row, app_rusage, worker_rusage)
+        try:
+            write_json(
+                metrics_log,
+                {
+                    "backend": backend,
+                    "workload": workload,
+                    "command": actual_cmd,
+                    "returncode": None if proc is None else proc.returncode,
+                    "width": width,
+                    "height": height,
+                    "flush_interval_rows": flush_interval_rows,
+                    "baseline_source_path": paths.baseline_source_path,
+                    "target_source_path": paths.target_source_path,
+                    "target_transformed_path": paths.target_transformed_path,
+                    "result_parser": result_parser,
+                    "parsed_result": parsed,
+                    "elapsed_seconds": row.elapsed_seconds,
+                    "status": row.status,
+                    "error": row.error,
+                    "app_rusage": app_rusage,
+                    "worker_rusage": worker_rusage,
+                    "strace_summary": strace_summary,
+                },
             )
-
-        row = result_row_from_parsed(
-            timestamp=timestamp,
-            backend=backend,
-            workload=workload,
-            paths=paths,
-            parsed=parsed,
-            width=width,
-            height=height,
-            flush_interval_rows=flush_interval_rows,
-            result_parser=result_parser,
-            strace_summary=strace_summary,
-        )
-        if row.elapsed_seconds is None:
-            row.elapsed_seconds = elapsed_wall_seconds
-        return row
-    except Exception as exc:  # pylint: disable=broad-except
-        write_case_log(stderr_log, f"{exc}\n")
-        return failed_row(
-            timestamp,
-            backend,
-            workload,
-            paths,
-            str(exc),
-            width=width,
-            height=height,
-            flush_interval_rows=flush_interval_rows,
-            strace_summary=strace_summary,
-        )
-    finally:
-        if worker_proc is not None:
-            stop_worker(worker_proc)
+        except Exception as exc:  # pylint: disable=broad-except
+            write_case_log(stderr_log, f"failed to write metrics.json: {exc}\n")
+    return row
 
 
 def build_dry_run_rows(
@@ -846,6 +1045,16 @@ def build_dry_run_rows(
                 transformed_reopen_ok=None,
                 data_ok=None,
                 relative_speedup=None,
+                app_user_cpu_seconds=None,
+                app_system_cpu_seconds=None,
+                app_maxrss_kib=None,
+                app_voluntary_ctx_switches=None,
+                app_involuntary_ctx_switches=None,
+                worker_user_cpu_seconds=None,
+                worker_system_cpu_seconds=None,
+                worker_maxrss_kib=None,
+                worker_voluntary_ctx_switches=None,
+                worker_involuntary_ctx_switches=None,
                 strace_capture_status=None,
                 strace_total_calls=None,
                 strace_total_errors=None,
