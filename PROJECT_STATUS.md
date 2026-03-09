@@ -1,6 +1,6 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-09 16:04 CST
+更新时间: 2026-03-09 16:13 CST
 状态: YELLOW（`H6.b.2.pre` 已人工验收通过并给出 `H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A`；当前切换 `H6.b.2.a` 固化终局单会话执行模型；本轮独立 Validator 由人类跳过，验收暂由 Supervisor 证据审查兜底；`H6.b.2` 最终解锁结论未出，Phase G 继续冻结）
 
 ## 1. 当前结论
@@ -1908,3 +1908,9 @@
   - `docs/review/H6B_LONG_WINDOW.md` 仍落后于当前执行口径，应并入 `H6.b.2.a` 同轮修正。
 - 架构知识沉淀：
   - 已将 `retry_sensitivity` 的 runtime-surface 边界以及 `BACKGROUND` 上传必须避开前台写锁竞争的约束追加到 `DESIGN.md`。
+
+## 130. 本轮 Supervisor 任务压缩记录（2026-03-09 16:13 CST）
+- 用户要求压缩 `H6.b.2.a`；经复核，当前节点的核心价值是“锁死终局执行模型”，不是继续扩展取证面。
+- 调整原则：保留最小必要 guard（`single_session_soak` 作为唯一终局入口、`short_matrix_loop` 被显式拒绝、文档口径同步），删除不影响结论的冗余快照/重复证据要求。
+- 阶段结论不变：`H6.b.2.pre` 已通过、`H6.b.2.a` 仍是进入 `H6.b.2.b` 前的必要护栏，但现在收敛为 guard-only 小任务。
+- `PLAN.md` 不变；`TASK.md` 已改写为压缩版，仅要求最小脚本补丁、正负各一次 smoke 与 6 键机审结论。
