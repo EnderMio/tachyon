@@ -31,18 +31,6 @@ static std::string get_required_env_string(const char* env_name) {
     return std::string(val);
 }
 
-static std::string normalize_persistence_mode(const std::string& raw_mode) {
-    if (raw_mode.empty() || raw_mode == "full" || raw_mode == "s3") {
-        return "full";
-    }
-    if (raw_mode == "shm_only") {
-        return raw_mode;
-    }
-    std::cerr << "[Config] FATAL: Unsupported TACHYON_PERSISTENCE_MODE='" << raw_mode
-              << "'. Expected 'full', 's3', or 'shm_only'." << std::endl;
-    std::abort();
-}
-
 // 辅助解析函数: 解析布尔值
 static bool get_env_bool(const char* env_name, bool default_val) {
     const char* val = std::getenv(env_name);
@@ -76,34 +64,22 @@ TachyonConfig::TachyonConfig() {
 
     intercept_prefix = get_env_string("TACHYON_PREFIX", "/tachyon/");
     shm_name = get_env_string("TACHYON_SHM_NAME", "tachyon_shm_pool");
-    persistence_mode = normalize_persistence_mode(
-        get_env_string("TACHYON_PERSISTENCE_MODE", "full")
-    );
 
     // 2. S3 配置
+    s3_endpoint = get_required_env_string("S3_ENDPOINT");
     s3_bucket = get_env_string("S3_BUCKET", "tachyon-data");
     s3_region = get_env_string("S3_REGION", "us-east-1");
 
-    if (persistence_mode == "shm_only") {
-        s3_endpoint.clear();
-        s3_access_key.clear();
-        s3_secret_key.clear();
-    } else {
-        s3_endpoint = get_required_env_string("S3_ENDPOINT");
-        s3_access_key = get_required_env_string("S3_ACCESS_KEY");
-        s3_secret_key = get_required_env_string("S3_SECRET_KEY");
-    }
+    s3_access_key = get_required_env_string("S3_ACCESS_KEY");
+    s3_secret_key = get_required_env_string("S3_SECRET_KEY");
 
     s3_force_http_scheme = false;
-    if (!s3_endpoint.empty()) {
-        normalize_s3_endpoint(&s3_endpoint, &s3_force_http_scheme);
-    }
+    normalize_s3_endpoint(&s3_endpoint, &s3_force_http_scheme);
     s3_use_virtual_addressing = get_env_bool("S3_VIRTUAL_HOST", false);
 
     // 打印配置以便调试 (仅在非 Release 模式下或通过环境变量控制)
     if (std::getenv("TACHYON_DEBUG")) {
-        std::cout << "[Config] Pool: " << pool_size << ", Page: " << page_size
-                  << ", Persistence: " << persistence_mode
+        std::cout << "[Config] Pool: " << pool_size << ", Page: " << page_size 
                   << ", S3 Endpoint: " << s3_endpoint << std::endl;
     }
 }

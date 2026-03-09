@@ -2288,9 +2288,9 @@ void sync_s3_to_registry(Aws::S3::S3Client& client, const std::string& bucket, F
 // S3 下载处理逻辑 (Read Miss Handler)
 // =========================================================
 void handle_read_miss(Aws::S3::S3Client& s3_client, 
-                      SharedMemoryManager& shm,
-                      const std::string& bucket_name,
-                      uint32_t page_offset,
+                      SharedMemoryManager& shm, 
+                      const std::string& bucket_name, 
+                      uint32_t page_offset, 
                       uint32_t meta_offset,
                       PageAllocator& allocator,
                       BackgroundFlushPool* prefetch_pool,
@@ -2358,60 +2358,6 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
                 std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
             page->data_len = 0;
-        }
-    }
-}
-
-bool is_shm_only_persistence_mode(const TachyonConfig& config) {
-    return config.persistence_mode == "shm_only";
-}
-
-void rollback_shm_only_read_miss_page(SharedMemoryManager& shm, const SuperBlock* sb, uint32_t page_offset) {
-    if (!is_valid_page_offset(sb, page_offset)) {
-        return;
-    }
-
-    auto* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
-    PageState expected = PageState::FETCHING;
-    if (page->state.compare_exchange_strong(
-            expected,
-            PageState::ALLOCATED,
-            std::memory_order_acq_rel,
-            std::memory_order_acquire)) {
-        page->data_len = 0;
-    }
-}
-
-void run_shm_only_event_loop(SharedMemoryManager& shm, SuperBlock* sb) {
-    while (g_running.load(std::memory_order_relaxed)) {
-        BufferEvent evt;
-        if (!sb->ring_buffer.pop(evt)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            continue;
-        }
-
-        const EventType type = evt.type.load(std::memory_order_relaxed);
-        if (type == EventType::FSYNC) {
-            const uint32_t meta_offset = evt.arg1;
-            const uint32_t req_seq = evt.arg2;
-            FileMeta* meta = meta_from_offset(shm, sb, meta_offset);
-            if (!meta || !meta->is_valid) {
-                std::cerr << "[Worker][shm_only] Warning: FSYNC received invalid meta offset: "
-                          << meta_offset << std::endl;
-                if (meta) {
-                    acknowledge_sync_request(meta, req_seq, ENOENT);
-                }
-                continue;
-            }
-            acknowledge_sync_request(meta, req_seq, 0);
-        } else if (type == EventType::FILE_CLOSE) {
-            continue;
-        } else if (type == EventType::WRITE_PAGE) {
-            continue;
-        } else if (type == EventType::READ_MISS) {
-            rollback_shm_only_read_miss_page(shm, sb, evt.arg1);
-            std::cerr << "[Worker][shm_only] READ_MISS unsupported without persistence; rolling page back."
-                      << std::endl;
         }
     }
 }
@@ -2497,16 +2443,6 @@ int main() {
         // 实例化 Allocator 用于回收内存
         PageAllocator allocator(shm.get_base());
         FileRegistry registry(shm.get_base());
-
-        std::cout << "[Worker] Persistence mode: " << config.persistence_mode << std::endl;
-        if (is_shm_only_persistence_mode(config)) {
-            sb->state.store(SharedMemoryState::READY, std::memory_order_release);
-            std::cout << "[Worker] State transitioned to READY. System fully operational." << std::endl;
-            std::cout << "[Worker] SHM-only mode ready; S3 disabled." << std::endl;
-            run_shm_only_event_loop(shm, sb);
-            Aws::ShutdownAPI(options);
-            return 0;
-        }
 
         Aws::S3::S3ClientConfiguration clientConfig;
         clientConfig.endpointOverride = config.s3_endpoint.c_str();
