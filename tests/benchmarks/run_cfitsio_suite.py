@@ -38,7 +38,11 @@ from run_thesis_final_suite import (
 
 WORKLOADS = ("create", "update")
 BACKENDS = ("native_posix", "shm_only", "tachyon")
+MATRIX_PROFILES = ("single", "w4_create_v2", "w4_update_v2", "w4_smoke")
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
+KIB_BYTES = 1024
+MIB_BYTES = 1024 * 1024
+GIB_BYTES = 1024 * 1024 * 1024
 
 RUSAGE_FIELD_NAMES = (
     "user_cpu_seconds",
@@ -58,9 +62,26 @@ class ProcessRusage:
     involuntary_ctx_switches: int
 
 
+@dataclass(frozen=True)
+class CaseConfig:
+    case_id: str
+    profile: str
+    backend: str
+    workload: str
+    target_path: str
+    image_bytes: int
+    block_bytes: int
+    header_update_interval_bytes: int
+    flush_interval_ops: int
+    update_bytes: int
+    update_count: int
+
+
 @dataclass
 class ResultRow:
     timestamp_utc: str
+    case_id: str
+    profile: str
     backend: str
     workload: str
     mode: str
@@ -86,6 +107,7 @@ class ResultRow:
     data_write_ops: Optional[int]
     header_update_count: Optional[int]
     flush_count: Optional[int]
+    hdu_switch_count: Optional[int]
     verify_sample_count: Optional[int]
     reopen_ok: Optional[int]
     keyword_ok: Optional[int]
@@ -149,8 +171,209 @@ def parse_workloads(raw: str) -> List[str]:
     return selected
 
 
-def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dict[str, str]]:
-    return [{"backend": backend, "workload": workload} for workload in workloads for backend in backends]
+def format_bytes_label(value: int) -> str:
+    for unit_bytes, unit_name in ((GIB_BYTES, "gb"), (MIB_BYTES, "mb"), (KIB_BYTES, "kb")):
+        if value >= unit_bytes and value % unit_bytes == 0:
+            return f"{value // unit_bytes}{unit_name}"
+    return f"{value}b"
+
+
+def case_sync_strategy(workload: str, flush_interval_ops: int) -> str:
+    if workload != "create":
+        return "n/a"
+    return "close_only" if flush_interval_ops == 0 else "periodic_flush"
+
+
+def build_case_id(
+    profile: str,
+    workload: str,
+    image_bytes: int,
+    block_bytes: int,
+    header_update_interval_bytes: int,
+    flush_interval_ops: int,
+    update_bytes: int,
+    update_count: int,
+) -> str:
+    return "_".join(
+        [
+            profile,
+            workload,
+            f"i{format_bytes_label(image_bytes)}",
+            f"b{format_bytes_label(block_bytes)}",
+            f"h{format_bytes_label(header_update_interval_bytes)}",
+            f"f{flush_interval_ops}",
+            f"u{format_bytes_label(update_bytes)}",
+            f"n{update_count}",
+        ]
+    )
+
+
+def build_case_config(
+    profile: str,
+    backend: str,
+    workload: str,
+    image_bytes: int,
+    block_bytes: int,
+    header_update_interval_bytes: int,
+    flush_interval_ops: int,
+    update_bytes: int,
+    update_count: int,
+) -> CaseConfig:
+    case_id = build_case_id(
+        profile=profile,
+        workload=workload,
+        image_bytes=image_bytes,
+        block_bytes=block_bytes,
+        header_update_interval_bytes=header_update_interval_bytes,
+        flush_interval_ops=flush_interval_ops,
+        update_bytes=update_bytes,
+        update_count=update_count,
+    )
+    return CaseConfig(
+        case_id=case_id,
+        profile=profile,
+        backend=backend,
+        workload=workload,
+        target_path=workload_target_path(backend, workload),
+        image_bytes=image_bytes,
+        block_bytes=block_bytes,
+        header_update_interval_bytes=header_update_interval_bytes,
+        flush_interval_ops=flush_interval_ops,
+        update_bytes=update_bytes,
+        update_count=update_count,
+    )
+
+
+def build_cases(
+    backends: Sequence[str],
+    workloads: Sequence[str],
+    args: argparse.Namespace,
+) -> List[CaseConfig]:
+    cases: List[CaseConfig] = []
+    workload_filter = set(workloads)
+
+    def add_case(
+        profile: str,
+        workload: str,
+        image_bytes: int,
+        block_bytes: int,
+        header_update_interval_bytes: int,
+        flush_interval_ops: int,
+        update_bytes: int,
+        update_count: int,
+    ) -> None:
+        if workload not in workload_filter:
+            return
+        for backend in backends:
+            cases.append(
+                build_case_config(
+                    profile=profile,
+                    backend=backend,
+                    workload=workload,
+                    image_bytes=image_bytes,
+                    block_bytes=block_bytes,
+                    header_update_interval_bytes=header_update_interval_bytes,
+                    flush_interval_ops=flush_interval_ops,
+                    update_bytes=update_bytes,
+                    update_count=update_count,
+                )
+            )
+
+    if args.matrix_profile == "single":
+        for workload in workloads:
+            add_case(
+                profile="single",
+                workload=workload,
+                image_bytes=args.image_bytes,
+                block_bytes=args.block_bytes,
+                header_update_interval_bytes=args.header_update_interval_bytes,
+                flush_interval_ops=args.flush_interval_ops,
+                update_bytes=args.update_bytes,
+                update_count=args.update_count,
+            )
+        return cases
+
+    if args.matrix_profile == "w4_create_v2":
+        for image_bytes in (256 * MIB_BYTES, 1 * GIB_BYTES, 4 * GIB_BYTES):
+            for block_bytes in (4 * KIB_BYTES, 64 * KIB_BYTES, 1 * MIB_BYTES):
+                for header_update_interval_bytes in (16 * MIB_BYTES, 64 * MIB_BYTES):
+                    for sync_strategy in ("close_only", "periodic_flush"):
+                        flush_interval_ops = 0
+                        if sync_strategy == "periodic_flush":
+                            flush_interval_ops = max(1, header_update_interval_bytes // block_bytes)
+                        add_case(
+                            profile="w4_create_v2",
+                            workload="create",
+                            image_bytes=image_bytes,
+                            block_bytes=block_bytes,
+                            header_update_interval_bytes=header_update_interval_bytes,
+                            flush_interval_ops=flush_interval_ops,
+                            update_bytes=args.update_bytes,
+                            update_count=args.update_count,
+                        )
+        return cases
+
+    if args.matrix_profile == "w4_update_v2":
+        for image_bytes in (256 * MIB_BYTES, 1 * GIB_BYTES):
+            for update_bytes in (64, 512, 4 * KIB_BYTES, 16 * KIB_BYTES):
+                for update_count in (1000, 10000):
+                    for flush_interval_ops in (100, 1000, 5000):
+                        add_case(
+                            profile="w4_update_v2",
+                            workload="update",
+                            image_bytes=image_bytes,
+                            block_bytes=args.block_bytes,
+                            header_update_interval_bytes=args.header_update_interval_bytes,
+                            flush_interval_ops=flush_interval_ops,
+                            update_bytes=update_bytes,
+                            update_count=update_count,
+                        )
+        return cases
+
+    if args.matrix_profile == "w4_smoke":
+        add_case(
+            profile="w4_smoke",
+            workload="create",
+            image_bytes=256 * MIB_BYTES,
+            block_bytes=64 * KIB_BYTES,
+            header_update_interval_bytes=16 * MIB_BYTES,
+            flush_interval_ops=max(1, (16 * MIB_BYTES) // (64 * KIB_BYTES)),
+            update_bytes=args.update_bytes,
+            update_count=args.update_count,
+        )
+        add_case(
+            profile="w4_smoke",
+            workload="update",
+            image_bytes=256 * MIB_BYTES,
+            block_bytes=args.block_bytes,
+            header_update_interval_bytes=args.header_update_interval_bytes,
+            flush_interval_ops=100,
+            update_bytes=4 * KIB_BYTES,
+            update_count=1000,
+        )
+        return cases
+
+    raise ValueError(f"Unsupported matrix profile: {args.matrix_profile}")
+
+
+def planned_cases(cases: Sequence[CaseConfig]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "case_id": case.case_id,
+            "profile": case.profile,
+            "backend": case.backend,
+            "workload": case.workload,
+            "target_path": case.target_path,
+            "image_bytes": case.image_bytes,
+            "block_bytes": case.block_bytes,
+            "header_update_interval_bytes": case.header_update_interval_bytes,
+            "flush_interval_ops": case.flush_interval_ops,
+            "update_bytes": case.update_bytes,
+            "update_count": case.update_count,
+            "sync_strategy": case_sync_strategy(case.workload, case.flush_interval_ops),
+        }
+        for case in cases
+    ]
 
 
 def workload_target_path(backend: str, workload: str) -> str:
@@ -171,8 +394,12 @@ def backend_env(backend: str) -> Optional[Dict[str, str]]:
     return env
 
 
-def case_log_stem(backend: str, workload: str) -> str:
-    return f"{backend}_{workload}"
+def case_log_stem(case: CaseConfig) -> str:
+    return f"{case.backend}_{case.case_id}"
+
+
+def int_or_default(value: Optional[int], default: int) -> int:
+    return default if value is None else value
 
 
 def remove_if_exists(path: str) -> None:
@@ -295,6 +522,8 @@ def stop_worker_with_rusage(proc: subprocess.Popen) -> Optional[ProcessRusage]:
 def result_columns() -> List[str]:
     columns = [
         "timestamp_utc",
+        "case_id",
+        "profile",
         "backend",
         "workload",
         "mode",
@@ -320,6 +549,7 @@ def result_columns() -> List[str]:
         "data_write_ops",
         "header_update_count",
         "flush_count",
+        "hdu_switch_count",
         "verify_sample_count",
         "reopen_ok",
         "keyword_ok",
@@ -338,6 +568,8 @@ def result_columns() -> List[str]:
 def row_to_csv(row: ResultRow) -> List[Any]:
     values = [
         row.timestamp_utc,
+        row.case_id,
+        row.profile,
         row.backend,
         row.workload,
         row.mode,
@@ -367,6 +599,7 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.data_write_ops is None else str(row.data_write_ops),
         "" if row.header_update_count is None else str(row.header_update_count),
         "" if row.flush_count is None else str(row.flush_count),
+        "" if row.hdu_switch_count is None else str(row.hdu_switch_count),
         "" if row.verify_sample_count is None else str(row.verify_sample_count),
         "" if row.reopen_ok is None else str(row.reopen_ok),
         "" if row.keyword_ok is None else str(row.keyword_ok),
@@ -405,21 +638,26 @@ def failed_row(
     target_path: str,
     args: argparse.Namespace,
     error: str,
+    case: Optional[CaseConfig] = None,
     elapsed_seconds: Optional[float] = None,
     strace_summary: Optional[Dict[str, Any]] = None,
 ) -> ResultRow:
     return ResultRow(
         timestamp_utc=timestamp,
+        case_id="<setup>" if case is None else case.case_id,
+        profile=args.matrix_profile if case is None else case.profile,
         backend=backend,
         workload=workload,
         mode=workload,
         target_path=target_path,
-        image_bytes=args.image_bytes,
-        block_bytes=args.block_bytes,
-        header_update_interval_bytes=args.header_update_interval_bytes,
-        flush_interval_ops=args.flush_interval_ops,
-        update_bytes=args.update_bytes,
-        update_count=args.update_count,
+        image_bytes=args.image_bytes if case is None else case.image_bytes,
+        block_bytes=args.block_bytes if case is None else case.block_bytes,
+        header_update_interval_bytes=(
+            args.header_update_interval_bytes if case is None else case.header_update_interval_bytes
+        ),
+        flush_interval_ops=args.flush_interval_ops if case is None else case.flush_interval_ops,
+        update_bytes=args.update_bytes if case is None else case.update_bytes,
+        update_count=args.update_count if case is None else case.update_count,
         seed=args.seed,
         reopen_wait_ms=args.reopen_wait_ms,
         elapsed_seconds=elapsed_seconds,
@@ -435,6 +673,7 @@ def failed_row(
         data_write_ops=None,
         header_update_count=None,
         flush_count=None,
+        hdu_switch_count=None,
         verify_sample_count=None,
         reopen_ok=None,
         keyword_ok=None,
@@ -449,29 +688,30 @@ def failed_row(
 
 def result_row_from_parsed(
     timestamp: str,
-    backend: str,
-    workload: str,
-    target_path: str,
+    case: CaseConfig,
     args: argparse.Namespace,
     parsed: Dict[str, str],
     strace_summary: Optional[Dict[str, Any]],
 ) -> ResultRow:
     return ResultRow(
         timestamp_utc=timestamp,
-        backend=backend,
-        workload=workload,
-        mode=parsed.get("mode") or workload,
-        target_path=target_path,
-        image_bytes=parse_optional_int(parsed, "image_bytes") or args.image_bytes,
-        block_bytes=parse_optional_int(parsed, "block_bytes") or args.block_bytes,
-        header_update_interval_bytes=(
-            parse_optional_int(parsed, "header_update_interval_bytes") or args.header_update_interval_bytes
+        case_id=case.case_id,
+        profile=case.profile,
+        backend=case.backend,
+        workload=case.workload,
+        mode=parsed.get("mode") or case.workload,
+        target_path=case.target_path,
+        image_bytes=int_or_default(parse_optional_int(parsed, "image_bytes"), case.image_bytes),
+        block_bytes=int_or_default(parse_optional_int(parsed, "block_bytes"), case.block_bytes),
+        header_update_interval_bytes=int_or_default(
+            parse_optional_int(parsed, "header_update_interval_bytes"),
+            case.header_update_interval_bytes,
         ),
-        flush_interval_ops=parse_optional_int(parsed, "flush_interval_ops") or args.flush_interval_ops,
-        update_bytes=parse_optional_int(parsed, "update_bytes") or args.update_bytes,
-        update_count=parse_optional_int(parsed, "update_count") or args.update_count,
-        seed=parse_optional_int(parsed, "seed") or args.seed,
-        reopen_wait_ms=parse_optional_int(parsed, "reopen_wait_ms") or args.reopen_wait_ms,
+        flush_interval_ops=int_or_default(parse_optional_int(parsed, "flush_interval_ops"), case.flush_interval_ops),
+        update_bytes=int_or_default(parse_optional_int(parsed, "update_bytes"), case.update_bytes),
+        update_count=int_or_default(parse_optional_int(parsed, "update_count"), case.update_count),
+        seed=int_or_default(parse_optional_int(parsed, "seed"), args.seed),
+        reopen_wait_ms=int_or_default(parse_optional_int(parsed, "reopen_wait_ms"), args.reopen_wait_ms),
         elapsed_seconds=parse_optional_float(parsed, "elapsed_seconds"),
         prepare_seconds=parse_optional_float(parsed, "prepare_seconds"),
         write_stage_seconds=parse_optional_float(parsed, "write_stage_seconds"),
@@ -491,6 +731,7 @@ def result_row_from_parsed(
         data_write_ops=parse_optional_int(parsed, "data_write_ops"),
         header_update_count=parse_optional_int(parsed, "header_update_count"),
         flush_count=parse_optional_int(parsed, "flush_count"),
+        hdu_switch_count=parse_optional_int(parsed, "hdu_switch_count"),
         verify_sample_count=parse_optional_int(parsed, "verify_sample_count"),
         reopen_ok=parse_optional_int(parsed, "reopen_ok"),
         keyword_ok=parse_optional_int(parsed, "keyword_ok"),
@@ -506,18 +747,17 @@ def result_row_from_parsed(
 def run_single(
     repo_root: pathlib.Path,
     bench_bin: pathlib.Path,
-    backend: str,
-    workload: str,
+    case: CaseConfig,
     args: argparse.Namespace,
     logs_dir: pathlib.Path,
 ) -> ResultRow:
     timestamp = utc_iso()
-    target_path = workload_target_path(backend, workload)
+    target_path = case.target_path
     remove_if_exists(target_path)
 
     worker_proc: Optional[subprocess.Popen] = None
-    extra_env = backend_env(backend)
-    log_stem = case_log_stem(backend, workload)
+    extra_env = backend_env(case.backend)
+    log_stem = case_log_stem(case)
     worker_log = logs_dir / f"{log_stem}.worker.log"
     stdout_log = logs_dir / f"{log_stem}.stdout.log"
     stderr_log = logs_dir / f"{log_stem}.stderr.log"
@@ -537,38 +777,39 @@ def run_single(
         demo_cmd = [
             str(bench_bin),
             "--mode",
-            workload,
+            case.workload,
             "--path",
             target_path,
             "--image-bytes",
-            str(args.image_bytes),
+            str(case.image_bytes),
             "--block-bytes",
-            str(args.block_bytes),
+            str(case.block_bytes),
             "--header-update-interval-bytes",
-            str(args.header_update_interval_bytes),
+            str(case.header_update_interval_bytes),
             "--flush-interval-ops",
-            str(args.flush_interval_ops),
+            str(case.flush_interval_ops),
             "--update-bytes",
-            str(args.update_bytes),
+            str(case.update_bytes),
             "--update-count",
-            str(args.update_count),
+            str(case.update_count),
             "--seed",
             str(args.seed),
             "--reopen-wait-ms",
             str(args.reopen_wait_ms),
             "--overwrite",
         ]
-        if backend in ("tachyon", "shm_only"):
+        if case.backend in ("tachyon", "shm_only"):
             cleanup_environment(repo_root)
             worker_proc = start_worker(repo_root, worker_log, env=extra_env)
             if worker_proc.poll() is not None:
                 row = failed_row(
                     timestamp,
-                    backend,
-                    workload,
+                    case.backend,
+                    case.workload,
                     target_path,
                     args,
                     f"worker exited early with code {worker_proc.returncode}",
+                    case=case,
                 )
                 return apply_process_rusage(row, app_rusage, worker_rusage)
             cmd = [str(repo_root / "run_shim.sh"), *demo_cmd]
@@ -599,11 +840,12 @@ def run_single(
         if proc.returncode != 0:
             row = failed_row(
                 timestamp,
-                backend,
-                workload,
+                case.backend,
+                case.workload,
                 target_path,
                 args,
                 f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}",
+                case=case,
                 elapsed_seconds=elapsed_wall_seconds,
                 strace_summary=strace_summary,
             )
@@ -611,11 +853,12 @@ def run_single(
         if not parsed:
             row = failed_row(
                 timestamp,
-                backend,
-                workload,
+                case.backend,
+                case.workload,
                 target_path,
                 args,
                 f"missing RESULT line; stdout={proc.stdout[-400:]}",
+                case=case,
                 elapsed_seconds=elapsed_wall_seconds,
                 strace_summary=strace_summary,
             )
@@ -623,9 +866,7 @@ def run_single(
 
         row = result_row_from_parsed(
             timestamp=timestamp,
-            backend=backend,
-            workload=workload,
-            target_path=target_path,
+            case=case,
             args=args,
             parsed=parsed,
             strace_summary=strace_summary,
@@ -636,11 +877,12 @@ def run_single(
     except Exception as exc:  # pylint: disable=broad-except
         row = failed_row(
             timestamp,
-            backend,
-            workload,
+            case.backend,
+            case.workload,
             target_path,
             args,
             str(exc),
+            case=case,
             strace_summary=strace_summary,
         )
         return apply_process_rusage(row, app_rusage, worker_rusage)
@@ -652,23 +894,27 @@ def run_single(
         write_json(
             metrics_log,
             {
-                "backend": backend,
-                "workload": workload,
+                "case_id": case.case_id,
+                "profile": case.profile,
+                "backend": case.backend,
+                "workload": case.workload,
                 "command": actual_cmd,
                 "returncode": None if proc is None else proc.returncode,
                 "target_path": target_path,
+                "sync_strategy": case_sync_strategy(case.workload, case.flush_interval_ops),
                 "config": {
-                    "image_bytes": args.image_bytes,
-                    "block_bytes": args.block_bytes,
-                    "header_update_interval_bytes": args.header_update_interval_bytes,
-                    "flush_interval_ops": args.flush_interval_ops,
-                    "update_bytes": args.update_bytes,
-                    "update_count": args.update_count,
+                    "image_bytes": case.image_bytes,
+                    "block_bytes": case.block_bytes,
+                    "header_update_interval_bytes": case.header_update_interval_bytes,
+                    "flush_interval_ops": case.flush_interval_ops,
+                    "update_bytes": case.update_bytes,
+                    "update_count": case.update_count,
                     "seed": args.seed,
                     "reopen_wait_ms": args.reopen_wait_ms,
                 },
                 "elapsed_wall_seconds": elapsed_wall_seconds,
                 "parsed_result": parsed,
+                "hdu_switch_count": None if parsed is None else parse_optional_int(parsed, "hdu_switch_count"),
                 "strace_summary": strace_summary,
                 **process_rusage_fields("app", app_rusage),
                 **process_rusage_fields("worker", worker_rusage),
@@ -677,23 +923,24 @@ def run_single(
 
 
 def build_dry_run_rows(
-    backends: Sequence[str],
-    workloads: Sequence[str],
+    cases: Sequence[CaseConfig],
     args: argparse.Namespace,
 ) -> List[ResultRow]:
     return [
         ResultRow(
             timestamp_utc=utc_iso(),
-            backend=case["backend"],
-            workload=case["workload"],
-            mode=case["workload"],
-            target_path=workload_target_path(case["backend"], case["workload"]),
-            image_bytes=args.image_bytes,
-            block_bytes=args.block_bytes,
-            header_update_interval_bytes=args.header_update_interval_bytes,
-            flush_interval_ops=args.flush_interval_ops,
-            update_bytes=args.update_bytes,
-            update_count=args.update_count,
+            case_id=case.case_id,
+            profile=case.profile,
+            backend=case.backend,
+            workload=case.workload,
+            mode=case.workload,
+            target_path=case.target_path,
+            image_bytes=case.image_bytes,
+            block_bytes=case.block_bytes,
+            header_update_interval_bytes=case.header_update_interval_bytes,
+            flush_interval_ops=case.flush_interval_ops,
+            update_bytes=case.update_bytes,
+            update_count=case.update_count,
             seed=args.seed,
             reopen_wait_ms=args.reopen_wait_ms,
             elapsed_seconds=None,
@@ -709,6 +956,7 @@ def build_dry_run_rows(
             data_write_ops=None,
             header_update_count=None,
             flush_count=None,
+            hdu_switch_count=None,
             verify_sample_count=None,
             reopen_ok=None,
             keyword_ok=None,
@@ -719,7 +967,7 @@ def build_dry_run_rows(
             status="dry_run",
             error="",
         )
-        for case in planned_cases(backends, workloads)
+        for case in cases
     ]
 
 
@@ -743,9 +991,12 @@ def write_manifest(
     status: str,
     exit_code: int,
     rows: List[ResultRow],
-    backends: Sequence[str],
-    workloads: Sequence[str],
+    cases: Sequence[CaseConfig],
+    requested_backends: Sequence[str],
+    requested_workloads: Sequence[str],
 ) -> None:
+    actual_backends = list(dict.fromkeys(case.backend for case in cases))
+    actual_workloads = list(dict.fromkeys(case.workload for case in cases))
     write_json(
         path,
         {
@@ -765,8 +1016,11 @@ def write_manifest(
             "bench_bin": str(bench_bin),
             "bench_bin_exists": bench_bin.exists(),
             "cfitsio_entry": "tests/integration/demo_cfitsio.cpp",
-            "backends": list(backends),
-            "workloads": list(workloads),
+            "matrix_profile": args.matrix_profile,
+            "requested_backends": list(requested_backends),
+            "requested_workloads": list(requested_workloads),
+            "backends": actual_backends,
+            "workloads": actual_workloads,
             "image_bytes": args.image_bytes,
             "block_bytes": args.block_bytes,
             "header_update_interval_bytes": args.header_update_interval_bytes,
@@ -777,7 +1031,7 @@ def write_manifest(
             "reopen_wait_ms": args.reopen_wait_ms,
             "capture_strace_summary": args.capture_strace_summary,
             "result_columns": result_columns(),
-            "planned_cases": planned_cases(backends, workloads),
+            "planned_cases": planned_cases(cases),
             "total_cases": len(rows),
             "failed_cases": sum(1 for row in rows if row.status == "failed"),
             "exit_code": exit_code,
@@ -803,6 +1057,15 @@ def parse_args() -> argparse.Namespace:
         type=parse_workloads,
         default=list(WORKLOADS),
         help="Comma-separated workload list to run. Defaults to create,update.",
+    )
+    parser.add_argument(
+        "--matrix-profile",
+        choices=MATRIX_PROFILES,
+        default="single",
+        help=(
+            "Case expansion profile. `single` preserves the current behavior; "
+            "`w4_create_v2`, `w4_update_v2`, and `w4_smoke` expand predefined parameter matrices."
+        ),
     )
     parser.add_argument(
         "--image-bytes",
@@ -915,6 +1178,7 @@ def main() -> int:
     mode = "DRY_RUN" if args.dry_run else "EXECUTION"
     selected_backends = list(args.backends)
     selected_workloads = list(args.workloads)
+    selected_cases = build_cases(selected_backends, selected_workloads, args)
 
     ensure_run_layout(artifacts)
     write_env_summary(artifacts.env_summary_path, args, repo_root, artifacts, mode)
@@ -924,12 +1188,21 @@ def main() -> int:
     exit_code = 1
 
     try:
-        if args.dry_run:
-            rows = build_dry_run_rows(selected_backends, selected_workloads, args)
+        if not selected_cases:
+            print(
+                "Error: no planned cases for the selected --matrix-profile/--workloads combination",
+                file=sys.stderr,
+            )
+            status = "FAILED"
+            exit_code = 1
+        elif args.dry_run:
+            rows = build_dry_run_rows(selected_cases, args)
             plan_log = artifacts.logs_dir / "dry_run_plan.log"
             plan_lines = [
                 f"run_id={artifacts.run_id}",
                 f"mode={mode}",
+                f"matrix_profile={args.matrix_profile}",
+                f"planned_case_count={len(selected_cases)}",
                 f"bench_bin={bench_bin}",
                 f"image_bytes={args.image_bytes}",
                 f"block_bytes={args.block_bytes}",
@@ -942,11 +1215,20 @@ def main() -> int:
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
             ]
             plan_lines.extend(
-                f"planned_case backend={case['backend']} workload={case['workload']} target_path={workload_target_path(case['backend'], case['workload'])}"
-                for case in planned_cases(selected_backends, selected_workloads)
+                "planned_case "
+                f"case_id={case['case_id']} profile={case['profile']} backend={case['backend']} "
+                f"workload={case['workload']} image_bytes={case['image_bytes']} block_bytes={case['block_bytes']} "
+                f"header_update_interval_bytes={case['header_update_interval_bytes']} "
+                f"flush_interval_ops={case['flush_interval_ops']} update_bytes={case['update_bytes']} "
+                f"update_count={case['update_count']} sync_strategy={case['sync_strategy']} "
+                f"target_path={case['target_path']}"
+                for case in planned_cases(selected_cases)
             )
             write_case_log(plan_log, "\n".join(plan_lines) + "\n")
-            print(f"[dry-run] run_id={artifacts.run_id} output_dir={artifacts.output_dir}")
+            print(
+                f"[dry-run] profile={args.matrix_profile} planned_cases={len(selected_cases)} "
+                f"run_id={artifacts.run_id} output_dir={artifacts.output_dir}"
+            )
             status = "DRY_RUN_READY"
             exit_code = 0
         else:
@@ -965,32 +1247,34 @@ def main() -> int:
                 status = "FAILED"
                 exit_code = 1
             else:
-                for workload in selected_workloads:
-                    for backend in selected_backends:
+                for case in selected_cases:
+                    print(
+                        f"[run] case_id={case.case_id} profile={case.profile} backend={case.backend} "
+                        f"workload={case.workload} image_bytes={case.image_bytes} block_bytes={case.block_bytes} "
+                        f"update_bytes={case.update_bytes} update_count={case.update_count} "
+                        f"flush_interval_ops={case.flush_interval_ops}"
+                    )
+                    row = run_single(
+                        repo_root=repo_root,
+                        bench_bin=bench_bin,
+                        case=case,
+                        args=args,
+                        logs_dir=artifacts.logs_dir,
+                    )
+                    rows.append(row)
+                    if row.status == "ok":
+                        elapsed_seconds = 0.0 if row.elapsed_seconds is None else row.elapsed_seconds
+                        close_seconds = 0.0 if row.close_seconds is None else row.close_seconds
                         print(
-                            f"[run] backend={backend} workload={workload} image_bytes={args.image_bytes} "
-                            f"flush_interval_ops={args.flush_interval_ops}"
+                            f"[ok] case_id={case.case_id} backend={case.backend} workload={case.workload} "
+                            f"elapsed={elapsed_seconds:.3f}s close={close_seconds:.6f}s flushes={row.flush_count}"
                         )
-                        row = run_single(
-                            repo_root=repo_root,
-                            bench_bin=bench_bin,
-                            backend=backend,
-                            workload=workload,
-                            args=args,
-                            logs_dir=artifacts.logs_dir,
+                    else:
+                        print(
+                            f"[failed] case_id={case.case_id} backend={case.backend} "
+                            f"workload={case.workload} error={row.error}",
+                            file=sys.stderr,
                         )
-                        rows.append(row)
-                        if row.status == "ok":
-                            print(
-                                f"[ok] backend={backend} workload={workload} "
-                                f"elapsed={row.elapsed_seconds:.3f}s close={row.close_seconds:.6f}s "
-                                f"flushes={row.flush_count}"
-                            )
-                        else:
-                            print(
-                                f"[failed] backend={backend} workload={workload} error={row.error}",
-                                file=sys.stderr,
-                            )
 
                 failed_rows = [row for row in rows if row.status != "ok"]
                 status = "FAILED" if failed_rows else "SUCCESS"
@@ -1010,6 +1294,7 @@ def main() -> int:
             status,
             exit_code,
             rows,
+            selected_cases,
             selected_backends,
             selected_workloads,
         )
