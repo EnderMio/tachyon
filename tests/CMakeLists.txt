@@ -86,11 +86,24 @@ target_link_libraries(demo_cfitsio PRIVATE
 )
 target_include_directories(demo_cfitsio PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME demo_cfitsio COMMAND demo_cfitsio)
+add_executable(fits_real_world_bench benchmarks/fits_real_world_bench.cpp)
+target_link_libraries(fits_real_world_bench PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+    PkgConfig::CFITSIO
+)
+target_include_directories(fits_real_world_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
 tachyon_add_standalone_test(demo_read_simple integration/demo_read_simple.cpp)
 tachyon_add_standalone_test(demo_write_simple integration/demo_write_simple.cpp)
 tachyon_add_standalone_test(demo_crash integration/demo_crash.cpp)
 tachyon_add_standalone_test(demo_zombie integration/test_zombie.cpp)
 tachyon_add_standalone_test(demo_huge_file benchmarks/demo_huge_file.cpp)
+add_executable(thesis_io_workload benchmarks/thesis_io_workload.cpp)
+target_link_libraries(thesis_io_workload PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(thesis_io_workload PRIVATE ${CMAKE_SOURCE_DIR}/src)
 tachyon_add_standalone_test(bench_throughput benchmarks/bench_throughput.cpp)
 tachyon_add_standalone_test(bench_overflow benchmarks/bench_overflow.cpp)
 

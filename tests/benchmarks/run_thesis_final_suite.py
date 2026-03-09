@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,8 +18,9 @@ from typing import Any, Dict, List, Optional, Sequence
 
 
 WORKLOADS = ("sequential", "random64k", "mixed")
-BACKENDS = ("native_posix", "ramfs_direct", "tachyon")
+BACKENDS = ("native_posix", "ramfs_direct", "shm_only", "tachyon")
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
+BENCH_BLOCK_SIZE_BYTES = 64 * 1024
 
 
 @dataclass
@@ -27,12 +29,37 @@ class ResultRow:
     backend: str
     workload: str
     total_bytes: int
+    fsync_interval_ops: Optional[int]
     elapsed_seconds: Optional[float]
     transfer_bytes: Optional[int]
     throughput_mib_per_s: Optional[float]
     checksum: Optional[int]
+    write_ops: Optional[int]
+    read_ops: Optional[int]
+    fsync_count: Optional[int]
+    write_seconds: Optional[float]
+    read_seconds: Optional[float]
+    barrier_seconds: Optional[float]
+    close_seconds: Optional[float]
+    write_p50_us: Optional[float]
+    write_p95_us: Optional[float]
+    write_p99_us: Optional[float]
+    read_p50_us: Optional[float]
+    read_p95_us: Optional[float]
+    read_p99_us: Optional[float]
+    fsync_p50_us: Optional[float]
+    fsync_p95_us: Optional[float]
+    fsync_p99_us: Optional[float]
     status: str
     error: str
+    fsync_interval_bytes: Optional[int] = None
+    final_fsync_enabled: Optional[int] = None
+    logical_write_bytes: Optional[int] = None
+    application_write_throughput_mib_per_s: Optional[float] = None
+    write_stage_throughput_mib_per_s: Optional[float] = None
+    strace_total_calls: Optional[int] = None
+    strace_total_errors: Optional[int] = None
+    strace_capture_status: Optional[str] = None
 
 
 @dataclass
@@ -161,12 +188,17 @@ def run_cmd(
     return proc
 
 
-def start_worker(repo_root: pathlib.Path, log_path: pathlib.Path) -> subprocess.Popen:
+def start_worker(
+    repo_root: pathlib.Path,
+    log_path: pathlib.Path,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fp = log_path.open("w")
     proc = subprocess.Popen(
         [str(repo_root / "run_worker.sh")],
         cwd=str(repo_root),
+        env=env,
         stdout=log_fp,
         stderr=subprocess.STDOUT,
         preexec_fn=os.setsid,
@@ -215,12 +247,69 @@ def parse_result_line(stdout: str) -> Optional[Dict[str, str]]:
     return None
 
 
+def parse_optional_int(parsed: Dict[str, str], key: str) -> Optional[int]:
+    value = parsed.get(key)
+    if value in (None, ""):
+        return None
+    return int(value)
+
+
+def parse_optional_float(parsed: Dict[str, str], key: str) -> Optional[float]:
+    value = parsed.get(key)
+    if value in (None, ""):
+        return None
+    return float(value)
+
+
+def parse_strace_summary(path: pathlib.Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {"status": "missing"}
+
+    lines = [line.rstrip("\n") for line in path.read_text().splitlines() if line.strip()]
+    total_calls: Optional[int] = None
+    total_errors: Optional[int] = None
+    for line in lines:
+        parts = line.split()
+        if not parts or parts[-1] != "total":
+            continue
+        if len(parts) >= 4:
+            try:
+                total_calls = int(parts[3])
+            except ValueError:
+                total_calls = None
+        if len(parts) >= 5:
+            try:
+                total_errors = int(parts[4])
+            except ValueError:
+                total_errors = None
+        break
+
+    return {
+        "status": "ok" if total_calls is not None else "unparsed",
+        "path": str(path),
+        "total_calls": total_calls,
+        "total_errors": total_errors,
+    }
+
+
+def effective_fsync_interval_ops(args: argparse.Namespace) -> int:
+    if args.fsync_interval_ops > 0 and args.fsync_interval_bytes > 0:
+        raise ValueError("--fsync-interval-ops and --fsync-interval-bytes are mutually exclusive")
+    if args.fsync_interval_bytes <= 0:
+        return args.fsync_interval_ops
+    return max(1, (args.fsync_interval_bytes + BENCH_BLOCK_SIZE_BYTES - 1) // BENCH_BLOCK_SIZE_BYTES)
+
+
 def workload_path(backend: str, workload: str) -> str:
     if backend == "native_posix":
         return f"/tmp/tachyon_thesis_native_{workload}.dat"
     if backend == "ramfs_direct":
         return f"/dev/shm/tachyon_thesis_ramfs_{workload}.dat"
-    return f"/tachyon/tachyon_thesis_{workload}.dat"
+    if backend == "shm_only":
+        return f"/tachyon/tachyon_thesis_shm_only_{workload}.dat"
+    if backend == "tachyon":
+        return f"/tachyon/tachyon_thesis_{workload}.dat"
+    raise ValueError(f"Unsupported backend: {backend}")
 
 
 def remove_if_exists(path: str) -> None:
@@ -232,8 +321,54 @@ def remove_if_exists(path: str) -> None:
         pass
 
 
-def planned_cases() -> List[Dict[str, str]]:
-    return [{"backend": backend, "workload": workload} for workload in WORKLOADS for backend in BACKENDS]
+def parse_backends(raw: str) -> List[str]:
+    selected: List[str] = []
+    seen = set()
+    for token in raw.split(","):
+        backend = token.strip()
+        if not backend:
+            continue
+        if backend not in BACKENDS:
+            raise argparse.ArgumentTypeError(
+                f"Unsupported backend '{backend}'. Expected one of: {', '.join(BACKENDS)}"
+            )
+        if backend not in seen:
+            selected.append(backend)
+            seen.add(backend)
+    if not selected:
+        raise argparse.ArgumentTypeError("At least one backend must be selected.")
+    return selected
+
+
+def parse_workloads(raw: str) -> List[str]:
+    selected: List[str] = []
+    seen = set()
+    for token in raw.split(","):
+        workload = token.strip()
+        if not workload:
+            continue
+        if workload not in WORKLOADS:
+            raise argparse.ArgumentTypeError(
+                f"Unsupported workload '{workload}'. Expected one of: {', '.join(WORKLOADS)}"
+            )
+        if workload not in seen:
+            selected.append(workload)
+            seen.add(workload)
+    if not selected:
+        raise argparse.ArgumentTypeError("At least one workload must be selected.")
+    return selected
+
+
+def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dict[str, str]]:
+    return [{"backend": backend, "workload": workload} for workload in workloads for backend in backends]
+
+
+def backend_env(backend: str) -> Optional[Dict[str, str]]:
+    if backend != "shm_only":
+        return None
+    env = os.environ.copy()
+    env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
+    return env
 
 
 def case_log_stem(backend: str, workload: str) -> str:
@@ -252,6 +387,9 @@ def run_single(
     workload: str,
     total_bytes: int,
     seed: int,
+    fsync_interval_ops: int,
+    skip_final_fsync: bool,
+    capture_strace_summary: bool,
     logs_dir: pathlib.Path,
 ) -> ResultRow:
     timestamp = utc_iso()
@@ -264,25 +402,26 @@ def run_single(
     stdout_log = logs_dir / f"{log_stem}.stdout.log"
     stderr_log = logs_dir / f"{log_stem}.stderr.log"
     command_log = logs_dir / f"{log_stem}.command.txt"
+    metrics_log = logs_dir / f"{log_stem}.metrics.json"
+    strace_log = logs_dir / f"{log_stem}.strace_summary.log"
     error = ""
+    extra_env = backend_env(backend)
+    strace_summary: Optional[Dict[str, Any]] = None
 
     try:
-        if backend == "tachyon":
+        if backend in ("tachyon", "shm_only"):
             cleanup_environment(repo_root)
-            worker_proc = start_worker(repo_root, worker_log)
+            worker_proc = start_worker(repo_root, worker_log, env=extra_env)
             if worker_proc.poll() is not None:
                 error = f"worker exited early with code {worker_proc.returncode}"
                 return ResultRow(
-                    timestamp,
-                    backend,
-                    workload,
-                    total_bytes,
-                    None,
-                    None,
-                    None,
-                    None,
-                    "failed",
-                    error,
+                    timestamp_utc=timestamp,
+                    backend=backend,
+                    workload=workload,
+                    total_bytes=total_bytes,
+                    fsync_interval_ops=fsync_interval_ops,
+                    status="failed",
+                    error=error,
                 )
 
             cmd = [
@@ -302,39 +441,77 @@ def run_single(
                 str(seed),
             ]
 
-        write_case_log(command_log, shell_join(cmd) + "\n")
-        proc = run_cmd(cmd, cwd=repo_root)
+        if fsync_interval_ops > 0:
+            cmd.extend(["--fsync-interval-ops", str(fsync_interval_ops)])
+        if skip_final_fsync:
+            cmd.append("--skip-final-fsync")
+
+        actual_cmd = list(cmd)
+        if capture_strace_summary:
+            if shutil.which("strace") is None:
+                raise RuntimeError("strace not found in PATH while --capture-strace-summary is enabled")
+            actual_cmd = [
+                "strace",
+                "-f",
+                "-c",
+                "-o",
+                str(strace_log),
+                "--",
+                *actual_cmd,
+            ]
+
+        write_case_log(command_log, shell_join(actual_cmd) + "\n")
+        proc = run_cmd(actual_cmd, cwd=repo_root, env=extra_env)
         write_case_log(stdout_log, proc.stdout)
         write_case_log(stderr_log, proc.stderr)
+        if capture_strace_summary:
+            strace_summary = parse_strace_summary(strace_log)
 
         parsed = parse_result_line(proc.stdout)
+        if parsed:
+            write_json(
+                metrics_log,
+                {
+                    "backend": backend,
+                    "workload": workload,
+                    "total_bytes": total_bytes,
+                    "fsync_interval_ops": fsync_interval_ops,
+                    "skip_final_fsync": skip_final_fsync,
+                    "parsed_result": parsed,
+                    "strace_summary": strace_summary,
+                },
+            )
         if proc.returncode != 0:
             error = f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}"
             return ResultRow(
-                timestamp,
-                backend,
-                workload,
-                total_bytes,
-                None,
-                None,
-                None,
-                None,
-                "failed",
-                error,
+                timestamp_utc=timestamp,
+                backend=backend,
+                workload=workload,
+                total_bytes=total_bytes,
+                fsync_interval_ops=fsync_interval_ops,
+                fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
+                final_fsync_enabled=0 if skip_final_fsync else 1,
+                strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
+                strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
+                strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+                status="failed",
+                error=error,
             )
         if not parsed:
             error = f"missing RESULT line; stdout={proc.stdout[-400:]}"
             return ResultRow(
-                timestamp,
-                backend,
-                workload,
-                total_bytes,
-                None,
-                None,
-                None,
-                None,
-                "failed",
-                error,
+                timestamp_utc=timestamp,
+                backend=backend,
+                workload=workload,
+                total_bytes=total_bytes,
+                fsync_interval_ops=fsync_interval_ops,
+                fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
+                final_fsync_enabled=0 if skip_final_fsync else 1,
+                strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
+                strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
+                strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+                status="failed",
+                error=error,
             )
 
         return ResultRow(
@@ -342,45 +519,112 @@ def run_single(
             backend=backend,
             workload=workload,
             total_bytes=total_bytes,
+            fsync_interval_ops=parse_optional_int(parsed, "fsync_interval_ops"),
             elapsed_seconds=float(parsed["elapsed_seconds"]),
             transfer_bytes=int(parsed["transfer_bytes"]),
             throughput_mib_per_s=float(parsed["throughput_mib_per_s"]),
             checksum=int(parsed["checksum"]),
+            write_ops=parse_optional_int(parsed, "write_ops"),
+            read_ops=parse_optional_int(parsed, "read_ops"),
+            fsync_count=parse_optional_int(parsed, "fsync_count"),
+            write_seconds=(
+                parse_optional_float(parsed, "write_stage_seconds")
+                if parse_optional_float(parsed, "write_stage_seconds") is not None
+                else parse_optional_float(parsed, "write_seconds")
+            ),
+            read_seconds=(
+                parse_optional_float(parsed, "read_stage_seconds")
+                if parse_optional_float(parsed, "read_stage_seconds") is not None
+                else parse_optional_float(parsed, "read_seconds")
+            ),
+            barrier_seconds=parse_optional_float(parsed, "barrier_seconds"),
+            close_seconds=parse_optional_float(parsed, "close_seconds"),
+            write_p50_us=parse_optional_float(parsed, "write_p50_us"),
+            write_p95_us=parse_optional_float(parsed, "write_p95_us"),
+            write_p99_us=parse_optional_float(parsed, "write_p99_us"),
+            read_p50_us=parse_optional_float(parsed, "read_p50_us"),
+            read_p95_us=parse_optional_float(parsed, "read_p95_us"),
+            read_p99_us=parse_optional_float(parsed, "read_p99_us"),
+            fsync_p50_us=parse_optional_float(parsed, "fsync_p50_us"),
+            fsync_p95_us=parse_optional_float(parsed, "fsync_p95_us"),
+            fsync_p99_us=parse_optional_float(parsed, "fsync_p99_us"),
             status="ok",
             error="",
+            fsync_interval_bytes=(
+                parse_optional_int(parsed, "fsync_interval_ops") * BENCH_BLOCK_SIZE_BYTES
+                if parse_optional_int(parsed, "fsync_interval_ops") is not None
+                else None
+            ),
+            final_fsync_enabled=parse_optional_int(parsed, "final_fsync_enabled"),
+            logical_write_bytes=parse_optional_int(parsed, "logical_write_bytes"),
+            application_write_throughput_mib_per_s=parse_optional_float(
+                parsed,
+                "application_write_throughput_mib_per_s",
+            ),
+            write_stage_throughput_mib_per_s=parse_optional_float(
+                parsed,
+                "write_stage_throughput_mib_per_s",
+            ),
+            strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
+            strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
+            strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
         )
     except Exception as exc:  # pylint: disable=broad-except
         write_case_log(stderr_log, f"{exc}\n")
         return ResultRow(
-            timestamp,
-            backend,
-            workload,
-            total_bytes,
-            None,
-            None,
-            None,
-            None,
-            "failed",
-            str(exc),
+            timestamp_utc=timestamp,
+            backend=backend,
+            workload=workload,
+            total_bytes=total_bytes,
+            fsync_interval_ops=fsync_interval_ops,
+            fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
+            final_fsync_enabled=0 if skip_final_fsync else 1,
+            strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
+            strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
+            strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+            status="failed",
+            error=str(exc),
         )
     finally:
         if worker_proc is not None:
             stop_worker(worker_proc)
 
 
-def build_dry_run_rows(total_bytes: int) -> List[ResultRow]:
+def build_dry_run_rows(
+    total_bytes: int,
+    fsync_interval_ops: int,
+    backends: Sequence[str],
+    workloads: Sequence[str],
+) -> List[ResultRow]:
     rows: List[ResultRow] = []
-    for case in planned_cases():
+    for case in planned_cases(backends, workloads):
         rows.append(
             ResultRow(
                 timestamp_utc=utc_iso(),
                 backend=case["backend"],
                 workload=case["workload"],
                 total_bytes=total_bytes,
+                fsync_interval_ops=fsync_interval_ops,
                 elapsed_seconds=None,
                 transfer_bytes=None,
                 throughput_mib_per_s=None,
                 checksum=None,
+                write_ops=None,
+                read_ops=None,
+                fsync_count=None,
+                write_seconds=None,
+                read_seconds=None,
+                barrier_seconds=None,
+                close_seconds=None,
+                write_p50_us=None,
+                write_p95_us=None,
+                write_p99_us=None,
+                read_p50_us=None,
+                read_p95_us=None,
+                read_p99_us=None,
+                fsync_p50_us=None,
+                fsync_p95_us=None,
+                fsync_p99_us=None,
                 status="dry_run",
                 error="planned_only",
             )
@@ -398,10 +642,35 @@ def write_csv(output_path: pathlib.Path, rows: List[ResultRow]) -> None:
                 "backend",
                 "workload",
                 "total_bytes",
+                "fsync_interval_ops",
+                "fsync_interval_bytes",
                 "elapsed_seconds",
                 "transfer_bytes",
+                "logical_write_bytes",
                 "throughput_mib_per_s",
+                "application_write_throughput_mib_per_s",
+                "write_stage_throughput_mib_per_s",
                 "checksum",
+                "write_ops",
+                "read_ops",
+                "fsync_count",
+                "final_fsync_enabled",
+                "strace_capture_status",
+                "strace_total_calls",
+                "strace_total_errors",
+                "write_seconds",
+                "read_seconds",
+                "barrier_seconds",
+                "close_seconds",
+                "write_p50_us",
+                "write_p95_us",
+                "write_p99_us",
+                "read_p50_us",
+                "read_p95_us",
+                "read_p99_us",
+                "fsync_p50_us",
+                "fsync_p95_us",
+                "fsync_p99_us",
                 "status",
                 "error",
             ]
@@ -413,10 +682,39 @@ def write_csv(output_path: pathlib.Path, rows: List[ResultRow]) -> None:
                     row.backend,
                     row.workload,
                     row.total_bytes,
+                    "" if row.fsync_interval_ops is None else str(row.fsync_interval_ops),
+                    "" if row.fsync_interval_bytes is None else str(row.fsync_interval_bytes),
                     "" if row.elapsed_seconds is None else f"{row.elapsed_seconds:.6f}",
                     "" if row.transfer_bytes is None else str(row.transfer_bytes),
+                    "" if row.logical_write_bytes is None else str(row.logical_write_bytes),
                     "" if row.throughput_mib_per_s is None else f"{row.throughput_mib_per_s:.6f}",
+                    ""
+                    if row.application_write_throughput_mib_per_s is None
+                    else f"{row.application_write_throughput_mib_per_s:.6f}",
+                    ""
+                    if row.write_stage_throughput_mib_per_s is None
+                    else f"{row.write_stage_throughput_mib_per_s:.6f}",
                     "" if row.checksum is None else str(row.checksum),
+                    "" if row.write_ops is None else str(row.write_ops),
+                    "" if row.read_ops is None else str(row.read_ops),
+                    "" if row.fsync_count is None else str(row.fsync_count),
+                    "" if row.final_fsync_enabled is None else str(row.final_fsync_enabled),
+                    "" if row.strace_capture_status is None else row.strace_capture_status,
+                    "" if row.strace_total_calls is None else str(row.strace_total_calls),
+                    "" if row.strace_total_errors is None else str(row.strace_total_errors),
+                    "" if row.write_seconds is None else f"{row.write_seconds:.6f}",
+                    "" if row.read_seconds is None else f"{row.read_seconds:.6f}",
+                    "" if row.barrier_seconds is None else f"{row.barrier_seconds:.6f}",
+                    "" if row.close_seconds is None else f"{row.close_seconds:.6f}",
+                    "" if row.write_p50_us is None else f"{row.write_p50_us:.3f}",
+                    "" if row.write_p95_us is None else f"{row.write_p95_us:.3f}",
+                    "" if row.write_p99_us is None else f"{row.write_p99_us:.3f}",
+                    "" if row.read_p50_us is None else f"{row.read_p50_us:.3f}",
+                    "" if row.read_p95_us is None else f"{row.read_p95_us:.3f}",
+                    "" if row.read_p99_us is None else f"{row.read_p99_us:.3f}",
+                    "" if row.fsync_p50_us is None else f"{row.fsync_p50_us:.3f}",
+                    "" if row.fsync_p95_us is None else f"{row.fsync_p95_us:.3f}",
+                    "" if row.fsync_p99_us is None else f"{row.fsync_p99_us:.3f}",
                     row.status,
                     row.error,
                 ]
@@ -442,7 +740,10 @@ def write_manifest(
     status: str,
     exit_code: int,
     rows: List[ResultRow],
+    backends: Sequence[str],
+    workloads: Sequence[str],
 ) -> None:
+    resolved_fsync_interval_ops = effective_fsync_interval_ops(args)
     payload = {
         "run_id": artifacts.run_id,
         "mode": mode,
@@ -458,12 +759,54 @@ def write_manifest(
         "env_summary_path": str(artifacts.env_summary_path),
         "logs_dir": str(artifacts.logs_dir),
         "total_bytes": args.total_bytes,
+        "fsync_interval_ops_requested": args.fsync_interval_ops,
+        "fsync_interval_ops_effective": resolved_fsync_interval_ops,
+        "fsync_interval_bytes": args.fsync_interval_bytes,
+        "skip_final_fsync": args.skip_final_fsync,
+        "capture_strace_summary": args.capture_strace_summary,
         "seed": args.seed,
         "bench_bin": str(bench_bin),
         "bench_bin_exists": bench_bin.exists(),
-        "backends": list(BACKENDS),
-        "workloads": list(WORKLOADS),
-        "planned_cases": planned_cases(),
+        "backends": list(backends),
+        "workloads": list(workloads),
+        "result_columns": [
+            "timestamp_utc",
+            "backend",
+            "workload",
+            "total_bytes",
+            "fsync_interval_ops",
+            "fsync_interval_bytes",
+            "elapsed_seconds",
+            "transfer_bytes",
+            "logical_write_bytes",
+            "throughput_mib_per_s",
+            "application_write_throughput_mib_per_s",
+            "write_stage_throughput_mib_per_s",
+            "checksum",
+            "write_ops",
+            "read_ops",
+            "fsync_count",
+            "final_fsync_enabled",
+            "strace_capture_status",
+            "strace_total_calls",
+            "strace_total_errors",
+            "write_seconds",
+            "read_seconds",
+            "barrier_seconds",
+            "close_seconds",
+            "write_p50_us",
+            "write_p95_us",
+            "write_p99_us",
+            "read_p50_us",
+            "read_p95_us",
+            "read_p99_us",
+            "fsync_p50_us",
+            "fsync_p95_us",
+            "fsync_p99_us",
+            "status",
+            "error",
+        ],
+        "planned_cases": planned_cases(backends, workloads),
         "total_cases": len(rows),
         "failed_cases": sum(1 for row in rows if row.status == "failed"),
         "exit_code": exit_code,
@@ -499,10 +842,44 @@ def parse_args() -> argparse.Namespace:
         )
     )
     parser.add_argument(
+        "--backends",
+        type=parse_backends,
+        default=list(BACKENDS),
+        help="Comma-separated backend list to run. Defaults to all thesis backends.",
+    )
+    parser.add_argument(
+        "--workloads",
+        type=parse_workloads,
+        default=list(WORKLOADS),
+        help="Comma-separated workload list to run. Defaults to all thesis workloads.",
+    )
+    parser.add_argument(
         "--total-bytes",
         type=int,
         default=512 * 1024 * 1024,
         help="Logical workload size per run (default: 512MiB).",
+    )
+    parser.add_argument(
+        "--fsync-interval-ops",
+        type=int,
+        default=0,
+        help="Issue one fsync every N logical ops when the benchmark binary supports it; 0 disables periodic barriers.",
+    )
+    parser.add_argument(
+        "--fsync-interval-bytes",
+        type=int,
+        default=0,
+        help="v2-friendly barrier interval in bytes; converted to ops using the benchmark block size.",
+    )
+    parser.add_argument(
+        "--skip-final-fsync",
+        action="store_true",
+        help="Skip the benchmark's final fsync so the run ends on close-only semantics.",
+    )
+    parser.add_argument(
+        "--capture-strace-summary",
+        action="store_true",
+        help="Capture application-side syscall summary via `strace -f -c` and store it as a sidecar log/metric.",
     )
     parser.add_argument(
         "--seed",
@@ -543,11 +920,18 @@ def main() -> int:
     if args.total_bytes <= 0:
         print("Error: --total-bytes must be > 0", file=sys.stderr)
         return 1
+    try:
+        resolved_fsync_interval_ops = effective_fsync_interval_ops(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     started_at_dt = utc_now()
     artifacts = build_artifacts(repo_root, args, args.run_id or default_run_id(started_at_dt))
     bench_bin = resolve_path(repo_root, args.bench_bin)
     mode = "DRY_RUN" if args.dry_run else "EXECUTION"
+    selected_backends = list(args.backends)
+    selected_workloads = list(args.workloads)
 
     ensure_run_layout(artifacts)
     write_env_summary(artifacts.env_summary_path, args, repo_root, artifacts, mode)
@@ -558,17 +942,27 @@ def main() -> int:
 
     try:
         if args.dry_run:
-            rows = build_dry_run_rows(args.total_bytes)
+            rows = build_dry_run_rows(
+                args.total_bytes,
+                resolved_fsync_interval_ops,
+                selected_backends,
+                selected_workloads,
+            )
             plan_log = artifacts.logs_dir / "dry_run_plan.log"
             plan_lines = [
                 f"run_id={artifacts.run_id}",
                 f"mode={mode}",
                 f"bench_bin={bench_bin}",
                 f"total_bytes={args.total_bytes}",
+                f"fsync_interval_ops={resolved_fsync_interval_ops}",
+                f"fsync_interval_bytes={args.fsync_interval_bytes}",
+                f"skip_final_fsync={int(args.skip_final_fsync)}",
+                f"capture_strace_summary={int(args.capture_strace_summary)}",
                 f"seed={args.seed}",
             ]
             plan_lines.extend(
-                f"planned_case backend={case['backend']} workload={case['workload']}" for case in planned_cases()
+                f"planned_case backend={case['backend']} workload={case['workload']}"
+                for case in planned_cases(selected_backends, selected_workloads)
             )
             write_case_log(plan_log, "\n".join(plan_lines) + "\n")
             print(f"[dry-run] run_id={artifacts.run_id} output_dir={artifacts.output_dir}")
@@ -594,8 +988,8 @@ def main() -> int:
                 status = "FAILED"
                 exit_code = 1
             else:
-                for workload in WORKLOADS:
-                    for backend in BACKENDS:
+                for workload in selected_workloads:
+                    for backend in selected_backends:
                         print(f"[run] backend={backend} workload={workload} total_bytes={args.total_bytes}")
                         row = run_single(
                             repo_root=repo_root,
@@ -604,6 +998,9 @@ def main() -> int:
                             workload=workload,
                             total_bytes=args.total_bytes,
                             seed=args.seed,
+                            fsync_interval_ops=resolved_fsync_interval_ops,
+                            skip_final_fsync=args.skip_final_fsync,
+                            capture_strace_summary=args.capture_strace_summary,
                             logs_dir=artifacts.logs_dir,
                         )
                         rows.append(row)
@@ -636,6 +1033,8 @@ def main() -> int:
             status,
             exit_code,
             rows,
+            selected_backends,
+            selected_workloads,
         )
         write_decision(
             artifacts.decision_path,
