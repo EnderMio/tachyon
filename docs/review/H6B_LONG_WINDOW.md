@@ -373,3 +373,45 @@
 - `H6B1B4A_RECOMMENDATION=READY_FOR_H6B1B`
 
 结论：`H6.b.1.b.4.a` 已完成“存在性收紧 + 正反闭环 + 回归闭环”，建议进入 `READY_FOR_H6B1B`。
+
+## H6.b.1.b.5.a 全测试统一蓝图固化（2026-03-07）
+
+### 摘要
+- 本轮不修改业务代码，目标是输出可机审的“mode 矩阵 + 语义维度矩阵”与四层门禁方案，作为 `H6.b.1.b.5` 的实施输入。
+- 交付主文档：`docs/review/H6_TEST_UNIFIED_PLAN.md`。
+
+### 量化结果
+- 资产盘点：`SAMPLE_UNIT=3`、`SAMPLE_INTERNAL=4`、`SAMPLE_INTEGRATION=4`、`SAMPLE_SCRIPTS=5`、`SAMPLE_BENCHMARKS=4`、`SAMPLE_TOTAL=20`、`SAMPLE_RECOUNT_MATCH=1`。
+- 决策指标：
+  - `H6B1B5A_INVENTORY_FAMILY_COUNT=5`
+  - `H6B1B5A_MODE_COUNT=4`
+  - `H6B1B5A_SEMANTIC_DIM_COUNT=5`
+  - `H6B1B5A_STRESS_CASE_COUNT=5`
+  - `H6B1B5A_GATE_LAYER_COUNT=4`
+  - `H6B1B5A_MATRIX_COMPLETE=1`
+  - `H6B1B5A_MATRIX_SCHEMA_OK=1`
+  - `H6B1B5A_FAMILY_QUOTA_OK=1`
+  - `H6B1B5A_POS_NEG_PAIR_OK=1`
+  - `H6B1B5A_BENCH_BASELINE_OK=1`
+  - `H6B1B5A_GATE_POLICY_OK=1`
+
+### 结论
+- `H6B1B5A_READY_FOR_H6B1B5=1`
+- `H6B1B5A_RECOMMENDATION=READY_FOR_H6B1B5`
+
+结论：`H6.b.1.b.5.a` 已完成“全测试统一蓝图”固化，可进入 `H6.b.1.b.5` 执行节点。
+
+## H6.b.1.b.5.a 审查回流修订（2026-03-07）
+
+### 修订触发
+- 六角色并发评审识别出门禁命令可执行性与统计口径一致性缺口，需回流修订文档与证据口径。
+
+### 关键修订
+- benchmark 命令改为现有 CLI 可执行形式（`run_suite.py --mode baseline|noisy|both`；`run_thesis_final_suite.py` 不再使用 `--repeat`）。
+- PR 层新增 `ctest --test-dir build -N` 零测试阻塞检查，避免 `RC=0` 假绿。
+- 增补统一规则：`gate_policy` 阈值优先；PR smoke `repeat=1` 例外；其余层 `repeat>=3`。
+- 补齐 `RC77 -> BLOCKED_ENV` 与 preflight 语义；硬件指纹缺失直接阻塞。
+- `read` 负例断言收紧为 `-1 + errno=ENOENT`，并补齐样本到 case 映射（20 对 20）。
+
+### 结论
+- 修订后设计可执行性与可审计性显著提升，已可作为 `H6.b.1.b.5` 的实施输入基线。
