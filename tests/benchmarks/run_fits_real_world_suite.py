@@ -127,6 +127,12 @@ class ResultRow:
     strace_capture_status: Optional[str]
     strace_total_calls: Optional[int]
     strace_total_errors: Optional[int]
+    strace_open_calls: Optional[int]
+    strace_read_calls: Optional[int]
+    strace_write_calls: Optional[int]
+    strace_seek_calls: Optional[int]
+    strace_fsync_calls: Optional[int]
+    strace_close_calls: Optional[int]
     status: str
     error: str
 
@@ -393,6 +399,72 @@ def apply_rusage_to_row(
     row.worker_involuntary_ctx_switches = None if worker_rusage is None else worker_rusage.get("involuntary_ctx_switches")
 
 
+def maybe_int(value: Any) -> Optional[int]:
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def strace_category_calls(strace_summary: Optional[Dict[str, Any]], category: str) -> Optional[int]:
+    if not isinstance(strace_summary, dict):
+        return None
+
+    containers: List[Dict[str, Any]] = [strace_summary]
+    for key in (
+        "syscall_category_counts",
+        "syscall_categories",
+        "syscall_classification_counts",
+        "syscall_class_counts",
+        "classified_syscall_counts",
+        "category_counts",
+        "categories",
+        "classes",
+    ):
+        nested = strace_summary.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+
+    candidate_keys = (
+        f"strace_{category}_calls",
+        f"{category}_calls",
+        f"strace_{category}_count",
+        f"{category}_count",
+        category,
+    )
+    for container in containers:
+        for key in candidate_keys:
+            if key not in container:
+                continue
+            raw_value = container.get(key)
+            if isinstance(raw_value, dict):
+                for nested_key in ("calls", "count", "total"):
+                    parsed = maybe_int(raw_value.get(nested_key))
+                    if parsed is not None:
+                        return parsed
+                continue
+            parsed = maybe_int(raw_value)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def strace_row_fields(strace_summary: Optional[Dict[str, Any]]) -> Dict[str, Optional[Any]]:
+    return {
+        "strace_capture_status": None if strace_summary is None else strace_summary.get("status"),
+        "strace_total_calls": None if strace_summary is None else maybe_int(strace_summary.get("total_calls")),
+        "strace_total_errors": None if strace_summary is None else maybe_int(strace_summary.get("total_errors")),
+        "strace_open_calls": strace_category_calls(strace_summary, "open"),
+        "strace_read_calls": strace_category_calls(strace_summary, "read"),
+        "strace_write_calls": strace_category_calls(strace_summary, "write"),
+        "strace_seek_calls": strace_category_calls(strace_summary, "seek"),
+        "strace_fsync_calls": strace_category_calls(strace_summary, "fsync"),
+        "strace_close_calls": strace_category_calls(strace_summary, "close"),
+    }
+
+
 def result_columns() -> List[str]:
     return [
         "timestamp_utc",
@@ -437,6 +509,12 @@ def result_columns() -> List[str]:
         "strace_capture_status",
         "strace_total_calls",
         "strace_total_errors",
+        "strace_open_calls",
+        "strace_read_calls",
+        "strace_write_calls",
+        "strace_seek_calls",
+        "strace_fsync_calls",
+        "strace_close_calls",
         "status",
         "error",
     ]
@@ -486,6 +564,12 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_capture_status is None else row.strace_capture_status,
         "" if row.strace_total_calls is None else str(row.strace_total_calls),
         "" if row.strace_total_errors is None else str(row.strace_total_errors),
+        "" if row.strace_open_calls is None else str(row.strace_open_calls),
+        "" if row.strace_read_calls is None else str(row.strace_read_calls),
+        "" if row.strace_write_calls is None else str(row.strace_write_calls),
+        "" if row.strace_seek_calls is None else str(row.strace_seek_calls),
+        "" if row.strace_fsync_calls is None else str(row.strace_fsync_calls),
+        "" if row.strace_close_calls is None else str(row.strace_close_calls),
         row.status,
         row.error,
     ]
@@ -694,9 +778,7 @@ def failed_row(
         worker_maxrss_kib=None,
         worker_voluntary_ctx_switches=None,
         worker_involuntary_ctx_switches=None,
-        strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
-        strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
-        strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+        **strace_row_fields(strace_summary),
         status="failed",
         error=error,
     )
@@ -775,9 +857,7 @@ def result_row_from_parsed(
         worker_maxrss_kib=None,
         worker_voluntary_ctx_switches=None,
         worker_involuntary_ctx_switches=None,
-        strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
-        strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
-        strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+        **strace_row_fields(strace_summary),
         status="ok",
         error="",
     )
@@ -1049,6 +1129,15 @@ def run_single(
                     "error": row.error,
                     "app_rusage": app_rusage,
                     "worker_rusage": worker_rusage,
+                    "strace_capture_status": row.strace_capture_status,
+                    "strace_total_calls": row.strace_total_calls,
+                    "strace_total_errors": row.strace_total_errors,
+                    "strace_open_calls": row.strace_open_calls,
+                    "strace_read_calls": row.strace_read_calls,
+                    "strace_write_calls": row.strace_write_calls,
+                    "strace_seek_calls": row.strace_seek_calls,
+                    "strace_fsync_calls": row.strace_fsync_calls,
+                    "strace_close_calls": row.strace_close_calls,
                     "strace_summary": strace_summary,
                 },
             )
@@ -1107,9 +1196,7 @@ def build_dry_run_rows(
                 worker_maxrss_kib=None,
                 worker_voluntary_ctx_switches=None,
                 worker_involuntary_ctx_switches=None,
-                strace_capture_status=None,
-                strace_total_calls=None,
-                strace_total_errors=None,
+                **strace_row_fields(None),
                 status="dry_run",
                 error="planned_only",
             )
