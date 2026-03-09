@@ -1,29 +1,92 @@
 #include <fitsio.h>
 
 #include <chrono>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace {
 
-constexpr long kImageWidth = 16384;
-constexpr long kImageHeight = 8192;
-constexpr LONGLONG kPixelCount = static_cast<LONGLONG>(kImageWidth) * static_cast<LONGLONG>(kImageHeight);
-constexpr uint64_t kImageBytes = static_cast<uint64_t>(kPixelCount) * sizeof(int32_t);
-constexpr uint64_t kPipelineBytes = kImageBytes * 3;  // write + read + transformed write
+using Clock = std::chrono::steady_clock;
+
+constexpr long kDefaultImageWidth = 16384;
+constexpr long kDefaultImageHeight = 8192;
+constexpr const char* kDefaultNativeSource = "/tmp/fits_real_world_native_512mb.fits";
+constexpr const char* kDefaultTachyonSource = "/tachyon/fits_real_world_tachyon_512mb.fits";
+
+struct SingleCaseOptions {
+    std::string label = "SingleCase";
+    std::string source_path = kDefaultNativeSource;
+    std::string transformed_path = std::string(kDefaultNativeSource) + ".xform.fits";
+    long width = kDefaultImageWidth;
+    long height = kDefaultImageHeight;
+    long flush_interval_rows = 0;
+    bool skip_transform_write = false;
+};
 
 struct BenchResult {
     std::string label;
+    std::string source_path;
+    std::string transformed_path;
+    long width = 0;
+    long height = 0;
+    uint64_t image_bytes = 0;
+    uint64_t pipeline_bytes = 0;
+    uint64_t transfer_bytes = 0;
+    uint64_t logical_write_bytes = 0;
     double write_seconds = 0.0;
     double read_transform_seconds = 0.0;
+    double verify_seconds = 0.0;
+    double flush_seconds = 0.0;
+    double close_seconds = 0.0;
     double total_seconds = 0.0;
-    uint64_t transform_checksum = 0;
+    uint64_t checksum = 0;
+    uint64_t verify_checksum = 0;
+    uint64_t flush_count = 0;
+    bool source_reopen_ok = false;
+    bool transformed_reopen_ok = false;
+    bool data_ok = false;
     bool ok = false;
 };
+
+bool has_flag_args(int argc, char** argv) {
+    for (int index = 1; index < argc; ++index) {
+        if (argv[index] != nullptr && argv[index][0] == '-') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool parse_u64(const std::string& raw, uint64_t* out_value) {
+    if (out_value == nullptr) {
+        return false;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long value = std::strtoull(raw.c_str(), &end, 10);
+    if (errno != 0 || end == raw.c_str() || *end != '\0') {
+        return false;
+    }
+    *out_value = static_cast<uint64_t>(value);
+    return true;
+}
+
+bool parse_long(const std::string& raw, long* out_value) {
+    uint64_t parsed = 0;
+    if (!parse_u64(raw, &parsed) || parsed > static_cast<uint64_t>(std::numeric_limits<long>::max())) {
+        return false;
+    }
+    *out_value = static_cast<long>(parsed);
+    return true;
+}
 
 int32_t source_pixel(long x, long y) {
     const int32_t base = static_cast<int32_t>((x * 1315423911UL) ^ (y * 2654435761UL));
@@ -44,134 +107,312 @@ bool report_fits_error(const char* stage, int status) {
 }
 
 std::string make_create_spec(const std::string& path) {
+    if (!path.empty() && path[0] == '!') {
+        return path;
+    }
     return std::string("!") + path;
 }
 
-bool run_case(const std::string& label,
-              const std::string& source_path,
-              const std::string& transformed_path,
-              BenchResult* out_result) {
-    if (!out_result) {
+std::string with_suffix(const std::string& path, const char* suffix) {
+    return path + suffix;
+}
+
+void print_usage(const char* argv0) {
+    std::cerr
+        << "Usage (single-case): " << argv0 << " --single-case [options]\n"
+        << "       (legacy compare): " << argv0 << " [native_source] [tachyon_source]\n"
+        << "Options:\n"
+        << "  --single-case\n"
+        << "  --label <text>\n"
+        << "  --source-path <path>\n"
+        << "  --transformed-path <path>\n"
+        << "  --width <pixels>\n"
+        << "  --height <pixels>\n"
+        << "  --flush-interval-rows <count>\n"
+        << "  --skip-transform-write\n";
+}
+
+bool parse_single_case_options(int argc, char** argv, SingleCaseOptions* options) {
+    if (options == nullptr) {
+        return false;
+    }
+    for (int index = 1; index < argc; ++index) {
+        const std::string arg = argv[index];
+        if (arg == "--single-case") {
+            continue;
+        }
+        if (arg == "--label") {
+            if (index + 1 >= argc) {
+                return false;
+            }
+            options->label = argv[++index];
+            continue;
+        }
+        if (arg == "--source-path") {
+            if (index + 1 >= argc) {
+                return false;
+            }
+            options->source_path = argv[++index];
+            continue;
+        }
+        if (arg == "--transformed-path") {
+            if (index + 1 >= argc) {
+                return false;
+            }
+            options->transformed_path = argv[++index];
+            continue;
+        }
+        if (arg == "--width") {
+            if (index + 1 >= argc || !parse_long(argv[++index], &options->width)) {
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--height") {
+            if (index + 1 >= argc || !parse_long(argv[++index], &options->height)) {
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--flush-interval-rows") {
+            if (index + 1 >= argc || !parse_long(argv[++index], &options->flush_interval_rows)) {
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--skip-transform-write") {
+            options->skip_transform_write = true;
+            continue;
+        }
+        std::cerr << "Unknown argument: " << arg << std::endl;
         return false;
     }
 
-    std::remove(source_path.c_str());
-    std::remove(transformed_path.c_str());
+    if (options->width <= 0 || options->height <= 0 || options->flush_interval_rows < 0) {
+        return false;
+    }
+    if (options->transformed_path.empty()) {
+        options->transformed_path = with_suffix(options->source_path, ".xform.fits");
+    }
+    return true;
+}
 
-    fitsfile* src = nullptr;
-    fitsfile* dst = nullptr;
+bool maybe_flush(fitsfile* file_ptr, long flush_interval_rows, long completed_rows, BenchResult* out_result) {
+    if (file_ptr == nullptr || out_result == nullptr || flush_interval_rows <= 0 || completed_rows <= 0) {
+        return true;
+    }
+    if ((completed_rows % flush_interval_rows) != 0) {
+        return true;
+    }
     int status = 0;
-    std::vector<int32_t> row(static_cast<size_t>(kImageWidth), 0);
+    const auto flush_start = Clock::now();
+    fits_flush_file(file_ptr, &status);
+    out_result->flush_seconds += std::chrono::duration<double>(Clock::now() - flush_start).count();
+    out_result->flush_count += 1;
+    return report_fits_error("fits_flush_file", status);
+}
 
-    const auto total_start = std::chrono::steady_clock::now();
+bool close_with_timing(fitsfile* file_ptr, const char* stage, BenchResult* out_result) {
+    if (file_ptr == nullptr || out_result == nullptr) {
+        return true;
+    }
+    int status = 0;
+    const auto close_start = Clock::now();
+    fits_close_file(file_ptr, &status);
+    out_result->close_seconds += std::chrono::duration<double>(Clock::now() - close_start).count();
+    return report_fits_error(stage, status);
+}
+
+bool verify_transformed_output(const SingleCaseOptions& options, BenchResult* out_result) {
+    if (out_result == nullptr || options.skip_transform_write) {
+        return true;
+    }
+
+    fitsfile* transformed = nullptr;
+    int status = 0;
+    fits_open_file(&transformed, options.transformed_path.c_str(), READONLY, &status);
+    if (!report_fits_error("fits_open_file(transform-verify)", status)) {
+        return false;
+    }
+    out_result->transformed_reopen_ok = true;
+
+    std::vector<int32_t> row(static_cast<size_t>(options.width), 0);
+    int anynul = 0;
+    uint64_t checksum = 0;
+    bool data_ok = true;
+    const auto verify_start = Clock::now();
+    for (long y = 0; y < options.height; ++y) {
+        long fpixel[2] = {1, y + 1};
+        fits_read_pix(transformed, TINT, fpixel, options.width, nullptr, row.data(), &anynul, &status);
+        if (!report_fits_error("fits_read_pix(transform-verify)", status)) {
+            close_with_timing(transformed, "fits_close_file(transform-verify)", out_result);
+            return false;
+        }
+        for (long x = 0; x < options.width; ++x) {
+            const int32_t actual = row[static_cast<size_t>(x)];
+            const int32_t expected = transform_pixel(source_pixel(x, y), x, y);
+            checksum += static_cast<uint64_t>(static_cast<uint32_t>(actual));
+            if (actual != expected) {
+                data_ok = false;
+            }
+        }
+    }
+    out_result->verify_seconds = std::chrono::duration<double>(Clock::now() - verify_start).count();
+    out_result->verify_checksum = checksum;
+    out_result->data_ok = data_ok && (checksum == out_result->checksum);
+    return close_with_timing(transformed, "fits_close_file(transform-verify)", out_result);
+}
+
+bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result) {
+    if (out_result == nullptr) {
+        return false;
+    }
+
+    out_result->label = options.label;
+    out_result->source_path = options.source_path;
+    out_result->transformed_path = options.transformed_path;
+    out_result->width = options.width;
+    out_result->height = options.height;
+
+    const uint64_t image_bytes = static_cast<uint64_t>(options.width) * static_cast<uint64_t>(options.height) * sizeof(int32_t);
+    out_result->image_bytes = image_bytes;
+    out_result->logical_write_bytes = options.skip_transform_write ? image_bytes : (image_bytes * 2ULL);
+    out_result->pipeline_bytes = image_bytes * (options.skip_transform_write ? 2ULL : 3ULL);
+    out_result->transfer_bytes = out_result->pipeline_bytes;
+
+    std::remove(options.source_path.c_str());
+    if (!options.skip_transform_write) {
+        std::remove(options.transformed_path.c_str());
+    }
+
+    fitsfile* source_writer = nullptr;
+    fitsfile* source_reader = nullptr;
+    fitsfile* transformed_writer = nullptr;
+    int status = 0;
+    std::vector<int32_t> row(static_cast<size_t>(options.width), 0);
+
+    const auto total_start = Clock::now();
     const auto write_start = total_start;
 
-    std::string source_create_spec = make_create_spec(source_path);
-    fits_create_file(&src, source_create_spec.c_str(), &status);
+    std::string source_create_spec = make_create_spec(options.source_path);
+    fits_create_file(&source_writer, source_create_spec.c_str(), &status);
     if (!report_fits_error("fits_create_file(source)", status)) {
         return false;
     }
 
-    long naxes[2] = {kImageWidth, kImageHeight};
-    fits_create_img(src, LONG_IMG, 2, naxes, &status);
+    long naxes[2] = {options.width, options.height};
+    fits_create_img(source_writer, LONG_IMG, 2, naxes, &status);
     if (!report_fits_error("fits_create_img(source)", status)) {
-        fits_close_file(src, &status);
+        close_with_timing(source_writer, "fits_close_file(source-abort)", out_result);
         return false;
     }
 
-    for (long y = 0; y < kImageHeight; ++y) {
-        for (long x = 0; x < kImageWidth; ++x) {
+    for (long y = 0; y < options.height; ++y) {
+        for (long x = 0; x < options.width; ++x) {
             row[static_cast<size_t>(x)] = source_pixel(x, y);
         }
         long fpixel[2] = {1, y + 1};
-        fits_write_pix(src, TINT, fpixel, kImageWidth, row.data(), &status);
+        fits_write_pix(source_writer, TINT, fpixel, options.width, row.data(), &status);
         if (!report_fits_error("fits_write_pix(source)", status)) {
-            fits_close_file(src, &status);
+            close_with_timing(source_writer, "fits_close_file(source-abort)", out_result);
+            return false;
+        }
+        if (!maybe_flush(source_writer, options.flush_interval_rows, y + 1, out_result)) {
+            close_with_timing(source_writer, "fits_close_file(source-abort)", out_result);
             return false;
         }
     }
 
-    fits_close_file(src, &status);
-    if (!report_fits_error("fits_close_file(source)", status)) {
+    if (!close_with_timing(source_writer, "fits_close_file(source)", out_result)) {
         return false;
     }
+    source_writer = nullptr;
+    out_result->write_seconds = std::chrono::duration<double>(Clock::now() - write_start).count();
 
-    const auto write_end = std::chrono::steady_clock::now();
-    const auto read_transform_start = write_end;
-
-    status = 0;
-    fits_open_file(&src, source_path.c_str(), READONLY, &status);
+    fits_open_file(&source_reader, options.source_path.c_str(), READONLY, &status);
     if (!report_fits_error("fits_open_file(source)", status)) {
         return false;
     }
+    out_result->source_reopen_ok = true;
 
-    std::string transformed_create_spec = make_create_spec(transformed_path);
-    fits_create_file(&dst, transformed_create_spec.c_str(), &status);
-    if (!report_fits_error("fits_create_file(transform)", status)) {
-        fits_close_file(src, &status);
-        return false;
-    }
-
-    fits_create_img(dst, LONG_IMG, 2, naxes, &status);
-    if (!report_fits_error("fits_create_img(transform)", status)) {
-        fits_close_file(src, &status);
-        fits_close_file(dst, &status);
-        return false;
-    }
-
-    uint64_t checksum = 0;
-    int anynul = 0;
-    for (long y = 0; y < kImageHeight; ++y) {
-        long fpixel[2] = {1, y + 1};
-        fits_read_pix(src, TINT, fpixel, kImageWidth, nullptr, row.data(), &anynul, &status);
-        if (!report_fits_error("fits_read_pix(source)", status)) {
-            fits_close_file(src, &status);
-            fits_close_file(dst, &status);
+    if (!options.skip_transform_write) {
+        std::string transformed_create_spec = make_create_spec(options.transformed_path);
+        fits_create_file(&transformed_writer, transformed_create_spec.c_str(), &status);
+        if (!report_fits_error("fits_create_file(transform)", status)) {
+            close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result);
             return false;
         }
+        fits_create_img(transformed_writer, LONG_IMG, 2, naxes, &status);
+        if (!report_fits_error("fits_create_img(transform)", status)) {
+            close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result);
+            close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result);
+            return false;
+        }
+    }
 
-        for (long x = 0; x < kImageWidth; ++x) {
+    const auto read_transform_start = Clock::now();
+    int anynul = 0;
+    uint64_t checksum = 0;
+    for (long y = 0; y < options.height; ++y) {
+        long fpixel[2] = {1, y + 1};
+        fits_read_pix(source_reader, TINT, fpixel, options.width, nullptr, row.data(), &anynul, &status);
+        if (!report_fits_error("fits_read_pix(source)", status)) {
+            close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result);
+            if (transformed_writer != nullptr) {
+                close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result);
+            }
+            return false;
+        }
+        for (long x = 0; x < options.width; ++x) {
             const int32_t transformed = transform_pixel(row[static_cast<size_t>(x)], x, y);
             row[static_cast<size_t>(x)] = transformed;
             checksum += static_cast<uint64_t>(static_cast<uint32_t>(transformed));
         }
-
-        fits_write_pix(dst, TINT, fpixel, kImageWidth, row.data(), &status);
-        if (!report_fits_error("fits_write_pix(transform)", status)) {
-            fits_close_file(src, &status);
-            fits_close_file(dst, &status);
-            return false;
+        if (!options.skip_transform_write) {
+            fits_write_pix(transformed_writer, TINT, fpixel, options.width, row.data(), &status);
+            if (!report_fits_error("fits_write_pix(transform)", status)) {
+                close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result);
+                close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result);
+                return false;
+            }
+            if (!maybe_flush(transformed_writer, options.flush_interval_rows, y + 1, out_result)) {
+                close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result);
+                close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result);
+                return false;
+            }
         }
     }
+    out_result->checksum = checksum;
+    out_result->read_transform_seconds = std::chrono::duration<double>(Clock::now() - read_transform_start).count();
 
-    fits_close_file(src, &status);
-    if (!report_fits_error("fits_close_file(source-read)", status)) {
-        fits_close_file(dst, &status);
+    if (!close_with_timing(source_reader, "fits_close_file(source-read)", out_result)) {
+        if (transformed_writer != nullptr) {
+            close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result);
+        }
         return false;
     }
+    source_reader = nullptr;
 
-    fits_close_file(dst, &status);
-    if (!report_fits_error("fits_close_file(transform)", status)) {
-        return false;
+    if (!options.skip_transform_write) {
+        if (!close_with_timing(transformed_writer, "fits_close_file(transform)", out_result)) {
+            return false;
+        }
+        transformed_writer = nullptr;
+        if (!verify_transformed_output(options, out_result)) {
+            return false;
+        }
+    } else {
+        out_result->data_ok = true;
     }
 
-    const auto total_end = std::chrono::steady_clock::now();
-
-    out_result->label = label;
-    out_result->write_seconds =
-        std::chrono::duration<double>(write_end - write_start).count();
-    out_result->read_transform_seconds =
-        std::chrono::duration<double>(total_end - read_transform_start).count();
-    out_result->total_seconds =
-        std::chrono::duration<double>(total_end - total_start).count();
-    out_result->transform_checksum = checksum;
-    out_result->ok = true;
-    return true;
+    out_result->total_seconds = std::chrono::duration<double>(Clock::now() - total_start).count();
+    out_result->ok = out_result->data_ok;
+    return out_result->ok;
 }
 
-void print_result(const BenchResult& result) {
-    const double image_mib = static_cast<double>(kImageBytes) / (1024.0 * 1024.0);
-    const double pipeline_mib = static_cast<double>(kPipelineBytes) / (1024.0 * 1024.0);
+void print_legacy_result(const BenchResult& result) {
+    const double image_mib = static_cast<double>(result.image_bytes) / (1024.0 * 1024.0);
+    const double pipeline_mib = static_cast<double>(result.pipeline_bytes) / (1024.0 * 1024.0);
     const double throughput = (result.total_seconds > 0.0) ? (pipeline_mib / result.total_seconds) : 0.0;
 
     std::cout << std::fixed << std::setprecision(3)
@@ -179,48 +420,111 @@ void print_result(const BenchResult& result) {
               << "image=" << image_mib << " MiB, "
               << "write=" << result.write_seconds << " s, "
               << "read+transform=" << result.read_transform_seconds << " s, "
+              << "verify=" << result.verify_seconds << " s, "
               << "total=" << result.total_seconds << " s, "
               << "pipeline-throughput=" << throughput << " MiB/s, "
-              << "checksum=" << result.transform_checksum
+              << "checksum=" << result.checksum
               << std::endl;
 }
 
-std::string with_suffix(const std::string& path, const char* suffix) {
-    return path + suffix;
+void print_result_line(const SingleCaseOptions& options, const BenchResult& result) {
+    std::cout << std::fixed << std::setprecision(6)
+        << "RESULT"
+        << " workload=pipeline_transform"
+        << " mode=single_case"
+        << " label=" << options.label
+        << " source_path=" << result.source_path
+        << " transformed_path=" << result.transformed_path
+        << " width=" << result.width
+        << " height=" << result.height
+        << " image_bytes=" << result.image_bytes
+        << " transfer_bytes=" << result.transfer_bytes
+        << " logical_write_bytes=" << result.logical_write_bytes
+        << " flush_interval_rows=" << options.flush_interval_rows
+        << " skip_transform_write=" << (options.skip_transform_write ? 1 : 0)
+        << " write_seconds=" << result.write_seconds
+        << " read_transform_seconds=" << result.read_transform_seconds
+        << " verify_seconds=" << result.verify_seconds
+        << " flush_seconds=" << result.flush_seconds
+        << " close_seconds=" << result.close_seconds
+        << " total_seconds=" << result.total_seconds
+        << " elapsed_seconds=" << result.total_seconds
+        << " checksum=" << result.checksum
+        << " verify_checksum=" << result.verify_checksum
+        << " flush_count=" << result.flush_count
+        << " source_reopen_ok=" << (result.source_reopen_ok ? 1 : 0)
+        << " transformed_reopen_ok=" << (result.transformed_reopen_ok ? 1 : 0)
+        << " data_ok=" << (result.data_ok ? 1 : 0)
+        << std::endl;
 }
 
-}  // namespace
+bool run_legacy_compare(int argc, char** argv) {
+    const std::string native_source = (argc >= 2) ? argv[1] : kDefaultNativeSource;
+    const std::string tachyon_source = (argc >= 3) ? argv[2] : kDefaultTachyonSource;
 
-int main(int argc, char** argv) {
-    const std::string native_source = (argc >= 2) ? argv[1] : "/tmp/fits_real_world_native_512mb.fits";
-    const std::string tachyon_source = (argc >= 3) ? argv[2] : "/tachyon/fits_real_world_tachyon_512mb.fits";
-
-    const std::string native_transformed = with_suffix(native_source, ".xform.fits");
-    const std::string tachyon_transformed = with_suffix(tachyon_source, ".xform.fits");
+    const SingleCaseOptions native_options{
+        .label = "NativeDisk",
+        .source_path = native_source,
+        .transformed_path = with_suffix(native_source, ".xform.fits"),
+        .width = kDefaultImageWidth,
+        .height = kDefaultImageHeight,
+        .flush_interval_rows = 0,
+        .skip_transform_write = false,
+    };
+    const SingleCaseOptions tachyon_options{
+        .label = "Tachyon",
+        .source_path = tachyon_source,
+        .transformed_path = with_suffix(tachyon_source, ".xform.fits"),
+        .width = kDefaultImageWidth,
+        .height = kDefaultImageHeight,
+        .flush_interval_rows = 0,
+        .skip_transform_write = false,
+    };
 
     std::cout << "[FITS-Bench] Workload: 512 MiB FITS image ("
-              << kImageWidth << "x" << kImageHeight << ", 32-bit int pixels)" << std::endl;
+              << kDefaultImageWidth << "x" << kDefaultImageHeight << ", 32-bit int pixels)" << std::endl;
 
     BenchResult native_result;
-    if (!run_case("NativeDisk", native_source, native_transformed, &native_result)) {
-        return 1;
+    if (!run_single_case(native_options, &native_result)) {
+        return false;
     }
-    print_result(native_result);
+    print_legacy_result(native_result);
 
     BenchResult tachyon_result;
-    if (!run_case("Tachyon", tachyon_source, tachyon_transformed, &tachyon_result)) {
-        return 1;
+    if (!run_single_case(tachyon_options, &tachyon_result)) {
+        return false;
     }
-    print_result(tachyon_result);
+    print_legacy_result(tachyon_result);
 
-    if (native_result.transform_checksum != tachyon_result.transform_checksum) {
+    if (native_result.checksum != tachyon_result.checksum || native_result.verify_checksum != tachyon_result.verify_checksum) {
         std::cerr << "[FITS-Bench] Checksum mismatch between Native and Tachyon runs." << std::endl;
-        return 1;
+        return false;
     }
 
     const double speedup =
         (tachyon_result.total_seconds > 0.0) ? (native_result.total_seconds / tachyon_result.total_seconds) : 0.0;
     std::cout << std::fixed << std::setprecision(3)
               << "[FITS-Bench] Relative speedup (Native/Tachyon): " << speedup << "x" << std::endl;
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (!has_flag_args(argc, argv)) {
+        return run_legacy_compare(argc, argv) ? 0 : 1;
+    }
+
+    SingleCaseOptions options;
+    if (!parse_single_case_options(argc, argv, &options)) {
+        print_usage(argv[0]);
+        return 2;
+    }
+
+    BenchResult result;
+    if (!run_single_case(options, &result)) {
+        return 1;
+    }
+    print_result_line(options, result);
     return 0;
 }
