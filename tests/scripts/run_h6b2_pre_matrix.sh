@@ -60,6 +60,11 @@ LANE_RECOMMENDATIONS=()
 LANE_LOCK_COUNTS=()
 LANE_BENCH_COUNTS=()
 LANE_TIMEOUT_COUNTS=()
+LANE_RETRY_RUNTIME_OKS=()
+LANE_RETRY_RUNTIME_MARKER_COUNTS=()
+LANE_RETRY_RUNTIME_SOURCES=()
+LANE_RETRY_RUNTIME_RETRY_MAXS=()
+LANE_RETRY_RUNTIME_BACKOFF_BASE_MSS=()
 
 PREFLIGHT_ENV_BLOCKED=0
 PREFLIGHT_BLOCKER_COUNT=0
@@ -146,7 +151,7 @@ lane_purpose() {
       printf '%s\n' "exercise_shim_backpressure_env_surface"
       ;;
     retry_sensitivity)
-      printf '%s\n' "probe_recover_commit_retry_knobs_against_current_single_session_model"
+      printf '%s\n' "verify_commit_retry_runtime_surface_without_fault_injection"
       ;;
     *)
       printf '%s\n' "unknown"
@@ -158,10 +163,58 @@ lane_support_note() {
   local lane_id="$1"
   case "${lane_id}" in
     retry_sensitivity)
-      printf '%s\n' "UNSUPPORTED_KNOB:single_session_soak_only_invokes_tachyon_recover_stats_and_bench_path_not_commit_retry"
+      printf '%s\n' "RUNTIME_SURFACE_ONLY:commit_retry_config_observed_via_stats"
       ;;
     *)
       printf '%s\n' "SUPPORTED"
+      ;;
+  esac
+}
+
+lane_validation_mode() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    retry_sensitivity)
+      printf '%s\n' "runtime_surface_only"
+      ;;
+    *)
+      printf '%s\n' "steady_state_soak"
+      ;;
+  esac
+}
+
+lane_behavioral_probe_deferred_to() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    retry_sensitivity)
+      printf '%s\n' "H6.b.2.c"
+      ;;
+    *)
+      printf '%s\n' "NONE"
+      ;;
+  esac
+}
+
+lane_retry_expected_max() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    retry_sensitivity)
+      printf '%s\n' "4"
+      ;;
+    *)
+      printf '%s\n' "0"
+      ;;
+  esac
+}
+
+lane_retry_expected_backoff_base_ms() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    retry_sensitivity)
+      printf '%s\n' "10"
+      ;;
+    *)
+      printf '%s\n' "0"
       ;;
   esac
 }
@@ -326,6 +379,11 @@ prepare_lane_metadata() {
     LANE_LOCK_COUNTS[$idx]=0
     LANE_BENCH_COUNTS[$idx]=0
     LANE_TIMEOUT_COUNTS[$idx]=0
+    LANE_RETRY_RUNTIME_OKS[$idx]="N/A"
+    LANE_RETRY_RUNTIME_MARKER_COUNTS[$idx]=0
+    LANE_RETRY_RUNTIME_SOURCES[$idx]="N/A"
+    LANE_RETRY_RUNTIME_RETRY_MAXS[$idx]="N/A"
+    LANE_RETRY_RUNTIME_BACKOFF_BASE_MSS[$idx]="N/A"
 
     {
       echo "lane_id=${lane_id}"
@@ -335,6 +393,10 @@ prepare_lane_metadata() {
       echo "env_overrides=$(lane_overrides "${lane_id}")"
       echo "sensitivity_purpose=$(lane_purpose "${lane_id}")"
       echo "support_status=$(lane_support_note "${lane_id}")"
+      echo "validation_mode=$(lane_validation_mode "${lane_id}")"
+      echo "behavioral_probe_deferred_to=$(lane_behavioral_probe_deferred_to "${lane_id}")"
+      echo "retry_expected_max=$(lane_retry_expected_max "${lane_id}")"
+      echo "retry_expected_backoff_base_ms=$(lane_retry_expected_backoff_base_ms "${lane_id}")"
       echo "artifact_prefix=${prefix}"
       echo
     } >> "${LANE_INVENTORY_OUT}"
@@ -407,6 +469,13 @@ bench_sample_count=0
 timeout_or_fail_count=0
 recommendation=BLOCKED_ENV
 support_status=$(lane_support_note "${lane_id}")
+validation_mode=$(lane_validation_mode "${lane_id}")
+behavioral_probe_deferred_to=$(lane_behavioral_probe_deferred_to "${lane_id}")
+retry_runtime_ok=$([[ "${lane_id}" == "retry_sensitivity" ]] && echo 0 || echo N/A)
+retry_runtime_marker_count=0
+retry_runtime_source=N/A
+retry_runtime_retry_max=N/A
+retry_runtime_backoff_base_ms=N/A
 EOF_METRICS
   cat > "${LANE_WINDOW_OUTS[$idx]}" <<EOF_WINDOW
 [H6B2PRE] lane=${lane_id} skipped due to preflight BLOCKED_ENV reason=${reason}
@@ -419,18 +488,37 @@ EOF_WINDOW
   LANE_LOCK_COUNTS[$idx]=0
   LANE_BENCH_COUNTS[$idx]=0
   LANE_TIMEOUT_COUNTS[$idx]=0
+  if [[ "${lane_id}" == "retry_sensitivity" ]]; then
+    LANE_RETRY_RUNTIME_OKS[$idx]=0
+  else
+    LANE_RETRY_RUNTIME_OKS[$idx]="N/A"
+  fi
+  LANE_RETRY_RUNTIME_MARKER_COUNTS[$idx]=0
+  LANE_RETRY_RUNTIME_SOURCES[$idx]="N/A"
+  LANE_RETRY_RUNTIME_RETRY_MAXS[$idx]="N/A"
+  LANE_RETRY_RUNTIME_BACKOFF_BASE_MSS[$idx]="N/A"
 }
 
 collect_lane_result() {
   local idx="$1"
-  local lane_id decision_file status_file run_dir rc rec lock_count bench_count timeout_count blocker_count support_note
-  local window_ok final_success nonzero_gate_hit
+  local lane_id decision_file status_file run_dir rc rec lock_count bench_count timeout_count blocker_count support_note validation_mode
+  local window_ok final_success nonzero_gate_hit common_lane_ok
+  local retry_runtime_ok retry_marker_count retry_runtime_source retry_runtime_retry_max retry_runtime_backoff_base_ms
+  local expected_retry_max expected_backoff_base_ms runtime_line
+  local -a health_logs
+
   lane_id="${LANE_IDS[$idx]}"
   run_dir="${LANE_RUN_DIRS[$idx]}"
   decision_file="${run_dir}/decision.out"
   status_file="${run_dir}/status.env"
   rc="${LANE_RCS[$idx]}"
   support_note="$(lane_support_note "${lane_id}")"
+  validation_mode="$(lane_validation_mode "${lane_id}")"
+  retry_runtime_ok="N/A"
+  retry_marker_count=0
+  retry_runtime_source="N/A"
+  retry_runtime_retry_max="N/A"
+  retry_runtime_backoff_base_ms="N/A"
 
   if [[ -r "${run_dir}/trace.log" ]]; then
     cp "${run_dir}/trace.log" "${LANE_WINDOW_OUTS[$idx]}"
@@ -469,10 +557,31 @@ EOF_STATUS
   final_success="$(num_or_zero "$(read_val "${LANE_DECISION_OUTS[$idx]}" "H6B2_FINAL_SUCCESS_ROUND" "0")")"
   nonzero_gate_hit="$(num_or_zero "$(read_val "${LANE_DECISION_OUTS[$idx]}" "H6B2_NONZERO_GATE_HIT" "0")")"
 
-  blocker_count=0
-  if [[ "${support_note}" == UNSUPPORTED_KNOB:* ]]; then
-    blocker_count=$((blocker_count + 1))
+  if [[ "${lane_id}" == "retry_sensitivity" ]]; then
+    retry_runtime_ok=0
+    expected_retry_max="$(lane_retry_expected_max "${lane_id}")"
+    expected_backoff_base_ms="$(lane_retry_expected_backoff_base_ms "${lane_id}")"
+    shopt -s nullglob
+    health_logs=("${run_dir}"/round_*_single_session_health.log)
+    shopt -u nullglob
+    if (( ${#health_logs[@]} > 0 )); then
+      retry_marker_count="$(grep -h '\[Recover\]\[CommitRetry\] component=recover' "${health_logs[@]}" 2>/dev/null | wc -l | tr -d ' ')"
+      runtime_line="$(grep -h '\[Recover\]\[CommitRetry\] component=recover' "${health_logs[@]}" 2>/dev/null | tail -n1 || true)"
+      if [[ -n "${runtime_line}" ]]; then
+        retry_runtime_source="$(printf '%s\n' "${runtime_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="source"){print a[2]; exit}}}')"
+        retry_runtime_retry_max="$(printf '%s\n' "${runtime_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="retry_max"){print a[2]; exit}}}')"
+        retry_runtime_backoff_base_ms="$(printf '%s\n' "${runtime_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="backoff_base_ms"){print a[2]; exit}}}')"
+      fi
+    fi
+    if ! [[ "${retry_marker_count}" =~ ^[0-9]+$ ]]; then
+      retry_marker_count=0
+    fi
+    if (( retry_marker_count > 0 )) && [[ "${retry_runtime_source}" == "env" ]] && [[ "${retry_runtime_retry_max}" == "${expected_retry_max}" ]] && [[ "${retry_runtime_backoff_base_ms}" == "${expected_backoff_base_ms}" ]]; then
+      retry_runtime_ok=1
+    fi
   fi
+
+  blocker_count=0
   if [[ "${rec}" == "BLOCKED_ENV" ]] || [[ "${rc}" == "77" ]]; then
     LANE_ENV_BLOCK_FLAGS[$idx]=1
     blocker_count=$((blocker_count + 1))
@@ -485,11 +594,27 @@ EOF_STATUS
   if (( window_ok == 0 || final_success == 0 || lock_count == 0 || bench_count == 0 || nonzero_gate_hit != 0 )); then
     blocker_count=$((blocker_count + 1))
   fi
+  if [[ "${lane_id}" == "retry_sensitivity" ]] && (( retry_runtime_ok != 1 )); then
+    blocker_count=$((blocker_count + 1))
+  fi
 
-  if [[ "${support_note}" == "SUPPORTED" ]] && [[ "${rec}" == "COMPLETED" ]] && [[ "${rc}" == "0" ]] && (( window_ok == 1 )) && (( final_success == 1 )) && (( lock_count > 0 )) && (( bench_count > 0 )) && (( nonzero_gate_hit == 0 )); then
-    LANE_PASS_FLAGS[$idx]=1
+  common_lane_ok=0
+  if [[ "${rec}" == "COMPLETED" ]] && [[ "${rc}" == "0" ]] && (( window_ok == 1 )) && (( final_success == 1 )) && (( lock_count > 0 )) && (( bench_count > 0 )) && (( nonzero_gate_hit == 0 )); then
+    common_lane_ok=1
+  fi
+
+  if [[ "${lane_id}" == "retry_sensitivity" ]]; then
+    if (( common_lane_ok == 1 )) && (( retry_runtime_ok == 1 )); then
+      LANE_PASS_FLAGS[$idx]=1
+    else
+      LANE_PASS_FLAGS[$idx]=0
+    fi
   else
-    LANE_PASS_FLAGS[$idx]=0
+    if (( common_lane_ok == 1 )); then
+      LANE_PASS_FLAGS[$idx]=1
+    else
+      LANE_PASS_FLAGS[$idx]=0
+    fi
   fi
 
   LANE_BLOCKER_COUNTS[$idx]="${blocker_count}"
@@ -497,6 +622,11 @@ EOF_STATUS
   LANE_LOCK_COUNTS[$idx]="${lock_count}"
   LANE_BENCH_COUNTS[$idx]="${bench_count}"
   LANE_TIMEOUT_COUNTS[$idx]="${timeout_count}"
+  LANE_RETRY_RUNTIME_OKS[$idx]="${retry_runtime_ok}"
+  LANE_RETRY_RUNTIME_MARKER_COUNTS[$idx]="${retry_marker_count}"
+  LANE_RETRY_RUNTIME_SOURCES[$idx]="${retry_runtime_source}"
+  LANE_RETRY_RUNTIME_RETRY_MAXS[$idx]="${retry_runtime_retry_max}"
+  LANE_RETRY_RUNTIME_BACKOFF_BASE_MSS[$idx]="${retry_runtime_backoff_base_ms}"
 
   cat > "${LANE_METRICS_OUTS[$idx]}" <<EOF_METRICS
 lane=${lane_id}
@@ -512,6 +642,13 @@ final_success_round=${final_success}
 nonzero_gate_hit=${nonzero_gate_hit}
 recommendation=${rec}
 support_status=${support_note}
+validation_mode=${validation_mode}
+behavioral_probe_deferred_to=$(lane_behavioral_probe_deferred_to "${lane_id}")
+retry_runtime_ok=${retry_runtime_ok}
+retry_runtime_marker_count=${retry_marker_count}
+retry_runtime_source=${retry_runtime_source}
+retry_runtime_retry_max=${retry_runtime_retry_max}
+retry_runtime_backoff_base_ms=${retry_runtime_backoff_base_ms}
 lane_pass=${LANE_PASS_FLAGS[$idx]}
 lane_blocker_count=${blocker_count}
 artifact_prefix=${PREFIX_BASE}_lane_${lane_id}
@@ -585,6 +722,13 @@ write_metrics_aggregate() {
       echo "lane.${LANE_IDS[$idx]}.lane_pass=${LANE_PASS_FLAGS[$idx]}"
       echo "lane.${LANE_IDS[$idx]}.lane_blocker_count=${LANE_BLOCKER_COUNTS[$idx]}"
       echo "lane.${LANE_IDS[$idx]}.support_status=$(lane_support_note "${LANE_IDS[$idx]}")"
+      echo "lane.${LANE_IDS[$idx]}.validation_mode=$(lane_validation_mode "${LANE_IDS[$idx]}")"
+      echo "lane.${LANE_IDS[$idx]}.behavioral_probe_deferred_to=$(lane_behavioral_probe_deferred_to "${LANE_IDS[$idx]}")"
+      echo "lane.${LANE_IDS[$idx]}.retry_runtime_ok=${LANE_RETRY_RUNTIME_OKS[$idx]}"
+      echo "lane.${LANE_IDS[$idx]}.retry_runtime_marker_count=${LANE_RETRY_RUNTIME_MARKER_COUNTS[$idx]}"
+      echo "lane.${LANE_IDS[$idx]}.retry_runtime_source=${LANE_RETRY_RUNTIME_SOURCES[$idx]}"
+      echo "lane.${LANE_IDS[$idx]}.retry_runtime_retry_max=${LANE_RETRY_RUNTIME_RETRY_MAXS[$idx]}"
+      echo "lane.${LANE_IDS[$idx]}.retry_runtime_backoff_base_ms=${LANE_RETRY_RUNTIME_BACKOFF_BASE_MSS[$idx]}"
     done
   } > "${METRICS_AGG_OUT}"
 }
@@ -601,7 +745,7 @@ emit_assert() {
 }
 
 write_machine_assert() {
-  local lane_count pass_count baseline_ok sensitivity_ok artifacts_ok blocker_count env_blocked recommendation ready
+  local lane_count pass_count baseline_ok sensitivity_ok artifacts_ok blocker_count env_blocked recommendation ready retry_runtime_ok
   lane_count="$(read_val "${METRICS_AGG_OUT}" "lane_count" "0")"
   pass_count="$(read_val "${METRICS_AGG_OUT}" "pass_count" "0")"
   baseline_ok="$(read_val "${METRICS_AGG_OUT}" "baseline_ok" "0")"
@@ -611,15 +755,17 @@ write_machine_assert() {
   env_blocked="$(read_val "${DECISION_OUT}" "H6B2PRE_ENV_BLOCKED" "0")"
   recommendation="$(read_val "${DECISION_OUT}" "H6B2PRE_RECOMMENDATION" "UNKNOWN")"
   ready="$(read_val "${DECISION_OUT}" "H6B2PRE_READY_FOR_H6B2_A" "0")"
+  retry_runtime_ok="$(read_val "${METRICS_AGG_OUT}" "lane.retry_sensitivity.retry_runtime_ok" "0")"
 
   : > "${MACHINE_ASSERT_OUT}"
   emit_assert "lane_count_min_4" "$([[ "${lane_count}" =~ ^[0-9]+$ && ${lane_count} -ge 4 ]] && echo 1 || echo 0)" "1"
   emit_assert "baseline_ok" "${baseline_ok}" "1"
   emit_assert "artifacts_ok" "${artifacts_ok}" "1"
-  emit_assert "ready_requires_no_blockers" "$([[ "${ready}" == "1" && "${blocker_count}" == "0" ]] && echo 1 || [[ "${ready}" == "0" ]] && echo 1 || echo 0)" "1"
-  emit_assert "blocked_env_priority" "$([[ "${env_blocked}" == "1" && "${recommendation}" == "BLOCKED_ENV" ]] && echo 1 || [[ "${env_blocked}" == "0" ]] && echo 1 || echo 0)" "1"
-  emit_assert "sensitivity_ok_when_ready" "$([[ "${ready}" == "1" && "${sensitivity_ok}" == "1" ]] && echo 1 || [[ "${ready}" == "0" ]] && echo 1 || echo 0)" "1"
-  emit_assert "pass_count_when_ready" "$([[ "${ready}" == "1" && "${pass_count}" == "${lane_count}" ]] && echo 1 || [[ "${ready}" == "0" ]] && echo 1 || echo 0)" "1"
+  emit_assert "ready_requires_no_blockers" "$(if [[ "${ready}" == "1" ]]; then [[ "${blocker_count}" == "0" ]] && echo 1 || echo 0; else echo 1; fi)" "1"
+  emit_assert "blocked_env_priority" "$(if [[ "${env_blocked}" == "1" ]]; then [[ "${recommendation}" == "BLOCKED_ENV" ]] && echo 1 || echo 0; else echo 1; fi)" "1"
+  emit_assert "sensitivity_ok_when_ready" "$(if [[ "${ready}" == "1" ]]; then [[ "${sensitivity_ok}" == "1" ]] && echo 1 || echo 0; else echo 1; fi)" "1"
+  emit_assert "pass_count_when_ready" "$(if [[ "${ready}" == "1" ]]; then [[ "${pass_count}" == "${lane_count}" ]] && echo 1 || echo 0; else echo 1; fi)" "1"
+  emit_assert "retry_runtime_ok_when_ready" "$(if [[ "${ready}" == "1" ]]; then [[ "${retry_runtime_ok}" == "1" ]] && echo 1 || echo 0; else echo 1; fi)" "1"
 }
 
 write_decision_keys() {
