@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
@@ -21,6 +22,8 @@ WORKLOADS = ("sequential", "random64k", "mixed")
 BACKENDS = ("native_posix", "ramfs_direct", "shm_only", "tachyon")
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
 BENCH_BLOCK_SIZE_BYTES = 64 * 1024
+DEFAULT_TACHYON_SHM_NAME = "tachyon_shm_pool"
+MAX_TACHYON_SHM_NAME_LEN = 255
 
 
 @dataclass
@@ -161,9 +164,149 @@ def write_env_summary(
     write_json(path, payload)
 
 
-def cleanup_environment(repo_root: pathlib.Path) -> None:
-    run_cmd(["rm", "-f", "/dev/shm/tachyon_shm_pool"], cwd=repo_root)
-    run_cmd(["pkill", "-9", "tachyon_worker"], cwd=repo_root)
+def normalize_shm_name(shm_name: str) -> str:
+    normalized = shm_name.strip().lstrip("/")
+    if normalized:
+        return normalized
+    return DEFAULT_TACHYON_SHM_NAME
+
+
+def sanitize_scope_token(raw: str) -> str:
+    sanitized = "".join(char if char.isalnum() else "_" for char in normalize_shm_name(raw))
+    sanitized = sanitized.strip("_")
+    if sanitized:
+        return sanitized
+    return "scope"
+
+
+def truncate_with_hash(value: str, max_length: int) -> str:
+    if len(value) <= max_length:
+        return value
+    digest = hashlib.sha1(value.encode("utf-8")).hexdigest()[:12]
+    keep = max(1, max_length - len(digest) - 1)
+    return f"{value[:keep].rstrip('_')}_{digest}"
+
+
+def build_scoped_shm_name(
+    run_id: Optional[str] = None,
+    case_id: Optional[str] = None,
+    prefix: str = DEFAULT_TACHYON_SHM_NAME,
+    unique_suffix: Optional[str] = None,
+) -> str:
+    parts = [sanitize_scope_token(prefix)]
+    scope_parts = [
+        sanitize_scope_token(token)
+        for token in (run_id, case_id, unique_suffix)
+        if token not in (None, "")
+    ]
+    if not scope_parts:
+        return parts[0]
+    parts.extend(scope_parts)
+    return truncate_with_hash("_".join(parts), MAX_TACHYON_SHM_NAME_LEN)
+
+
+def shm_segment_path(shm_name: str) -> pathlib.Path:
+    return pathlib.Path("/dev/shm") / normalize_shm_name(shm_name)
+
+
+def cleanup_shm_segment(repo_root: pathlib.Path, shm_name: str) -> None:
+    run_cmd(["rm", "-f", str(shm_segment_path(shm_name))], cwd=repo_root)
+
+
+def read_process_environment(pid: int) -> Dict[str, str]:
+    environ_path = pathlib.Path("/proc") / str(pid) / "environ"
+    try:
+        raw = environ_path.read_bytes()
+    except OSError:
+        return {}
+
+    parsed: Dict[str, str] = {}
+    for entry in raw.split(b"\0"):
+        if not entry or b"=" not in entry:
+            continue
+        key, value = entry.split(b"=", 1)
+        parsed[key.decode("utf-8", errors="ignore")] = value.decode("utf-8", errors="ignore")
+    return parsed
+
+
+def find_worker_pids(worker_name: str = "tachyon_worker", shm_name: Optional[str] = None) -> List[int]:
+    proc_root = pathlib.Path("/proc")
+    if not proc_root.exists():
+        return []
+
+    normalized_shm_name = None if shm_name is None else normalize_shm_name(shm_name)
+    matched_pids: List[int] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text().strip()
+        except OSError:
+            continue
+        if comm != worker_name:
+            continue
+        if normalized_shm_name is None:
+            matched_pids.append(int(entry.name))
+            continue
+
+        proc_env = read_process_environment(int(entry.name))
+        candidate = proc_env.get("TACHYON_SHM_NAME", DEFAULT_TACHYON_SHM_NAME)
+        if normalize_shm_name(candidate) == normalized_shm_name:
+            matched_pids.append(int(entry.name))
+    return matched_pids
+
+
+def stop_workers_by_shm_name(worker_name: str = "tachyon_worker", shm_name: Optional[str] = None) -> None:
+    seen_pgids = set()
+    for pid in find_worker_pids(worker_name=worker_name, shm_name=shm_name):
+        try:
+            pgid = os.getpgid(pid)
+        except ProcessLookupError:
+            continue
+        except OSError:
+            continue
+        if pgid in seen_pgids:
+            continue
+        seen_pgids.add(pgid)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+
+
+def resolve_worker_shm_name(
+    env: Optional[Dict[str, str]] = None,
+    shm_name: Optional[str] = None,
+    run_id: Optional[str] = None,
+    case_id: Optional[str] = None,
+    unique_suffix: Optional[str] = None,
+) -> Optional[str]:
+    if shm_name:
+        return normalize_shm_name(shm_name)
+    if env is not None and env.get("TACHYON_SHM_NAME"):
+        return normalize_shm_name(env["TACHYON_SHM_NAME"])
+    if any(token not in (None, "") for token in (run_id, case_id, unique_suffix)):
+        return build_scoped_shm_name(
+            run_id=run_id,
+            case_id=case_id,
+            unique_suffix=unique_suffix,
+        )
+    return None
+
+
+def cleanup_environment(
+    repo_root: pathlib.Path,
+    env: Optional[Dict[str, str]] = None,
+    shm_name: Optional[str] = None,
+    worker_name: str = "tachyon_worker",
+) -> None:
+    resolved_shm_name = resolve_worker_shm_name(env=env, shm_name=shm_name)
+    if resolved_shm_name is None:
+        resolved_shm_name = normalize_shm_name(os.environ.get("TACHYON_SHM_NAME", DEFAULT_TACHYON_SHM_NAME))
+    stop_workers_by_shm_name(worker_name=worker_name, shm_name=resolved_shm_name)
+    cleanup_shm_segment(repo_root, resolved_shm_name)
 
 
 def run_cmd(
@@ -192,18 +335,28 @@ def start_worker(
     repo_root: pathlib.Path,
     log_path: pathlib.Path,
     env: Optional[Dict[str, str]] = None,
+    shm_name: Optional[str] = None,
 ) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fp = log_path.open("w")
+
+    worker_env = None if env is None else dict(env)
+    resolved_shm_name = resolve_worker_shm_name(env=worker_env, shm_name=shm_name)
+    if resolved_shm_name is not None:
+        if worker_env is None:
+            worker_env = os.environ.copy()
+        worker_env["TACHYON_SHM_NAME"] = resolved_shm_name
+
     proc = subprocess.Popen(
         [str(repo_root / "run_worker.sh")],
         cwd=str(repo_root),
-        env=env,
+        env=worker_env,
         stdout=log_fp,
         stderr=subprocess.STDOUT,
         preexec_fn=os.setsid,
     )
     proc._tachyon_log_fp = log_fp  # type: ignore[attr-defined]
+    proc._tachyon_shm_name = resolved_shm_name  # type: ignore[attr-defined]
     time.sleep(1.0)
     return proc
 
@@ -363,11 +516,30 @@ def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dic
     return [{"backend": backend, "workload": workload} for workload in workloads for backend in backends]
 
 
-def backend_env(backend: str) -> Optional[Dict[str, str]]:
-    if backend != "shm_only":
-        return None
-    env = os.environ.copy()
-    env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
+def backend_env(
+    backend: str,
+    run_id: Optional[str] = None,
+    case_id: Optional[str] = None,
+    shm_name: Optional[str] = None,
+    unique_suffix: Optional[str] = None,
+    base_env: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, str]]:
+    env: Optional[Dict[str, str]] = None
+    if backend == "shm_only":
+        env = dict(os.environ if base_env is None else base_env)
+        env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
+
+    resolved_shm_name = resolve_worker_shm_name(
+        env=env if env is not None else base_env,
+        shm_name=shm_name,
+        run_id=run_id,
+        case_id=case_id,
+        unique_suffix=unique_suffix,
+    )
+    if backend in ("tachyon", "shm_only") and resolved_shm_name is not None:
+        if env is None:
+            env = dict(os.environ if base_env is None else base_env)
+        env["TACHYON_SHM_NAME"] = resolved_shm_name
     return env
 
 
@@ -383,6 +555,7 @@ def write_case_log(log_path: pathlib.Path, content: str) -> None:
 def run_single(
     repo_root: pathlib.Path,
     bench_bin: pathlib.Path,
+    run_id: str,
     backend: str,
     workload: str,
     total_bytes: int,
@@ -405,13 +578,19 @@ def run_single(
     metrics_log = logs_dir / f"{log_stem}.metrics.json"
     strace_log = logs_dir / f"{log_stem}.strace_summary.log"
     error = ""
-    extra_env = backend_env(backend)
+    extra_env = backend_env(
+        backend,
+        run_id=run_id,
+        case_id=log_stem,
+        unique_suffix=str(os.getpid()),
+    )
+    worker_shm_name = None if extra_env is None else extra_env.get("TACHYON_SHM_NAME")
     strace_summary: Optional[Dict[str, Any]] = None
 
     try:
         if backend in ("tachyon", "shm_only"):
-            cleanup_environment(repo_root)
-            worker_proc = start_worker(repo_root, worker_log, env=extra_env)
+            cleanup_environment(repo_root, env=extra_env, shm_name=worker_shm_name)
+            worker_proc = start_worker(repo_root, worker_log, env=extra_env, shm_name=worker_shm_name)
             if worker_proc.poll() is not None:
                 error = f"worker exited early with code {worker_proc.returncode}"
                 return ResultRow(
@@ -474,6 +653,7 @@ def run_single(
                 {
                     "backend": backend,
                     "workload": workload,
+                    "shm_name": worker_shm_name,
                     "total_bytes": total_bytes,
                     "fsync_interval_ops": fsync_interval_ops,
                     "skip_final_fsync": skip_final_fsync,
@@ -994,6 +1174,7 @@ def main() -> int:
                         row = run_single(
                             repo_root=repo_root,
                             bench_bin=bench_bin,
+                            run_id=artifacts.run_id,
                             backend=backend,
                             workload=workload,
                             total_bytes=args.total_bytes,
