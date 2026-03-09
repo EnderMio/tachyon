@@ -951,3 +951,17 @@
 ### 39.4 观测失败的结论上限
 - `H6.b.2.b.0`、`H6.b.2.c` 这类前置护栏任务，最多只能产出 `READY_FOR_H6B2_C`、`READY_FOR_H6B2_B`、`KEEP_BLOCKED` 或 `BLOCKED_ENV` 一类 admission 结论，不得越级写成 `UNLOCK_G1`。
 - 对于“输出被吸收到 `/dev/null`”“heartbeat 停滞”“日志不增长”等问题，应优先判定为执行面契约缺失/守护缺失，而不是功能层稳定通过。
+
+## 40. H6.b.2.b.0 验收后固定合同（来自 2026-03-09 Worker/Validator 双验收）
+
+### 40.1 最小产物集合与健康态 marker
+- `H6.b.2.c` / `H6.b.2.b` 复用长窗入口时，启动阶段就必须在固定 `run_dir` 内创建至少 8 个关键产物：`stdout.log`、`stderr.log`、`trace.log`、`heartbeat.log`、`status.env`、`decision.out|decision.partial.out`、`watchdog.status.env`、`watchdog.log`。
+- 正向 smoke 的最小健康判据已收敛为：`RUN_RC=0`、`ARTIFACT_READY=1`、`WATCHDOG_STATE_AT_SAMPLE=HEALTHY_RUNNING`；若三者不同时成立，不得视作“观测与守护护栏已通过”。
+
+### 40.2 sink preflight 的 fail-fast 语义
+- `/dev/null` 属于明确禁止的关键输出 sink；若长窗以 `>/dev/null 2>&1` 或等价方式吞掉关键日志，脚本必须在 workload 启动前直接失败。
+- 当前验证口径已固定：当 stdout/stderr 被吸到 `/dev/null` 时，入口脚本应以 `RC=65` 拒绝执行，并在判据文件中留下 `SINK_PREFLIGHT_OK=0` 与具体原因。
+
+### 40.3 环境阻塞与功能阻塞的分流口径
+- `single_session_soak` 的正向 smoke 仍可能受 `/dev/shm` 权限约束影响；若沙箱内报 `shm_open failed: Permission denied`，但提权后同一 smoke `RC=0` 且健康 marker 成立，应将其归类为 `BLOCKED_ENV` 证据，而非脚本缺陷。
+- 因此，`H6.b.2.c` / `H6.b.2.b` 后续若沿用该入口，必须先检查 `/dev/shm` 可写性、对象存储可达性与 `/tmp` 预算，再决定是否继续诊断功能层失败。

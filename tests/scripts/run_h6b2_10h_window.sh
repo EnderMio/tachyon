@@ -37,16 +37,38 @@ RUN_DIR="${LOG_ROOT}/${RUN_ID}"
 mkdir -p "${RUN_DIR}"
 ln -sfn "${RUN_DIR}" "${LOG_ROOT}/latest"
 
+STDOUT_LOG="${RUN_DIR}/stdout.log"
+STDERR_LOG="${RUN_DIR}/stderr.log"
 TRACE_LOG="${RUN_DIR}/trace.log"
+HEARTBEAT_LOG="${RUN_DIR}/heartbeat.log"
 SUMMARY_LOG="${RUN_DIR}/round_summary.log"
 STATUS_FILE="${RUN_DIR}/status.env"
 DECISION_FILE="${RUN_DIR}/decision.out"
 WAIT_SAMPLES_FILE="${RUN_DIR}/lock_wait_samples_ms.log"
 BENCH_SAMPLES_FILE="${RUN_DIR}/bench_samples.log"
 PID_FILE="${RUN_DIR}/runner.pid"
+SINK_PREFLIGHT_FILE="${RUN_DIR}/sink_preflight.env"
+WATCHDOG_TRACE_LOG="${RUN_DIR}/watchdog.log"
+WATCHDOG_ALERT_LOG="${RUN_DIR}/watchdog_alert.log"
+WATCHDOG_STATUS_FILE="${RUN_DIR}/watchdog.status.env"
+WATCHDOG_PID_FILE="${RUN_DIR}/watchdog.pid"
+WATCHDOG_STDOUT_LOG="${RUN_DIR}/watchdog.stdout.log"
+WATCHDOG_STDERR_LOG="${RUN_DIR}/watchdog.stderr.log"
 
-touch "${TRACE_LOG}" "${SUMMARY_LOG}" "${WAIT_SAMPLES_FILE}" "${BENCH_SAMPLES_FILE}"
+touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
+  "${SUMMARY_LOG}" "${WAIT_SAMPLES_FILE}" "${BENCH_SAMPLES_FILE}" \
+  "${WATCHDOG_TRACE_LOG}" "${WATCHDOG_ALERT_LOG}" "${WATCHDOG_STATUS_FILE}" \
+  "${WATCHDOG_STDOUT_LOG}" "${WATCHDOG_STDERR_LOG}"
 echo "$$" > "${PID_FILE}"
+
+HEARTBEAT_INTERVAL_SEC="${H6B2_HEARTBEAT_INTERVAL_SEC:-5}"
+WATCHDOG_ENABLE="${H6B2_WATCHDOG_ENABLE:-1}"
+WATCHDOG_INTERVAL_SEC="${H6B2_WATCHDOG_INTERVAL_SEC:-5}"
+WATCHDOG_STALE_SEC="${H6B2_WATCHDOG_STALE_SEC:-20}"
+STDOUT_SINK_TARGET='UNKNOWN'
+STDERR_SINK_TARGET='UNKNOWN'
+SINK_PREFLIGHT_OK=0
+SINK_PREFLIGHT_REASON='UNSET'
 
 if [[ "${EXEC_MODEL}" != "short_matrix_loop" && "${EXEC_MODEL}" != "single_session_soak" ]]; then
   echo "[H6B2] ERROR: unsupported H6B2_EXEC_MODEL='${EXEC_MODEL}' (allowed: short_matrix_loop|single_session_soak)." >&2
@@ -85,6 +107,131 @@ log() {
   local ts
   ts="$(date '+%Y-%m-%d %H:%M:%S %Z')"
   echo "[${ts}] ${msg}" | tee -a "${TRACE_LOG}"
+}
+
+resolve_fd_target() {
+  local fd="$1"
+  local raw_target='UNKNOWN'
+  raw_target="$(readlink -f "/proc/$$/fd/${fd}" 2>/dev/null || readlink "/proc/$$/fd/${fd}" 2>/dev/null || true)"
+  if [[ -z "${raw_target}" ]]; then
+    raw_target='UNKNOWN'
+  fi
+  printf '%s\n' "${raw_target}"
+}
+
+write_bootstrap_status() {
+  local state="$1"
+  local last_event="$2"
+  cat > "${STATUS_FILE}.tmp" <<EOF_BOOTSTRAP
+RUN_ID=${RUN_ID}
+STATE=${state}
+EXEC_MODEL=${EXEC_MODEL}
+RUN_DIR=${RUN_DIR}
+STDOUT_LOG=${STDOUT_LOG}
+STDERR_LOG=${STDERR_LOG}
+TRACE_LOG=${TRACE_LOG}
+HEARTBEAT_LOG=${HEARTBEAT_LOG}
+PID_FILE=${PID_FILE}
+WATCHDOG_PID_FILE=${WATCHDOG_PID_FILE}
+SINK_PREFLIGHT_OK=${SINK_PREFLIGHT_OK}
+SINK_PREFLIGHT_REASON=${SINK_PREFLIGHT_REASON}
+STDOUT_SINK_TARGET=${STDOUT_SINK_TARGET}
+STDERR_SINK_TARGET=${STDERR_SINK_TARGET}
+LAST_EVENT=${last_event}
+EOF_BOOTSTRAP
+  mv "${STATUS_FILE}.tmp" "${STATUS_FILE}"
+}
+
+record_sink_preflight() {
+  STDOUT_SINK_TARGET="$(resolve_fd_target 1)"
+  STDERR_SINK_TARGET="$(resolve_fd_target 2)"
+  SINK_PREFLIGHT_OK=1
+  SINK_PREFLIGHT_REASON='OK'
+
+  if [[ "${STDOUT_SINK_TARGET}" == '/dev/null' ]]; then
+    SINK_PREFLIGHT_OK=0
+    SINK_PREFLIGHT_REASON='STDOUT_TO_DEV_NULL'
+  fi
+  if [[ "${STDERR_SINK_TARGET}" == '/dev/null' ]]; then
+    SINK_PREFLIGHT_OK=0
+    if [[ "${SINK_PREFLIGHT_REASON}" == 'OK' ]]; then
+      SINK_PREFLIGHT_REASON='STDERR_TO_DEV_NULL'
+    else
+      SINK_PREFLIGHT_REASON='STDOUT_STDERR_TO_DEV_NULL'
+    fi
+  fi
+
+  cat > "${SINK_PREFLIGHT_FILE}.tmp" <<EOF_SINK
+RUN_ID=${RUN_ID}
+RUN_DIR=${RUN_DIR}
+STDOUT_LOG=${STDOUT_LOG}
+STDERR_LOG=${STDERR_LOG}
+TRACE_LOG=${TRACE_LOG}
+HEARTBEAT_LOG=${HEARTBEAT_LOG}
+STDOUT_SINK_TARGET=${STDOUT_SINK_TARGET}
+STDERR_SINK_TARGET=${STDERR_SINK_TARGET}
+SINK_PREFLIGHT_OK=${SINK_PREFLIGHT_OK}
+SINK_PREFLIGHT_REASON=${SINK_PREFLIGHT_REASON}
+EOF_SINK
+  mv "${SINK_PREFLIGHT_FILE}.tmp" "${SINK_PREFLIGHT_FILE}"
+}
+
+attach_launch_sinks() {
+  exec 3>&1 4>&2
+  exec > >(tee -a "${STDOUT_LOG}" >&3)
+  exec 2> >(tee -a "${STDERR_LOG}" >&4)
+}
+
+status_value() {
+  local key="$1"
+  local fallback="$2"
+  local value
+  value="$(awk -F '=' -v k="${key}" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "${STATUS_FILE}" 2>/dev/null)"
+  if [[ -z "${value}" ]]; then
+    value="${fallback}"
+  fi
+  printf '%s\n' "${value}"
+}
+
+heartbeat_loop() {
+  local main_pid="$1"
+  local interval_s="$2"
+  local heartbeat_seq=0
+  local state last_event now_epoch now_utc stdout_bytes stderr_bytes trace_bytes
+
+  while kill -0 "${main_pid}" >/dev/null 2>&1; do
+    heartbeat_seq=$((heartbeat_seq + 1))
+    state="$(status_value STATE 'BOOTSTRAP')"
+    last_event="$(status_value LAST_EVENT 'bootstrap')"
+    now_epoch="$(date +%s)"
+    now_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    stdout_bytes="$(wc -c < "${STDOUT_LOG}" | tr -d ' ')"
+    stderr_bytes="$(wc -c < "${STDERR_LOG}" | tr -d ' ')"
+    trace_bytes="$(wc -c < "${TRACE_LOG}" | tr -d ' ')"
+    printf 'ts=%s epoch=%s seq=%s state=%s last_event=%s pid=%s stdout_bytes=%s stderr_bytes=%s trace_bytes=%s\n' \
+      "${now_utc}" "${now_epoch}" "${heartbeat_seq}" "${state}" "${last_event}" "${main_pid}" \
+      "${stdout_bytes}" "${stderr_bytes}" "${trace_bytes}" >> "${HEARTBEAT_LOG}"
+    sleep "${interval_s}"
+  done
+}
+
+start_heartbeat_sidecar() {
+  heartbeat_loop "$$" "${HEARTBEAT_INTERVAL_SEC}" &
+}
+
+launch_watchdog() {
+  local watchdog_pid
+  if [[ "${WATCHDOG_ENABLE}" != '1' ]]; then
+    printf '%s\n' 'DISABLED' > "${WATCHDOG_PID_FILE}"
+    log 'watchdog disabled by H6B2_WATCHDOG_ENABLE=0'
+    return 0
+  fi
+
+  nohup bash "${ROOT_DIR}/tests/scripts/h6b2_watchdog.sh" "${RUN_DIR}" \
+    >> "${WATCHDOG_STDOUT_LOG}" 2>> "${WATCHDOG_STDERR_LOG}" < /dev/null &
+  watchdog_pid="$!"
+  printf '%s\n' "${watchdog_pid}" > "${WATCHDOG_PID_FILE}"
+  log "watchdog_started pid=${watchdog_pid} trace=${WATCHDOG_TRACE_LOG} status=${WATCHDOG_STATUS_FILE}"
 }
 
 guard_exec_model_contract() {
@@ -145,6 +292,13 @@ write_status() {
 RUN_ID=${RUN_ID}
 STATE=${state}
 EXEC_MODEL=${EXEC_MODEL}
+RUN_DIR=${RUN_DIR}
+STDOUT_LOG=${STDOUT_LOG}
+STDERR_LOG=${STDERR_LOG}
+TRACE_LOG=${TRACE_LOG}
+HEARTBEAT_LOG=${HEARTBEAT_LOG}
+PID_FILE=${PID_FILE}
+WATCHDOG_PID_FILE=${WATCHDOG_PID_FILE}
 START_EPOCH=${START_EPOCH}
 START_UTC=${START_UTC}
 TARGET_SEC=${TARGET_SEC}
@@ -162,6 +316,10 @@ LAST_RC=${LAST_RC}
 LAST_CLASS=${LAST_CLASS}
 LAST_LOG=${LAST_LOG}
 FINAL_SUCCESS_ROUND=${FINAL_SUCCESS_ROUND}
+SINK_PREFLIGHT_OK=${SINK_PREFLIGHT_OK}
+SINK_PREFLIGHT_REASON=${SINK_PREFLIGHT_REASON}
+STDOUT_SINK_TARGET=${STDOUT_SINK_TARGET}
+STDERR_SINK_TARGET=${STDERR_SINK_TARGET}
 EOF_STATUS
   mv "${STATUS_FILE}.tmp" "${STATUS_FILE}"
 }
@@ -882,7 +1040,7 @@ EOF_DECISION
   write_status 'COMPLETED' "${LAST_EVENT}"
   log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
   log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"
-  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG}"
+  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE}"
 }
 
 abort_handler() {
@@ -909,6 +1067,32 @@ require_cmd df
 require_cmd du
 require_cmd awk
 require_cmd sort
+require_cmd readlink
+
+record_sink_preflight
+write_bootstrap_status 'BOOTSTRAP' 'startup_artifacts_created'
+if [[ "${SINK_PREFLIGHT_OK}" -ne 1 ]]; then
+  cat > "${DECISION_FILE}" <<EOF_SINK_FAIL
+H6B2_RUN_ID=${RUN_ID}
+H6B2_EXEC_MODEL=${EXEC_MODEL}
+H6B2_RUN_PURPOSE=${RUN_PURPOSE}
+H6B2_SINK_PREFLIGHT_OK=0
+H6B2_SINK_PREFLIGHT_REASON=${SINK_PREFLIGHT_REASON}
+H6B2_STDOUT_SINK_TARGET=${STDOUT_SINK_TARGET}
+H6B2_STDERR_SINK_TARGET=${STDERR_SINK_TARGET}
+H6B2_RECOMMENDATION=KEEP_BLOCKED
+EOF_SINK_FAIL
+  echo "[H6B2] ERROR: refusing to run because stdout/stderr sink resolves to /dev/null (stdout=${STDOUT_SINK_TARGET} stderr=${STDERR_SINK_TARGET})." >&2
+  exit 65
+fi
+
+attach_launch_sinks
+log "sink_preflight_ok stdout_target=${STDOUT_SINK_TARGET} stderr_target=${STDERR_SINK_TARGET}"
+write_bootstrap_status 'PRECHECK' 'sink_preflight_ok'
+start_heartbeat_sidecar
+write_bootstrap_status 'PRECHECK' 'heartbeat_started'
+launch_watchdog
+write_bootstrap_status 'PRECHECK' 'watchdog_started'
 
 if [[ ! -x './build/src/tachyon_worker' || ! -x './build/src/tachyon_recover' ]]; then
   echo '[H6B2] ERROR: required binaries missing in ./build/src (need tachyon_worker and tachyon_recover).' >&2
@@ -916,6 +1100,7 @@ if [[ ! -x './build/src/tachyon_worker' || ! -x './build/src/tachyon_recover' ]]
 fi
 
 if [[ "${AUTO_BUILD}" == '1' ]]; then
+  write_bootstrap_status 'PRECHECK' 'build_started'
   log "preflight build start: cmake --build build -j${BUILD_JOBS}"
   cmake --build build -j"${BUILD_JOBS}" > "${RUN_DIR}/preflight_build.out" 2>&1
   build_rc=$?

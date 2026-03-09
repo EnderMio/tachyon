@@ -1,7 +1,7 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-09 16:28 CST
-状态: YELLOW（`H6.b.2.pre` 已人工验收通过并给出 `H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A`；当前执行压缩版 `H6.b.2.a` guard-only 任务；执行顺序已调整为 `H6.b.2.a -> H6.b.2.c -> H6.b.2.b -> H6.b.2.d`，将 10h 长窗后移为最终调度项；`H6.b.2` 最终解锁结论未出，Phase G 继续冻结）
+更新时间: 2026-03-09 17:52 CST
+状态: YELLOW（`H6.b.2.b.0` 已通过 Worker+Validator 双重验收并给出 `H6B20_RECOMMENDATION=READY_FOR_H6B2_C`；长窗 `sink/heartbeat/watchdog` 契约已固化；当前功能入口切换为 `H6.b.2.c`，随后进入 `H6.b.2.b -> H6.b.2.d`；`H6.b.2` 终局解锁结论未出，Phase G 继续冻结）
 
 ## 1. 当前结论
 - `READ_MISS rollback` 主链路通过，非沙盒 `gating single + gating stress` 已稳定通过。
@@ -25,6 +25,8 @@
 - `H6.b.2.1` 已完成验收：单会话观测链路已补齐，`single_session_soak` 短窗补证恢复非零样本（锁等待 `81`、benchmark `9`），并已将 canonical 机审文件回刷到最新补丁结果；当前结论为 `H6B21_RECOMMENDATION=READY_FOR_H6B2_PRE`。
 - `H6.b.2.pre` 已由 Supervisor 基于 `/tmp/h6b2pre_*` 证据人工验收通过：`decision.out` 10 键齐全、`schema_check` 为 `SCHEMA_PASS=1`、4 个 lane 的 `window/decision/metrics/status` 四件套齐全，最终结论为 `H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A`。
 - `H6.b.2.pre` 的 `retry_sensitivity` 语义已收敛：在 `single_session_soak` 中只验证 runtime surface / wiring（`[Recover][CommitRetry] ... source=env` 参数落盘），真正的 commit-retry 行为性验证后移到 `H6.b.2.c`，避免在 preflight 混入故障注入语义。
+- `H6.b.2.b.0` 已完成验收：`run_h6b2_10h_window.sh` 与新增 `tests/scripts/h6b2_watchdog.sh` 已补齐固定 `run_dir`、`stdout/stderr/trace/heartbeat/status` 最小产物集合、`/dev/null` sink preflight 与文件驱动 watchdog；提权正向 smoke 命中 `RUN_RC=0`、`ARTIFACT_READY=1`、`WATCHDOG_STATE_AT_SAMPLE=HEALTHY_RUNNING`，负向 `/dev/null` sink preflight`RC=65`；Validator 判定该轮可放行为 `READY_FOR_H6B2_C`。
+- `H6.b.2.b.0` 的沙箱内 `shm_open failed: Permission denied` 已被归类为执行面约束：同一 smoke 在提权执行面复跑 `RC=0`，说明阻塞来源是 `/dev/shm` 权限而非脚本护栏缺陷；后续 `H6.b.2.c/H6.b.2.b` 若复用该入口，仍需优先区分 `BLOCKED_ENV` 与功能阻塞。
 - 用户在当前 TASK 之外自行推进并提交了 `a6de142`（延后 shim CRC 刷新至 flush 路径）与 `3b56a70`（将 BACKGROUND MPU 上传收敛到显式同步屏障）；Worker 报告显示 `256MiB` workload 已不再出现 `benchmark: Connection timed out`。由于本轮跳过独立 Validator，该组代码变更暂记为“已提交、待后续回归抽查”的侧向收益，不改变 `H6.b.2` 主线门禁结论。
 - 已审阅用户提供的 `/tmp/h6b2_prep_20260308_192329_2646051` 草案目录；其中 `lane_plan.csv` 作为时长唯一事实源、对象存储可达性 preflight、per-lane quartet 产物、`decision_keys.allowlist`、`THRESHOLD_PROFILE_ID` 与 `BLOCKED_ENV` 回流模板等要点，已被吸收进 `H6.b.2.pre / H6.b.2.b` 当前调度口径。
 - F3.2 已完成静态分析验收：已确认 `notify_open` 缺失的首要风险为“Shim/Worker 双写 gate_state + marker 语义不统一”，并沉淀出最小修复建议（skip 原因可观测 + Shim 补齐统一 `notify_open` marker + 配置边界校验）。
@@ -1959,3 +1961,19 @@
   - `TASK.md` 下一派工改写为 `H6.b.2.b.0`：落实文件驱动的长窗观测与守护护栏，要求兼容普通 shell watchdog，而不是常驻大模型对话守护。
 - 架构知识沉淀：
   - 已将“log sink preflight + heartbeat + 文件驱动 watchdog + 非 `/dev/null` 强约束”追加到 `DESIGN.md`，作为后续 `H6.b.2.c/H6.b.2.b` 的固定执行合同。
+
+## 134. 本轮 Supervisor 验收与调度记录（2026-03-09 17:52 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-09 17:27 / 17:34 CST）与 Validator 报告（2026-03-09 17:45 CST），综合结论为 `通过（READY_FOR_H6B2_C；执行态曾为 SEALED_BLOCKED）`。
+- `H6.b.2.b.0` 验收判定：
+  - 通过项：`/tmp/h6b20_guard_plan.out`、`/tmp/h6b20_launch_smoke.out`、`/tmp/h6b20_watchdog_ok.out`、`/tmp/h6b20_watchdog_alert.out`、`/tmp/h6b20_decision.out`、`/tmp/h6b20_schema_check.out` 齐全且可读。
+  - 通过项：`/tmp/h6b20_decision.out` 严格 7 键且各 1 次，最终为 `H6B20_RECOMMENDATION=READY_FOR_H6B2_C`；联动条件 `SINK_PREFLIGHT_OK=1`、`STARTUP_ARTIFACTS_OK=1`、`HEARTBEAT_OK=1`、`WATCHDOG_OK=1`、`ENV_BLOCKED=0` 全部满足。
+  - 通过项：提权正向 smoke 命中 `RUN_RC=0`、`ARTIFACT_READY=1`、`WATCHDOG_STATE_AT_SAMPLE=HEALTHY_RUNNING`；负向 `/dev/null` sink preflight 命中 `RC=65`，证明关键输出被吞没时能够 fail-fast。
+  - 通过项：修改边界受控，仅涉及 `tests/scripts/run_h6b2_10h_window.sh`、新增 `tests/scripts/h6b2_watchdog.sh`、`docs/review/H6B_LONG_WINDOW.md`，并已满足封板字段一致性。
+- 调度动作：
+  - `PLAN.md` 已更新：`H6.b.2.b.0` 标记为 `[x]`，`H6.b.2` 当前入口切换为 `H6.b.2.c`。
+  - 下一派工恢复为 `H6.b.2.c`：优先以 `kill worker` 作为最小 fault-injection gate，验证 `single_session_soak` 的 fail-fast、错误传播与恢复可控性。
+- 全局风险与技术债登记：
+  - 未提权沙箱内的 `shm_open failed: Permission denied` 已明确归类为执行面约束；后续凡复用该入口，仍需先确认 `/dev/shm` 可写性，再判断 `BLOCKED_ENV` 或功能阻塞。
+  - `H6.b.2.c` 仍是前置故障注入 gate，结论上限只能是 `READY_FOR_H6B2_B|KEEP_BLOCKED|BLOCKED_ENV`，不得替代 `H6.b.2.b` 的 `UNLOCK_G1` 判定。
+- 架构知识沉淀：
+  - 已将 `H6.b.2.b.0` 验收后的健康态 marker、`/dev/null` sink fail-fast 语义以及环境阻塞/功能阻塞分流口径追加到 `DESIGN.md` 第 40 节。

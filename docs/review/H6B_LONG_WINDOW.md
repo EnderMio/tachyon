@@ -429,3 +429,22 @@
 
 ### 结论
 - 本轮仅完成执行模型 guard 收敛，不形成 `UNLOCK_G1` 或 `H6.b.2.b` 长窗通过结论。
+
+## H6.b.2.b.0 长窗观测/守护护栏补齐（2026-03-09）
+
+### 固化后的启动契约
+- `tests/scripts/run_h6b2_10h_window.sh` 在进入 `single_session_soak` 主循环前即固定创建 `run_dir`，并同步落下最小观测产物：`stdout.log`、`stderr.log`、`trace.log`、`heartbeat.log`、`status.env`。
+- 脚本新增 sink preflight：启动时解析 `/proc/$$/fd/1` 与 `/proc/$$/fd/2`，若任一关键输出面解析到 `/dev/null`，则立即拒绝执行并在 `decision.out`/`status.env` 中留下阻塞原因。
+- sink preflight 通过后，主脚本会把自身 stdout/stderr 追加写入 `run_dir/stdout.log` 与 `run_dir/stderr.log`，避免长窗“只在终端里短暂出现、之后不可追溯”。
+
+### Heartbeat 与文件驱动 watchdog
+- 主脚本新增后台 heartbeat sidecar，按固定周期向 `heartbeat.log` 追加 `epoch/state/last_event/pid/stdout_bytes/stderr_bytes/trace_bytes`。
+- 新增 `tests/scripts/h6b2_watchdog.sh`，仅依赖 `runner.pid`、`heartbeat.log`、`status.env`、`stdout.log`、`stderr.log`、`trace.log` 做轮询判定，不依赖 agent 会话内存。
+- watchdog 判定口径收敛为：
+  - `HEALTHY_RUNNING`：PID 存活 + heartbeat 新鲜 + stdout/stderr/trace 至少一项增长；
+  - `ALERT_SINK`：最小产物缺失，或 `status.env` 中 `SINK_PREFLIGHT_OK!=1`；
+  - `ALERT_HEARTBEAT_STALE`：PID 仍存活但 heartbeat 年龄超过阈值；
+  - `COMPLETED/ABORTED`：依据 `status.env` 的终态收敛退出。
+
+### 结论
+- 本轮仅补齐 `H6.b.2` 长窗启动观测、sink guard 与 watchdog 护栏，不形成 `H6.b.2.c` / `H6.b.2.b` 的通过结论。
