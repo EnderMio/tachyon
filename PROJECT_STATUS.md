@@ -2022,3 +2022,13 @@
 - 原则不变：
   - `H6.b.2.b.ready` 仍然只是夜间正式长窗前的 readiness gate，结论上限仍然只能是 `READY_FOR_H6B2_B|KEEP_BLOCKED|BLOCKED_ENV`。
   - `H6.b.2.b` 仍是当前主线上唯一允许产出 `UNLOCK_G1` 的节点。
+
+
+## 138. 本轮 Supervisor 文档补录记录（2026-03-09 19:26 CST）
+- `TASK.md` 尾部检查结果：当前仍停留在 `H6.b.2.b.ready` 的 readiness gate 任务正文，尚无新的 Worker/Validator 追加反馈；因此本轮属于‘依据人类指令补录实验设计文档’，不是对当前 gate 的执行验收。
+- 文档动作：已将 `CFITSIO 工作负载实验设计小节.md` 的遗漏内容合并进 `实验设计与指标清单.md`，补齐 `W4` 的真实 CFITSIO / FITS 工作负载设计、创建型/更新型负载、I/O 画像采集、CFITSIO 专项指标、最小落地包与有效性边界。
+- 合并口径：
+  - 保留原有 `W4` 在总实验蓝图中的位置，不单独拆出新的大章节；
+  - 将 `CFITSIO` 内容内聚到 `W4`，避免实验设计分散在两个并列文档中；
+  - 源文件 `CFITSIO 工作负载实验设计小节.md` 暂保留，作为独立草稿/历史来源，不做删除。
+- 调度状态：`PLAN.md` 当前入口与 `TASK.md` 当前任务保持不变，仍为 `H6.b.2.b.ready`。
