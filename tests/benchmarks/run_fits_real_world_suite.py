@@ -38,6 +38,9 @@ from run_thesis_final_suite import (
 WORKLOADS = ("pipeline_transform",)
 BACKENDS = ("native_posix", "shm_only", "tachyon")
 MIB_BYTES = 1024 * 1024
+DEFAULT_IMAGE_WIDTH = 16384
+DEFAULT_IMAGE_HEIGHT = 8192
+DEFAULT_FLUSH_INTERVAL_ROWS = 0
 LEGACY_LABEL_BY_BACKEND = {
     "native_posix": "NativeDisk",
     "shm_only": "Tachyon",
@@ -64,6 +67,14 @@ class CasePaths:
     target_source_path: str
     target_transformed_path: str
 
+    @property
+    def source_path(self) -> str:
+        return self.target_source_path
+
+    @property
+    def transformed_path(self) -> str:
+        return self.target_transformed_path
+
 
 @dataclass
 class ResultRow:
@@ -74,15 +85,27 @@ class ResultRow:
     baseline_source_path: str
     target_source_path: str
     target_transformed_path: str
+    width: Optional[int]
+    height: Optional[int]
+    flush_interval_rows: Optional[int]
     result_parser: str
     elapsed_seconds: Optional[float]
     write_seconds: Optional[float]
     read_transform_seconds: Optional[float]
+    verify_seconds: Optional[float]
+    flush_seconds: Optional[float]
+    close_seconds: Optional[float]
+    image_bytes: Optional[int]
     transfer_bytes: Optional[int]
     logical_write_bytes: Optional[int]
     throughput_mib_per_s: Optional[float]
     image_mib: Optional[float]
     checksum: Optional[int]
+    verify_checksum: Optional[int]
+    flush_count: Optional[int]
+    source_reopen_ok: Optional[int]
+    transformed_reopen_ok: Optional[int]
+    data_ok: Optional[int]
     relative_speedup: Optional[float]
     strace_capture_status: Optional[str]
     strace_total_calls: Optional[int]
@@ -167,9 +190,12 @@ def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dic
                 {
                     "backend": backend,
                     "workload": workload,
+                    "label": case_label(backend, workload),
                     "baseline_source_path": paths.baseline_source_path,
                     "target_source_path": paths.target_source_path,
                     "target_transformed_path": paths.target_transformed_path,
+                    "source_path": paths.source_path,
+                    "transformed_path": paths.transformed_path,
                 }
             )
     return cases
@@ -177,6 +203,10 @@ def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dic
 
 def case_log_stem(backend: str, workload: str) -> str:
     return f"{backend}_{workload}"
+
+
+def case_label(backend: str, workload: str) -> str:
+    return case_log_stem(backend, workload)
 
 
 def remove_if_exists(path: str) -> None:
@@ -197,15 +227,27 @@ def result_columns() -> List[str]:
         "baseline_source_path",
         "target_source_path",
         "target_transformed_path",
+        "width",
+        "height",
+        "flush_interval_rows",
         "result_parser",
         "elapsed_seconds",
         "write_seconds",
         "read_transform_seconds",
+        "verify_seconds",
+        "flush_seconds",
+        "close_seconds",
+        "image_bytes",
         "transfer_bytes",
         "logical_write_bytes",
         "throughput_mib_per_s",
         "image_mib",
         "checksum",
+        "verify_checksum",
+        "flush_count",
+        "source_reopen_ok",
+        "transformed_reopen_ok",
+        "data_ok",
         "relative_speedup",
         "strace_capture_status",
         "strace_total_calls",
@@ -224,15 +266,27 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         row.baseline_source_path,
         row.target_source_path,
         row.target_transformed_path,
+        "" if row.width is None else str(row.width),
+        "" if row.height is None else str(row.height),
+        "" if row.flush_interval_rows is None else str(row.flush_interval_rows),
         row.result_parser,
         "" if row.elapsed_seconds is None else f"{row.elapsed_seconds:.6f}",
         "" if row.write_seconds is None else f"{row.write_seconds:.6f}",
         "" if row.read_transform_seconds is None else f"{row.read_transform_seconds:.6f}",
+        "" if row.verify_seconds is None else f"{row.verify_seconds:.6f}",
+        "" if row.flush_seconds is None else f"{row.flush_seconds:.6f}",
+        "" if row.close_seconds is None else f"{row.close_seconds:.6f}",
+        "" if row.image_bytes is None else str(row.image_bytes),
         "" if row.transfer_bytes is None else str(row.transfer_bytes),
         "" if row.logical_write_bytes is None else str(row.logical_write_bytes),
         "" if row.throughput_mib_per_s is None else f"{row.throughput_mib_per_s:.6f}",
         "" if row.image_mib is None else f"{row.image_mib:.6f}",
         "" if row.checksum is None else str(row.checksum),
+        "" if row.verify_checksum is None else str(row.verify_checksum),
+        "" if row.flush_count is None else str(row.flush_count),
+        "" if row.source_reopen_ok is None else str(row.source_reopen_ok),
+        "" if row.transformed_reopen_ok is None else str(row.transformed_reopen_ok),
+        "" if row.data_ok is None else str(row.data_ok),
         "" if row.relative_speedup is None else f"{row.relative_speedup:.6f}",
         "" if row.strace_capture_status is None else row.strace_capture_status,
         "" if row.strace_total_calls is None else str(row.strace_total_calls),
@@ -274,17 +328,20 @@ def first_present_str(parsed: Dict[str, str], *keys: str) -> Optional[str]:
     return None
 
 
-def result_matches_case(parsed: Dict[str, str], backend: str, workload: str) -> bool:
+def result_matches_case(parsed: Dict[str, str], backend: str, workload: str, label: str) -> bool:
     parsed_backend = first_present_str(parsed, "backend")
     parsed_workload = first_present_str(parsed, "workload", "mode")
+    parsed_label = first_present_str(parsed, "label")
     backend_ok = parsed_backend in (None, backend)
     workload_ok = parsed_workload in (None, workload)
-    return backend_ok and workload_ok
+    label_ok = parsed_label in (None, label)
+    return backend_ok and workload_ok and label_ok
 
 
 def parse_result_line_for_case(stdout: str, backend: str, workload: str) -> Optional[Dict[str, str]]:
+    label = case_label(backend, workload)
     first_match = parse_result_line(stdout)
-    if first_match and result_matches_case(first_match, backend, workload):
+    if first_match and result_matches_case(first_match, backend, workload, label):
         return first_match
 
     for line in stdout.splitlines():
@@ -297,7 +354,7 @@ def parse_result_line_for_case(stdout: str, backend: str, workload: str) -> Opti
                 continue
             key, value = token.split("=", 1)
             parsed[key] = value
-        if parsed and result_matches_case(parsed, backend, workload):
+        if parsed and result_matches_case(parsed, backend, workload, label):
             return parsed
 
     return first_match
@@ -338,8 +395,32 @@ def parse_legacy_stdout(stdout: str, backend: str, workload: str) -> Optional[Di
     return None
 
 
-def bench_command(repo_root: pathlib.Path, bench_bin: pathlib.Path, backend: str, paths: CasePaths) -> List[str]:
-    cmd = [str(bench_bin), paths.baseline_source_path, paths.target_source_path]
+def bench_command(
+    repo_root: pathlib.Path,
+    bench_bin: pathlib.Path,
+    backend: str,
+    workload: str,
+    paths: CasePaths,
+    width: int,
+    height: int,
+    flush_interval_rows: int,
+) -> List[str]:
+    cmd = [
+        str(bench_bin),
+        "--single-case",
+        "--label",
+        case_label(backend, workload),
+        "--source-path",
+        paths.source_path,
+        "--transformed-path",
+        paths.transformed_path,
+        "--width",
+        str(width),
+        "--height",
+        str(height),
+        "--flush-interval-rows",
+        str(flush_interval_rows),
+    ]
     if backend in ("tachyon", "shm_only"):
         return [str(repo_root / "run_shim.sh"), *cmd]
     return cmd
@@ -349,11 +430,15 @@ def actual_command(
     repo_root: pathlib.Path,
     bench_bin: pathlib.Path,
     backend: str,
+    workload: str,
     paths: CasePaths,
+    width: int,
+    height: int,
+    flush_interval_rows: int,
     capture_strace_summary: bool,
     strace_log: pathlib.Path,
 ) -> List[str]:
-    cmd = bench_command(repo_root, bench_bin, backend, paths)
+    cmd = bench_command(repo_root, bench_bin, backend, workload, paths, width, height, flush_interval_rows)
     if not capture_strace_summary:
         return cmd
     if shutil.which("strace") is None:
@@ -367,6 +452,9 @@ def failed_row(
     workload: str,
     paths: CasePaths,
     error: str,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    flush_interval_rows: Optional[int] = None,
     result_parser: str = "none",
     elapsed_seconds: Optional[float] = None,
     strace_summary: Optional[Dict[str, Any]] = None,
@@ -379,15 +467,27 @@ def failed_row(
         baseline_source_path=paths.baseline_source_path,
         target_source_path=paths.target_source_path,
         target_transformed_path=paths.target_transformed_path,
+        width=width,
+        height=height,
+        flush_interval_rows=flush_interval_rows,
         result_parser=result_parser,
         elapsed_seconds=elapsed_seconds,
         write_seconds=None,
         read_transform_seconds=None,
+        verify_seconds=None,
+        flush_seconds=None,
+        close_seconds=None,
+        image_bytes=None,
         transfer_bytes=None,
         logical_write_bytes=None,
         throughput_mib_per_s=None,
         image_mib=None,
         checksum=None,
+        verify_checksum=None,
+        flush_count=None,
+        source_reopen_ok=None,
+        transformed_reopen_ok=None,
+        data_ok=None,
         relative_speedup=None,
         strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
         strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
@@ -403,17 +503,32 @@ def result_row_from_parsed(
     workload: str,
     paths: CasePaths,
     parsed: Dict[str, str],
+    width: int,
+    height: int,
+    flush_interval_rows: int,
     result_parser: str,
     strace_summary: Optional[Dict[str, Any]],
 ) -> ResultRow:
-    logical_write_bytes = first_present_int(parsed, "logical_write_bytes", "image_bytes")
+    image_bytes = first_present_int(parsed, "image_bytes")
+    logical_write_bytes = first_present_int(parsed, "logical_write_bytes")
+    if logical_write_bytes is None:
+        logical_write_bytes = image_bytes
     image_mib = first_present_float(parsed, "image_mib")
-    if image_mib is None and logical_write_bytes is not None:
-        image_mib = logical_write_bytes / float(MIB_BYTES)
+    if image_mib is None and image_bytes is not None:
+        image_mib = image_bytes / float(MIB_BYTES)
 
     transfer_bytes = first_present_int(parsed, "transfer_bytes", "pipeline_bytes")
-    if transfer_bytes is None and logical_write_bytes is not None and workload == "pipeline_transform":
-        transfer_bytes = logical_write_bytes * 3
+    if transfer_bytes is None and image_bytes is not None and workload == "pipeline_transform":
+        transfer_bytes = image_bytes * 3
+
+    elapsed_seconds = first_present_float(parsed, "elapsed_seconds", "total_seconds")
+    throughput_mib_per_s = first_present_float(
+        parsed,
+        "throughput_mib_per_s",
+        "pipeline_throughput_mib_per_s",
+    )
+    if throughput_mib_per_s is None and transfer_bytes is not None and elapsed_seconds not in (None, 0.0):
+        throughput_mib_per_s = (transfer_bytes / float(MIB_BYTES)) / elapsed_seconds
 
     return ResultRow(
         timestamp_utc=timestamp,
@@ -423,19 +538,27 @@ def result_row_from_parsed(
         baseline_source_path=paths.baseline_source_path,
         target_source_path=paths.target_source_path,
         target_transformed_path=paths.target_transformed_path,
+        width=first_present_int(parsed, "width") or width,
+        height=first_present_int(parsed, "height") or height,
+        flush_interval_rows=first_present_int(parsed, "flush_interval_rows") or flush_interval_rows,
         result_parser=result_parser,
-        elapsed_seconds=first_present_float(parsed, "elapsed_seconds", "total_seconds"),
+        elapsed_seconds=elapsed_seconds,
         write_seconds=first_present_float(parsed, "write_seconds", "write_stage_seconds"),
         read_transform_seconds=first_present_float(parsed, "read_transform_seconds", "read_stage_seconds"),
+        verify_seconds=first_present_float(parsed, "verify_seconds"),
+        flush_seconds=first_present_float(parsed, "flush_seconds"),
+        close_seconds=first_present_float(parsed, "close_seconds"),
+        image_bytes=image_bytes,
         transfer_bytes=transfer_bytes,
         logical_write_bytes=logical_write_bytes,
-        throughput_mib_per_s=first_present_float(
-            parsed,
-            "throughput_mib_per_s",
-            "pipeline_throughput_mib_per_s",
-        ),
+        throughput_mib_per_s=throughput_mib_per_s,
         image_mib=image_mib,
         checksum=first_present_int(parsed, "checksum", "transform_checksum"),
+        verify_checksum=first_present_int(parsed, "verify_checksum"),
+        flush_count=first_present_int(parsed, "flush_count"),
+        source_reopen_ok=first_present_int(parsed, "source_reopen_ok"),
+        transformed_reopen_ok=first_present_int(parsed, "transformed_reopen_ok"),
+        data_ok=first_present_int(parsed, "data_ok"),
         relative_speedup=first_present_float(parsed, "relative_speedup", "speedup"),
         strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
         strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
@@ -490,6 +613,9 @@ def write_manifest(
             "bench_entry": "tests/benchmarks/fits_real_world_bench.cpp",
             "capture_strace_summary": args.capture_strace_summary,
             "dry_run": args.dry_run,
+            "width": args.width,
+            "height": args.height,
+            "flush_interval_rows": args.flush_interval_rows,
             "backends": list(backends),
             "workloads": list(workloads),
             "result_columns": result_columns(),
@@ -530,15 +656,16 @@ def run_single(
     bench_bin: pathlib.Path,
     backend: str,
     workload: str,
+    width: int,
+    height: int,
+    flush_interval_rows: int,
     capture_strace_summary: bool,
     logs_dir: pathlib.Path,
 ) -> ResultRow:
     timestamp = utc_iso()
     paths = case_paths(backend, workload)
-    remove_if_exists(paths.baseline_source_path)
-    remove_if_exists(f"{paths.baseline_source_path}.xform.fits")
-    remove_if_exists(paths.target_source_path)
-    remove_if_exists(paths.target_transformed_path)
+    remove_if_exists(paths.source_path)
+    remove_if_exists(paths.transformed_path)
 
     worker_proc: Optional[subprocess.Popen] = None
     extra_env = backend_env(backend)
@@ -562,13 +689,20 @@ def run_single(
                     workload,
                     paths,
                     f"worker exited early with code {worker_proc.returncode}",
+                    width=width,
+                    height=height,
+                    flush_interval_rows=flush_interval_rows,
                 )
 
         actual_cmd = actual_command(
             repo_root=repo_root,
             bench_bin=bench_bin,
             backend=backend,
+            workload=workload,
             paths=paths,
+            width=width,
+            height=height,
+            flush_interval_rows=flush_interval_rows,
             capture_strace_summary=capture_strace_summary,
             strace_log=strace_log,
         )
@@ -599,6 +733,9 @@ def run_single(
                 "workload": workload,
                 "command": actual_cmd,
                 "returncode": proc.returncode,
+                "width": width,
+                "height": height,
+                "flush_interval_rows": flush_interval_rows,
                 "baseline_source_path": paths.baseline_source_path,
                 "target_source_path": paths.target_source_path,
                 "target_transformed_path": paths.target_transformed_path,
@@ -615,6 +752,9 @@ def run_single(
                 workload,
                 paths,
                 f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}",
+                width=width,
+                height=height,
+                flush_interval_rows=flush_interval_rows,
                 result_parser=result_parser,
                 elapsed_seconds=elapsed_wall_seconds,
                 strace_summary=strace_summary,
@@ -626,6 +766,9 @@ def run_single(
                 workload,
                 paths,
                 f"missing RESULT line and legacy FITS-Bench line; stdout={proc.stdout[-400:]}",
+                width=width,
+                height=height,
+                flush_interval_rows=flush_interval_rows,
                 elapsed_seconds=elapsed_wall_seconds,
                 strace_summary=strace_summary,
             )
@@ -636,6 +779,9 @@ def run_single(
             workload=workload,
             paths=paths,
             parsed=parsed,
+            width=width,
+            height=height,
+            flush_interval_rows=flush_interval_rows,
             result_parser=result_parser,
             strace_summary=strace_summary,
         )
@@ -650,6 +796,9 @@ def run_single(
             workload,
             paths,
             str(exc),
+            width=width,
+            height=height,
+            flush_interval_rows=flush_interval_rows,
             strace_summary=strace_summary,
         )
     finally:
@@ -657,7 +806,13 @@ def run_single(
             stop_worker(worker_proc)
 
 
-def build_dry_run_rows(backends: Sequence[str], workloads: Sequence[str]) -> List[ResultRow]:
+def build_dry_run_rows(
+    backends: Sequence[str],
+    workloads: Sequence[str],
+    width: int,
+    height: int,
+    flush_interval_rows: int,
+) -> List[ResultRow]:
     rows: List[ResultRow] = []
     for case in planned_cases(backends, workloads):
         rows.append(
@@ -669,15 +824,27 @@ def build_dry_run_rows(backends: Sequence[str], workloads: Sequence[str]) -> Lis
                 baseline_source_path=case["baseline_source_path"],
                 target_source_path=case["target_source_path"],
                 target_transformed_path=case["target_transformed_path"],
+                width=width,
+                height=height,
+                flush_interval_rows=flush_interval_rows,
                 result_parser="dry_run",
                 elapsed_seconds=None,
                 write_seconds=None,
                 read_transform_seconds=None,
+                verify_seconds=None,
+                flush_seconds=None,
+                close_seconds=None,
+                image_bytes=None,
                 transfer_bytes=None,
                 logical_write_bytes=None,
                 throughput_mib_per_s=None,
                 image_mib=None,
                 checksum=None,
+                verify_checksum=None,
+                flush_count=None,
+                source_reopen_ok=None,
+                transformed_reopen_ok=None,
+                data_ok=None,
                 relative_speedup=None,
                 strace_capture_status=None,
                 strace_total_calls=None,
@@ -719,6 +886,24 @@ def parse_args() -> argparse.Namespace:
         help="Path to the FITS real-world benchmark binary.",
     )
     parser.add_argument(
+        "--width",
+        type=int,
+        default=DEFAULT_IMAGE_WIDTH,
+        help=f"Image width in pixels. Defaults to {DEFAULT_IMAGE_WIDTH}.",
+    )
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=DEFAULT_IMAGE_HEIGHT,
+        help=f"Image height in pixels. Defaults to {DEFAULT_IMAGE_HEIGHT}.",
+    )
+    parser.add_argument(
+        "--flush-interval-rows",
+        type=int,
+        default=DEFAULT_FLUSH_INTERVAL_ROWS,
+        help=f"Flush every N written rows. Defaults to {DEFAULT_FLUSH_INTERVAL_ROWS}.",
+    )
+    parser.add_argument(
         "--output",
         help="Optional legacy CSV copy path in addition to <output-dir>/results.csv.",
     )
@@ -735,7 +920,14 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Create the run artifact contract without executing the benchmark binary or tachyon_worker.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.width <= 0:
+        parser.error("--width must be > 0")
+    if args.height <= 0:
+        parser.error("--height must be > 0")
+    if args.flush_interval_rows < 0:
+        parser.error("--flush-interval-rows must be >= 0")
+    return args
 
 
 def main() -> int:
@@ -759,24 +951,37 @@ def main() -> int:
 
     try:
         if args.dry_run:
-            rows = build_dry_run_rows(selected_backends, selected_workloads)
+            rows = build_dry_run_rows(
+                selected_backends,
+                selected_workloads,
+                args.width,
+                args.height,
+                args.flush_interval_rows,
+            )
             plan_log = artifacts.logs_dir / "dry_run_plan.log"
             plan_lines = [
                 f"run_id={artifacts.run_id}",
                 f"mode={mode}",
                 f"bench_bin={bench_bin}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
+                f"width={args.width}",
+                f"height={args.height}",
+                f"flush_interval_rows={args.flush_interval_rows}",
             ]
             for case in planned_cases(selected_backends, selected_workloads):
                 command = bench_command(
                     repo_root,
                     bench_bin,
                     case["backend"],
+                    case["workload"],
                     CasePaths(
                         baseline_source_path=case["baseline_source_path"],
                         target_source_path=case["target_source_path"],
                         target_transformed_path=case["target_transformed_path"],
                     ),
+                    args.width,
+                    args.height,
+                    args.flush_interval_rows,
                 )
                 if args.capture_strace_summary:
                     command = [
@@ -791,9 +996,11 @@ def main() -> int:
                 plan_lines.append(
                     "planned_case "
                     f"backend={case['backend']} workload={case['workload']} "
+                    f"label={case['label']} "
                     f"baseline_source_path={case['baseline_source_path']} "
                     f"target_source_path={case['target_source_path']} "
-                    f"target_transformed_path={case['target_transformed_path']}"
+                    f"target_transformed_path={case['target_transformed_path']} "
+                    f"width={args.width} height={args.height} flush_interval_rows={args.flush_interval_rows}"
                 )
                 plan_lines.append(f"planned_command {shell_join(command)}")
             write_case_log(plan_log, "\n".join(plan_lines) + "\n")
@@ -811,6 +1018,9 @@ def main() -> int:
                         workload="<setup>",
                         paths=setup_paths,
                         error=f"benchmark binary not found: {bench_bin}",
+                        width=args.width,
+                        height=args.height,
+                        flush_interval_rows=args.flush_interval_rows,
                     )
                 ]
                 status = "FAILED"
@@ -824,6 +1034,9 @@ def main() -> int:
                             bench_bin=bench_bin,
                             backend=backend,
                             workload=workload,
+                            width=args.width,
+                            height=args.height,
+                            flush_interval_rows=args.flush_interval_rows,
                             capture_strace_summary=args.capture_strace_summary,
                             logs_dir=artifacts.logs_dir,
                         )
