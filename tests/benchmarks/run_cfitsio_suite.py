@@ -6,6 +6,7 @@ import csv
 import datetime as dt
 import os
 import pathlib
+import re
 import resource
 import signal
 import shutil
@@ -17,7 +18,6 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from run_thesis_final_suite import (
     build_artifacts,
-    cleanup_environment,
     ensure_run_layout,
     maybe_write_legacy_csv,
     parse_optional_float,
@@ -26,7 +26,6 @@ from run_thesis_final_suite import (
     parse_strace_summary,
     resolve_path,
     shell_join,
-    start_worker,
     utc_iso,
     utc_now,
     write_case_log,
@@ -127,6 +126,13 @@ class ResultRow:
     worker_maxrss_kib: Optional[int] = None
     worker_voluntary_ctx_switches: Optional[int] = None
     worker_involuntary_ctx_switches: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class WorkerIsolation:
+    shm_name: str
+    shm_object_path: str
+    env: Dict[str, str]
 
 
 def default_run_id(ts: dt.datetime) -> str:
@@ -386,12 +392,11 @@ def workload_target_path(backend: str, workload: str) -> str:
     raise ValueError(f"Unsupported backend: {backend}")
 
 
-def backend_env(backend: str) -> Optional[Dict[str, str]]:
-    if backend != "shm_only":
+def backend_env(run_id: str, case: CaseConfig) -> Optional[Dict[str, str]]:
+    isolation = build_worker_isolation(run_id, case)
+    if isolation is None:
         return None
-    env = os.environ.copy()
-    env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
-    return env
+    return isolation.env
 
 
 def case_log_stem(case: CaseConfig) -> str:
@@ -409,6 +414,53 @@ def remove_if_exists(path: str) -> None:
         pass
     except OSError:
         pass
+
+
+def sanitize_shm_token(value: str) -> str:
+    sanitized = re.sub(r"[^A-Za-z0-9]+", "_", value).strip("_")
+    if not sanitized:
+        return "cfitsio"
+    return sanitized[:160].rstrip("_") or "cfitsio"
+
+
+def build_worker_isolation(run_id: str, case: CaseConfig) -> Optional[WorkerIsolation]:
+    if case.backend not in ("tachyon", "shm_only"):
+        return None
+
+    shm_name = f"tachyon_shm_pool_{sanitize_shm_token(f'{run_id}_{case_log_stem(case)}')}"
+    env = os.environ.copy()
+    env["TACHYON_SHM_NAME"] = shm_name
+    if case.backend == "shm_only":
+        env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
+    return WorkerIsolation(
+        shm_name=shm_name,
+        shm_object_path=f"/dev/shm/{shm_name.lstrip('/')}",
+        env=env,
+    )
+
+
+def cleanup_worker_isolation(isolation: WorkerIsolation) -> None:
+    remove_if_exists(isolation.shm_object_path)
+
+
+def start_isolated_worker(
+    repo_root: pathlib.Path,
+    log_path: pathlib.Path,
+    isolation: WorkerIsolation,
+) -> subprocess.Popen:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_fp = log_path.open("w")
+    proc = subprocess.Popen(
+        [str(repo_root / "run_worker.sh")],
+        cwd=str(repo_root),
+        env=isolation.env,
+        stdout=log_fp,
+        stderr=subprocess.STDOUT,
+        preexec_fn=os.setsid,
+    )
+    proc._tachyon_log_fp = log_fp  # type: ignore[attr-defined]
+    time.sleep(1.0)
+    return proc
 
 
 def _maxrss_kib(raw_maxrss: int) -> int:
@@ -747,6 +799,7 @@ def result_row_from_parsed(
 def run_single(
     repo_root: pathlib.Path,
     bench_bin: pathlib.Path,
+    run_id: str,
     case: CaseConfig,
     args: argparse.Namespace,
     logs_dir: pathlib.Path,
@@ -756,7 +809,8 @@ def run_single(
     remove_if_exists(target_path)
 
     worker_proc: Optional[subprocess.Popen] = None
-    extra_env = backend_env(case.backend)
+    isolation = build_worker_isolation(run_id, case)
+    extra_env = backend_env(run_id, case)
     log_stem = case_log_stem(case)
     worker_log = logs_dir / f"{log_stem}.worker.log"
     stdout_log = logs_dir / f"{log_stem}.stdout.log"
@@ -799,8 +853,10 @@ def run_single(
             "--overwrite",
         ]
         if case.backend in ("tachyon", "shm_only"):
-            cleanup_environment(repo_root)
-            worker_proc = start_worker(repo_root, worker_log, env=extra_env)
+            if isolation is None or extra_env is None:
+                raise RuntimeError(f"missing worker isolation for backend {case.backend}")
+            cleanup_worker_isolation(isolation)
+            worker_proc = start_isolated_worker(repo_root, worker_log, isolation)
             if worker_proc.poll() is not None:
                 row = failed_row(
                     timestamp,
@@ -901,6 +957,8 @@ def run_single(
                 "command": actual_cmd,
                 "returncode": None if proc is None else proc.returncode,
                 "target_path": target_path,
+                "worker_shm_name": None if isolation is None else isolation.shm_name,
+                "worker_shm_object_path": None if isolation is None else isolation.shm_object_path,
                 "sync_strategy": case_sync_strategy(case.workload, case.flush_interval_ops),
                 "config": {
                     "image_bytes": case.image_bytes,
@@ -1257,6 +1315,7 @@ def main() -> int:
                     row = run_single(
                         repo_root=repo_root,
                         bench_bin=bench_bin,
+                        run_id=artifacts.run_id,
                         case=case,
                         args=args,
                         logs_dir=artifacts.logs_dir,
