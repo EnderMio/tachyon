@@ -1,6 +1,6 @@
 # PROJECT_STATUS
 
-更新时间: 2026-03-09 13:30 CST
+更新时间: 2026-03-09 13:38 CST
 状态: YELLOW（`H6.b.2.1` 已验收通过并给出 `H6B21_RECOMMENDATION=READY_FOR_H6B2_PRE`；当前切换 `H6.b.2.pre` 执行并行短窗预检矩阵；`H6.b.2` 最终解锁结论未出，Phase G 继续冻结）
 
 ## 1. 当前结论
@@ -23,6 +23,7 @@
 - 调度策略保持“停止清理易变文件，静态分析先行”，F3 路径已按 `F3.2 -> F3.3 -> F3.4` 顺序完成收口。
 - `src/worker/s3_worker.cpp` 当前规模约 `3099` 行（约 `115 KB`），已判定达到可维护性红线；采用“条件触发拆分”策略：先完成 F1~F3 稳定背压语义，再启动 Phase G 分步拆分。
 - `H6.b.2.1` 已完成验收：单会话观测链路已补齐，`single_session_soak` 短窗补证恢复非零样本（锁等待 `81`、benchmark `9`），并已将 canonical 机审文件回刷到最新补丁结果；当前结论为 `H6B21_RECOMMENDATION=READY_FOR_H6B2_PRE`。
+- 已审阅用户提供的 `/tmp/h6b2_prep_20260308_192329_2646051` 草案目录；其中 `lane_plan.csv` 作为时长唯一事实源、对象存储可达性 preflight、per-lane quartet 产物、`decision_keys.allowlist`、`THRESHOLD_PROFILE_ID` 与 `BLOCKED_ENV` 回流模板等要点，已被吸收进 `H6.b.2.pre / H6.b.2.b` 当前调度口径。
 - F3.2 已完成静态分析验收：已确认 `notify_open` 缺失的首要风险为“Shim/Worker 双写 gate_state + marker 语义不统一”，并沉淀出最小修复建议（skip 原因可观测 + Shim 补齐统一 `notify_open` marker + 配置边界校验）。
 - F3.3.a 已通过：复现命令已固化，连续 3 轮均稳定观测到 `event=enter_throttled + event=timeout`，且命令层面无 `Bad file descriptor`/`SyntaxError`。
 - F3.3.b 已通过：已在同轮补齐 `event=notify_open + event=enter_throttled + event=timeout`，并提供 `used_pages: >=high -> <low` 穿越证据。
@@ -1867,3 +1868,21 @@
   - canonical 证据刷新已成为 `H6.b.2` 收尾刚性步骤；若后续 smoke 结果写入非 canonical 前缀，必须先回刷再申请放行。
 - 架构知识沉淀：
   - 已将“单会话 benchmark 补样、lock_wait fallback 采样、canonical 证据原子回刷”追加到 `DESIGN.md`，作为 `H6.b.2` 后续轮次固定契约。
+
+## 128. 本轮 Supervisor 规划修订记录（2026-03-09 13:38 CST）
+- `TASK.md` 尾部检查结果：当前无新一轮 Worker/Validator 追加反馈；上一轮 `H6.b.2.1` 的验收结论保持不变，仍以 `READY_FOR_H6B2_PRE` 为当前已知最优结论。
+- 草案评估来源：已审阅 `/tmp/h6b2_prep_20260308_192329_2646051` 下 `01~06` 六份草案，结论为“可直接吸收约束 70%，需按现有总线口径裁剪 30%”。
+- 直接采纳项：
+  - `H6.b.2.pre` 默认 `4 lanes x 3600s`，若时长异构则强制输出 `/tmp/h6b2pre_lane_plan.csv` 作为唯一时长事实源。
+  - preflight 新增对象存储可达性与脚本可执行性检查；lane 证据固定为 `window/decision/metrics/status` 四件套。
+  - 新增 `/tmp/h6b2pre_decision_keys.allowlist`，便于 Validator 做白名单/漏键/多键快检。
+  - `H6.b.2.b` 终局判定强制回填 `THRESHOLD_PROFILE_ID` 与 `THRESHOLD_DIFF_NOTE`，并固定三分流优先级 `BLOCKED_ENV > KEEP_BLOCKED > UNLOCK_G1`。
+  - 若 `H6.b.2.pre / H6.b.2.b` 命中 `ENOSPC/RC77` 或 `/dev/shm`/S3/`/tmp` 环境阻塞，后续回流任务应套用“环境解阻最小任务”模板，不得直接扩展为业务代码返工。
+- 裁剪/不直接采纳项：
+  - 草案中的 `H6.b.2.pre` 18 键 `decision` 与 `READY_FOR_H6B2B` 枚举未直接采用；当前仓库继续维持“`decision` 10 键 + `machine_assert/schema_check/lane_matrix` 承载扩展细节”的口径，以避免再次引入 schema 漂移。
+  - 原因：`H6.b.2.a` 仍是 `pre` 与 `b` 之间的独立必经节点，因此 `pre` 任务只能给出 `READY_FOR_H6B2_A`，不能越级写成 `READY_FOR_H6B2B`。
+- 调度动作：
+  - `PLAN.md` 已细化 `H6.b.2.pre / H6.b.2.b` 文字口径；`TASK.md` 已按采纳后的草案重写，补入 `lane_plan.csv`、per-lane quartet、对象存储 preflight、`decision_keys.allowlist` 与 `BLOCKED_ENV` 分流要求。
+  - `PROJECT_STATUS.md` 本轮保留 YELLOW，不改变阶段结论，只提升 `H6.b.2.pre` 的可执行精度与 Validator 可复算性。
+- 新增风险登记：
+  - `docs/review/H6B_LONG_WINDOW.md` 仍未镜像 `H6.b.2.pre / H6.b.2.b` 新口径；当前视为文档一致性债，不阻塞本轮执行，但应在 `H6.b.2.b` 前补齐。

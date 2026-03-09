@@ -1,6 +1,6 @@
 # DESIGN
 
-更新时间: 2026-03-09 13:30 CST
+更新时间: 2026-03-09 13:38 CST
 
 ## 1. Per-File RW-Lock 基础设施设计沉淀（来自 E1 验收）
 
@@ -853,3 +853,27 @@
 ### 34.4 验证环境语义
 - 共享内存相关短窗在沙箱内可能出现 `shm_open failed: Permission denied`；该现象应优先归因为验证环境限制，而不是脚本功能回退。
 - 涉及 `/dev/shm` 或真实 `shm_open` 的最终复验，必须保留“提权真实环境复跑 + `BLOCKED_ENV` 分流”纪律，避免把环境限制误记为实现失败。
+
+## 35. H6.b.2 预检草案融合契约（来自 `/tmp/h6b2_prep_20260308_192329_2646051` 评审）
+
+### 35.1 `H6.b.2.pre` 可直接吸收的执行约束
+- 并行预检默认口径固定为 `4 lanes x 3600s`；若本轮采用异构时长，必须输出 `/tmp/h6b2pre_lane_plan.csv`，并以其作为唯一时长事实源。
+- `H6.b.2.pre` preflight 除共享内存与 `/tmp` 探针外，必须补齐对象存储可达性与脚本可执行性检查，避免“运行面先天缺损却进入功能判定”。
+- 每个 lane 的证据最小集合固定为四件套：`window.out`、`decision.out`、`metrics.out`、`status.out`；矩阵汇总不得只保留单一 summary，而丢失 lane 级原始证据。
+- `decision_keys.allowlist` 应与 `schema_check` 同轮生成，供 Validator 快速执行“多余键/漏键/重复键”核对。
+
+### 35.2 `H6.b.2.pre` 未直接采纳的草案项（避免 schema 漂移）
+- 草案建议的 18 键 `H6B2PRE_*` 决策文件未直接落地；当前仓库继续采用“`decision.out` 固定 10 键 + `machine_assert/lane_matrix/allowlist` 承载扩展观测”的模式。
+- 草案建议的 `READY_FOR_H6B2B` 也未直接采纳；因为 `H6.b.2.a` 仍是 `pre` 与 `b` 之间的独立切换节点，`pre` 的最高正向结论只能是 `READY_FOR_H6B2_A`。
+
+### 35.3 `H6.b.2.b` 判定模板吸收口径
+- 终局 `36000s` 稳态窗口的判定优先级固定为：`BLOCKED_ENV > KEEP_BLOCKED > UNLOCK_G1`，禁止在多条件并发命中时按实现偶然顺序落结论。
+- `H6.b.2.b` 的 `decision.out` 必须回填：
+  - `THRESHOLD_PROFILE_ID`
+  - `THRESHOLD_DIFF_NOTE`
+- 推荐阈值配置名固定引用 `DESIGN.md` 第 `11.1` 节，默认 profile 可记为 `H0_SLO_V1`；若本轮阈值与 `11.1` 不同，必须在 `THRESHOLD_DIFF_NOTE` 中写明偏离原因。
+- `吞吐` 与 `p50` 属“必采非门禁指标”：必须记录并用于趋势解释，但不得单独触发 `KEEP_BLOCKED`。
+
+### 35.4 `BLOCKED_ENV` 回流契约
+- 若 `H6.b.2.pre` 或 `H6.b.2.b` 命中 `ENOSPC`、`RC77`、`SHM_RW_PROBE_OK=0`、`S3_REACHABLE=0` 或 `TMP_BUDGET_OK=0`，该轮应直接归类 `BLOCKED_ENV`，不得伪装为功能失败。
+- 环境阻塞后的下一轮应优先下发“环境解阻最小任务”，且默认禁止修改 `src/**`；只有环境问题排净后，才允许返回功能性长窗审计主线。

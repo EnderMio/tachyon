@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-03-09 13:30 CST
+更新时间: 2026-03-09 13:38 CST
 
 ## 状态图例
 - `[ ]` 待执行
@@ -10,7 +10,7 @@
 
 ## 当前关键路径（P0）
 - `H1.2.e.2` 根因闭环、`H2` 测试侧收敛与 `H1.3.b` 证据收口已完成（`dc3ef20` 已原子提交 CRC 写前失效补丁）。
-- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4(已完成, timeout=lease=500ms + 20/20通过 + timeout命中0) -> H5.a/H5.b/H5.c(已完成) -> H5.d/H5.e(已完成) -> H5.f(已完成:SEAL_PATCH_VERIFIED) -> H5.g(已完成:NON_ENV_CONSTANTS_LOCKED) -> H5.g.1(已完成:COMMITTED/f7ad573) -> H5.i(已完成:FORMAL_POC/c77df15) -> H5.h(已完成:TEST_REVIEW/75914a1) -> H5.j(已完成:CONTENT_ASSERT/475e298) -> H5.k(已完成:REQUEST_CONTEXT_BIND/d0ee25f) -> H5.l(已完成:STRESS_MARKER_GATE/ea8343b) -> H6.a(已完成:SHORT_WINDOW_AUDIT/a4202cb) -> H6.b(稳定性门禁) -> H6.c(unit/internal/integration/benchmark 统一规划与评估) -> J3(benchmarks 评估与报告)`（`H6.b.2.0` 已完成并达成单次连续 `36008s`；`H6.b.2.1` 已完成并补齐单会话观测链路/非零样本硬门禁/canonical 证据刷新；当前执行 `H6.b.2.pre`：并行短窗预检矩阵）
+- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4(已完成, timeout=lease=500ms + 20/20通过 + timeout命中0) -> H5.a/H5.b/H5.c(已完成) -> H5.d/H5.e(已完成) -> H5.f(已完成:SEAL_PATCH_VERIFIED) -> H5.g(已完成:NON_ENV_CONSTANTS_LOCKED) -> H5.g.1(已完成:COMMITTED/f7ad573) -> H5.i(已完成:FORMAL_POC/c77df15) -> H5.h(已完成:TEST_REVIEW/75914a1) -> H5.j(已完成:CONTENT_ASSERT/475e298) -> H5.k(已完成:REQUEST_CONTEXT_BIND/d0ee25f) -> H5.l(已完成:STRESS_MARKER_GATE/ea8343b) -> H6.a(已完成:SHORT_WINDOW_AUDIT/a4202cb) -> H6.b(稳定性门禁) -> H6.c(unit/internal/integration/benchmark 统一规划与评估) -> J3(benchmarks 评估与报告)`（`H6.b.2.0` 已完成并达成单次连续 `36008s`；`H6.b.2.1` 已完成并补齐单会话观测链路/非零样本硬门禁/canonical 证据刷新；当前执行 `H6.b.2.pre`：采用 `/tmp/h6b2_prep_20260308_192329_2646051` 草案收敛后的并行短窗预检矩阵）
 - `G1/G2/G3` 维持门禁冻结（`H6` 稳定性窗口尚未完成；需通过 `H6.a/H6.b` 后再评估解锁，`unit/internal integration` 与 `benchmarks` 评估后置）
 
 ## Phase A: 基线稳定性（已完成）
@@ -133,9 +133,9 @@
     - [!] H6.b.2: 在 `H6.b.1.b` 后补齐单次连续 10 小时窗口（目标 `36000s`），用于最终稳定性复核与解锁确认（仅 `H6.b.2` 可形成 `UNLOCK_G1` 结论）。（阻塞：终局 10h 解锁结论未出；`H6.b.2.1` 已验收通过并给出 `H6B21_RECOMMENDATION=READY_FOR_H6B2_PRE`；当前入口：`H6.b.2.pre`）
       - [x] H6.b.2.0: 夜间无人值守快跑入口：先补强 10h 稳定性统计与 benchmark 指标（可机审键 + 产物路径 + heartbeat），随后直接发起单次连续 `36000s` 单会话审计并留存启动证据（PID/开始时间/预计结束时间）。（已完成：启动证据齐全、`H6B20_RECOMMENDATION=RUNNING_10H`、最终窗口 `H6B2_WINDOW_DURATION_SEC=36008`）
       - [x] H6.b.2.1: 单会话观测链路补齐与硬门禁：在不改 `src/**` 前提下修复 `single_session_soak` 统计采集源，确保 `lock_wait_sample_count>0` 且 `bench_sample_count>0`；新增硬门禁“任一样本为 0 则 `KEEP_BLOCKED`”，并用短窗 + 单次 10h 启动复验产出可机审证据。（已完成：短窗补证后锁样本 `81`、bench 样本 `9`，canonical 证据回刷后 `H6B21_RECOMMENDATION=READY_FOR_H6B2_PRE`）
-      - [ ] H6.b.2.pre: 并行预检矩阵（提速门禁）：在隔离执行面并行运行多 lane 短窗（建议 `4 lane x 45~90min`，单 lane 仍保持“单 worker + 单 SHM + 不重置”），并完成敏感性 lanes（锁超时/租约、背压水位、重试参数）；仅用于“是否进入终局 10h 稳态审计”判定，不得直接形成解锁结论。
+      - [ ] H6.b.2.pre: 并行预检矩阵（提速门禁）：在隔离执行面并行运行多 lane 短窗（默认 `4 lanes x 3600s`；若异构时长则 `lane_plan.csv` 为唯一时长来源），单 lane 仍保持“单 worker + 单 SHM + 不重置”，并完成敏感性 lanes（锁超时/租约、背压水位、重试参数）；preflight 必须补齐对象存储可达性，输出 per-lane quartet（`window/decision/metrics/status`）与 `decision_keys.allowlist`；若命中 `ENOSPC/RC77` 或共享内存/对象存储不可达，只允许得出 `BLOCKED_ENV` 并回流环境解阻任务；仅用于“是否进入终局 10h 稳态审计”判定，不得直接形成解锁结论。
       - [ ] H6.b.2.a: 执行模型切换落地：`H6.b.2` 正式运行必须使用“单 worker + 单 SHM + 全程不重置”单会话模式；“循环短测矩阵”仅保留为 preflight，不得作为最终通过判据。
-      - [ ] H6.b.2.b: 在 `H6.b.2.pre` 与 `H6.b.2.a` 通过后执行单次连续 `36000s` 稳态窗口（大文件顺序、随机写+seek、混合负载、回稳观测），以长尾延迟为主目标输出 `p95/p99/波动率/timeout_rate/retry_success_rate` 判定，并给出 `UNLOCK_G1|KEEP_BLOCKED|BLOCKED_ENV`。
+      - [ ] H6.b.2.b: 在 `H6.b.2.pre` 与 `H6.b.2.a` 通过后执行单次连续 `36000s` 稳态窗口（大文件顺序、随机写+seek、混合负载、回稳观测），以长尾延迟为主目标输出 `p95/p99/波动率/timeout_rate/retry_success_rate` 判定，并给出 `UNLOCK_G1|KEEP_BLOCKED|BLOCKED_ENV`；`decision` 必须回填 `THRESHOLD_PROFILE_ID` / `THRESHOLD_DIFF_NOTE`，且优先级固定为 `BLOCKED_ENV > KEEP_BLOCKED > UNLOCK_G1`。
       - [ ] H6.b.2.c: 故障注入扩展窗口（建议 `7200s`）：执行缺失 key/背压触发释放/CRC 负例等混沌项，验证 fail-fast 与恢复可控；该窗口单独出结论，不参与 `UNLOCK_G1` 判定。
       - [ ] H6.b.2.d: 决策收口：最终结论仅允许 `UNLOCK_G1|KEEP_BLOCKED|BLOCKED_ENV`；任一 `ENOSPC` 直接归类 `BLOCKED_ENV`；结论必须附机审文件与可复算指标。
   - [ ] H6.c: 统一测试体系评估与收口（规划前置、执行后置）：规划与补证前置到 `H6.b.1.b.5.a/H6.b.1.b.5.b`，在 `H6.b` 后完成 `unit/internal/integration/benchmark` 执行评估与覆盖缺口闭环。（不单独阻塞本轮 `H6.b.1`，但其规划产出是 `H6.b.1.b.5` 前置输入）

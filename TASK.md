@@ -1,52 +1,89 @@
 # 当前任务 (Task)
 
 ## 任务背景
-`PLAN.md` 当前执行节点为 `H6.b.1.b.5.a`。
-根据人类闸门，本轮将原先分散在后置阶段的测试体系规划前置：先对 `unit/internal/integration/scripts/benchmark` 做统一盘点与分层门禁设计，再进入 `H6.b.1.b.5` 的具体加固实施。
-目标是形成可机审、可复算、可执行的“全测试统一蓝图”，避免继续出现“局部脚本通过但整体覆盖断层”的风险。
+`PLAN.md` 当前入口为 `H6.b.2.pre`。上一轮 `H6.b.2.1` 已完成并通过补证收口：单会话锁等待样本与 benchmark 样本均已恢复为非零，canonical 机审链已回刷到最新补丁结果，最终结论为 `H6B21_RECOMMENDATION=READY_FOR_H6B2_PRE`。
+本轮在现有主线基础上吸收了 `/tmp/h6b2_prep_20260308_192329_2646051` 中可复用草案：默认采用 `4 lanes x 3600s` 的并行短窗预检矩阵；若时长异构，则必须输出 `lane_plan.csv` 作为唯一时长事实源；lane 级证据需固定为 `window/decision/metrics/status` 四件套；preflight 需补齐对象存储可达性与脚本可执行性检查。本轮目标仍仅是判断是否进入 `H6.b.2.a / H6.b.2.b`，不得直接产出 `UNLOCK_G1`。
 
 ## 执行步骤
-1. 仅在允许边界内完成“全测试资产盘点 + 覆盖映射”（不改业务代码、不改测试逻辑）：
-   - 盘点 `tests/unit`、`tests/internal`、`tests/integration`、`tests/scripts`、`tests/benchmarks`。
-   - 输出每类测试的目标语义、执行依赖（如 S3/提权）、当前门禁位置与风险盲区。
-2. 产出统一覆盖矩阵（可机审）：
-   - 维度至少包含：`接口语义一致性`、`并发时序`、`恢复语义`、`环境依赖`、`性能/长尾`。
-   - 每个维度必须标注“已有覆盖/缺口/P0-P2 优先级/责任入口任务”。
-3. 设计分层门禁与执行层级（可落地命令集）：
-   - 至少定义 `PR 快速层`、`预合并层`、`长窗稳定层`、`发布层`。
-   - 每层给出最小命令集合、通过阈值、阻塞条件与升级路径。
-4. 输出 `H6.b.1.b.5` 的实施输入清单：
-   - 明确本轮后续要先落地哪些断言（尤其 `access/stat/open/read` 一致性）与哪些边界场景。
-   - 给出分批次执行顺序，避免一次性大改导致审计失焦。
-5. 产出证据文件（全部必交）：
-   - `/tmp/h6b1b5a_git_status_pre.out`
-   - `/tmp/h6b1b5a_diff_name_pre.out`
-   - `/tmp/h6b1b5a_test_inventory.out`
-   - `/tmp/h6b1b5a_coverage_matrix.out`
-   - `/tmp/h6b1b5a_gate_policy.out`
-   - `/tmp/h6b1b5a_rollout_plan.out`
-   - `/tmp/h6b1b5a_git_status_post.out`
-   - `/tmp/h6b1b5a_diff_name_post.out`
-   - `/tmp/h6b1b5a_decision.out`
-6. 决策文件 `/tmp/h6b1b5a_decision.out` 仅允许以下 6 键且各 1 次：
-   - `H6B1B5A_PATCH_APPLIED=<0|1>`
-   - `H6B1B5A_TEST_INVENTORY_OK=<0|1>`
-   - `H6B1B5A_UNIFIED_MATRIX_OK=<0|1>`
-   - `H6B1B5A_GATE_POLICY_OK=<0|1>`
-   - `H6B1B5A_READY_FOR_H6B1B5=<0|1>`
-   - `H6B1B5A_RECOMMENDATION=<READY_FOR_H6B1B5|KEEP_BLOCKED|BLOCKED_ENV>`
-7. 更新文档：
-   - 新增或更新 `docs/review/H6_TEST_UNIFIED_PLAN.md`（统一蓝图正文）。
-   - 在 `docs/review/H6B_LONG_WINDOW.md` 追加 `H6.b.1.b.5.a` 小节（摘要 + 结论）。
+1. 执行 preflight 与边界快照（共享内存相关真实运行保持提权执行），并落地：
+   - `/tmp/h6b2pre_git_status_pre.out`
+   - `/tmp/h6b2pre_diff_name_pre.out`
+   - `/tmp/h6b2pre_preflight.out`（至少包含：`TACHYON_LOCK_OBS_ENABLE` 实值、`/dev/shm` 可写探针、`df -h /tmp`、CPU 并行度探针、对象存储可达性、目标脚本可执行性）
+2. 先做静态盘点，再确定 lane 设计（禁止拍脑袋新增核心参数语义）：
+   - 输出 `/tmp/h6b2pre_lane_inventory.out`，列出本轮实际采用的 lane 名称、隔离标识（`RUN_ID`/`SHM_NAME`）、环境变量覆盖项、以及对应敏感性目的；
+   - 固定输出 `/tmp/h6b2pre_lane_plan.csv` 作为时长事实源，默认 4 行：`baseline`、`lock_sensitivity`、`backpressure_sensitivity`、`retry_sensitivity`，每行至少包含 `lane_id,target_sec`；
+   - 默认每 lane `3600s`；若实际采用异构时长或经人类闸门缩短，`lane_plan.csv` 必须反映真实目标时长；
+   - 若某敏感性维度在现有脚本暴露面上不可配置，必须在 inventory 中显式标记 `UNSUPPORTED_KNOB`，并在结论中计入 blocker；不得为此修改 `src/**`。
+3. 在不改 `src/**` 前提下复用/补齐 `tests/scripts/**` 的最小执行封装，并完成并行短窗预检矩阵：
+   - 每个 lane 必须保持“单 worker + 单 SHM + lane 内不重置”的单会话模式；
+   - 每个 lane 必须输出独立证据四件套：
+     - `/tmp/h6b2pre_lane_<lane_id>_window.out`
+     - `/tmp/h6b2pre_lane_<lane_id>_decision.out`
+     - `/tmp/h6b2pre_lane_<lane_id>_metrics.out`
+     - `/tmp/h6b2pre_lane_<lane_id>_status.out`
+   - 所有 lane 都必须保留 `lock_wait` / `bench` / `timeout` / `recommendation` 关键摘要，且产物前缀不得串线；
+   - 若任一 lane 命中 `ENOSPC`、`RC77` 或 `/dev/shm`/S3/`/tmp` 环境阻塞，只允许收敛到 `BLOCKED_ENV`，不得在本轮擅自扩展为业务代码返工。
+4. 生成矩阵汇总与机审结论：
+   - `/tmp/h6b2pre_lane_matrix.tsv`（每个 lane 一行，至少包含：`lane`、`target_sec`、`rc`、`lock_sample_count`、`bench_sample_count`、`timeout_or_fail_count`、`recommendation`、`artifact_prefix`）
+   - `/tmp/h6b2pre_metrics_aggregate.out`
+   - `/tmp/h6b2pre_machine_assert.out`
+   - `/tmp/h6b2pre_decision_keys.allowlist`（严格列出本轮 `decision.out` 允许出现的 10 个键名）
+   - `/tmp/h6b2pre_decision.out`（严格仅以下 10 键且各 1 次）：
+     - `H6B2PRE_PATCH_APPLIED=<0|1>`
+     - `H6B2PRE_BASELINE_OK=<0|1>`
+     - `H6B2PRE_LANE_COUNT=<non-negative integer>`
+     - `H6B2PRE_PASS_COUNT=<non-negative integer>`
+     - `H6B2PRE_SENSITIVITY_OK=<0|1>`
+     - `H6B2PRE_ARTIFACTS_OK=<0|1>`
+     - `H6B2PRE_ENV_BLOCKED=<0|1>`
+     - `H6B2PRE_BLOCKER_COUNT=<non-negative integer>`
+     - `H6B2PRE_READY_FOR_H6B2_A=<0|1>`
+     - `H6B2PRE_RECOMMENDATION=<READY_FOR_H6B2_A|KEEP_BLOCKED|BLOCKED_ENV>`
+   - `/tmp/h6b2pre_schema_check.out`（10 键结构检查 + allowlist 校验 + 必交证据可读性检查）
+5. 输出 post 快照并在反馈区回填流程字段：
+   - `/tmp/h6b2pre_git_status_post.out`
+   - `/tmp/h6b2pre_diff_name_post.out`
 
 ## 验收标准
-- [ ] 必交证据文件齐全且可读。
-- [ ] `/tmp/h6b1b5a_decision.out` 仅 6 键且各 1 次，键名与枚举值严格匹配。
-- [ ] 若 `H6B1B5A_RECOMMENDATION=READY_FOR_H6B1B5`，则前 5 键必须全部为 `1`。
-- [ ] `docs/review/H6_TEST_UNIFIED_PLAN.md` 已形成可执行的统一测试蓝图。
-- [ ] `docs/review/H6B_LONG_WINDOW.md` 已追加 `H6.b.1.b.5.a`，且结论与决策文件一致。
-- [ ] 修改边界满足：仅允许 `docs/review/H6_TEST_UNIFIED_PLAN.md`、`docs/review/H6B_LONG_WINDOW.md` 与 `TASK.md` 反馈区。
-- [ ] Worker 反馈区必须回填：`PATCH_APPLIED/COMMIT_CREATED/COMMIT_HASH/SEAL_MODE/CARRYOVER_FILES/RELEASE_DECISION`。
+- [ ] 必交证据文件齐全且可读：
+  - `/tmp/h6b2pre_git_status_pre.out`
+  - `/tmp/h6b2pre_diff_name_pre.out`
+  - `/tmp/h6b2pre_preflight.out`
+  - `/tmp/h6b2pre_lane_inventory.out`
+  - `/tmp/h6b2pre_lane_plan.csv`
+  - `/tmp/h6b2pre_lane_matrix.tsv`
+  - `/tmp/h6b2pre_metrics_aggregate.out`
+  - `/tmp/h6b2pre_machine_assert.out`
+  - `/tmp/h6b2pre_decision_keys.allowlist`
+  - `/tmp/h6b2pre_decision.out`
+  - `/tmp/h6b2pre_schema_check.out`
+  - `/tmp/h6b2pre_git_status_post.out`
+  - `/tmp/h6b2pre_diff_name_post.out`
+- [ ] `/tmp/h6b2pre_decision.out` 严格仅含 10 键且各 1 次，且键集与 `/tmp/h6b2pre_decision_keys.allowlist` 完全一致。
+- [ ] 每个 lane 均存在独立 `window/decision/metrics/status` 四件套，且 lane 前缀不串线。
+- [ ] `H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A` 时必须同时满足：
+  - `H6B2PRE_PATCH_APPLIED=1`
+  - `H6B2PRE_BASELINE_OK=1`
+  - `H6B2PRE_LANE_COUNT>=4`
+  - `H6B2PRE_PASS_COUNT=H6B2PRE_LANE_COUNT`
+  - `H6B2PRE_SENSITIVITY_OK=1`
+  - `H6B2PRE_ARTIFACTS_OK=1`
+  - `H6B2PRE_ENV_BLOCKED=0`
+  - `H6B2PRE_BLOCKER_COUNT=0`
+  - `H6B2PRE_READY_FOR_H6B2_A=1`
+- [ ] 若 `H6B2PRE_RECOMMENDATION=BLOCKED_ENV`，必须满足 `H6B2PRE_ENV_BLOCKED=1`，且阻塞证据可追溯到 `ENOSPC`、`RC77`、`/dev/shm` 不可写、对象存储不可达或 `/tmp` 预算不足中的至少一项。
+- [ ] 修改边界：允许修改 `tests/scripts/**` 与必要 `docs/review/**`；禁止修改 `src/**`、`CMakeLists.txt`、`tests/CMakeLists.txt`、`tachyon.env`。
+- [ ] 本轮结论仅用于判断是否进入 `H6.b.2.a / H6.b.2.b`；不得直接给出 `UNLOCK_G1`。
+- [ ] 反馈区必须回填以下字段（键名固定）：
+  - `PATCH_APPLIED=<0|1>`
+  - `COMMIT_CREATED=<0|1>`
+  - `COMMIT_HASH=<hash|N/A>`
+  - `SEAL_MODE=<NONE|SPLIT_COMMIT|ANNOTATED_SEAL>`
+  - `CARRYOVER_FILES=<comma-separated|NONE>`
+  - `RELEASE_DECISION=<COMMITTED|SEALED_BLOCKED|BLOCKED_ENV|BLOCKED_SPEC>`
+- [ ] 回填一致性规则：
+  - 若 `COMMIT_CREATED=1`，则 `COMMIT_HASH` 必须有效且 `SEAL_MODE=NONE`；
+  - 若 `COMMIT_CREATED=0` 且 `PATCH_APPLIED=1`，则 `SEAL_MODE!=NONE` 且 `CARRYOVER_FILES!=NONE`。
 
 ---
 ## Worker 反馈区
