@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence
+
+from run_thesis_final_suite import (
+    build_artifacts,
+    cleanup_environment,
+    ensure_run_layout,
+    parse_optional_float,
+    parse_optional_int,
+    parse_result_line,
+    parse_strace_summary,
+    resolve_path,
+    run_cmd,
+    shell_join,
+    start_worker,
+    stop_worker,
+    utc_iso,
+    utc_now,
+    write_case_log,
+    write_env_summary,
+    write_json,
+)
+
+
+WORKLOADS = ("pipeline_transform",)
+BACKENDS = ("native_posix", "shm_only", "tachyon")
+MIB_BYTES = 1024 * 1024
+LEGACY_LABEL_BY_BACKEND = {
+    "native_posix": "NativeDisk",
+    "shm_only": "Tachyon",
+    "tachyon": "Tachyon",
+}
+LEGACY_RESULT_RE = re.compile(
+    r"^\[FITS-Bench\]\[(?P<label>[^\]]+)\] "
+    r"image=(?P<image_mib>\d+(?:\.\d+)?) MiB, "
+    r"write=(?P<write_seconds>\d+(?:\.\d+)?) s, "
+    r"read\+transform=(?P<read_transform_seconds>\d+(?:\.\d+)?) s, "
+    r"total=(?P<elapsed_seconds>\d+(?:\.\d+)?) s, "
+    r"pipeline-throughput=(?P<throughput_mib_per_s>\d+(?:\.\d+)?) MiB/s, "
+    r"checksum=(?P<checksum>\d+)$"
+)
+LEGACY_SPEEDUP_RE = re.compile(
+    r"^\[FITS-Bench\] Relative speedup \(Native/Tachyon\): "
+    r"(?P<relative_speedup>\d+(?:\.\d+)?)x$"
+)
+
+
+@dataclass
+class CasePaths:
+    baseline_source_path: str
+    target_source_path: str
+    target_transformed_path: str
+
+
+@dataclass
+class ResultRow:
+    timestamp_utc: str
+    backend: str
+    workload: str
+    mode: str
+    baseline_source_path: str
+    target_source_path: str
+    target_transformed_path: str
+    result_parser: str
+    elapsed_seconds: Optional[float]
+    write_seconds: Optional[float]
+    read_transform_seconds: Optional[float]
+    transfer_bytes: Optional[int]
+    logical_write_bytes: Optional[int]
+    throughput_mib_per_s: Optional[float]
+    image_mib: Optional[float]
+    checksum: Optional[int]
+    relative_speedup: Optional[float]
+    strace_capture_status: Optional[str]
+    strace_total_calls: Optional[int]
+    strace_total_errors: Optional[int]
+    status: str
+    error: str
+
+
+def default_run_id(ts: dt.datetime) -> str:
+    return f"fits-real-world-suite-{ts.strftime('%Y%m%dT%H%M%SZ')}"
+
+
+def parse_backends(raw: str) -> List[str]:
+    selected: List[str] = []
+    seen = set()
+    for token in raw.split(","):
+        backend = token.strip()
+        if not backend:
+            continue
+        if backend not in BACKENDS:
+            raise argparse.ArgumentTypeError(
+                f"Unsupported backend '{backend}'. Expected one of: {', '.join(BACKENDS)}"
+            )
+        if backend not in seen:
+            selected.append(backend)
+            seen.add(backend)
+    if not selected:
+        raise argparse.ArgumentTypeError("At least one backend must be selected.")
+    return selected
+
+
+def parse_workloads(raw: str) -> List[str]:
+    selected: List[str] = []
+    seen = set()
+    for token in raw.split(","):
+        workload = token.strip()
+        if not workload:
+            continue
+        if workload not in WORKLOADS:
+            raise argparse.ArgumentTypeError(
+                f"Unsupported workload '{workload}'. Expected one of: {', '.join(WORKLOADS)}"
+            )
+        if workload not in seen:
+            selected.append(workload)
+            seen.add(workload)
+    if not selected:
+        raise argparse.ArgumentTypeError("At least one workload must be selected.")
+    return selected
+
+
+def case_paths(backend: str, workload: str) -> CasePaths:
+    baseline_source_path = f"/tmp/fits_real_world_{workload}_baseline.fits"
+    if backend == "native_posix":
+        target_source_path = f"/tmp/fits_real_world_{workload}_native_posix.fits"
+    elif backend == "shm_only":
+        target_source_path = f"/tachyon/fits_real_world_{workload}_shm_only.fits"
+    elif backend == "tachyon":
+        target_source_path = f"/tachyon/fits_real_world_{workload}_tachyon.fits"
+    else:
+        raise ValueError(f"Unsupported backend: {backend}")
+    return CasePaths(
+        baseline_source_path=baseline_source_path,
+        target_source_path=target_source_path,
+        target_transformed_path=f"{target_source_path}.xform.fits",
+    )
+
+
+def backend_env(backend: str) -> Optional[Dict[str, str]]:
+    if backend != "shm_only":
+        return None
+    env = os.environ.copy()
+    env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
+    return env
+
+
+def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dict[str, str]]:
+    cases: List[Dict[str, str]] = []
+    for workload in workloads:
+        for backend in backends:
+            paths = case_paths(backend, workload)
+            cases.append(
+                {
+                    "backend": backend,
+                    "workload": workload,
+                    "baseline_source_path": paths.baseline_source_path,
+                    "target_source_path": paths.target_source_path,
+                    "target_transformed_path": paths.target_transformed_path,
+                }
+            )
+    return cases
+
+
+def case_log_stem(backend: str, workload: str) -> str:
+    return f"{backend}_{workload}"
+
+
+def remove_if_exists(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def result_columns() -> List[str]:
+    return [
+        "timestamp_utc",
+        "backend",
+        "workload",
+        "mode",
+        "baseline_source_path",
+        "target_source_path",
+        "target_transformed_path",
+        "result_parser",
+        "elapsed_seconds",
+        "write_seconds",
+        "read_transform_seconds",
+        "transfer_bytes",
+        "logical_write_bytes",
+        "throughput_mib_per_s",
+        "image_mib",
+        "checksum",
+        "relative_speedup",
+        "strace_capture_status",
+        "strace_total_calls",
+        "strace_total_errors",
+        "status",
+        "error",
+    ]
+
+
+def row_to_csv(row: ResultRow) -> List[Any]:
+    return [
+        row.timestamp_utc,
+        row.backend,
+        row.workload,
+        row.mode,
+        row.baseline_source_path,
+        row.target_source_path,
+        row.target_transformed_path,
+        row.result_parser,
+        "" if row.elapsed_seconds is None else f"{row.elapsed_seconds:.6f}",
+        "" if row.write_seconds is None else f"{row.write_seconds:.6f}",
+        "" if row.read_transform_seconds is None else f"{row.read_transform_seconds:.6f}",
+        "" if row.transfer_bytes is None else str(row.transfer_bytes),
+        "" if row.logical_write_bytes is None else str(row.logical_write_bytes),
+        "" if row.throughput_mib_per_s is None else f"{row.throughput_mib_per_s:.6f}",
+        "" if row.image_mib is None else f"{row.image_mib:.6f}",
+        "" if row.checksum is None else str(row.checksum),
+        "" if row.relative_speedup is None else f"{row.relative_speedup:.6f}",
+        "" if row.strace_capture_status is None else row.strace_capture_status,
+        "" if row.strace_total_calls is None else str(row.strace_total_calls),
+        "" if row.strace_total_errors is None else str(row.strace_total_errors),
+        row.status,
+        row.error,
+    ]
+
+
+def maybe_write_legacy_csv(output_path: Optional[pathlib.Path], rows: List[ResultRow], canonical_csv: pathlib.Path) -> None:
+    if output_path is None:
+        return
+    if output_path.resolve() == canonical_csv.resolve():
+        return
+    write_csv(output_path, rows)
+
+
+def first_present_int(parsed: Dict[str, str], *keys: str) -> Optional[int]:
+    for key in keys:
+        value = parse_optional_int(parsed, key)
+        if value is not None:
+            return value
+    return None
+
+
+def first_present_float(parsed: Dict[str, str], *keys: str) -> Optional[float]:
+    for key in keys:
+        value = parse_optional_float(parsed, key)
+        if value is not None:
+            return value
+    return None
+
+
+def first_present_str(parsed: Dict[str, str], *keys: str) -> Optional[str]:
+    for key in keys:
+        value = parsed.get(key)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def result_matches_case(parsed: Dict[str, str], backend: str, workload: str) -> bool:
+    parsed_backend = first_present_str(parsed, "backend")
+    parsed_workload = first_present_str(parsed, "workload", "mode")
+    backend_ok = parsed_backend in (None, backend)
+    workload_ok = parsed_workload in (None, workload)
+    return backend_ok and workload_ok
+
+
+def parse_result_line_for_case(stdout: str, backend: str, workload: str) -> Optional[Dict[str, str]]:
+    first_match = parse_result_line(stdout)
+    if first_match and result_matches_case(first_match, backend, workload):
+        return first_match
+
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("RESULT "):
+            continue
+        parsed: Dict[str, str] = {}
+        for token in line.split()[1:]:
+            if "=" not in token:
+                continue
+            key, value = token.split("=", 1)
+            parsed[key] = value
+        if parsed and result_matches_case(parsed, backend, workload):
+            return parsed
+
+    return first_match
+
+
+def parse_legacy_speedup(stdout: str) -> Optional[float]:
+    for line in stdout.splitlines():
+        match = LEGACY_SPEEDUP_RE.match(line.strip())
+        if match:
+            return float(match.group("relative_speedup"))
+    return None
+
+
+def parse_legacy_stdout(stdout: str, backend: str, workload: str) -> Optional[Dict[str, str]]:
+    target_label = LEGACY_LABEL_BY_BACKEND[backend]
+    for line in stdout.splitlines():
+        match = LEGACY_RESULT_RE.match(line.strip())
+        if match is None or match.group("label") != target_label:
+            continue
+        parsed = {
+            "backend": backend,
+            "workload": workload,
+            "mode": workload,
+            "image_mib": match.group("image_mib"),
+            "write_seconds": match.group("write_seconds"),
+            "read_transform_seconds": match.group("read_transform_seconds"),
+            "elapsed_seconds": match.group("elapsed_seconds"),
+            "throughput_mib_per_s": match.group("throughput_mib_per_s"),
+            "checksum": match.group("checksum"),
+        }
+        image_bytes = int(round(float(match.group("image_mib")) * MIB_BYTES))
+        parsed["logical_write_bytes"] = str(image_bytes)
+        parsed["transfer_bytes"] = str(image_bytes * 3)
+        relative_speedup = parse_legacy_speedup(stdout)
+        if relative_speedup is not None and backend in ("tachyon", "shm_only"):
+            parsed["relative_speedup"] = f"{relative_speedup:.6f}"
+        return parsed
+    return None
+
+
+def bench_command(repo_root: pathlib.Path, bench_bin: pathlib.Path, backend: str, paths: CasePaths) -> List[str]:
+    cmd = [str(bench_bin), paths.baseline_source_path, paths.target_source_path]
+    if backend in ("tachyon", "shm_only"):
+        return [str(repo_root / "run_shim.sh"), *cmd]
+    return cmd
+
+
+def actual_command(
+    repo_root: pathlib.Path,
+    bench_bin: pathlib.Path,
+    backend: str,
+    paths: CasePaths,
+    capture_strace_summary: bool,
+    strace_log: pathlib.Path,
+) -> List[str]:
+    cmd = bench_command(repo_root, bench_bin, backend, paths)
+    if not capture_strace_summary:
+        return cmd
+    if shutil.which("strace") is None:
+        raise RuntimeError("strace not found in PATH while --capture-strace-summary is enabled")
+    return ["strace", "-f", "-c", "-o", str(strace_log), "--", *cmd]
+
+
+def failed_row(
+    timestamp: str,
+    backend: str,
+    workload: str,
+    paths: CasePaths,
+    error: str,
+    result_parser: str = "none",
+    elapsed_seconds: Optional[float] = None,
+    strace_summary: Optional[Dict[str, Any]] = None,
+) -> ResultRow:
+    return ResultRow(
+        timestamp_utc=timestamp,
+        backend=backend,
+        workload=workload,
+        mode=workload,
+        baseline_source_path=paths.baseline_source_path,
+        target_source_path=paths.target_source_path,
+        target_transformed_path=paths.target_transformed_path,
+        result_parser=result_parser,
+        elapsed_seconds=elapsed_seconds,
+        write_seconds=None,
+        read_transform_seconds=None,
+        transfer_bytes=None,
+        logical_write_bytes=None,
+        throughput_mib_per_s=None,
+        image_mib=None,
+        checksum=None,
+        relative_speedup=None,
+        strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
+        strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
+        strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+        status="failed",
+        error=error,
+    )
+
+
+def result_row_from_parsed(
+    timestamp: str,
+    backend: str,
+    workload: str,
+    paths: CasePaths,
+    parsed: Dict[str, str],
+    result_parser: str,
+    strace_summary: Optional[Dict[str, Any]],
+) -> ResultRow:
+    logical_write_bytes = first_present_int(parsed, "logical_write_bytes", "image_bytes")
+    image_mib = first_present_float(parsed, "image_mib")
+    if image_mib is None and logical_write_bytes is not None:
+        image_mib = logical_write_bytes / float(MIB_BYTES)
+
+    transfer_bytes = first_present_int(parsed, "transfer_bytes", "pipeline_bytes")
+    if transfer_bytes is None and logical_write_bytes is not None and workload == "pipeline_transform":
+        transfer_bytes = logical_write_bytes * 3
+
+    return ResultRow(
+        timestamp_utc=timestamp,
+        backend=backend,
+        workload=workload,
+        mode=first_present_str(parsed, "mode", "workload") or workload,
+        baseline_source_path=paths.baseline_source_path,
+        target_source_path=paths.target_source_path,
+        target_transformed_path=paths.target_transformed_path,
+        result_parser=result_parser,
+        elapsed_seconds=first_present_float(parsed, "elapsed_seconds", "total_seconds"),
+        write_seconds=first_present_float(parsed, "write_seconds", "write_stage_seconds"),
+        read_transform_seconds=first_present_float(parsed, "read_transform_seconds", "read_stage_seconds"),
+        transfer_bytes=transfer_bytes,
+        logical_write_bytes=logical_write_bytes,
+        throughput_mib_per_s=first_present_float(
+            parsed,
+            "throughput_mib_per_s",
+            "pipeline_throughput_mib_per_s",
+        ),
+        image_mib=image_mib,
+        checksum=first_present_int(parsed, "checksum", "transform_checksum"),
+        relative_speedup=first_present_float(parsed, "relative_speedup", "speedup"),
+        strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
+        strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
+        strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+        status="ok",
+        error="",
+    )
+
+
+def write_csv(path: pathlib.Path, rows: List[ResultRow]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as fp:
+        writer = csv.writer(fp)
+        writer.writerow(result_columns())
+        for row in rows:
+            writer.writerow(row_to_csv(row))
+
+
+def write_manifest(
+    path: pathlib.Path,
+    artifacts: Any,
+    args: argparse.Namespace,
+    bench_bin: pathlib.Path,
+    mode: str,
+    started_at: str,
+    ended_at: str,
+    status: str,
+    exit_code: int,
+    rows: List[ResultRow],
+    backends: Sequence[str],
+    workloads: Sequence[str],
+) -> None:
+    write_json(
+        path,
+        {
+            "run_id": artifacts.run_id,
+            "mode": mode,
+            "status": status,
+            "started_at_utc": started_at,
+            "ended_at_utc": ended_at,
+            "command_line": shell_join(sys.argv),
+            "cwd": os.getcwd(),
+            "output_dir": str(artifacts.output_dir),
+            "result_csv": str(artifacts.result_csv),
+            "legacy_output_csv": None if artifacts.legacy_output_csv is None else str(artifacts.legacy_output_csv),
+            "manifest_path": str(path),
+            "decision_path": str(artifacts.decision_path),
+            "env_summary_path": str(artifacts.env_summary_path),
+            "logs_dir": str(artifacts.logs_dir),
+            "bench_bin": str(bench_bin),
+            "bench_bin_exists": bench_bin.exists(),
+            "bench_entry": "tests/benchmarks/fits_real_world_bench.cpp",
+            "capture_strace_summary": args.capture_strace_summary,
+            "dry_run": args.dry_run,
+            "backends": list(backends),
+            "workloads": list(workloads),
+            "result_columns": result_columns(),
+            "planned_cases": planned_cases(backends, workloads),
+            "result_parser_contract": {
+                "preferred": "RESULT key=value ...",
+                "fallback": "legacy FITS-Bench stdout parser",
+            },
+            "total_cases": len(rows),
+            "failed_cases": sum(1 for row in rows if row.status == "failed"),
+            "exit_code": exit_code,
+        },
+    )
+
+
+def write_decision(
+    path: pathlib.Path,
+    artifacts: Any,
+    total_cases: int,
+    failed_cases: int,
+    mode: str,
+    status: str,
+) -> None:
+    lines = [
+        f"FITS_REAL_WORLD_SUITE_RUN_ID={artifacts.run_id}",
+        f"FITS_REAL_WORLD_SUITE_OUTPUT_DIR={artifacts.output_dir}",
+        f"FITS_REAL_WORLD_SUITE_RESULT_CSV={artifacts.result_csv}",
+        f"FITS_REAL_WORLD_SUITE_TOTAL_CASES={total_cases}",
+        f"FITS_REAL_WORLD_SUITE_FAILED_CASES={failed_cases}",
+        f"FITS_REAL_WORLD_SUITE_MODE={mode}",
+        f"FITS_REAL_WORLD_SUITE_STATUS={status}",
+    ]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def run_single(
+    repo_root: pathlib.Path,
+    bench_bin: pathlib.Path,
+    backend: str,
+    workload: str,
+    capture_strace_summary: bool,
+    logs_dir: pathlib.Path,
+) -> ResultRow:
+    timestamp = utc_iso()
+    paths = case_paths(backend, workload)
+    remove_if_exists(paths.baseline_source_path)
+    remove_if_exists(f"{paths.baseline_source_path}.xform.fits")
+    remove_if_exists(paths.target_source_path)
+    remove_if_exists(paths.target_transformed_path)
+
+    worker_proc: Optional[subprocess.Popen] = None
+    extra_env = backend_env(backend)
+    log_stem = case_log_stem(backend, workload)
+    worker_log = logs_dir / f"{log_stem}.worker.log"
+    stdout_log = logs_dir / f"{log_stem}.stdout.log"
+    stderr_log = logs_dir / f"{log_stem}.stderr.log"
+    command_log = logs_dir / f"{log_stem}.command.txt"
+    metrics_log = logs_dir / f"{log_stem}.metrics.json"
+    strace_log = logs_dir / f"{log_stem}.strace_summary.log"
+    strace_summary: Optional[Dict[str, Any]] = None
+
+    try:
+        if backend in ("tachyon", "shm_only"):
+            cleanup_environment(repo_root)
+            worker_proc = start_worker(repo_root, worker_log, env=extra_env)
+            if worker_proc.poll() is not None:
+                return failed_row(
+                    timestamp,
+                    backend,
+                    workload,
+                    paths,
+                    f"worker exited early with code {worker_proc.returncode}",
+                )
+
+        actual_cmd = actual_command(
+            repo_root=repo_root,
+            bench_bin=bench_bin,
+            backend=backend,
+            paths=paths,
+            capture_strace_summary=capture_strace_summary,
+            strace_log=strace_log,
+        )
+        write_case_log(command_log, shell_join(actual_cmd) + "\n")
+
+        started = time.monotonic()
+        proc = run_cmd(actual_cmd, cwd=repo_root, env=extra_env)
+        elapsed_wall_seconds = time.monotonic() - started
+        write_case_log(stdout_log, proc.stdout)
+        write_case_log(stderr_log, proc.stderr)
+
+        if capture_strace_summary:
+            strace_summary = parse_strace_summary(strace_log)
+
+        result_parser = "none"
+        parsed = parse_result_line_for_case(proc.stdout, backend, workload)
+        if parsed is not None:
+            result_parser = "result_line"
+        else:
+            parsed = parse_legacy_stdout(proc.stdout, backend, workload)
+            if parsed is not None:
+                result_parser = "legacy_stdout"
+
+        write_json(
+            metrics_log,
+            {
+                "backend": backend,
+                "workload": workload,
+                "command": actual_cmd,
+                "returncode": proc.returncode,
+                "baseline_source_path": paths.baseline_source_path,
+                "target_source_path": paths.target_source_path,
+                "target_transformed_path": paths.target_transformed_path,
+                "result_parser": result_parser,
+                "parsed_result": parsed,
+                "strace_summary": strace_summary,
+            },
+        )
+
+        if proc.returncode != 0:
+            return failed_row(
+                timestamp,
+                backend,
+                workload,
+                paths,
+                f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}",
+                result_parser=result_parser,
+                elapsed_seconds=elapsed_wall_seconds,
+                strace_summary=strace_summary,
+            )
+        if parsed is None:
+            return failed_row(
+                timestamp,
+                backend,
+                workload,
+                paths,
+                f"missing RESULT line and legacy FITS-Bench line; stdout={proc.stdout[-400:]}",
+                elapsed_seconds=elapsed_wall_seconds,
+                strace_summary=strace_summary,
+            )
+
+        row = result_row_from_parsed(
+            timestamp=timestamp,
+            backend=backend,
+            workload=workload,
+            paths=paths,
+            parsed=parsed,
+            result_parser=result_parser,
+            strace_summary=strace_summary,
+        )
+        if row.elapsed_seconds is None:
+            row.elapsed_seconds = elapsed_wall_seconds
+        return row
+    except Exception as exc:  # pylint: disable=broad-except
+        write_case_log(stderr_log, f"{exc}\n")
+        return failed_row(
+            timestamp,
+            backend,
+            workload,
+            paths,
+            str(exc),
+            strace_summary=strace_summary,
+        )
+    finally:
+        if worker_proc is not None:
+            stop_worker(worker_proc)
+
+
+def build_dry_run_rows(backends: Sequence[str], workloads: Sequence[str]) -> List[ResultRow]:
+    rows: List[ResultRow] = []
+    for case in planned_cases(backends, workloads):
+        rows.append(
+            ResultRow(
+                timestamp_utc=utc_iso(),
+                backend=case["backend"],
+                workload=case["workload"],
+                mode=case["workload"],
+                baseline_source_path=case["baseline_source_path"],
+                target_source_path=case["target_source_path"],
+                target_transformed_path=case["target_transformed_path"],
+                result_parser="dry_run",
+                elapsed_seconds=None,
+                write_seconds=None,
+                read_transform_seconds=None,
+                transfer_bytes=None,
+                logical_write_bytes=None,
+                throughput_mib_per_s=None,
+                image_mib=None,
+                checksum=None,
+                relative_speedup=None,
+                strace_capture_status=None,
+                strace_total_calls=None,
+                strace_total_errors=None,
+                status="dry_run",
+                error="planned_only",
+            )
+        )
+    return rows
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run FITS real-world benchmark matrix and emit run-level artifacts "
+            "(results.csv, manifest.json, decision.out, env_summary.json, logs/)."
+        )
+    )
+    parser.add_argument(
+        "--backends",
+        type=parse_backends,
+        default=list(BACKENDS),
+        help="Comma-separated backend list to run. Defaults to all supported backends.",
+    )
+    parser.add_argument(
+        "--workloads",
+        type=parse_workloads,
+        default=list(WORKLOADS),
+        help="Comma-separated workload list to run. Initial runner only supports pipeline_transform.",
+    )
+    parser.add_argument(
+        "--capture-strace-summary",
+        action="store_true",
+        help="Capture application-side syscall summary via `strace -f -c` and store it as a sidecar log/metric.",
+    )
+    parser.add_argument(
+        "--bench-bin",
+        default="build/tests/fits_real_world_bench",
+        help="Path to the FITS real-world benchmark binary.",
+    )
+    parser.add_argument(
+        "--output",
+        help="Optional legacy CSV copy path in addition to <output-dir>/results.csv.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        help="Explicit run artifact directory. Defaults to tests/benchmarks/runs/<run_id>.",
+    )
+    parser.add_argument(
+        "--run-id",
+        help="Stable run identifier to record in manifest/decision outputs.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Create the run artifact contract without executing the benchmark binary or tachyon_worker.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+
+    started_at_dt = utc_now()
+    run_id = args.run_id or default_run_id(started_at_dt)
+    artifacts = build_artifacts(repo_root, args, run_id)
+    bench_bin = resolve_path(repo_root, args.bench_bin)
+    mode = "DRY_RUN" if args.dry_run else "EXECUTION"
+    selected_backends = list(args.backends)
+    selected_workloads = list(args.workloads)
+
+    ensure_run_layout(artifacts)
+    write_env_summary(artifacts.env_summary_path, args, repo_root, artifacts, mode)
+
+    rows: List[ResultRow] = []
+    status = "FAILED"
+    exit_code = 1
+
+    try:
+        if args.dry_run:
+            rows = build_dry_run_rows(selected_backends, selected_workloads)
+            plan_log = artifacts.logs_dir / "dry_run_plan.log"
+            plan_lines = [
+                f"run_id={artifacts.run_id}",
+                f"mode={mode}",
+                f"bench_bin={bench_bin}",
+                f"capture_strace_summary={int(args.capture_strace_summary)}",
+            ]
+            for case in planned_cases(selected_backends, selected_workloads):
+                command = bench_command(
+                    repo_root,
+                    bench_bin,
+                    case["backend"],
+                    CasePaths(
+                        baseline_source_path=case["baseline_source_path"],
+                        target_source_path=case["target_source_path"],
+                        target_transformed_path=case["target_transformed_path"],
+                    ),
+                )
+                if args.capture_strace_summary:
+                    command = [
+                        "strace",
+                        "-f",
+                        "-c",
+                        "-o",
+                        str(artifacts.logs_dir / f"{case_log_stem(case['backend'], case['workload'])}.strace_summary.log"),
+                        "--",
+                        *command,
+                    ]
+                plan_lines.append(
+                    "planned_case "
+                    f"backend={case['backend']} workload={case['workload']} "
+                    f"baseline_source_path={case['baseline_source_path']} "
+                    f"target_source_path={case['target_source_path']} "
+                    f"target_transformed_path={case['target_transformed_path']}"
+                )
+                plan_lines.append(f"planned_command {shell_join(command)}")
+            write_case_log(plan_log, "\n".join(plan_lines) + "\n")
+            print(f"[dry-run] run_id={artifacts.run_id} output_dir={artifacts.output_dir}")
+            status = "DRY_RUN_READY"
+            exit_code = 0
+        else:
+            if not bench_bin.exists():
+                print(f"Error: benchmark binary not found: {bench_bin}", file=sys.stderr)
+                setup_paths = CasePaths("", "", "")
+                rows = [
+                    failed_row(
+                        timestamp=utc_iso(),
+                        backend="<setup>",
+                        workload="<setup>",
+                        paths=setup_paths,
+                        error=f"benchmark binary not found: {bench_bin}",
+                    )
+                ]
+                status = "FAILED"
+                exit_code = 1
+            else:
+                for workload in selected_workloads:
+                    for backend in selected_backends:
+                        print(f"[run] backend={backend} workload={workload}")
+                        row = run_single(
+                            repo_root=repo_root,
+                            bench_bin=bench_bin,
+                            backend=backend,
+                            workload=workload,
+                            capture_strace_summary=args.capture_strace_summary,
+                            logs_dir=artifacts.logs_dir,
+                        )
+                        rows.append(row)
+                        if row.status == "ok":
+                            throughput_text = "n/a"
+                            if row.throughput_mib_per_s is not None:
+                                throughput_text = f"{row.throughput_mib_per_s:.3f} MiB/s"
+                            elapsed_text = "n/a"
+                            if row.elapsed_seconds is not None:
+                                elapsed_text = f"{row.elapsed_seconds:.3f}s"
+                            print(
+                                f"[ok] backend={backend} workload={workload} "
+                                f"throughput={throughput_text} elapsed={elapsed_text}"
+                            )
+                        else:
+                            print(
+                                f"[failed] backend={backend} workload={workload} error={row.error}",
+                                file=sys.stderr,
+                            )
+                failed_rows = [row for row in rows if row.status != "ok"]
+                status = "FAILED" if failed_rows else "SUCCESS"
+                exit_code = 2 if failed_rows else 0
+    finally:
+        ended_at = utc_iso()
+        write_csv(artifacts.result_csv, rows)
+        maybe_write_legacy_csv(artifacts.legacy_output_csv, rows, artifacts.result_csv)
+        write_manifest(
+            artifacts.manifest_path,
+            artifacts,
+            args,
+            bench_bin,
+            mode,
+            utc_iso(started_at_dt),
+            ended_at,
+            status,
+            exit_code,
+            rows,
+            selected_backends,
+            selected_workloads,
+        )
+        write_decision(
+            artifacts.decision_path,
+            artifacts,
+            total_cases=len(rows),
+            failed_cases=sum(1 for row in rows if row.status == "failed"),
+            mode=mode,
+            status=status,
+        )
+
+    print(f"Results written to: {artifacts.result_csv}")
+    if artifacts.legacy_output_csv is not None and artifacts.legacy_output_csv != artifacts.result_csv:
+        print(f"Legacy CSV copy written to: {artifacts.legacy_output_csv}")
+    print(f"Manifest written to: {artifacts.manifest_path}")
+    print(f"Decision written to: {artifacts.decision_path}")
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
