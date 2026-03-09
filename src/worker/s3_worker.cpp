@@ -2264,6 +2264,11 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         return false;
     }
 
+    const bool is_background_upload = reason_tag && std::strcmp(reason_tag, "BACKGROUND") == 0;
+    if (is_background_upload && !finalize_upload) {
+        return true;
+    }
+
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
     if (!resolve_meta_offset(shm, sb, meta, &meta_offset)) {
         std::cerr << "[Upload][" << reason_tag << "] Invalid meta offset for file "
