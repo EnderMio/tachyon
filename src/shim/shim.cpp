@@ -998,20 +998,6 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         unpin_page_for_io(page);
     }
 
-    if (bytes_written > 0) {
-        uint32_t computed_crc32 = 0;
-        std::string crc_err;
-        if (!compute_file_crc32_snapshot(*ctx.shm, ctx.sb, handle->meta, &computed_crc32, &crc_err)) {
-            invalidate_file_crc32_metadata(handle->meta);
-            fprintf(stderr,
-                    "[Shim][CRC32] Failed to refresh CRC32 for %s: %s\n",
-                    handle->meta->filename,
-                    crc_err.c_str());
-        } else {
-            publish_file_crc32_metadata(handle->meta, computed_crc32, handle->meta->file_size);
-        }
-    }
-
     return bytes_written;
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
