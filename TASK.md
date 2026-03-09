@@ -237,3 +237,81 @@
   - SEAL_MODE=NONE
   - CARRYOVER_FILES=NONE
   - RELEASE_DECISION=COMMITTED
+
+### Worker 执行报告（提交回填） (2026-03-09 15:42:40 CST)
+- 状态: `[成功]`
+- 已修改文件:
+  - TASK.md
+- 执行详情:
+  已按人类要求完成原子提交：仅纳入本轮相关改动     \ 与 \，排除了无关未跟踪文件（如 \、\）。
+  提交结果：\On branch ai-takeover
+Your branch is ahead of 'origin/ai-takeover' by 55 commits.
+  (use "git push" to publish your local commits)
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   TASK.md
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	.DS_Store
+	.centaur/
+	.centaur_prompts_backup/
+	.centaur_state.json
+	docs/.DS_Store
+
+no changes added to commit (use "git add" and/or "git commit -a") => \。
+- 错误日志与阻塞点 (如有):
+  无新的提交错误；当前仓库仍存在未跟踪的环境/临时文件，未纳入本次提交。
+- 提交与封板回填字段:
+  - PATCH_APPLIED=0
+  - COMMIT_CREATED=1
+  - COMMIT_HASH=a6de142
+  - SEAL_MODE=NONE
+  - CARRYOVER_FILES=NONE
+  - RELEASE_DECISION=COMMITTED
+
+### Worker 执行报告（提交回填补正） (2026-03-09 15:42:54 CST)
+- 状态: `[成功]`
+- 已修改文件:
+  - TASK.md
+- 执行详情:
+  已按人类要求完成原子提交；本次代码提交仅纳入本轮相关改动，并排除了无关未跟踪文件。
+  提交哈希: a6de142
+  提交标题: Defer shim CRC refresh until flush path
+- 错误日志与阻塞点 (如有):
+  无新的提交错误；当前未跟踪环境文件未纳入本次提交。
+- 提交与封板回填字段:
+  - PATCH_APPLIED=0
+  - COMMIT_CREATED=1
+  - COMMIT_HASH=a6de142
+  - SEAL_MODE=NONE
+  - CARRYOVER_FILES=NONE
+  - RELEASE_DECISION=COMMITTED
+
+### Worker 执行报告（background timeout 修复） (2026-03-09 15:49:57 CST)
+- 状态: `[成功]`
+- 已修改文件:
+  - src/worker/s3_worker.cpp
+  - TASK.md
+- 执行详情:
+  已分析并修复 `benchmark: Connection timed out` 的根因。
+  根因确认：大文件顺序写期间，`WRITE_PAGE` 事件会触发 worker 的 `BACKGROUND` MPU 上传；该路径会与前台 shim 写入竞争同一把 per-file write lock。shim 的超时是 `250ms`，worker 是 `500ms`，于是前台 `write()` 在持续写入大文件时会因 BACKGROUND 路径抢锁而报 `ETIMEDOUT`，最终在 benchmark 中表现为 `benchmark: Connection timed out`。
+  关键证据：在不改代码的诊断对照中，仅通过环境变量把 `TACHYON_BACKGROUND_FLUSH_DEBOUNCE_MS` 拉大到 `600000`，`256MiB` workload 立即恢复成功，吞吐为 `120.636 MiB/s`，直接证明超时来自 BACKGROUND flush 干扰而不是前台写路径本身。
+  修复策略：将 `BACKGROUND` 的 MPU 上传收敛到显式同步屏障处理，不再在普通 `WRITE_PAGE` 背景路径中进入 `upload_file_to_s3()` 的实际上传流程；显式 `FSYNC`、`FILE_CLOSE` 与 `EMERGENCY_FLUSH` 仍保持原语义。
+  代码提交：3b56a70 (Defer background MPU upload to sync barriers)
+  复测结果：
+  1. `bash tests/scripts/test_crc32_guard.sh` => `PASS`。
+  2. 默认配置 + 真实 `/dev/shm`：`8MiB` workload => `throughput_mib_per_s=80.4098`。
+  3. 默认配置 + 真实 `/dev/shm`：`256MiB` workload => `throughput_mib_per_s=118.154`，不再出现 `benchmark: Connection timed out`。
+  4. `/tmp/tachyon_bugfix_256m_worker.log` 中仅出现 `FSYNC` 上传标记，不再出现 `BACKGROUND` 上传标记；`logical_mib=256, successful_upload_parts=32, write_amp=1`。
+- 错误日志与阻塞点 (如有):
+  无新的未收口阻塞；本轮目标已完成。
+- 提交与封板回填字段:
+  - PATCH_APPLIED=1
+  - COMMIT_CREATED=1
+  - COMMIT_HASH=3b56a70
+  - SEAL_MODE=NONE
+  - CARRYOVER_FILES=NONE
+  - RELEASE_DECISION=COMMITTED
