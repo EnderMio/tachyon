@@ -415,3 +415,17 @@
 
 ### 结论
 - 修订后设计可执行性与可审计性显著提升，已可作为 `H6.b.1.b.5` 的实施输入基线。
+
+## H6.b.2.a 终局执行模型 Guard 收敛（2026-03-09）
+
+### 当前执行口径
+- `tests/scripts/run_h6b2_10h_window.sh` 默认以 `H6B2_RUN_PURPOSE=terminal_long_window` + `H6B2_EXEC_MODEL=single_session_soak` 进入终局长窗。
+- `short_matrix_loop` 仅允许在 `H6B2_RUN_PURPOSE=preflight_precheck` 场景下使用；若试图直接以 `short_matrix_loop` 进入终局长窗，脚本会拒绝并输出 `__H6B2_MODEL_GUARD_REJECT=1`。
+- `tests/scripts/run_h6b2_10h_supervised.sh` 明确收敛为 `preflight_precheck` 包装器；若尝试将其用于终局长窗或传入 `single_session_soak`，脚本会拒绝并输出 `__H6B2_SUPERVISED_GUARD_REJECT=1`。
+
+### 约束说明
+- `H6.b.2.b` 的终局长窗只接受 `single_session_soak`，不得再通过 segment/restart 拼接运行结果替代单会话语义。
+- `short_matrix_loop` 仍可保留为 preflight/precheck 诊断路径，但其结果不能替代 `H6.b.2.b` 的 10h 终局结论。
+
+### 结论
+- 本轮仅完成执行模型 guard 收敛，不形成 `UNLOCK_G1` 或 `H6.b.2.b` 长窗通过结论。

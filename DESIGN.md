@@ -913,3 +913,19 @@
 - 若运行中已命中明确 `BLOCKED_ENV`、内容一致性硬失败、样本硬门禁失败或其它一票否决条件，允许尽早停止该轮长窗，以节省排班成本。
 - 早停只用于“尽快确认失败/阻塞”，不能用于“提前宣布通过”。
 - 只有未命中早停条件且完整跑完 `36000s` 的终局单会话窗口，才能作为 `UNLOCK_G1` 候选证据。
+
+## 38. H6.b.2.a 终局执行模型 guard 契约（来自 2026-03-09 验收）
+
+### 38.1 `terminal_long_window` 与 `single_session_soak` 绑定
+- 当 `H6B2_RUN_PURPOSE=terminal_long_window` 时，终局长窗入口必须默认并锁定为 `single_session_soak`。
+- `short_matrix_loop` 只允许出现在 `preflight_precheck`；若试图以该模型进入终局长窗，脚本必须输出 `__H6B2_MODEL_GUARD_REJECT=1` 并以非零返回快速拒绝。
+- `H6.b.2.a` 的放行语义仅是“模型 guard 与文档口径已收敛”，最多得出 `READY_FOR_H6B2_B`，不得等价为 `UNLOCK_G1`。
+
+### 38.2 supervised 包装器的职责边界
+- `tests/scripts/run_h6b2_10h_supervised.sh` 仅用于 `preflight_precheck + short_matrix_loop` 的受控短窗包装，不得承载终局长窗入口。
+- 若通过 supervised 包装器尝试运行 `terminal_long_window` 或其它非 precheck 组合，脚本必须输出 `__H6B2_SUPERVISED_GUARD_REJECT=1` 并阻塞执行。
+- 该边界用于防止 segment/restart 语义破坏 `single_session_soak` 的“单 worker + 单 SHM + 全程不重置”合同。
+
+### 38.3 验证环境与结论分流
+- `single_session_soak` 的正向 smoke 可能依赖可写 `/dev/shm` 的执行面；若沙箱内因权限不足失败而提权复跑通过，应归类为“验证环境约束”，不是 guard 契约失效。
+- 后续 `H6.b.2.c` / `H6.b.2.b` 若再次复用该路径，应先确认 `/dev/shm`、对象存储与 `/tmp` 预算，再判断 `BLOCKED_ENV` 还是功能阻塞。

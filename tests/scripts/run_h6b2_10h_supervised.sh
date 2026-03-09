@@ -21,6 +21,7 @@ ROUND_COOLDOWN_SEC="${H6B2_ROUND_COOLDOWN_SEC:-2}"
 NOFILE_LIMIT="${H6B2_NOFILE_LIMIT:-65535}"
 AUTO_BUILD="${H6B2_SUP_AUTO_BUILD:-1}"
 BUILD_JOBS="${H6B2_BUILD_JOBS:-4}"
+RUN_PURPOSE="${H6B2_RUN_PURPOSE:-preflight_precheck}"
 EXEC_MODEL="${H6B2_EXEC_MODEL:-short_matrix_loop}"
 
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
@@ -43,6 +44,33 @@ log() {
   ts="$(date '+%Y-%m-%d %H:%M:%S %Z')"
   echo "[${ts}] ${msg}" | tee -a "${TRACE_LOG}"
 }
+
+emit_supervised_guard_reject() {
+  local reason="$1"
+  log '__H6B2_SUPERVISED_GUARD_REJECT=1'
+  log "__H6B2_SUPERVISED_GUARD_REASON=${reason}"
+  log "__H6B2_SUPERVISED_EXEC_MODEL=${EXEC_MODEL}"
+  log "__H6B2_SUPERVISED_RUN_PURPOSE=${RUN_PURPOSE}"
+  cat > "${DECISION_FILE}" <<EOF_GUARD
+H6B2_SUP_EXEC_MODEL=${EXEC_MODEL}
+H6B2_SUP_RUN_PURPOSE=${RUN_PURPOSE}
+H6B2_SUP_MODEL_GUARD_OK=0
+H6B2_SUP_MODEL_GUARD_REASON=${reason}
+H6B2_SUP_RECOMMENDATION=KEEP_BLOCKED
+EOF_GUARD
+  exit 64
+}
+
+if [[ "${RUN_PURPOSE}" != 'preflight_precheck' ]]; then
+  emit_supervised_guard_reject 'supervised_wrapper_is_preflight_precheck_only'
+fi
+
+if [[ "${EXEC_MODEL}" != 'short_matrix_loop' ]]; then
+  emit_supervised_guard_reject 'segment_restart_breaks_single_session_soak'
+fi
+
+log '__H6B2_SUPERVISED_MODEL_GUARD_OK=1'
+log '__H6B2_SUPERVISED_ALLOWED_CONTEXT=preflight_precheck'
 
 extract_decision_value() {
   local file="$1"
@@ -175,6 +203,7 @@ while true; do
     H6B2_RUN_ID="${segment_run_id}" \
     H6B2_TARGET_SEC="${remaining}" \
     H6B2_CASE_SET="${CASE_SET}" \
+    H6B2_RUN_PURPOSE="${RUN_PURPOSE}" \
     H6B2_EXEC_MODEL="${EXEC_MODEL}" \
     H6B2_CASE_MAX_ATTEMPTS="${CASE_MAX_ATTEMPTS}" \
     H6B2_STRESS_ROUNDS="${STRESS_ROUNDS}" \

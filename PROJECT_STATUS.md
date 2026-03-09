@@ -1926,3 +1926,19 @@
   - 允许通过 `H6.b.2.a`、`H6.b.2.c` 和已有 `H6.b.2.pre` 先排掉明显错误，再决定何时开 10h 长窗；这些短任务只能产出 `READY_FOR_H6B2_B/KEEP_BLOCKED/BLOCKED_ENV` 级别信号，不能替代 `UNLOCK_G1`。
   - `H6.b.2.b` 允许在命中明确环境阻塞、内容一致性硬失败、样本硬门禁失败等情形时 fail-fast 早停，以减少无效占用；若未命中早停，则仍需完整 `36000s` 才能形成解锁证据。
 - `H6.c` 已重构为实验体系规划轨：吸收 `G2`、`W2/W3/W4`、统一指标面与汇总 pipeline 的建设项，可在 10h 长窗排班前穿插推进，但不替代 `H6.b.2` 的门禁结论。
+
+## 132. 本轮 Supervisor 验收与调度记录（2026-03-09 16:56 CST）
+- 从 `TASK.md` 尾部读取到 Worker 报告（2026-03-09 16:46 CST）与 Validator 报告（2026-03-09 16:52 CST），综合结论为 `通过（SEALED_BLOCKED）`。
+- `H6.b.2.a` 验收判定：
+  - 通过项：`/tmp/h6b2a_guard_summary.out`、`/tmp/h6b2a_single_session_smoke.out`、`/tmp/h6b2a_guard_reject.out`、`/tmp/h6b2a_decision.out`、`/tmp/h6b2a_schema_check.out` 齐全且可读。
+  - 通过项：`/tmp/h6b2a_decision.out` 为严格 6 键且各 1 次，`H6B2A_RECOMMENDATION=READY_FOR_H6B2_B`，联动条件 `MODEL_GUARD_OK=1`、`SHORT_LOOP_REJECTED=1`、`DOC_SYNC_OK=1`、`ENV_BLOCKED=0` 全部满足。
+  - 通过项：终局执行模型 guard 已锁死；正向 smoke 命中 `__H6B2_EXEC_MODEL=single_session_soak`，负向 smoke 命中 `__H6B2_MODEL_GUARD_REJECT=1` 且 `RC=64`。
+  - 通过项：修改边界受控，仅涉及 `tests/scripts/run_h6b2_10h_window.sh`、`tests/scripts/run_h6b2_10h_supervised.sh`、`docs/review/H6B_LONG_WINDOW.md`。
+- 调度动作：
+  - `PLAN.md` 已更新：`H6.b.2.a` 标记为 `[x]`，`H6.b.2` 当前入口切换为 `H6.b.2.c`。
+  - `TASK.md` 下一派工切换为 `H6.b.2.c`：以 `kill worker` 作为最小 fault-injection gate，验证 `single_session_soak` 的 fail-fast、错误传播与恢复可控性。
+- 全局风险与技术债登记：
+  - `single_session_soak` 正向 smoke 在未提权沙箱内仍可能因 `/dev/shm` 权限返回伪失败；后续凡复现该路径，仍需优先确认执行面可写 `/dev/shm`。
+  - `H6.b.2.c` 仅是前置故障注入 gate，结论上限仍是 `READY_FOR_H6B2_B|KEEP_BLOCKED|BLOCKED_ENV`，不得升级替代 `H6.b.2.b` 的 `UNLOCK_G1` 判定。
+- 架构知识沉淀：
+  - 已将 `terminal_long_window -> single_session_soak`、`preflight_precheck -> short_matrix_loop`、以及 supervised 包装器仅限 precheck 的 guard 契约追加到 `DESIGN.md`。

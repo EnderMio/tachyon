@@ -21,7 +21,8 @@ CASE_SET="${H6B2_CASE_SET:-full}" # full|smoke
 AUTO_BUILD="${H6B2_AUTO_BUILD:-1}"
 BUILD_JOBS="${H6B2_BUILD_JOBS:-4}"
 NOFILE_LIMIT="${H6B2_NOFILE_LIMIT:-65535}"
-EXEC_MODEL="${H6B2_EXEC_MODEL:-short_matrix_loop}" # short_matrix_loop|single_session_soak
+RUN_PURPOSE="${H6B2_RUN_PURPOSE:-terminal_long_window}" # terminal_long_window|preflight_precheck
+EXEC_MODEL="${H6B2_EXEC_MODEL:-single_session_soak}" # short_matrix_loop|single_session_soak
 SINGLE_SESSION_CASE_TIMEOUT="${H6B2_SINGLE_SESSION_CASE_TIMEOUT:-240}"
 SINGLE_SESSION_LOOP_INTERVAL_SEC="${H6B2_SINGLE_SESSION_LOOP_INTERVAL_SEC:-10}"
 SINGLE_SESSION_BENCH_ENABLE="${H6B2_SINGLE_SESSION_BENCH_ENABLE:-1}"
@@ -52,6 +53,11 @@ if [[ "${EXEC_MODEL}" != "short_matrix_loop" && "${EXEC_MODEL}" != "single_sessi
   exit 2
 fi
 
+if [[ "${RUN_PURPOSE}" != "terminal_long_window" && "${RUN_PURPOSE}" != "preflight_precheck" ]]; then
+  echo "[H6B2] ERROR: unsupported H6B2_RUN_PURPOSE='${RUN_PURPOSE}' (allowed: terminal_long_window|preflight_precheck)." >&2
+  exit 2
+fi
+
 declare -a CASE_NAMES=()
 declare -a CASE_TIMEOUTS=()
 declare -a CASE_CMDS=()
@@ -79,6 +85,30 @@ log() {
   local ts
   ts="$(date '+%Y-%m-%d %H:%M:%S %Z')"
   echo "[${ts}] ${msg}" | tee -a "${TRACE_LOG}"
+}
+
+guard_exec_model_contract() {
+  if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]] && [[ "${RUN_PURPOSE}" != 'preflight_precheck' ]]; then
+    log '__H6B2_MODEL_GUARD_REJECT=1'
+    log '__H6B2_MODEL_GUARD_REASON=terminal_long_window_requires_single_session_soak'
+    log "__H6B2_MODEL_GUARD_EXEC_MODEL=${EXEC_MODEL}"
+    log "__H6B2_MODEL_GUARD_RUN_PURPOSE=${RUN_PURPOSE}"
+    cat > "${DECISION_FILE}" <<EOF_GUARD
+H6B2_EXEC_MODEL=${EXEC_MODEL}
+H6B2_RUN_PURPOSE=${RUN_PURPOSE}
+H6B2_MODEL_GUARD_OK=0
+H6B2_MODEL_GUARD_REASON=terminal_long_window_requires_single_session_soak
+H6B2_RECOMMENDATION=KEEP_BLOCKED
+EOF_GUARD
+    return 64
+  fi
+
+  log '__H6B2_MODEL_GUARD_OK=1'
+  log "__H6B2_RUN_PURPOSE=${RUN_PURPOSE}"
+  if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]]; then
+    log '__H6B2_SHORT_LOOP_ALLOWED_CONTEXT=preflight_precheck'
+  fi
+  return 0
 }
 
 safe_du_kb() {
@@ -795,6 +825,7 @@ finalize_and_exit() {
   cat > "${DECISION_FILE}" <<EOF_DECISION
 H6B2_RUN_ID=${RUN_ID}
 H6B2_EXEC_MODEL=${EXEC_MODEL}
+H6B2_RUN_PURPOSE=${RUN_PURPOSE}
 H6B2_START_UTC=${START_UTC}
 H6B2_END_UTC=${end_utc}
 H6B2_TARGET_SEC=${TARGET_SEC}
@@ -930,6 +961,13 @@ LAST_EVENT='initialized'
 
 log "run_id=${RUN_ID} target_sec=${TARGET_SEC} case_set=${CASE_SET} case_attempts=${CASE_MAX_ATTEMPTS} exec_model=${EXEC_MODEL}"
 log "run_dir=${RUN_DIR}"
+
+guard_exec_model_contract
+guard_rc=$?
+if [[ "${guard_rc}" -ne 0 ]]; then
+  exit "${guard_rc}"
+fi
+
 write_status 'RUNNING' 'initialized'
 
 if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]]; then
