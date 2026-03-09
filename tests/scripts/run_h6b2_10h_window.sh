@@ -1,0 +1,1030 @@
+#!/usr/bin/env bash
+set -u -o pipefail
+set +e
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "${ROOT_DIR}"
+
+if [[ ! -f "tachyon.env" ]]; then
+  echo "[H6B2] ERROR: tachyon.env not found at project root." >&2
+  exit 1
+fi
+
+# shellcheck disable=SC1091
+source tachyon.env
+
+TARGET_SEC="${H6B2_TARGET_SEC:-36000}"
+CASE_MAX_ATTEMPTS="${H6B2_CASE_MAX_ATTEMPTS:-3}"
+ROUND_COOLDOWN_SEC="${H6B2_ROUND_COOLDOWN_SEC:-2}"
+STRESS_ROUNDS="${H6B2_STRESS_ROUNDS:-5}"
+CASE_SET="${H6B2_CASE_SET:-full}" # full|smoke
+AUTO_BUILD="${H6B2_AUTO_BUILD:-1}"
+BUILD_JOBS="${H6B2_BUILD_JOBS:-4}"
+NOFILE_LIMIT="${H6B2_NOFILE_LIMIT:-65535}"
+EXEC_MODEL="${H6B2_EXEC_MODEL:-short_matrix_loop}" # short_matrix_loop|single_session_soak
+SINGLE_SESSION_CASE_TIMEOUT="${H6B2_SINGLE_SESSION_CASE_TIMEOUT:-240}"
+SINGLE_SESSION_LOOP_INTERVAL_SEC="${H6B2_SINGLE_SESSION_LOOP_INTERVAL_SEC:-10}"
+SINGLE_SESSION_BENCH_ENABLE="${H6B2_SINGLE_SESSION_BENCH_ENABLE:-1}"
+SINGLE_SESSION_BENCH_TIMEOUT="${H6B2_SINGLE_SESSION_BENCH_TIMEOUT:-120}"
+SINGLE_SESSION_BENCH_TOTAL_BYTES="${H6B2_SINGLE_SESSION_BENCH_TOTAL_BYTES:-8388608}"
+SINGLE_SESSION_BENCH_WORKLOAD="${H6B2_SINGLE_SESSION_BENCH_WORKLOAD:-sequential}"
+
+RUN_TS="$(date +%Y%m%d_%H%M%S)"
+RUN_ID="${H6B2_RUN_ID:-h6b2_${RUN_TS}_$$_${RANDOM}}"
+LOG_ROOT="${H6B2_LOG_ROOT:-/tmp/tachyon_h6b2_10h}"
+RUN_DIR="${LOG_ROOT}/${RUN_ID}"
+mkdir -p "${RUN_DIR}"
+ln -sfn "${RUN_DIR}" "${LOG_ROOT}/latest"
+
+TRACE_LOG="${RUN_DIR}/trace.log"
+SUMMARY_LOG="${RUN_DIR}/round_summary.log"
+STATUS_FILE="${RUN_DIR}/status.env"
+DECISION_FILE="${RUN_DIR}/decision.out"
+WAIT_SAMPLES_FILE="${RUN_DIR}/lock_wait_samples_ms.log"
+BENCH_SAMPLES_FILE="${RUN_DIR}/bench_samples.log"
+PID_FILE="${RUN_DIR}/runner.pid"
+
+touch "${TRACE_LOG}" "${SUMMARY_LOG}" "${WAIT_SAMPLES_FILE}" "${BENCH_SAMPLES_FILE}"
+echo "$$" > "${PID_FILE}"
+
+if [[ "${EXEC_MODEL}" != "short_matrix_loop" && "${EXEC_MODEL}" != "single_session_soak" ]]; then
+  echo "[H6B2] ERROR: unsupported H6B2_EXEC_MODEL='${EXEC_MODEL}' (allowed: short_matrix_loop|single_session_soak)." >&2
+  exit 2
+fi
+
+declare -a CASE_NAMES=()
+declare -a CASE_TIMEOUTS=()
+declare -a CASE_CMDS=()
+
+add_case() {
+  CASE_NAMES+=("$1")
+  CASE_TIMEOUTS+=("$2")
+  CASE_CMDS+=("$3")
+}
+
+if [[ "${CASE_SET}" == "smoke" ]]; then
+  add_case "read_miss_gating" 240 "READ_MISS_MODE=gating bash tests/scripts/test_read_miss_rollback.sh"
+  add_case "read_miss_stress" 420 "READ_MISS_MODE=gating READ_MISS_STRESS_ROUNDS=${STRESS_ROUNDS} bash tests/scripts/test_read_miss_rollback_stress.sh"
+  add_case "recovery_auto" 420 "bash tests/scripts/test_recovery_auto.sh"
+else
+  add_case "read_miss_gating" 240 "READ_MISS_MODE=gating bash tests/scripts/test_read_miss_rollback.sh"
+  add_case "read_miss_stress" 420 "READ_MISS_MODE=gating READ_MISS_STRESS_ROUNDS=${STRESS_ROUNDS} bash tests/scripts/test_read_miss_rollback_stress.sh"
+  add_case "recovery_auto" 420 "bash tests/scripts/test_recovery_auto.sh"
+  add_case "backpressure_guard" 300 "bash tests/scripts/test_backpressure_guard.sh"
+  add_case "crc32_guard" 240 "bash tests/scripts/test_crc32_guard.sh"
+fi
+
+log() {
+  local msg="$1"
+  local ts
+  ts="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+  echo "[${ts}] ${msg}" | tee -a "${TRACE_LOG}"
+}
+
+safe_du_kb() {
+  local p="$1"
+  local out
+  out="$(du -sk "${p}" 2>/dev/null | awk '{print $1}' || true)"
+  if [[ -z "${out}" ]]; then
+    out=0
+  fi
+  printf '%s\n' "${out}"
+}
+
+emit_tmp_usage_markers() {
+  local tag="$1"
+  local tmp_use_pct recovery_kb log_root_kb
+  tmp_use_pct="$(df -Pk /tmp | awk 'NR==2{gsub(/%/,"",$5); print $5}')"
+  recovery_kb="$(safe_du_kb /tmp/tachyon_recovery_auto)"
+  log_root_kb="$(safe_du_kb "${LOG_ROOT}")"
+  log "__TMP_USAGE_MARKER tag=${tag} tmp_use_pct=${tmp_use_pct} recovery_auto_kb=${recovery_kb} h6b2_log_root_kb=${log_root_kb}"
+}
+
+write_status() {
+  local state="$1"
+  local last_event="$2"
+  local now elapsed remaining
+  now="$(date +%s)"
+  elapsed=$((now - START_EPOCH))
+  remaining=$((TARGET_SEC - elapsed))
+  if (( remaining < 0 )); then
+    remaining=0
+  fi
+
+  cat > "${STATUS_FILE}.tmp" <<EOF_STATUS
+RUN_ID=${RUN_ID}
+STATE=${state}
+EXEC_MODEL=${EXEC_MODEL}
+START_EPOCH=${START_EPOCH}
+START_UTC=${START_UTC}
+TARGET_SEC=${TARGET_SEC}
+ELAPSED_SEC=${elapsed}
+REMAINING_SEC=${remaining}
+ROUND=${ROUND}
+PASS_ROUNDS=${PASS_ROUNDS}
+FAIL_ROUNDS=${FAIL_ROUNDS}
+CASE_FAILURES=${CASE_FAILURES}
+RC77_HIT_COUNT=${RC77_HIT_COUNT}
+ENOSPC_BLOCKED_ENV_HIT=${ENOSPC_BLOCKED_ENV_HIT}
+LAST_EVENT=${last_event}
+LAST_CASE=${LAST_CASE}
+LAST_RC=${LAST_RC}
+LAST_CLASS=${LAST_CLASS}
+LAST_LOG=${LAST_LOG}
+FINAL_SUCCESS_ROUND=${FINAL_SUCCESS_ROUND}
+EOF_STATUS
+  mv "${STATUS_FILE}.tmp" "${STATUS_FILE}"
+}
+
+detect_enospc() {
+  local log_file="$1"
+  grep -Eiq '(No space left on device|ENOSPC)' "${log_file}" 2>/dev/null
+}
+
+classify_failure() {
+  local rc="$1"
+  local log_file="$2"
+  if [[ "${rc}" -eq 77 ]]; then
+    echo "BLOCKED_ENV"
+    return 0
+  fi
+  if detect_enospc "${log_file}"; then
+    ENOSPC_BLOCKED_ENV_HIT=1
+    echo "BLOCKED_ENV"
+    return 0
+  fi
+  if grep -Eiq \
+    '(shm_open failed:[[:space:]]*Permission denied|/dev/shm.*Permission denied|__SKIP_EXTERNAL=1|__SKIP_STEP=shm_preflight_rw)' \
+    "${log_file}" 2>/dev/null; then
+    echo "BLOCKED_ENV"
+    return 0
+  fi
+  if grep -Eiq '(Too many open files|EMFILE)' "${log_file}" 2>/dev/null; then
+    echo "EMFILE"
+    return 0
+  fi
+  if grep -Eiq 'pool usage did not exceed 0 within' "${log_file}" 2>/dev/null; then
+    echo "POOL_USAGE_TIMEOUT"
+    return 0
+  fi
+  if grep -Eiq 'Connection timed out' "${log_file}" 2>/dev/null; then
+    echo "LOCK_TIMEOUT"
+    return 0
+  fi
+  echo "CASE_FAIL"
+}
+
+cleanup_stale_processes() {
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -9 -f '/build/src/tachyon_worker' >/dev/null 2>&1 || true
+    pkill -9 -f 'tachyon_shim' >/dev/null 2>&1 || true
+  fi
+}
+
+repair_for_class() {
+  local klass="$1"
+  case "${klass}" in
+    BLOCKED_ENV)
+      local probe="/dev/shm/h6b2_probe_${RUN_ID}_$$"
+      if ! ( : > "${probe}" ) 2>/dev/null; then
+        log 'repair BLOCKED_ENV: /dev/shm probe failed; retry after short backoff'
+      else
+        rm -f "${probe}" >/dev/null 2>&1 || true
+        log 'repair BLOCKED_ENV: /dev/shm probe ok; retrying'
+      fi
+      cleanup_stale_processes
+      sleep 2
+      ;;
+    EMFILE)
+      ulimit -n "${NOFILE_LIMIT}" >/dev/null 2>&1 || true
+      cleanup_stale_processes
+      log 'repair EMFILE: raised nofile and cleaned stale worker processes'
+      sleep 2
+      ;;
+    POOL_USAGE_TIMEOUT)
+      cleanup_stale_processes
+      log 'repair POOL_USAGE_TIMEOUT: cleaned stale workers, running warm-up read_miss'
+      timeout 240 bash -lc "cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && READ_MISS_MODE=diagnostic bash tests/scripts/test_read_miss_rollback.sh" \
+        >/tmp/h6b2_warmup_read_miss.out 2>&1 || true
+      sleep 2
+      ;;
+    LOCK_TIMEOUT)
+      cleanup_stale_processes
+      log 'repair LOCK_TIMEOUT: clean stale workers and retry'
+      sleep 2
+      ;;
+    *)
+      sleep 1
+      ;;
+  esac
+}
+
+run_case_with_retries() {
+  local case_name="$1"
+  local case_timeout="$2"
+  local case_cmd="$3"
+  local attempt rc klass log_file
+
+  for attempt in $(seq 1 "${CASE_MAX_ATTEMPTS}"); do
+    log_file="${RUN_DIR}/round_${ROUND}_${case_name}_attempt_${attempt}.log"
+    LAST_CASE="${case_name}"
+    LAST_LOG="${log_file}"
+    LAST_RC='NA'
+    LAST_CLASS='RUNNING'
+    write_status 'RUNNING' "case=${case_name} attempt=${attempt}"
+
+    timeout "${case_timeout}" bash -lc "set -u -o pipefail; set +e; cd '${ROOT_DIR}'; source tachyon.env >/dev/null 2>&1; export TACHYON_LOCK_OBS_ENABLE=1; ${case_cmd}" \
+      >"${log_file}" 2>&1
+    rc=$?
+
+    LAST_RC="${rc}"
+    if [[ "${rc}" -eq 0 ]]; then
+      LAST_CLASS='OK'
+      write_status 'RUNNING' "case=${case_name} attempt=${attempt} rc=0"
+      echo "ROUND=${ROUND} CASE=${case_name} ATTEMPT=${attempt} RC=0 CLASS=OK LOG=${log_file}" >> "${SUMMARY_LOG}"
+      return 0
+    fi
+
+    klass="$(classify_failure "${rc}" "${log_file}")"
+    LAST_CLASS="${klass}"
+    if [[ "${klass}" == 'BLOCKED_ENV' ]] && detect_enospc "${log_file}"; then
+      log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=${case_name} attempt=${attempt}"
+    fi
+    write_status 'RUNNING' "case=${case_name} attempt=${attempt} rc=${rc} class=${klass}"
+    echo "ROUND=${ROUND} CASE=${case_name} ATTEMPT=${attempt} RC=${rc} CLASS=${klass} LOG=${log_file}" >> "${SUMMARY_LOG}"
+    if [[ "${rc}" -eq 77 ]]; then
+      RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
+    fi
+
+    if [[ "${attempt}" -lt "${CASE_MAX_ATTEMPTS}" ]]; then
+      repair_for_class "${klass}"
+    fi
+  done
+
+  return 1
+}
+
+collect_wait_samples() {
+  local stats_file sample_file sample_count source_tag
+  local worker_log total_lines start_line
+  local -a round_case_logs
+  stats_file="${RUN_DIR}/round_${ROUND}_recover_stats.out"
+  sample_file="${RUN_DIR}/round_${ROUND}_lock_wait_samples.out"
+  source_tag='recover_stats'
+  : > "${sample_file}"
+
+  timeout 30 bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && ./build/src/tachyon_recover stats" > "${stats_file}" 2>&1
+
+  grep -Eo 'wait_ms=[0-9]+' "${stats_file}" 2>/dev/null \
+    | sed -E 's/wait_ms=([0-9]+)/\1/' >> "${sample_file}" || true
+
+  sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
+  if [[ "${sample_count}" -eq 0 ]]; then
+    source_tag='fallback_case_logs'
+    shopt -s nullglob
+    round_case_logs=("${RUN_DIR}"/round_"${ROUND}"_*.log)
+    shopt -u nullglob
+    if [[ "${#round_case_logs[@]}" -gt 0 ]]; then
+      grep -hEo 'wait_ms=[0-9]+' "${round_case_logs[@]}" 2>/dev/null \
+        | sed -E 's/wait_ms=([0-9]+)/\1/' >> "${sample_file}" || true
+    fi
+    sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
+    if [[ "${sample_count}" -eq 0 ]] && [[ "${EXEC_MODEL}" == 'single_session_soak' ]]; then
+      worker_log="${RUN_DIR}/single_session_worker.log"
+      if [[ -f "${worker_log}" ]]; then
+        total_lines="$(wc -l < "${worker_log}" | tr -d ' ')"
+        if [[ -z "${total_lines}" ]]; then
+          total_lines=0
+        fi
+        start_line=$((WAIT_WORKER_LOG_LAST_LINE + 1))
+        if (( total_lines >= start_line )); then
+          sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null \
+            | grep -Eo 'wait_ms=[0-9]+' \
+            | sed -E 's/wait_ms=([0-9]+)/\1/' >> "${sample_file}" || true
+        fi
+        WAIT_WORKER_LOG_LAST_LINE="${total_lines}"
+        sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
+        if [[ "${sample_count}" -gt 0 ]]; then
+          source_tag='single_session_worker_log'
+        fi
+      fi
+    fi
+    if [[ "${sample_count}" -eq 0 ]]; then
+      source_tag='none'
+    fi
+    log "round=${ROUND} wait_samples source=${source_tag} count=${sample_count}"
+  else
+    log "round=${ROUND} wait_samples source=${source_tag} count=${sample_count}"
+  fi
+
+  if [[ "${sample_count}" -gt 0 ]]; then
+    cat "${sample_file}" >> "${WAIT_SAMPLES_FILE}"
+  fi
+
+  LAST_WAIT_SAMPLE_SOURCE="${source_tag}"
+  LAST_WAIT_SAMPLE_COUNT="${sample_count}"
+}
+
+collect_round_lock_health() {
+  local -a round_case_logs
+  local obs_file
+
+  ROUND_LOCK_OBS_COUNT=0
+  ROUND_LOCK_TIMEOUT_COUNT=0
+  ROUND_FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT=0
+  ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT=0
+
+  shopt -s nullglob
+  round_case_logs=("${RUN_DIR}"/round_"${ROUND}"_*.log)
+  shopt -u nullglob
+
+  if [[ "${#round_case_logs[@]}" -eq 0 ]]; then
+    log "round=${ROUND} lock_obs source=case_logs count=0 timeout_or_fail=0 file_close_precheck_fail_total=0 file_close_precheck_fail_unresolved=0"
+    return 0
+  fi
+
+  obs_file="${RUN_DIR}/round_${ROUND}_lock_obs.out"
+  grep -h 'obs_v1' "${round_case_logs[@]}" > "${obs_file}" 2>/dev/null || true
+
+  if [[ -s "${obs_file}" ]]; then
+    ROUND_LOCK_OBS_COUNT="$(wc -l < "${obs_file}" | tr -d ' ')"
+    ROUND_LOCK_TIMEOUT_COUNT="$(grep -E 'timeout=1|result=fail' "${obs_file}" | wc -l | tr -d ' ')"
+    ROUND_FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT="$(
+      awk '
+        /phase=file_close_precheck/ && ($0 ~ /timeout=1/ || $0 ~ /result=fail/) {
+          retry_idx = 0;
+          retry_max = 0;
+          if (match($0, /retry_idx=[0-9]+/)) {
+            retry_idx = substr($0, RSTART + 10, RLENGTH - 10) + 0;
+          }
+          if (match($0, /retry_max=[0-9]+/)) {
+            retry_max = substr($0, RSTART + 10, RLENGTH - 10) + 0;
+          }
+          if (retry_idx >= retry_max) {
+            count++;
+          }
+        }
+        END { print count + 0 }
+      ' "${obs_file}"
+    )"
+    ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT="$(
+      awk '
+        function extract_int(key, fallback,    re, value) {
+          re = key "=[0-9]+";
+          if (match($0, re)) {
+            value = substr($0, RSTART + length(key) + 1, RLENGTH - length(key) - 1);
+            return value + 0;
+          }
+          return fallback;
+        }
+        function extract_word(key, fallback,    re, value) {
+          re = key "=[a-z_]+";
+          if (match($0, re)) {
+            value = substr($0, RSTART + length(key) + 1, RLENGTH - length(key) - 1);
+            return value;
+          }
+          return fallback;
+        }
+        /phase=file_close_precheck/ {
+          meta_offset = extract_int("meta_offset", -1);
+          if (meta_offset < 0) {
+            next;
+          }
+          timeout = extract_int("timeout", 0);
+          retry_idx = extract_int("retry_idx", 0);
+          retry_max = extract_int("retry_max", 0);
+          result = extract_word("result", "unknown");
+
+          if (result == "ok") {
+            unresolved_fail_count[meta_offset] = 0;
+            next;
+          }
+
+          if ((timeout == 1 || result == "fail") && retry_idx >= retry_max) {
+            unresolved_fail_count[meta_offset] = unresolved_fail_count[meta_offset] + 1;
+          }
+        }
+        END {
+          total_unresolved = 0;
+          for (meta in unresolved_fail_count) {
+            total_unresolved += unresolved_fail_count[meta];
+          }
+          print total_unresolved + 0;
+        }
+      ' "${obs_file}"
+    )"
+  fi
+
+  LOCK_OBS_COUNT=$((LOCK_OBS_COUNT + ROUND_LOCK_OBS_COUNT))
+  LOCK_TIMEOUT_COUNT=$((LOCK_TIMEOUT_COUNT + ROUND_LOCK_TIMEOUT_COUNT))
+  FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT=$((FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT + ROUND_FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT))
+  FILE_CLOSE_PRECHECK_FAIL_COUNT=$((FILE_CLOSE_PRECHECK_FAIL_COUNT + ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT))
+
+  log "round=${ROUND} lock_obs source=case_logs count=${ROUND_LOCK_OBS_COUNT} timeout_or_fail=${ROUND_LOCK_TIMEOUT_COUNT} file_close_precheck_fail_total=${ROUND_FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT} file_close_precheck_fail_unresolved=${ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT}"
+}
+
+collect_benchmark_samples() {
+  local stats_file sample_file sample_count source_tag
+  local -a round_case_logs
+
+  stats_file="${RUN_DIR}/round_${ROUND}_recover_stats.out"
+  sample_file="${RUN_DIR}/round_${ROUND}_bench_samples.out"
+  source_tag='stats_and_case_logs'
+  : > "${sample_file}"
+
+  shopt -s nullglob
+  round_case_logs=("${RUN_DIR}"/round_"${ROUND}"_*.log)
+  shopt -u nullglob
+
+  awk '
+    function clean(v) {
+      gsub(/[^0-9.]/, "", v);
+      return v;
+    }
+    {
+      read_mbps = "";
+      write_mbps = "";
+      read_iops = "";
+      write_iops = "";
+      for (i = 1; i <= NF; i++) {
+        split($i, kv, "=");
+        key = kv[1];
+        val = clean(kv[2]);
+        if (key == "bench_read_mbps" || key == "read_mbps") read_mbps = val;
+        else if (key == "bench_write_mbps" || key == "write_mbps") write_mbps = val;
+        else if (key == "bench_read_iops" || key == "read_iops") read_iops = val;
+        else if (key == "bench_write_iops" || key == "write_iops") write_iops = val;
+      }
+      if (read_mbps != "" && write_mbps != "" && read_iops != "" && write_iops != "") {
+        print read_mbps " " write_mbps " " read_iops " " write_iops;
+      }
+    }
+  ' "${stats_file}" "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
+
+  sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
+  if [[ "${sample_count}" -eq 0 ]]; then
+    source_tag='none'
+  fi
+  if [[ "${sample_count}" -gt 0 ]]; then
+    cat "${sample_file}" >> "${BENCH_SAMPLES_FILE}"
+  fi
+  log "round=${ROUND} bench_samples source=${source_tag} count=${sample_count}"
+
+  LAST_BENCH_SAMPLE_SOURCE="${source_tag}"
+  LAST_BENCH_SAMPLE_COUNT="${sample_count}"
+}
+
+percentile_from_wait_samples() {
+  local percentile="$1"
+  local samples_file="$2"
+  local count rank
+
+  if [[ ! -s "${samples_file}" ]]; then
+    printf '%s\n' "NA"
+    return 0
+  fi
+
+  count="$(wc -l < "${samples_file}" | tr -d ' ')"
+  if [[ -z "${count}" || "${count}" -eq 0 ]]; then
+    printf '%s\n' "NA"
+    return 0
+  fi
+
+  rank="$(awk -v c="${count}" -v p="${percentile}" '
+    BEGIN {
+      r = int((c * p + 99.999) / 100);
+      if (r < 1) r = 1;
+      if (r > c) r = c;
+      print r;
+    }
+  ')"
+
+  sort -n "${samples_file}" | awk -v idx="${rank}" '
+    NR == idx { print; found=1; exit }
+    END { if (!found) print "NA" }
+  '
+}
+
+mean_from_bench_samples() {
+  local samples_file="$1"
+  local column="$2"
+  if [[ ! -s "${samples_file}" ]]; then
+    printf '%s\n' "0"
+    return 0
+  fi
+  awk -v col="${column}" '
+    {
+      value = $col + 0;
+      sum += value;
+      n++;
+    }
+    END {
+      if (n == 0) {
+        print 0;
+      } else {
+        printf "%.3f\n", sum / n;
+      }
+    }
+  ' "${samples_file}"
+}
+
+wait_for_worker_ready_single_session() {
+  local worker_pid="$1"
+  local worker_log="$2"
+  local timeout_s="${3:-15}"
+  local start_ts now elapsed stats state
+  start_ts="$(date +%s)"
+
+  while true; do
+    if ! kill -0 "${worker_pid}" >/dev/null 2>&1; then
+      log 'single_session worker exited before READY'
+      tail -n 120 "${worker_log}" | tee -a "${TRACE_LOG}" >/dev/null 2>&1 || true
+      return 1
+    fi
+
+    timeout 10 bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && ./build/src/tachyon_recover stats" > "${RUN_DIR}/single_session_ready_stats.out" 2>&1
+    stats="$(cat "${RUN_DIR}/single_session_ready_stats.out" 2>/dev/null || true)"
+    state="$(printf '%s\n' "${stats}" \
+      | sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' \
+      | sed -n 's/.*System State:[[:space:]]*\([A-Z_][A-Z_]*\).*/\1/p' \
+      | tail -n1)"
+    if [[ "${state}" == 'READY' ]]; then
+      return 0
+    fi
+
+    now="$(date +%s)"
+    elapsed=$((now - start_ts))
+    if (( elapsed >= timeout_s )); then
+      log "single_session READY timeout after ${timeout_s}s"
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
+run_single_session_benchmark() {
+  local single_shm_name="$1"
+  local bench_log="$2"
+  local bench_target_file bench_rc result_line
+  local throughput_mib elapsed_seconds transfer_bytes
+  local read_mbps write_mbps total_iops read_iops write_iops
+
+  bench_target_file="/tachyon/h6b2_single_bench_${RUN_ID}.dat"
+  : > "${bench_log}"
+
+  timeout "${SINGLE_SESSION_BENCH_TIMEOUT}" bash -lc "set -u -o pipefail; set +e; cd '${ROOT_DIR}'; source tachyon.env >/dev/null 2>&1; export TACHYON_SHM_NAME='${single_shm_name}'; ./run_shim.sh ./build/tests/thesis_io_workload '${bench_target_file}' '${SINGLE_SESSION_BENCH_WORKLOAD}' '${SINGLE_SESSION_BENCH_TOTAL_BYTES}' '${ROUND}'" \
+    >"${bench_log}" 2>&1
+  bench_rc=$?
+  if [[ "${bench_rc}" -ne 0 ]]; then
+    log "round=${ROUND} single_session_bench source=single_session_bench rc=${bench_rc} status=failed"
+    return "${bench_rc}"
+  fi
+
+  result_line="$(grep '^RESULT ' "${bench_log}" 2>/dev/null | tail -n1)"
+  if [[ -z "${result_line}" ]]; then
+    log "round=${ROUND} single_session_bench source=single_session_bench rc=0 status=missing_result_line"
+    return 1
+  fi
+
+  throughput_mib="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="throughput_mib_per_s"){print a[2]; exit}}}')"
+  elapsed_seconds="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="elapsed_seconds"){print a[2]; exit}}}')"
+  transfer_bytes="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="transfer_bytes"){print a[2]; exit}}}')"
+
+  if ! [[ "${throughput_mib}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+     ! [[ "${elapsed_seconds}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+     ! [[ "${transfer_bytes}" =~ ^[0-9]+$ ]]; then
+    log "round=${ROUND} single_session_bench source=single_session_bench rc=0 status=invalid_result_tokens line='${result_line}'"
+    return 1
+  fi
+
+  read_mbps="$(awk -v t="${throughput_mib}" 'BEGIN{printf "%.6f", t / 2.0}')"
+  write_mbps="${read_mbps}"
+  total_iops="$(awk -v b="${transfer_bytes}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", (b / 65536.0) / e }}')"
+  read_iops="$(awk -v t="${total_iops}" 'BEGIN{printf "%.6f", t / 2.0}')"
+  write_iops="${read_iops}"
+
+  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s\n' \
+    "${SINGLE_SESSION_BENCH_WORKLOAD}" "${read_mbps}" "${write_mbps}" "${read_iops}" "${write_iops}" "${throughput_mib}" "${transfer_bytes}" "${elapsed_seconds}" \
+    >> "${bench_log}"
+
+  log "round=${ROUND} single_session_bench source=single_session_bench count=1 throughput_mib_per_s=${throughput_mib} read_mbps=${read_mbps} write_mbps=${write_mbps} read_iops=${read_iops} write_iops=${write_iops}"
+  return 0
+}
+
+run_single_session_soak() {
+  local shim_lib='./build/src/libtachyon_shim.so'
+  local bench_bin='./build/tests/thesis_io_workload'
+  local worker_log="${RUN_DIR}/single_session_worker.log"
+  local single_case_log single_bench_log rc klass bench_rc bench_klass
+  local single_shm_name
+  local worker_pid=''
+
+  if [[ ! -x "${shim_lib}" ]]; then
+    log "single_session missing shim library: ${shim_lib}"
+    LAST_CLASS='BLOCKED_ENV'
+    return 1
+  fi
+  if [[ "${SINGLE_SESSION_BENCH_ENABLE}" == '1' ]] && [[ ! -x "${bench_bin}" ]]; then
+    log "single_session missing benchmark binary: ${bench_bin}"
+    LAST_CLASS='BLOCKED_ENV'
+    return 1
+  fi
+  if [[ "${SINGLE_SESSION_BENCH_WORKLOAD}" != 'sequential' ]]; then
+    log "single_session bench workload '${SINGLE_SESSION_BENCH_WORKLOAD}' is unsupported for read/write split; fallback to sequential"
+    SINGLE_SESSION_BENCH_WORKLOAD='sequential'
+  fi
+
+  single_shm_name="${H6B2_SINGLE_SESSION_SHM_NAME:-tachyon_h6b2_single_${RUN_ID}}"
+  export TACHYON_SHM_NAME="${single_shm_name}"
+  rm -f "/dev/shm/${single_shm_name#/}" >/dev/null 2>&1 || true
+
+  log "__H6B2_EXEC_MODEL=single_session_soak"
+  log '__H6B2_SINGLE_SESSION_NO_CASE_LOOP=1'
+  log "__H6B2_SINGLE_SESSION_SHM_NAME=${single_shm_name}"
+
+  ./build/src/tachyon_worker >"${worker_log}" 2>&1 &
+  worker_pid="$!"
+
+  if ! wait_for_worker_ready_single_session "${worker_pid}" "${worker_log}" 15; then
+    LAST_CLASS='BLOCKED_ENV'
+    LAST_CASE='single_session_boot'
+    LAST_RC=1
+    LAST_LOG="${worker_log}"
+    kill -9 "${worker_pid}" >/dev/null 2>&1 || true
+    wait "${worker_pid}" 2>/dev/null || true
+    return 1
+  fi
+
+  while true; do
+    local now_epoch elapsed target_reached round_ok
+    now_epoch="$(date +%s)"
+    elapsed=$((now_epoch - START_EPOCH))
+    target_reached=0
+    if (( elapsed >= TARGET_SEC )); then
+      target_reached=1
+    fi
+
+    if (( target_reached == 1 )); then
+      FINAL_SUCCESS_ROUND=1
+      break
+    fi
+
+    ROUND=$((ROUND + 1))
+    round_ok=1
+    LAST_CASE='single_session_health'
+    LAST_CLASS='RUNNING'
+    LAST_RC='NA'
+    single_case_log="${RUN_DIR}/round_${ROUND}_single_session_health.log"
+    LAST_LOG="${single_case_log}"
+
+    log "round=${ROUND} model=single_session_soak start elapsed_sec=${elapsed}"
+    write_status 'RUNNING' "round=${ROUND}:single_session:start"
+    emit_tmp_usage_markers "single_session_round_${ROUND}"
+
+    timeout "${SINGLE_SESSION_CASE_TIMEOUT}" bash -lc "set -u -o pipefail; set +e; cd '${ROOT_DIR}'; source tachyon.env >/dev/null 2>&1; export TACHYON_SHM_NAME='${single_shm_name}'; export TACHYON_LOCK_OBS_ENABLE=1; ./build/src/tachyon_recover stats" \
+      >"${single_case_log}" 2>&1
+    rc=$?
+
+    LAST_RC="${rc}"
+    if [[ "${rc}" -ne 0 ]]; then
+      round_ok=0
+      klass="$(classify_failure "${rc}" "${single_case_log}")"
+      LAST_CLASS="${klass}"
+      CASE_FAILURES=$((CASE_FAILURES + 1))
+      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=${rc} CLASS=${klass} LOG=${single_case_log}" >> "${SUMMARY_LOG}"
+      if [[ "${rc}" -eq 77 ]]; then
+        RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
+      fi
+      if [[ "${klass}" == 'BLOCKED_ENV' ]] && detect_enospc "${single_case_log}"; then
+        log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=single_session_health round=${ROUND}"
+      fi
+      log "round=${ROUND} model=single_session_soak case failed rc=${rc} class=${klass}"
+    else
+      LAST_CLASS='OK'
+      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=0 CLASS=OK LOG=${single_case_log}" >> "${SUMMARY_LOG}"
+
+      if [[ "${SINGLE_SESSION_BENCH_ENABLE}" == '1' ]]; then
+        single_bench_log="${RUN_DIR}/round_${ROUND}_single_session_bench.log"
+        if run_single_session_benchmark "${single_shm_name}" "${single_bench_log}"; then
+          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=0 CLASS=OK LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
+        else
+          bench_rc=$?
+          bench_klass="$(classify_failure "${bench_rc}" "${single_bench_log}")"
+          LAST_CASE='single_session_bench'
+          LAST_LOG="${single_bench_log}"
+          LAST_RC="${bench_rc}"
+          LAST_CLASS="${bench_klass}"
+          CASE_FAILURES=$((CASE_FAILURES + 1))
+          round_ok=0
+          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=${bench_rc} CLASS=${bench_klass} LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
+          if [[ "${bench_rc}" -eq 77 ]]; then
+            RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
+          fi
+          log "round=${ROUND} model=single_session_soak bench failed rc=${bench_rc} class=${bench_klass}"
+        fi
+      fi
+    fi
+
+    collect_wait_samples
+    collect_round_lock_health
+    collect_benchmark_samples
+    if (( ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT > 0 )); then
+      round_ok=0
+      LAST_CLASS='LOCK_TIMEOUT'
+      log "round=${ROUND} model=single_session_soak gate=fail reason=file_close_precheck_unresolved_timeout_or_fail count=${ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT}"
+    fi
+
+    if (( round_ok == 1 )); then
+      PASS_ROUNDS=$((PASS_ROUNDS + 1))
+      log "round=${ROUND} model=single_session_soak result=PASS"
+    else
+      FAIL_ROUNDS=$((FAIL_ROUNDS + 1))
+      log "round=${ROUND} model=single_session_soak result=FAIL"
+      if [[ "${LAST_CLASS}" == 'BLOCKED_ENV' ]]; then
+        write_status 'RUNNING' "round=${ROUND}:single_session:blocked_env"
+        kill -9 "${worker_pid}" >/dev/null 2>&1 || true
+        wait "${worker_pid}" 2>/dev/null || true
+        return 1
+      fi
+    fi
+
+    write_status 'RUNNING' "round=${ROUND}:single_session:done:ok=${round_ok}"
+    sleep "${SINGLE_SESSION_LOOP_INTERVAL_SEC}"
+  done
+
+  kill -9 "${worker_pid}" >/dev/null 2>&1 || true
+  wait "${worker_pid}" 2>/dev/null || true
+  return 0
+}
+
+finalize_and_exit() {
+  local recommendation="$1"
+  local end_epoch end_utc duration wait_count bench_count
+  local wait_p50 wait_p95 wait_p99 wait_p999 lock_timeout_rate_ppm
+  local bench_read_mbps bench_write_mbps bench_read_iops bench_write_iops
+  local wait_source bench_source effective_recommendation nonzero_gate_hit nonzero_gate_enforced
+  end_epoch="$(date +%s)"
+  end_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  duration=$((end_epoch - START_EPOCH))
+  wait_count="$(wc -l < "${WAIT_SAMPLES_FILE}" | tr -d ' ')"
+  bench_count="$(wc -l < "${BENCH_SAMPLES_FILE}" | tr -d ' ')"
+  wait_p50="$(percentile_from_wait_samples 50 "${WAIT_SAMPLES_FILE}")"
+  wait_p95="$(percentile_from_wait_samples 95 "${WAIT_SAMPLES_FILE}")"
+  wait_p99="$(percentile_from_wait_samples 99 "${WAIT_SAMPLES_FILE}")"
+  wait_p999="$(percentile_from_wait_samples 99.9 "${WAIT_SAMPLES_FILE}")"
+  bench_read_mbps="$(mean_from_bench_samples "${BENCH_SAMPLES_FILE}" 1)"
+  bench_write_mbps="$(mean_from_bench_samples "${BENCH_SAMPLES_FILE}" 2)"
+  bench_read_iops="$(mean_from_bench_samples "${BENCH_SAMPLES_FILE}" 3)"
+  bench_write_iops="$(mean_from_bench_samples "${BENCH_SAMPLES_FILE}" 4)"
+  lock_timeout_rate_ppm=0
+  if (( LOCK_OBS_COUNT > 0 )); then
+    lock_timeout_rate_ppm=$(( LOCK_TIMEOUT_COUNT * 1000000 / LOCK_OBS_COUNT ))
+  fi
+  wait_source="${LAST_WAIT_SAMPLE_SOURCE:-none}"
+  bench_source="${LAST_BENCH_SAMPLE_SOURCE:-none}"
+  nonzero_gate_enforced=1
+  nonzero_gate_hit=0
+  if (( wait_count == 0 || bench_count == 0 )); then
+    nonzero_gate_hit=1
+  fi
+  effective_recommendation="${recommendation}"
+  if (( nonzero_gate_hit == 1 )) && [[ "${effective_recommendation}" != 'ABORTED' && "${effective_recommendation}" != 'BLOCKED_BUILD' ]]; then
+    effective_recommendation='KEEP_BLOCKED'
+  fi
+
+  cat > "${DECISION_FILE}" <<EOF_DECISION
+H6B2_RUN_ID=${RUN_ID}
+H6B2_EXEC_MODEL=${EXEC_MODEL}
+H6B2_START_UTC=${START_UTC}
+H6B2_END_UTC=${end_utc}
+H6B2_TARGET_SEC=${TARGET_SEC}
+H6B2_WINDOW_DURATION_SEC=${duration}
+H6B2_WINDOW_OK=$([[ "${duration}" -ge "${TARGET_SEC}" ]] && echo 1 || echo 0)
+H6B2_TOTAL_ROUNDS=${ROUND}
+H6B2_PASS_ROUNDS=${PASS_ROUNDS}
+H6B2_FAIL_ROUNDS=${FAIL_ROUNDS}
+H6B2_CASE_FAILURES=${CASE_FAILURES}
+H6B2_RC77_HIT_COUNT=${RC77_HIT_COUNT}
+H6B2_ENOSPC_BLOCKED_ENV_HIT=${ENOSPC_BLOCKED_ENV_HIT}
+H6B2_LOCK_WAIT_SAMPLE_COUNT=${wait_count}
+H6B2_LOCK_WAIT_SOURCE=${wait_source}
+H6B2_LOCK_WAIT_P50_MS=${wait_p50}
+H6B2_LOCK_WAIT_P95_MS=${wait_p95}
+H6B2_LOCK_WAIT_P99_MS=${wait_p99}
+H6B2_LOCK_WAIT_P999_MS=${wait_p999}
+H6B2_LOCK_OBS_COUNT=${LOCK_OBS_COUNT}
+H6B2_LOCK_TIMEOUT_OR_FAIL_COUNT=${LOCK_TIMEOUT_COUNT}
+H6B2_FILE_CLOSE_PRECHECK_FAIL_COUNT=${FILE_CLOSE_PRECHECK_FAIL_COUNT}
+H6B2_FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT=${FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT}
+H6B2_FILE_CLOSE_PRECHECK_FAIL_UNRESOLVED_COUNT=${FILE_CLOSE_PRECHECK_FAIL_COUNT}
+H6B2_LOCK_TIMEOUT_OR_FAIL_RATE_PPM=${lock_timeout_rate_ppm}
+H6B2_BENCH_SAMPLE_COUNT=${bench_count}
+H6B2_BENCH_SOURCE=${bench_source}
+H6B2_BENCH_READ_MBPS=${bench_read_mbps}
+H6B2_BENCH_WRITE_MBPS=${bench_write_mbps}
+H6B2_BENCH_READ_IOPS=${bench_read_iops}
+H6B2_BENCH_WRITE_IOPS=${bench_write_iops}
+H6B2_NONZERO_GATE_ENFORCED=${nonzero_gate_enforced}
+H6B2_NONZERO_GATE_HIT=${nonzero_gate_hit}
+lock_wait_sample_count=${wait_count}
+lock_wait_sample_source=${wait_source}
+lock_wait_p50_ms=${wait_p50}
+lock_wait_p95_ms=${wait_p95}
+lock_wait_p99_ms=${wait_p99}
+lock_wait_p999_ms=${wait_p999}
+lock_timeout_or_fail_count=${LOCK_TIMEOUT_COUNT}
+lock_timeout_or_fail_rate_ppm=${lock_timeout_rate_ppm}
+file_close_precheck_fail_total_count=${FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT}
+file_close_precheck_fail_unresolved_count=${FILE_CLOSE_PRECHECK_FAIL_COUNT}
+bench_sample_count=${bench_count}
+bench_sample_source=${bench_source}
+bench_read_mbps=${bench_read_mbps}
+bench_write_mbps=${bench_write_mbps}
+bench_read_iops=${bench_read_iops}
+bench_write_iops=${bench_write_iops}
+H6B2_FINAL_SUCCESS_ROUND=${FINAL_SUCCESS_ROUND}
+H6B2_RECOMMENDATION=${effective_recommendation}
+EOF_DECISION
+
+  LAST_CLASS='DONE'
+  LAST_EVENT="finalized:${effective_recommendation}"
+  write_status 'COMPLETED' "${LAST_EVENT}"
+  log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
+  log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"
+  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG}"
+}
+
+abort_handler() {
+  log 'received termination signal, marking run as aborted'
+  finalize_and_exit 'ABORTED'
+  exit 130
+}
+trap abort_handler INT TERM
+
+require_cmd() {
+  local name="$1"
+  if ! command -v "${name}" >/dev/null 2>&1; then
+    echo "[H6B2] ERROR: command not found: ${name}" >&2
+    exit 1
+  fi
+}
+
+require_cmd bash
+require_cmd timeout
+require_cmd grep
+require_cmd sed
+require_cmd wc
+require_cmd df
+require_cmd du
+require_cmd awk
+require_cmd sort
+
+if [[ ! -x './build/src/tachyon_worker' || ! -x './build/src/tachyon_recover' ]]; then
+  echo '[H6B2] ERROR: required binaries missing in ./build/src (need tachyon_worker and tachyon_recover).' >&2
+  exit 1
+fi
+
+if [[ "${AUTO_BUILD}" == '1' ]]; then
+  log "preflight build start: cmake --build build -j${BUILD_JOBS}"
+  cmake --build build -j"${BUILD_JOBS}" > "${RUN_DIR}/preflight_build.out" 2>&1
+  build_rc=$?
+  if [[ "${build_rc}" -ne 0 ]]; then
+    log "preflight build failed rc=${build_rc} (see ${RUN_DIR}/preflight_build.out)"
+    finalize_and_exit 'BLOCKED_BUILD'
+    exit 1
+  fi
+  log 'preflight build success'
+fi
+
+ulimit -n "${NOFILE_LIMIT}" >/dev/null 2>&1 || true
+export TACHYON_LOCK_OBS_ENABLE=1
+
+START_EPOCH="$(date +%s)"
+START_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+ROUND=0
+PASS_ROUNDS=0
+FAIL_ROUNDS=0
+CASE_FAILURES=0
+RC77_HIT_COUNT=0
+ENOSPC_BLOCKED_ENV_HIT=0
+FINAL_SUCCESS_ROUND=0
+LOCK_OBS_COUNT=0
+LOCK_TIMEOUT_COUNT=0
+FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT=0
+FILE_CLOSE_PRECHECK_FAIL_COUNT=0
+ROUND_LOCK_OBS_COUNT=0
+ROUND_LOCK_TIMEOUT_COUNT=0
+ROUND_FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT=0
+ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT=0
+LAST_WAIT_SAMPLE_SOURCE='none'
+LAST_WAIT_SAMPLE_COUNT=0
+LAST_BENCH_SAMPLE_SOURCE='none'
+LAST_BENCH_SAMPLE_COUNT=0
+WAIT_WORKER_LOG_LAST_LINE=0
+LAST_CASE='NA'
+LAST_RC='NA'
+LAST_CLASS='INIT'
+LAST_LOG='NA'
+LAST_EVENT='initialized'
+
+log "run_id=${RUN_ID} target_sec=${TARGET_SEC} case_set=${CASE_SET} case_attempts=${CASE_MAX_ATTEMPTS} exec_model=${EXEC_MODEL}"
+log "run_dir=${RUN_DIR}"
+write_status 'RUNNING' 'initialized'
+
+if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]]; then
+  log '__H6B2_EXEC_MODEL=short_matrix_loop'
+  log '__H6B2_SHORT_LOOP_SERIAL_CASE_EXECUTION=1'
+  log '__H6B2_SHORT_LOOP_PURPOSE=preflight_precheck_only'
+
+  while true; do
+    now_epoch="$(date +%s)"
+    elapsed=$((now_epoch - START_EPOCH))
+    target_reached=0
+    if (( elapsed >= TARGET_SEC )); then
+      target_reached=1
+    fi
+
+    ROUND=$((ROUND + 1))
+    round_ok=1
+    log "round=${ROUND} start elapsed_sec=${elapsed} target_reached=${target_reached} model=short_matrix_loop"
+    write_status 'RUNNING' "round=${ROUND}:start"
+    emit_tmp_usage_markers "short_loop_round_${ROUND}"
+
+    for i in "${!CASE_NAMES[@]}"; do
+      name="${CASE_NAMES[$i]}"
+      timeout_sec="${CASE_TIMEOUTS[$i]}"
+      cmd="${CASE_CMDS[$i]}"
+      if ! run_case_with_retries "${name}" "${timeout_sec}" "${cmd}"; then
+        round_ok=0
+        CASE_FAILURES=$((CASE_FAILURES + 1))
+        log "round=${ROUND} case=${name} failed after retries"
+      fi
+    done
+
+    collect_wait_samples
+    collect_round_lock_health
+    collect_benchmark_samples
+    if (( ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT > 0 )); then
+      round_ok=0
+      LAST_CLASS='LOCK_TIMEOUT'
+      log "round=${ROUND} model=short_matrix_loop gate=fail reason=file_close_precheck_unresolved_timeout_or_fail count=${ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT}"
+    fi
+
+    if (( round_ok == 1 )); then
+      PASS_ROUNDS=$((PASS_ROUNDS + 1))
+      log "round=${ROUND} result=PASS"
+    else
+      FAIL_ROUNDS=$((FAIL_ROUNDS + 1))
+      log "round=${ROUND} result=FAIL"
+    fi
+    write_status 'RUNNING' "round=${ROUND}:done:ok=${round_ok}"
+
+    now_epoch="$(date +%s)"
+    elapsed=$((now_epoch - START_EPOCH))
+    if (( elapsed >= TARGET_SEC )) && (( round_ok == 1 )); then
+      FINAL_SUCCESS_ROUND=1
+      break
+    fi
+
+    if (( elapsed >= TARGET_SEC )) && (( round_ok != 1 )); then
+      if [[ "${LAST_CLASS}" == 'BLOCKED_ENV' ]]; then
+        log 'target reached with BLOCKED_ENV failure; ending short loop'
+        break
+      fi
+      if [[ "${LAST_CLASS}" == 'LOCK_TIMEOUT' ]]; then
+        log 'target reached with LOCK_TIMEOUT gate failure; ending short loop as KEEP_BLOCKED'
+        break
+      fi
+      log 'target reached but latest round failed; continuing until first clean round passes'
+    fi
+
+    sleep "${ROUND_COOLDOWN_SEC}"
+  done
+
+  if [[ "${FINAL_SUCCESS_ROUND}" -eq 1 ]]; then
+    finalize_and_exit 'COMPLETED'
+    exit 0
+  fi
+
+  if [[ "${LAST_CLASS}" == 'BLOCKED_ENV' || "${ENOSPC_BLOCKED_ENV_HIT}" -eq 1 ]]; then
+    finalize_and_exit 'BLOCKED_ENV'
+    exit 1
+  fi
+
+  finalize_and_exit 'KEEP_BLOCKED'
+  exit 1
+fi
+
+if run_single_session_soak; then
+  finalize_and_exit 'COMPLETED'
+  exit 0
+fi
+
+if [[ "${LAST_CLASS}" == 'BLOCKED_ENV' || "${ENOSPC_BLOCKED_ENV_HIT}" -eq 1 ]]; then
+  finalize_and_exit 'BLOCKED_ENV'
+  exit 1
+fi
+
+finalize_and_exit 'KEEP_BLOCKED'
+exit 1

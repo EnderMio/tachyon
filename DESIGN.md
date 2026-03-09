@@ -1,6 +1,6 @@
 # DESIGN
 
-更新时间: 2026-03-07 20:40 CST
+更新时间: 2026-03-09 13:30 CST
 
 ## 1. Per-File RW-Lock 基础设施设计沉淀（来自 E1 验收）
 
@@ -677,3 +677,179 @@
   - 正例：preload budget 命中对象的 `access/stat/open/read` 一致性；
   - 负例：随机缺失 key 的 `access/stat/open/read` 一致性（预期统一 `ENOENT`/失败）。
 - 若负例出现“可见但不可读”，一票否决当前轮放行，不得进入 `H6.b.1.b` 长窗审计。
+
+## 27. H6 测试治理补证契约（来自 H6.b.1.b.5.a 验收回流）
+
+### 27.1 门禁阈值优先级（固定口径）
+- 当 `mode_matrix` 阈值与分层门禁阈值冲突时，统一以分层门禁阈值为准：`GLOBAL_PRIORITY=gate_policy_threshold_over_mode_matrix`。
+- repeat 规则固定：
+  - `PR` 层 benchmark smoke 允许 `repeat=1`；
+  - `预合并/长窗/发布` 层 benchmark 必须 `repeat>=3`，并输出 `median+p95+p99`。
+
+### 27.2 环境阻塞语义（固定口径）
+- preflight 缺失关键依赖（凭证/二进制/硬件指纹/必要目录）时必须返回 `RC77`，并统一映射为 `BLOCKED_ENV`。
+- `BLOCKED_ENV` 不计入 Worker 实现失败，但禁止将该轮结果标记为功能放行。
+
+### 27.3 证据可审计性（固定口径）
+- `TASK.md` 作为唯一总线，凡涉及“仅追加”约束的任务，必须提交 `pre/post` 快照与显式 diff 证据；仅口头声明“append-only”不构成可审计结论。
+- 长窗摘要文档（如 `docs/review/H6B_LONG_WINDOW.md`）中的量化值必须与当轮 `inventory/decision` 同源回填，禁止保留历史值导致口径漂移。
+
+### 27.4 放行前置条件
+- `H6.b.1.b.5.a` 类规划节点即使核心产物齐全，若缺失独立复现实证或可审计补证链，仍应维持阻塞并拆分补证子任务后再放行到实施节点。
+
+## 28. H6.b.2 长窗审计模型与产物生命周期契约（来自 2026-03-08 10h 失败复盘）
+
+### 28.1 长窗模型定义（固定口径）
+- `run_h6b2_10h_window.sh` 当前形态是“短测矩阵循环执行”（`read_miss/recovery_auto/backpressure/crc32`），并非“单 worker + 单 SHM + 全程不重置”的单次持续运行模型。
+- 因此，`H6.b.2` 结论必须明确标注“本次是循环短测长窗”还是“单实例不重置长稳”；两种模型结果不得互相替代。
+
+### 28.2 内容一致性校验与产物策略解耦（硬约束）
+- `test_recovery_auto.sh` 的“长度 + 哈希”内容一致性校验是必要门禁，不允许删除。
+- 但 `EXPECTED_SOURCE_FILE` 与 `RECOVERED_OBJECT_FILE` 在每轮长期滞留于 `/tmp` 并非必要条件；必须提供可配置的即时清理策略（默认清理，失败场景可保留）。
+- 长窗任务的证据保留应遵循“保留日志与结构化决策，回收可重建的大体积中间文件”的原则。
+
+### 28.3 环境容量防线（ENOSPC 语义）
+- 当长窗执行命中 `No space left on device (ENOSPC)` 时，必须按 `BLOCKED_ENV` 处理，不得标记为功能通过。
+- 长窗脚本应具备最小容量哨兵：在轮次边界记录 `/tmp` 使用率与关键目录体积（如 `/tmp/tachyon_recovery_auto`），并在接近阈值时提前告警或触发受控清理。
+
+### 28.4 验收解释规则
+- “在容量耗尽前连续多轮 PASS”（如 round 1~236）仅能证明该窗口内短测矩阵稳定，不能外推为“10 小时长窗已通过”。
+- `H6.b.2` 放行必须基于“目标时长达成 + 终态轮成功 + 无容量阻塞”三条件同时成立。
+
+## 29. H6.b.2 修正后长窗合同（长尾主目标优先）
+
+### 29.1 目标与唯一结论
+- `H6.b.2` 的首要目标是验证“单会话长稳下的长尾延迟收敛”，不是堆叠短测轮次。
+- 解锁结论仅允许由终局稳态窗口产生：`UNLOCK_G1 | KEEP_BLOCKED | BLOCKED_ENV`。
+- 故障注入窗口用于验证 fail-fast 与恢复可控，不参与 `UNLOCK_G1` 判定。
+
+### 29.2 三层执行模型（固定分账）
+- `H6.b.2.pre`（并行短窗）：并行 lanes 快速筛错 + 参数敏感性分析，仅决定“是否进入终局稳态 10h”。
+- `H6.b.2.b`（终局稳态 10h）：单 worker + 单 SHM + 全程不重置；用于长尾延迟与稳态波动主判定。
+- `H6.b.2.c`（故障注入扩展）：在稳态口径之外独立运行，输出恢复/负例路径证据。
+
+### 29.3 终局稳态 10h 的操作阶段（建议口径）
+- `00:00-02:00`：大文件顺序写读（顺序写 + 回读长度/hash 校验）。
+- `02:00-04:00`：小粒度随机写 + seek（`64KiB` 粒度随机读写与 seek）。
+- `04:00-08:00`：混合负载稳态（并发读写持续运行，观察分位与波动是否漂移）。
+- `08:00-10:00`：扰动收敛回稳（降低突发，验证指标是否回落到稳态带内）。
+
+### 29.4 长尾延迟观测映射（必须可机审）
+- 长尾核心观测区间：`02:00-08:00`（随机 + 混合稳态）为主，`08:00-10:00` 用于回稳验证。
+- 必采指标：吞吐、`p50/p95/p99`、波动率、`timeout_rate`、`retry_success_rate`。
+- 资源与环境 marker：`/tmp` 使用率、关键目录体积、`/dev/shm` 状态。
+
+### 29.5 硬规则与阻塞语义
+- 命中 `ENOSPC` 必须归类 `BLOCKED_ENV`，不得拼接“已通过轮次”伪结论。
+- 终局 10h 禁止“循环短测替代结论”；短窗结论不允许外推为解锁结论。
+- 稳态窗口中功能断言必须保持“语义一致 + 内容一致性”，不得降级为仅 `RC/PASS`。
+
+## 30. H6.b.2 执行总计划（人类确认版）
+
+### 30.1 `H6.b.1.b.5.e`（先修工程阻塞）
+- 修改 `tests/scripts/run_h6b2_10h_window.sh`：加入 `H6B2_EXEC_MODEL=short_matrix_loop|single_session_soak`，并把短测与单会话路径硬分离。
+- 修改 `tests/scripts/run_h6b2_10h_supervised.sh`：终局模式禁止 segment 重启；segment 仅用于 precheck。
+- 修改 `tests/scripts/test_recovery_auto.sh`：本地大文件默认清理，保留显式开关。
+- 增加 `ENOSPC -> BLOCKED_ENV` 强制分流与 `/tmp` 容量 marker。
+- 输出 smoke 证据：`short_loop(900s)`、`single_session(600s)`、`recovery_auto x2`。
+
+### 30.2 `H6.b.2.pre`（并行短窗预检，提速）
+- `4 lanes x 45~90min` 并行。
+- 覆盖敏感性参数：锁超时/租约、背压水位、重试参数。
+- 仅给“是否进入终局 10h”结论，不给 `UNLOCK_G1`。
+
+### 30.3 `H6.b.2.b`（终局稳态 10h，唯一解锁依据）
+- 用 `p95/p99/波动率/timeout_rate/retry_success_rate` 做判定。
+
+### 30.4 `H6.b.2.c`（故障注入窗口，独立结论）
+- 不参与 `UNLOCK_G1` 判定。
+
+### 30.5 决策收口
+- 最终结论只允许 `UNLOCK_G1 | KEEP_BLOCKED | BLOCKED_ENV`。
+- 任一 `ENOSPC` 直接 `BLOCKED_ENV`。
+- 所有结论必须附机审文件与可复算指标。
+
+## 31. H6.b.1.b.5.e 执行模型与容量防线落地契约（来自 2026-03-08 17:49 CST 验收）
+
+### 31.1 双执行模型分流（硬约束）
+- `H6B2_EXEC_MODEL=short_matrix_loop|single_session_soak` 必须显式分流，不得混淆语义。
+- `short_matrix_loop` 仅用于 preflight/precheck，必须输出“串行 case 执行”标记，禁止作为终局通过结论依据。
+- `single_session_soak` 必须保持“单 worker + 单 SHM + 全程不重置”，且禁止用 case `for` 循环拼接替代单会话结论。
+
+### 31.2 本地产物生命周期策略（硬约束）
+- `test_recovery_auto.sh` 必须保留“长度 + hash”内容一致性断言，不得降级为仅存在性检查。
+- `EXPECTED_SOURCE_FILE` 与 `RECOVERED_OBJECT_FILE` 默认回收开启；仅在显式调试开关下允许保留，并输出保留原因 marker。
+- 连续复验需证明关键目录无线性膨胀，否则不得放行至长窗节点。
+
+### 31.3 容量与环境分流语义（硬约束）
+- `/tmp` 与关键目录体积必须在轮次内持续输出 marker；容量风险要先验后清并形成前后对比证据。
+- 命中 `ENOSPC` 一律归类 `BLOCKED_ENV`，禁止记为功能失败或“已通过但环境问题可忽略”。
+- 当对象桶可达且环境已洁净时允许 `cleanup_skipped`，但跳过必须显式落盘并可机审复算。
+
+## 32. FSYNC ACK 串行化与锁竞争收敛契约（来自 2026-03-08 23:34 CST Worker 报告）
+
+### 32.1 单文件 FSYNC ACK 串行化（硬约束）
+- 同一 `meta_offset` 上不允许并行存在多个 in-flight FSYNC 请求。
+- Shim 侧入队协议收敛为“单文件单 in-flight + ACK 完成后再放行下一请求”，避免 `sync_ack_errno` 串扰（smear）。
+- 推荐实现形态（已落地）：`shim_has_fsync_inflight()`、`shim_wait_no_fsync_inflight()`、`shim_queue_fsync_request_serialized()`。
+
+### 32.2 读锁作用域收缩（避免写锁饥饿）
+- `shim_fread` 与只读探测路径在 `trigger_read_miss_and_wait` 前必须释放 `PerFileReadGuard`。
+- read-miss 完成后再重入读锁执行数据拷贝，禁止“持读锁等待远端/异步事件”导致 `FILE_CLOSE precheck` 写锁持续超时。
+
+### 32.3 FILE_CLOSE 回收的 pinned-page 防护
+- `FILE_CLOSE` reclaim 前必须检查文件是否仍有 pinned 页；若存在 pinned 页，当前轮应跳过回收而非强行 `deallocate`。
+- 该防护用于阻断 `deallocate on pinned page` 崩溃路径，保持 fail-fast 同时避免错误回收。
+
+### 32.4 最小回归基线（H6.b.2 前固定）
+- 模型测试 `test_fsync_ack_serialization` 必须稳定通过，且需覆盖“旧模型可复现串扰 / 新模型消除串扰”双断言。
+- 10h 相关短窗/长窗观测中，`file_close_precheck` 不得再出现连续 `wait_ms=500/2000 + timeout=1` 模式；若复现，直接回退到 `KEEP_BLOCKED`。
+
+## 33. H6.b.2 单会话观测链路与非零样本门禁契约（来自 2026-03-09 10h 复盘）
+
+### 33.1 现象与结论边界
+- `single_session_soak` 已完成单次连续 `36008s` 且 `FAIL_ROUNDS=0`，但最终 `decision.out` 同时出现：
+  - `H6B2_LOCK_WAIT_SAMPLE_COUNT=0`
+  - `H6B2_BENCH_SAMPLE_COUNT=0`
+  - `H6B2_LOCK_WAIT_P50/P95/P99/P999=NA`
+- 该结果只可证明“执行稳定性”，不能证明“长尾延迟与吞吐分布”。
+
+### 33.2 根因归因（固定口径）
+- 单会话健康检查路径若将 `tachyon_recover stats` 输出吸收到 `/dev/null`，`round_*_single_session_health.log` 将缺少可解析业务字段。
+- `collect_wait_samples` 仅从 `recover_stats/case_logs` 抽取 `wait_ms=`；当数据源无该字段时样本恒为 0。
+- `collect_round_lock_health` 依赖 `obs_v1` 文本；若日志无 `obs_v1`，`lock_obs_count` 恒为 0。
+- benchmark 汇总依赖日志中的 `bench_*` 文本；若未产出字段，`bench_sample_count` 与吞吐/IOPS 汇总均为 0。
+
+### 33.3 实施约束（H6.b.2 后续轮次强制）
+- `single_session_soak` 必须保留可解析统计原文（禁止关键路径 `/dev/null` 吸收）。
+- 统计采集链路需显式输出 `source=<...>` 与 `sample_count=<...>`，确保样本来源可追溯。
+- 采集不到样本时必须走“阻塞分流”，不得以默认值填充后继续给出通过结论。
+
+### 33.4 决策硬门禁（机审规则）
+- 在 `H6.b.2` 相关 `decision.out` 中，若 `lock_wait_sample_count=0` 或 `bench_sample_count=0`，推荐值必须为 `KEEP_BLOCKED`（或等价阻塞枚举）。
+- `UNLOCK_G1` 的前置条件必须包含“锁样本非零 + benchmark 样本非零 + 长窗完成”三者同时满足。
+
+## 34. H6.b.2.1 单会话补证与 canonical 证据刷新契约（来自 2026-03-09 验收）
+
+### 34.1 单会话 benchmark 补样约束
+- `single_session_soak` 仅跑健康检查不足以自然产出 `bench_read_mbps/bench_write_mbps/read_iops/write_iops`；若要形成 benchmark 样本，必须追加真实 workload 子步骤并将结果落盘为可机审日志。
+- benchmark 汇总的固定口径仍是“保留既有上游键名，不改 recommendation 消费接口”；新增补样步骤只能补足样本来源，不能改写历史键语义。
+
+### 34.2 lock_wait 采样 fallback 约束
+- `collect_wait_samples` 的主顺序保持 `recover_stats -> case_logs` 不变；仅当样本仍为 0 时，才允许启用 `single_session_worker.log` 的单会话 fallback。
+- fallback 命中后必须显式标记 `source=single_session_worker_log`，并保持增量扫描语义，避免同一轮日志被重复计数。
+
+### 34.3 canonical 证据回刷约束
+- `H6.b.2.1` 的最终放行依据不是“任一临时 smoke 前缀成功”，而是 canonical 文件组已与最新补丁结果对齐：
+  - `/tmp/h6b21_smoke_single.out`
+  - `/tmp/h6b21_smoke_single_decision.out`
+  - `/tmp/h6b21_smoke_single_status.out`
+  - `/tmp/h6b21_machine_assert.out`
+  - `/tmp/h6b21_decision.out`
+  - `/tmp/h6b21_schema_check.out`
+- 当有效补证结果落在非 canonical 前缀时，必须先执行原子回刷，再申请 Supervisor 放行；禁止直接以“旁路 smoke 成功”替代 canonical 决策链。
+- 若补证轮次缺失 `/tmp/..._status.out`，允许从 `H6B2_RUN_ID` 对应 run 目录回退读取 `status.env`，但最终 canonical 输出口径必须保持不变。
+
+### 34.4 验证环境语义
+- 共享内存相关短窗在沙箱内可能出现 `shm_open failed: Permission denied`；该现象应优先归因为验证环境限制，而不是脚本功能回退。
+- 涉及 `/dev/shm` 或真实 `shm_open` 的最终复验，必须保留“提权真实环境复跑 + `BLOCKED_ENV` 分流”纪律，避免把环境限制误记为实现失败。
