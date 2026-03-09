@@ -929,3 +929,25 @@
 ### 38.3 验证环境与结论分流
 - `single_session_soak` 的正向 smoke 可能依赖可写 `/dev/shm` 的执行面；若沙箱内因权限不足失败而提权复跑通过，应归类为“验证环境约束”，不是 guard 契约失效。
 - 后续 `H6.b.2.c` / `H6.b.2.b` 若再次复用该路径，应先确认 `/dev/shm`、对象存储与 `/tmp` 预算，再判断 `BLOCKED_ENV` 还是功能阻塞。
+
+
+## 39. H6.b.2 长窗文件驱动观测与守护契约（来自 2026-03-09 调度调整）
+
+### 39.1 启动即校验的 log sink 契约
+- `H6.b.2.c` / `H6.b.2.b` 在真正启动 workload 前，必须先完成 log sink preflight：`stdout.log`、`stderr.log`、`trace.log`、`heartbeat.log`、`status.env`、`decision.partial.out` 的目标路径必须明确、可写、且不能指向 `/dev/null`。
+- 若任一关键 sink 缺失、不可写、被吸收到 `/dev/null`，脚本应在启动前 fail-fast，并将该轮归类为“执行面/观测契约失败”，而不是等长窗结束后再发现“无结果可审”。
+- `run_dir` 必须在启动初期就固定创建，后续所有产物只允许落在该目录或其明确子路径下，避免 agent/人工追踪时依赖会话记忆。
+
+### 39.2 heartbeat 与状态文件的最小不变量
+- 长窗运行期间必须周期性写入 `heartbeat.log` 或等价状态文件，建议粒度为 `30~60s` 一次。
+- heartbeat 至少应包含：时间戳、运行阶段、主进程 PID、最近一次日志更新时间、关键日志字节数或增量、当前 `run_dir`。
+- `status.env` / `decision.partial.out` 应采用“固定文件 + 原子覆盖/重命名”模式更新，确保普通 shell watchdog 与后续 Validator 能基于文件快照重建状态。
+
+### 39.3 watchdog 必须是“普通进程 + 文件轮询”，不是“常驻大模型”
+- 允许新增单一职责的 shell watchdog，持续轮询 `run_dir`、PID 存活、heartbeat 新鲜度、日志尺寸增长与关键产物存在性。
+- watchdog 的职责是“发现并落盘告警”，不是解释问题；最小输出可以是 `watchdog.status` / `watchdog.alert.out` 一类固定文件。
+- 该方案必须兼容 agent 退出后的无状态执行：即使没有任何对话存活，只要 watchdog 进程和产物目录还在，后续任一 agent 都能从文件恢复现场。
+
+### 39.4 观测失败的结论上限
+- `H6.b.2.b.0`、`H6.b.2.c` 这类前置护栏任务，最多只能产出 `READY_FOR_H6B2_C`、`READY_FOR_H6B2_B`、`KEEP_BLOCKED` 或 `BLOCKED_ENV` 一类 admission 结论，不得越级写成 `UNLOCK_G1`。
+- 对于“输出被吸收到 `/dev/null`”“heartbeat 停滞”“日志不增长”等问题，应优先判定为执行面契约缺失/守护缺失，而不是功能层稳定通过。

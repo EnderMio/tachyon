@@ -1942,3 +1942,20 @@
   - `H6.b.2.c` 仅是前置故障注入 gate，结论上限仍是 `READY_FOR_H6B2_B|KEEP_BLOCKED|BLOCKED_ENV`，不得升级替代 `H6.b.2.b` 的 `UNLOCK_G1` 判定。
 - 架构知识沉淀：
   - 已将 `terminal_long_window -> single_session_soak`、`preflight_precheck -> short_matrix_loop`、以及 supervised 包装器仅限 precheck 的 guard 契约追加到 `DESIGN.md`。
+
+
+## 133. 本轮 Supervisor 计划调整记录（2026-03-09 17:09 CST）
+- `TASK.md` 尾部检查结果：当前仍停留在 Supervisor 刚下发的 `H6.b.2.c` 任务正文，尚无新的 Worker/Validator 追加反馈；因此本轮属于“用户复盘后改派”，不是对 `H6.b.2.c` 的执行验收。
+- 调整原因：用户指出昨晚 10h 运行出现“结果未落盘、关键输出被吸收到 `/dev/null`”的问题；结合既有风险登记（单会话健康日志曾被 `/dev/null` 吸收），确认当前缺口不是 `H6.c` 实验平台能力，而是 `H6.b.2` 长窗执行面的观测/守护契约仍未前置固化。
+- 计划调整：
+  - `H6.c` 继续保留为可穿插推进的实验规划轨，不再表述为“必须等 `H6.b.2` 全部做完后才开始”。
+  - 在 `H6.b.2` 主线上新增 `H6.b.2.b.0`，并将当前入口从 `H6.b.2.c` 改为 `H6.b.2.b.0`。
+  - `H6.b.2` 的推荐执行顺序调整为 `a -> b.0 -> c -> b -> d`：先补齐长窗日志 sink / heartbeat / watchdog 护栏，再做 fault-injection，再排 10h 终局窗口。
+- 新增风险与分流口径：
+  - 若运行起始阶段未创建固定 `run_dir`、`stdout/stderr/trace/heartbeat/status` 产物，或 sink 指向 `/dev/null`，应直接归类为“执行面/守护契约失败”，不得等价记为“长窗稳定通过但无指标”。
+  - 运行中若 heartbeat 停滞、日志尺寸长期不增长、或 watchdog 判定 stale，应尽快告警并终止该轮，不再依赖人工第二天事后检查。
+- 调度动作：
+  - `PLAN.md` 已更新：新增 `H6.b.2.b.0`，并把 `H6.b.2` 当前入口切换为该节点。
+  - `TASK.md` 下一派工改写为 `H6.b.2.b.0`：落实文件驱动的长窗观测与守护护栏，要求兼容普通 shell watchdog，而不是常驻大模型对话守护。
+- 架构知识沉淀：
+  - 已将“log sink preflight + heartbeat + 文件驱动 watchdog + 非 `/dev/null` 强约束”追加到 `DESIGN.md`，作为后续 `H6.b.2.c/H6.b.2.b` 的固定执行合同。

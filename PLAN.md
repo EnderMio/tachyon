@@ -1,6 +1,6 @@
 # PLAN
 
-更新时间: 2026-03-09 16:56 CST
+更新时间: 2026-03-09 17:09 CST
 
 ## 状态图例
 - `[ ]` 待执行
@@ -10,7 +10,7 @@
 
 ## 当前关键路径（P0）
 - `H1.2.e.2` 根因闭环、`H2` 测试侧收敛与 `H1.3.b` 证据收口已完成（`dc3ef20` 已原子提交 CRC 写前失效补丁）。
-- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4(已完成, timeout=lease=500ms + 20/20通过 + timeout命中0) -> H5.a/H5.b/H5.c(已完成) -> H5.d/H5.e(已完成) -> H5.f(已完成:SEAL_PATCH_VERIFIED) -> H5.g(已完成:NON_ENV_CONSTANTS_LOCKED) -> H5.g.1(已完成:COMMITTED/f7ad573) -> H5.i(已完成:FORMAL_POC/c77df15) -> H5.h(已完成:TEST_REVIEW/75914a1) -> H5.j(已完成:CONTENT_ASSERT/475e298) -> H5.k(已完成:REQUEST_CONTEXT_BIND/d0ee25f) -> H5.l(已完成:STRESS_MARKER_GATE/ea8343b) -> H6.a(已完成:SHORT_WINDOW_AUDIT/a4202cb) -> H6.b(稳定性门禁) -> H6.c(unit/internal/integration/benchmark 统一规划与评估) -> J3(benchmarks 评估与报告)`（`H6.b.2.0` 已完成并达成单次连续 `36008s`；`H6.b.2.1` 已完成并补齐单会话观测链路/非零样本硬门禁/canonical 证据刷新；`H6.b.2.pre` 已人工验收通过并给出 `H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A`；`H6.b.2.a` 已完成并给出 `H6B2A_RECOMMENDATION=READY_FOR_H6B2_B`；当前执行 `H6.b.2.c`：前置 fault-injection fail-fast gate；后续执行顺序保持 `H6.b.2.c -> H6.b.2.b -> H6.b.2.d`）
+- `H3.a.1.a -> H3.a.1.b(已完成, ROOT_CAUSE=ENV_BLOCKED) -> H3.a.2.a(已完成, MATRIX_STATS_VIEW_DRIFT=1) -> H3.a.2.b(已完成, BLOCKED_ENV/ALIGNED_STATS_FAILED) -> H3.a.2.c(已通过) -> H3.a.2.d(已完成, SEAL_MODE=ANNOTATED_SEAL) -> H3.b(已完成, READY_FOR_H4) -> H4(已完成, timeout=lease=500ms + 20/20通过 + timeout命中0) -> H5.a/H5.b/H5.c(已完成) -> H5.d/H5.e(已完成) -> H5.f(已完成:SEAL_PATCH_VERIFIED) -> H5.g(已完成:NON_ENV_CONSTANTS_LOCKED) -> H5.g.1(已完成:COMMITTED/f7ad573) -> H5.i(已完成:FORMAL_POC/c77df15) -> H5.h(已完成:TEST_REVIEW/75914a1) -> H5.j(已完成:CONTENT_ASSERT/475e298) -> H5.k(已完成:REQUEST_CONTEXT_BIND/d0ee25f) -> H5.l(已完成:STRESS_MARKER_GATE/ea8343b) -> H6.a(已完成:SHORT_WINDOW_AUDIT/a4202cb) -> H6.b(稳定性门禁) -> H6.c(unit/internal/integration/benchmark 统一规划与评估，可在 `H6.b.2.b.0` 后穿插推进) -> J3(benchmarks 评估与报告)`（`H6.b.2.0` 已完成并达成单次连续 `36008s`；`H6.b.2.1` 已完成并补齐单会话观测链路/非零样本硬门禁/canonical 证据刷新；`H6.b.2.pre` 已人工验收通过并给出 `H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A`；`H6.b.2.a` 已完成并给出 `H6B2A_RECOMMENDATION=READY_FOR_H6B2_B`；因“10h 运行结果被吸收到 `/dev/null`”风险，当前入口前插 `H6.b.2.b.0`：长窗观测与守护护栏；后续执行顺序调整为 `H6.b.2.b.0 -> H6.b.2.c -> H6.b.2.b -> H6.b.2.d`）
 - `G1/G2/G3` 维持门禁冻结（`H6` 稳定性窗口尚未完成；需通过 `H6.a/H6.b` 后再评估解锁，`unit/internal integration` 与 `benchmarks` 评估后置）
 
 ## Phase A: 基线稳定性（已完成）
@@ -130,15 +130,16 @@
       - [~] H6.b.1.b.5.d: 修正后方案合同化（废弃）：该节点在“脚本模型未去短测化、ENOSPC 防线未工程化落地”前过早推进到终局合同执行，执行顺序不合理，已改为先落地工程修复再回到终局合同。
       - [x] H6.b.1.b.5.e: 去短测化与 ENOSPC 防线最小落地：在不改 `src/**` 前提下，先执行“对象存储 + /tmp 先验后清（必要时清理）”前置动作，再修复 `run_h6b2_10h_*` 与 `test_recovery_auto.sh` 的执行模型和产物策略，输出 smoke 级证据证明“短测仅预检、单会话模式可用、`ENOSPC->BLOCKED_ENV` 生效、/tmp 不再线性膨胀”。（已完成：`H6B1B5E_READY_FOR_H6B2_CORRECTED=1`，Validator 复核通过）
       - [x] H6.b.1.b: 在 `H6.b.1.a.2` 放行后，按 `CONTRACT_ID=H6B1_EQUIV_1H_V1` 重跑单次连续 1 小时等价审计，输出 `H6B_RECOMMENDATION=PROCEED_H6B2|KEEP_BLOCKED|BLOCKED_ENV`。（已执行：1h 等价窗口达成；本轮按人类闸门跳过“修复后再次 1h 复跑”）
-    - [!] H6.b.2: 在 `H6.b.1.b` 后补齐单次连续 10 小时窗口（目标 `36000s`），用于最终稳定性复核与解锁确认（仅 `H6.b.2` 可形成 `UNLOCK_G1` 结论）。（阻塞：终局 10h 解锁结论未出；`H6.b.2.pre` 已人工验收通过并给出 `H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A`；`H6.b.2.a` 已完成并锁死终局执行模型；当前入口：`H6.b.2.c`；执行顺序保持 `a -> c -> b -> d`，将 10h 长窗后移为最终调度项）
+    - [!] H6.b.2: 在 `H6.b.1.b` 后补齐单次连续 10 小时窗口（目标 `36000s`），用于最终稳定性复核与解锁确认（仅 `H6.b.2` 可形成 `UNLOCK_G1` 结论）。（阻塞：终局 10h 解锁结论未出；`H6.b.2.pre` 已人工验收通过并给出 `H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A`；`H6.b.2.a` 已完成并锁死终局执行模型；因长窗输出 sink/heartbeat 契约缺口，当前入口改为 `H6.b.2.b.0`；执行顺序调整为 `a -> b.0 -> c -> b -> d`）
       - [x] H6.b.2.0: 夜间无人值守快跑入口：先补强 10h 稳定性统计与 benchmark 指标（可机审键 + 产物路径 + heartbeat），随后直接发起单次连续 `36000s` 单会话审计并留存启动证据（PID/开始时间/预计结束时间）。（已完成：启动证据齐全、`H6B20_RECOMMENDATION=RUNNING_10H`、最终窗口 `H6B2_WINDOW_DURATION_SEC=36008`）
       - [x] H6.b.2.1: 单会话观测链路补齐与硬门禁：在不改 `src/**` 前提下修复 `single_session_soak` 统计采集源，确保 `lock_wait_sample_count>0` 且 `bench_sample_count>0`；新增硬门禁“任一样本为 0 则 `KEEP_BLOCKED`”，并用短窗 + 单次 10h 启动复验产出可机审证据。（已完成：短窗补证后锁样本 `81`、bench 样本 `9`，canonical 证据回刷后 `H6B21_RECOMMENDATION=READY_FOR_H6B2_PRE`）
       - [x] H6.b.2.pre: 并行预检矩阵（提速门禁）：在隔离执行面并行运行多 lane 短窗（默认 `4 lanes x 3600s`；若异构时长则 `lane_plan.csv` 为唯一时长来源），单 lane 仍保持“单 worker + 单 SHM + 不重置”，并完成敏感性 lanes（锁超时/租约、背压水位、重试参数）；preflight 必须补齐对象存储可达性，输出 per-lane quartet（`window/decision/metrics/status`）与 `decision_keys.allowlist`；若命中 `ENOSPC/RC77` 或共享内存/对象存储不可达，只允许得出 `BLOCKED_ENV` 并回流环境解阻任务；仅用于“是否进入终局 10h 稳态审计”判定，不得直接形成解锁结论。（已完成：`4 lanes x 300s` 证据齐全，`H6B2PRE_RECOMMENDATION=READY_FOR_H6B2_A`；`retry_sensitivity` 已收敛为 runtime-surface 校验，行为性 retry 留给 `H6.b.2.c`；本轮由 Supervisor 基于 `/tmp/h6b2pre_*` 人工验收，独立 Validator 跳过）
       - [x] H6.b.2.a: 执行模型切换落地：`H6.b.2` 正式运行必须使用“单 worker + 单 SHM + 全程不重置”单会话模式；“循环短测矩阵”仅保留为 preflight，不得作为最终通过判据。（已完成：终局入口锁定为 `single_session_soak`，`short_matrix_loop` 仅限 `preflight_precheck`，`H6B2A_RECOMMENDATION=READY_FOR_H6B2_B`）
+      - [ ] H6.b.2.b.0: 长窗观测与守护护栏（前置短任务）：在不改 `src/**` 前提下补齐 log sink preflight、固定 `run_dir` 产物、heartbeat/status 原子更新与文件驱动 watchdog；禁止将关键输出吸收到 `/dev/null`，且守护方案必须可由普通 shell 进程持续轮询，不依赖常驻 agent/对话记忆。
       - [ ] H6.b.2.c: 故障注入扩展窗口（前置短任务，建议 `30~120min/故障类`）：至少完成 `kill worker` 或 `netem/后端错误` 之一，验证 fail-fast、错误传播与恢复可控；该窗口单独出结论，不参与 `UNLOCK_G1`，但作为 10h 长窗前的 fail-fast gate。
-      - [ ] H6.b.2.b: 终局单次连续 `36000s` 稳态窗口（按人类可用时间最终调度）：在 `H6.b.2.a` 与 `H6.b.2.c` 通过后执行大文件顺序、随机写+seek、混合负载、回稳观测，以长尾延迟为主目标输出 `p95/p99/波动率/timeout_rate/retry_success_rate` 判定，并给出 `UNLOCK_G1|KEEP_BLOCKED|BLOCKED_ENV`；`decision` 必须回填 `THRESHOLD_PROFILE_ID` / `THRESHOLD_DIFF_NOTE`，且优先级固定为 `BLOCKED_ENV > KEEP_BLOCKED > UNLOCK_G1`；允许对明显环境阻塞/硬门禁失败执行 fail-fast 早停，但若无早停则完整窗口仍为唯一解锁依据。
+      - [ ] H6.b.2.b: 终局单次连续 `36000s` 稳态窗口（按人类可用时间最终调度）：在 `H6.b.2.b.0` 与 `H6.b.2.c` 通过后执行大文件顺序、随机写+seek、混合负载、回稳观测，以长尾延迟为主目标输出 `p95/p99/波动率/timeout_rate/retry_success_rate` 判定，并给出 `UNLOCK_G1|KEEP_BLOCKED|BLOCKED_ENV`；`decision` 必须回填 `THRESHOLD_PROFILE_ID` / `THRESHOLD_DIFF_NOTE`，且优先级固定为 `BLOCKED_ENV > KEEP_BLOCKED > UNLOCK_G1`；允许对明显环境阻塞/硬门禁失败执行 fail-fast 早停，但若无早停则完整窗口仍为唯一解锁依据。
       - [ ] H6.b.2.d: 决策收口：汇总 `H6.b.2.c` 的故障边界证据与 `H6.b.2.b` 的终局长窗结果，最终结论仅允许 `UNLOCK_G1|KEEP_BLOCKED|BLOCKED_ENV`；任一 `ENOSPC` 直接归类 `BLOCKED_ENV`；结论必须附机审文件与可复算指标。
-  - [ ] H6.c: 实验体系评估与收口（重构为“实验产品化规划先行、实现/批量执行后置”；可在 10h 长窗排班前穿插推进，但不替代 `H6.b.2` 的稳定性门禁）。
+  - [ ] H6.c: 实验体系评估与收口（重构为“实验产品化规划先行、实现/批量执行后置”；可在 `H6.b.2.b.0` 完成后与长窗排班穿插推进，但不替代 `H6.b.2` 的稳定性门禁）。
     - [ ] H6.c.1: 对齐正式实验分组定义，补出真实 `G2=SHM-only` 的最小落地方案与现有 `ramfs_direct` 差距清单。
     - [ ] H6.c.2: 规划 `W2/W3/W4` 参数化 harness（优先 `W2` 小随机写 + seek），明确工作负载参数、固定种子与重复运行口径。
     - [ ] H6.c.3: 规划统一指标面（`syscall/CPU/context switch/READ_MISS/Range GET/UploadPart/U/W`），明确哪些进入 `H6.b.2`，哪些后置到 `J3`。
