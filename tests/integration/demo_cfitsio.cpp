@@ -46,6 +46,7 @@ struct Metrics {
     uint64_t transfer_bytes = 0;
     uint64_t data_write_ops = 0;
     uint64_t header_update_count = 0;
+    uint64_t hdu_switch_count = 0;
     uint64_t flush_count = 0;
     uint64_t verify_sample_count = 0;
     double prepare_seconds = 0.0;
@@ -64,6 +65,9 @@ struct UpdateRecord {
     uint64_t length_pixels = 0;
     uint64_t operation_index = 0;
 };
+
+constexpr int kPrimaryHduNumber = 1;
+constexpr int kAuxHduNumber = 2;
 
 bool starts_with(const std::string& value, const std::string& prefix) {
     return value.rfind(prefix, 0) == 0;
@@ -335,6 +339,70 @@ bool flush_if_needed(fitsfile* fptr, const Options& options, Metrics* metrics) {
     return report_fits_error("fits_flush_file", status);
 }
 
+bool move_to_hdu(fitsfile* fptr, int target_hdu, Metrics* metrics, const char* stage) {
+    if (fptr == nullptr || metrics == nullptr) {
+        return false;
+    }
+
+    int current_hdu = 0;
+    fits_get_hdu_num(fptr, &current_hdu);
+    if (current_hdu == target_hdu) {
+        return true;
+    }
+
+    int status = 0;
+    int hdu_type = 0;
+    fits_movabs_hdu(fptr, target_hdu, &hdu_type, &status);
+    if (!report_fits_error(stage, status)) {
+        return false;
+    }
+
+    metrics->hdu_switch_count += 1;
+    return true;
+}
+
+bool ensure_update_aux_hdu(fitsfile* fptr, Metrics* metrics) {
+    if (fptr == nullptr || metrics == nullptr) {
+        return false;
+    }
+
+    int status = 0;
+    int num_hdus = 0;
+    fits_get_num_hdus(fptr, &num_hdus, &status);
+    if (!report_fits_error("fits_get_num_hdus(update)", status)) {
+        return false;
+    }
+
+    if (num_hdus < kAuxHduNumber) {
+        long aux_naxes[1] = {1};
+        fits_create_img(fptr, BYTE_IMG, 1, aux_naxes, &status);
+        if (!report_fits_error("fits_create_img(update_aux)", status)) {
+            return false;
+        }
+
+        char extname[] = "UPDAUX";
+        fits_update_key(fptr, TSTRING, const_cast<char*>("EXTNAME"), extname, nullptr, &status);
+        if (!report_fits_error("fits_update_key(EXTNAME)", status)) {
+            return false;
+        }
+    }
+
+    return move_to_hdu(fptr, kPrimaryHduNumber, metrics, "fits_movabs_hdu(update->primary)");
+}
+
+bool touch_aux_hdu(fitsfile* fptr, uint64_t operation_index) {
+    if (fptr == nullptr) {
+        return false;
+    }
+
+    int status = 0;
+    long aux_operation = static_cast<long>(
+        std::min<uint64_t>(operation_index, static_cast<uint64_t>(std::numeric_limits<long>::max()))
+    );
+    fits_update_key(fptr, TLONG, const_cast<char*>("AUXOP"), &aux_operation, nullptr, &status);
+    return report_fits_error("fits_update_key(AUXOP)", status);
+}
+
 bool verify_keywords(fitsfile* fptr, const Options& options, const Metrics& metrics) {
     int status = 0;
     char mode_buf[16] = {0};
@@ -520,6 +588,10 @@ bool run_update_stage(const Options& options,
     if (!report_fits_error("fits_open_file(update)", status)) {
         return false;
     }
+    if (!ensure_update_aux_hdu(fptr, metrics)) {
+        fits_close_file(fptr, &status);
+        return false;
+    }
 
     const auto started = Clock::now();
     uint64_t logical_update_bytes = 0;
@@ -533,6 +605,19 @@ bool run_update_stage(const Options& options,
         for (uint64_t offset = 0; offset < chunk_pixels; ++offset) {
             const uint64_t pixel_index = offset_pixels + offset;
             buffer[static_cast<size_t>(offset)] = updated_value(pixel_index, operation_index);
+        }
+
+        if (!move_to_hdu(fptr, kAuxHduNumber, metrics, "fits_movabs_hdu(update->aux)")) {
+            fits_close_file(fptr, &status);
+            return false;
+        }
+        if (!touch_aux_hdu(fptr, operation_index)) {
+            fits_close_file(fptr, &status);
+            return false;
+        }
+        if (!move_to_hdu(fptr, kPrimaryHduNumber, metrics, "fits_movabs_hdu(aux->primary)")) {
+            fits_close_file(fptr, &status);
+            return false;
         }
 
         fits_write_img(
@@ -726,6 +811,7 @@ void print_result(const Options& options, const Metrics& metrics) {
         << " write_stage_throughput_mib_per_s=" << write_stage_throughput
         << " data_write_ops=" << metrics.data_write_ops
         << " header_update_count=" << metrics.header_update_count
+        << " hdu_switch_count=" << metrics.hdu_switch_count
         << " flush_count=" << metrics.flush_count
         << " verify_sample_count=" << metrics.verify_sample_count
         << " reopen_ok=" << (metrics.reopen_ok ? 1 : 0)
