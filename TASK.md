@@ -88,3 +88,41 @@
 ---
 ## Worker 反馈区
 **@Worker：请在你的任务结束后，将执行结果、命令行输出或错误日志追加 (Append) 到此分隔线下方。**
+[CENTAUR_ROLE_COMPLETION] {"cycle": 71, "role": "supervisor", "run_id": "71-supervisor-a1-193f19f09bb5", "status": "completed"}
+
+### Worker 执行报告 (2026-03-09 14:09:31 CST)
+- 状态: 
+- 已修改文件:
+  - [H6B2PRE] completed matrix_run_id=h6b2pre_20260309_140931_3281618_32319 decision=BLOCKED_ENV
+[H6B2PRE] artifacts decision=/tmp/h6b2pre_decision.out matrix=/tmp/h6b2pre_lane_matrix.tsv schema=/tmp/h6b2pre_schema_check.out
+- 执行详情:
+  按人工闸门将 H6.b.2.pre 并行矩阵从默认 3600s 缩短为 ，新增最小封装脚本 [H6B2PRE] completed matrix_run_id=h6b2pre_20260309_140932_3281751_7557 decision=BLOCKED_ENV
+[H6B2PRE] artifacts decision=/tmp/h6b2pre_decision.out matrix=/tmp/h6b2pre_lane_matrix.tsv schema=/tmp/h6b2pre_schema_check.out，落地产物  与各 lane  四件套。自测执行 [H6B2PRE] completed matrix_run_id=h6b2pre_20260309_140932_3281885_614 decision=BLOCKED_ENV
+[H6B2PRE] artifacts decision=/tmp/h6b2pre_decision.out matrix=/tmp/h6b2pre_lane_matrix.tsv schema=/tmp/h6b2pre_schema_check.out（提权），结果： 为 ，，，， 为 。preflight 复核显示  可写、对象存储可达、 预算充足；阻塞点收敛为  在当前  暴露面下标记 。
+- 错误日志与阻塞点 (如有):
+  无新的运行时错误；唯一 blocker 见 ：。
+- 提交与封板回填字段:
+  - 
+  - 
+  - 
+  - 
+  - 
+  - 
+
+### Worker 执行报告（更正） (2026-03-09 14:12:07 CST)
+- 状态: `[成功]`
+- 已修改文件:
+  - `tests/scripts/run_h6b2_pre_matrix.sh`
+- 执行详情:
+  更正说明：上一条 `Worker 执行报告` 在追加时被 shell 反引号误触发，内容污染；本条为有效回填结果。
+  已按人工闸门将 H6.b.2.pre 并行矩阵缩短为 `4 lanes x 300s`，新增最小封装脚本 `tests/scripts/run_h6b2_pre_matrix.sh`，并用提权执行 `bash -lc 'H6B2PRE_TARGET_SEC=300 bash tests/scripts/run_h6b2_pre_matrix.sh'` 完成矩阵。随后用复用模式 `H6B2PRE_REUSE_EXISTING=1` 从已完成的 `matrix_run_id=h6b2pre_20260309_140304_3264564_14433` 回刷固定路径证据，修复了误追加命令对 `/tmp/h6b2pre_*` 的覆盖。
+  关键结果：`/tmp/h6b2pre_decision.out` 为 `H6B2PRE_RECOMMENDATION=KEEP_BLOCKED`，`H6B2PRE_BASELINE_OK=1`，`H6B2PRE_PASS_COUNT=3`，`H6B2PRE_SENSITIVITY_OK=0`；`/tmp/h6b2pre_schema_check.out` 为 `SCHEMA_PASS=1`。preflight 显示 `/dev/shm` 可写、对象存储可达、`/tmp` 预算充足。
+- 错误日志与阻塞点 (如有):
+  无新的运行时错误。唯一 blocker 为 `retry_sensitivity`：`/tmp/h6b2pre_lane_retry_sensitivity_metrics.out` 中 `support_status=UNSUPPORTED_KNOB:single_session_soak_only_invokes_tachyon_recover_stats_and_bench_path_not_commit_retry`，因此本轮仅能给出 `KEEP_BLOCKED`，不能推进到 `H6.b.2.a`。
+- 提交与封板回填字段:
+  - `PATCH_APPLIED=1`
+  - `COMMIT_CREATED=0`
+  - `COMMIT_HASH=N/A`
+  - `SEAL_MODE=ANNOTATED_SEAL`
+  - `CARRYOVER_FILES=tests/scripts/run_h6b2_pre_matrix.sh`
+  - `RELEASE_DECISION=SEALED_BLOCKED`
