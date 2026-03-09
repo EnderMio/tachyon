@@ -19,7 +19,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from run_thesis_final_suite import (
     build_artifacts,
-    cleanup_environment,
     ensure_run_layout,
     parse_optional_float,
     parse_optional_int,
@@ -75,6 +74,13 @@ class CasePaths:
     @property
     def transformed_path(self) -> str:
         return self.target_transformed_path
+
+
+@dataclass(frozen=True)
+class CaseIsolation:
+    shm_name: str
+    shm_object_path: str
+    env: Dict[str, str]
 
 
 @dataclass
@@ -184,12 +190,52 @@ def case_paths(backend: str, workload: str) -> CasePaths:
     )
 
 
-def backend_env(backend: str) -> Optional[Dict[str, str]]:
-    if backend != "shm_only":
+def sanitize_isolation_token(value: str) -> str:
+    token = re.sub(r"[^A-Za-z0-9]+", "_", value).strip("_")
+    return token or "default"
+
+
+def build_case_shm_name(run_id: str, backend: str, workload: str) -> str:
+    run_token = sanitize_isolation_token(run_id)
+    case_token = sanitize_isolation_token(case_label(backend, workload))
+    return f"tachyon_shm_pool_{run_token}_{case_token}"
+
+
+def build_case_isolation(run_id: str, backend: str, workload: str) -> Optional[CaseIsolation]:
+    if backend not in ("shm_only", "tachyon"):
         return None
     env = os.environ.copy()
     env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
-    return env
+    if backend != "shm_only":
+        env.pop("TACHYON_PERSISTENCE_MODE", None)
+    shm_name = build_case_shm_name(run_id, backend, workload)
+    env["TACHYON_SHM_NAME"] = shm_name
+    return CaseIsolation(
+        shm_name=shm_name,
+        shm_object_path=f"/dev/shm/{shm_name.lstrip('/')}",
+        env=env,
+    )
+
+
+def cleanup_case_isolation(repo_root: pathlib.Path, isolation: Optional[CaseIsolation]) -> None:
+    if isolation is None:
+        return
+    subprocess.run(
+        ["rm", "-f", isolation.shm_object_path],
+        cwd=str(repo_root),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def start_isolated_worker(
+    repo_root: pathlib.Path,
+    log_path: pathlib.Path,
+    isolation: Optional[CaseIsolation],
+) -> subprocess.Popen:
+    env = None if isolation is None else isolation.env
+    return start_worker(repo_root, log_path, env=env)
 
 
 def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dict[str, str]]:
@@ -823,6 +869,7 @@ def write_decision(
 def run_single(
     repo_root: pathlib.Path,
     bench_bin: pathlib.Path,
+    run_id: str,
     backend: str,
     workload: str,
     width: int,
@@ -839,7 +886,8 @@ def run_single(
     worker_proc: Optional[subprocess.Popen] = None
     app_rusage: Optional[Dict[str, Any]] = None
     worker_rusage: Optional[Dict[str, Any]] = None
-    extra_env = backend_env(backend)
+    isolation = build_case_isolation(run_id, backend, workload)
+    extra_env = None if isolation is None else isolation.env
     log_stem = case_log_stem(backend, workload)
     worker_log = logs_dir / f"{log_stem}.worker.log"
     stdout_log = logs_dir / f"{log_stem}.stdout.log"
@@ -857,8 +905,8 @@ def run_single(
 
     try:
         if backend in ("tachyon", "shm_only"):
-            cleanup_environment(repo_root)
-            worker_proc = start_worker(repo_root, worker_log, env=extra_env)
+            cleanup_case_isolation(repo_root, isolation)
+            worker_proc = start_isolated_worker(repo_root, worker_log, isolation)
             if worker_proc.poll() is not None:
                 row = failed_row(
                     timestamp,
@@ -961,6 +1009,7 @@ def run_single(
     finally:
         if worker_proc is not None:
             worker_rusage = stop_worker_with_rusage(worker_proc)
+        cleanup_case_isolation(repo_root, isolation)
         if row is None:
             row = failed_row(
                 timestamp,
@@ -980,6 +1029,7 @@ def run_single(
             write_json(
                 metrics_log,
                 {
+                    "run_id": run_id,
                     "backend": backend,
                     "workload": workload,
                     "command": actual_cmd,
@@ -990,6 +1040,8 @@ def run_single(
                     "baseline_source_path": paths.baseline_source_path,
                     "target_source_path": paths.target_source_path,
                     "target_transformed_path": paths.target_transformed_path,
+                    "shm_name": None if isolation is None else isolation.shm_name,
+                    "shm_object_path": None if isolation is None else isolation.shm_object_path,
                     "result_parser": result_parser,
                     "parsed_result": parsed,
                     "elapsed_seconds": row.elapsed_seconds,
@@ -1178,6 +1230,7 @@ def main() -> int:
                 f"flush_interval_rows={args.flush_interval_rows}",
             ]
             for case in planned_cases(selected_backends, selected_workloads):
+                isolation = build_case_isolation(artifacts.run_id, case["backend"], case["workload"])
                 command = bench_command(
                     repo_root,
                     bench_bin,
@@ -1211,6 +1264,12 @@ def main() -> int:
                     f"target_transformed_path={case['target_transformed_path']} "
                     f"width={args.width} height={args.height} flush_interval_rows={args.flush_interval_rows}"
                 )
+                if isolation is not None:
+                    plan_lines.append(
+                        "planned_isolation "
+                        f"backend={case['backend']} workload={case['workload']} "
+                        f"shm_name={isolation.shm_name} shm_object_path={isolation.shm_object_path}"
+                    )
                 plan_lines.append(f"planned_command {shell_join(command)}")
             write_case_log(plan_log, "\n".join(plan_lines) + "\n")
             print(f"[dry-run] run_id={artifacts.run_id} output_dir={artifacts.output_dir}")
@@ -1241,6 +1300,7 @@ def main() -> int:
                         row = run_single(
                             repo_root=repo_root,
                             bench_bin=bench_bin,
+                            run_id=artifacts.run_id,
                             backend=backend,
                             workload=workload,
                             width=args.width,
