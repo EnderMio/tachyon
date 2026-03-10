@@ -616,6 +616,45 @@ uint32_t count_dirty_orphan_files(SharedMemoryManager& shm, SuperBlock* sb, File
     return count;
 }
 
+struct PoolGlobalStats {
+    uint32_t total_pages = 0;
+    uint32_t used_pages = 0;
+    uint32_t free_pages = 0;
+    uint32_t dirty_pages = 0;
+    uint32_t pinned_pages = 0;
+    uint32_t dirty_orphan_files = 0;
+    bool ring_has_data = false;
+    SharedMemoryState state = SharedMemoryState::UNKNOWN;
+    BackpressureSnapshot backpressure{};
+};
+
+PoolGlobalStats collect_pool_global_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
+    PageAllocator allocator(shm.get_base());
+
+    PoolGlobalStats stats;
+    stats.total_pages = allocator.get_total_count();
+    stats.used_pages = allocator.get_used_count();
+    stats.free_pages = allocator.get_free_count();
+    stats.dirty_orphan_files = count_dirty_orphan_files(shm, sb, metas);
+    stats.ring_has_data = !sb->ring_buffer.is_empty();
+    stats.state = sb->state.load(std::memory_order_acquire);
+    stats.backpressure = read_backpressure_snapshot(sb);
+
+    const uint32_t page_area_start = page_desc_area_start(sb);
+    for (uint32_t page_idx = 0; page_idx < sb->total_pages; ++page_idx) {
+        const uint32_t page_offset = page_area_start + page_idx * sizeof(Page);
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
+        if (page_has_unflushed_writes(page)) {
+            ++stats.dirty_pages;
+        }
+        if (page->pin_count.load(std::memory_order_acquire) != 0) {
+            ++stats.pinned_pages;
+        }
+    }
+
+    return stats;
+}
+
 void print_help(const char* prog) {
     std::cout << "Usage: " << prog
               << " [list|recover <file_id>|recover-orphans|stats]" << std::endl;
@@ -685,33 +724,43 @@ bool trigger_recovery(SuperBlock* sb, FileMeta* metas, uint32_t target_id) {
 }
 
 void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
-    PageAllocator allocator(shm.get_base());
-
-    const uint32_t total = allocator.get_total_count();
-    const uint32_t used = allocator.get_used_count();
-    const uint32_t free = total - used;
-    const uint32_t dirty_orphans = count_dirty_orphan_files(shm, sb, metas);
-    const BackpressureSnapshot backpressure = read_backpressure_snapshot(sb);
-
-    const auto current_state = sb->state.load(std::memory_order_acquire);
-    const std::string state_str = get_state_string(current_state);
+    const PoolGlobalStats pool_stats = collect_pool_global_stats(shm, sb, metas);
+    const std::string state_str = get_state_string(pool_stats.state);
 
     std::string color_code = "\033[0m";
-    if (current_state == SharedMemoryState::READY) color_code = "\033[1;32m";
-    else if (current_state == SharedMemoryState::SYNCING) color_code = "\033[1;33m";
-    else if (current_state == SharedMemoryState::CORRUPTED) color_code = "\033[1;31m";
+    if (pool_stats.state == SharedMemoryState::READY) color_code = "\033[1;32m";
+    else if (pool_stats.state == SharedMemoryState::SYNCING) color_code = "\033[1;33m";
+    else if (pool_stats.state == SharedMemoryState::CORRUPTED) color_code = "\033[1;31m";
 
     std::cout << "[Stats] System State: " << color_code << state_str << "\033[0m" << std::endl;
-    std::cout << "[Stats] Pool Usage: " << used << "/" << total
-              << " Pages (Free: " << free << ")" << std::endl;
+    std::cout << "[Stats] Pool Usage: " << pool_stats.used_pages << "/" << pool_stats.total_pages
+              << " Pages (Free: " << pool_stats.free_pages << ")" << std::endl;
     std::cout << "[Stats] Ring Buffer: "
-              << (sb->ring_buffer.is_empty() ? "Empty" : "Has Data") << std::endl;
-    std::cout << "[Stats] Dirty Orphan Files: " << dirty_orphans << std::endl;
-    std::cout << "[Stats][Backpressure] high_pages=" << backpressure.high_watermark_pages
-              << " low_pages=" << backpressure.low_watermark_pages
-              << " gate_state=" << backpressure_gate_state_to_cstr(backpressure.gate_state)
-              << " gate_state_code=" << static_cast<uint32_t>(backpressure.gate_state)
-              << " no_op=" << (backpressure.gate_state == BackpressureGateState::DISABLED ? 1 : 0)
+              << (pool_stats.ring_has_data ? "Has Data" : "Empty") << std::endl;
+    std::cout << "[Stats] Dirty Orphan Files: " << pool_stats.dirty_orphan_files << std::endl;
+    std::cout << "[Stats][PoolGlobal] state=" << state_str
+              << " state_code=" << static_cast<uint32_t>(pool_stats.state)
+              << " ring_has_data=" << (pool_stats.ring_has_data ? 1 : 0)
+              << " total_pages=" << pool_stats.total_pages
+              << " used_pages=" << pool_stats.used_pages
+              << " free_pages=" << pool_stats.free_pages
+              << " dirty_pages=" << pool_stats.dirty_pages
+              << " pinned_pages=" << pool_stats.pinned_pages
+              << " dirty_orphan_files=" << pool_stats.dirty_orphan_files
+              << " backpressure_high_pages=" << pool_stats.backpressure.high_watermark_pages
+              << " backpressure_low_pages=" << pool_stats.backpressure.low_watermark_pages
+              << " backpressure_gate_state="
+              << backpressure_gate_state_to_cstr(pool_stats.backpressure.gate_state)
+              << " backpressure_gate_state_code="
+              << static_cast<uint32_t>(pool_stats.backpressure.gate_state)
+              << std::endl;
+    std::cout << "[Stats][Backpressure] high_pages=" << pool_stats.backpressure.high_watermark_pages
+              << " low_pages=" << pool_stats.backpressure.low_watermark_pages
+              << " gate_state="
+              << backpressure_gate_state_to_cstr(pool_stats.backpressure.gate_state)
+              << " gate_state_code=" << static_cast<uint32_t>(pool_stats.backpressure.gate_state)
+              << " no_op="
+              << (pool_stats.backpressure.gate_state == BackpressureGateState::DISABLED ? 1 : 0)
               << std::endl;
 }
 

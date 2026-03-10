@@ -47,6 +47,10 @@ STATUS_FILE="${RUN_DIR}/status.env"
 DECISION_FILE="${RUN_DIR}/decision.out"
 WAIT_SAMPLES_FILE="${RUN_DIR}/lock_wait_samples_ms.log"
 BENCH_SAMPLES_FILE="${RUN_DIR}/bench_samples.log"
+POOL_TIMESERIES_FILE="${RUN_DIR}/pool_timeseries.csv"
+POOL_TIMESERIES_LOG="${RUN_DIR}/pool_timeseries_sampler.log"
+POOL_TIMESERIES_PID_FILE="${RUN_DIR}/pool_timeseries.pid"
+POOL_TIMESERIES_SHM_NAME_FILE="${RUN_DIR}/pool_timeseries_shm_name.env"
 PID_FILE="${RUN_DIR}/runner.pid"
 WORKER_PID_FILE="${RUN_DIR}/worker.pid"
 SINK_PREFLIGHT_FILE="${RUN_DIR}/sink_preflight.env"
@@ -59,12 +63,15 @@ WATCHDOG_STDERR_LOG="${RUN_DIR}/watchdog.stderr.log"
 FAULT_INJECTION_LOG="${RUN_DIR}/fault_injection.log"
 FAULT_INJECTION_STATUS_FILE="${RUN_DIR}/fault_injection.status.env"
 FAULT_INJECTOR_PID_FILE="${RUN_DIR}/fault_injector.pid"
+POOL_SAMPLE_INTERVAL_SEC="${H6B2_POOL_SAMPLE_INTERVAL_SEC:-5}"
+POOL_SAMPLE_TIMEOUT_SEC="${H6B2_POOL_SAMPLE_TIMEOUT_SEC:-15}"
 
 touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
   "${SUMMARY_LOG}" "${WAIT_SAMPLES_FILE}" "${BENCH_SAMPLES_FILE}" \
   "${WATCHDOG_TRACE_LOG}" "${WATCHDOG_ALERT_LOG}" "${WATCHDOG_STATUS_FILE}" \
   "${WATCHDOG_STDOUT_LOG}" "${WATCHDOG_STDERR_LOG}" \
-  "${FAULT_INJECTION_LOG}" "${FAULT_INJECTION_STATUS_FILE}"
+  "${FAULT_INJECTION_LOG}" "${FAULT_INJECTION_STATUS_FILE}" \
+  "${POOL_TIMESERIES_LOG}"
 echo "$$" > "${PID_FILE}"
 
 HEARTBEAT_INTERVAL_SEC="${H6B2_HEARTBEAT_INTERVAL_SEC:-5}"
@@ -289,6 +296,216 @@ heartbeat_loop() {
 
 start_heartbeat_sidecar() {
   heartbeat_loop "$$" "${HEARTBEAT_INTERVAL_SEC}" &
+}
+
+write_pool_timeseries_shm_name() {
+  local shm_name="$1"
+  cat > "${POOL_TIMESERIES_SHM_NAME_FILE}.tmp" <<EOF_POOL_SHM
+TACHYON_SHM_NAME=${shm_name}
+EOF_POOL_SHM
+  mv "${POOL_TIMESERIES_SHM_NAME_FILE}.tmp" "${POOL_TIMESERIES_SHM_NAME_FILE}"
+}
+
+current_pool_timeseries_shm_name() {
+  local shm_name
+  shm_name="$(read_kv_file "${POOL_TIMESERIES_SHM_NAME_FILE}" 'TACHYON_SHM_NAME' "${TACHYON_SHM_NAME:-UNSET}")"
+  printf '%s\n' "${shm_name}"
+}
+
+pool_timeseries_metric() {
+  local pool_line="$1"
+  local metric_key="$2"
+  local fallback="$3"
+  local metric_value
+
+  metric_value="$(printf '%s\n' "${pool_line}" | awk -v search_key="${metric_key}" '
+    {
+      for (field_idx = 1; field_idx <= NF; ++field_idx) {
+        split($field_idx, key_value, "=")
+        if (key_value[1] == search_key) {
+          print substr($field_idx, length(search_key) + 2)
+          exit
+        }
+      }
+    }
+  ')"
+  if [[ -z "${metric_value}" ]]; then
+    metric_value="${fallback}"
+  fi
+  printf '%s\n' "${metric_value}"
+}
+
+append_pool_timeseries_anomaly() {
+  local current_value="$1"
+  local next_value="$2"
+
+  if [[ "${current_value}" == 'none' ]]; then
+    printf '%s\n' "${next_value}"
+    return 0
+  fi
+
+  printf '%s|%s\n' "${current_value}" "${next_value}"
+}
+
+append_pool_timeseries_sample() {
+  local sample_epoch sample_utc sample_rc sample_output pool_line shm_name
+  local state state_code ring_has_data total_pages used_pages free_pages dirty_pages pinned_pages
+  local dirty_orphan_files backpressure_gate_state backpressure_gate_state_code
+  local backpressure_high_pages backpressure_low_pages anomaly sample_error abnormal_state
+
+  sample_epoch="$(date +%s)"
+  sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  shm_name="$(current_pool_timeseries_shm_name)"
+  sample_output="$(timeout "${POOL_SAMPLE_TIMEOUT_SEC}" bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && if [[ -f '${POOL_TIMESERIES_SHM_NAME_FILE}' ]]; then source '${POOL_TIMESERIES_SHM_NAME_FILE}' >/dev/null 2>&1; fi; ./build/src/tachyon_recover stats" 2>&1)"
+  sample_rc=$?
+  pool_line="$(printf '%s\n' "${sample_output}" | grep -F '[Stats][PoolGlobal]' | tail -n 1 || true)"
+
+  state='NA'
+  state_code='NA'
+  ring_has_data='NA'
+  total_pages='NA'
+  used_pages='NA'
+  free_pages='NA'
+  dirty_pages='NA'
+  pinned_pages='NA'
+  dirty_orphan_files='NA'
+  backpressure_gate_state='NA'
+  backpressure_gate_state_code='NA'
+  backpressure_high_pages='NA'
+  backpressure_low_pages='NA'
+  sample_error=0
+  abnormal_state=0
+  anomaly='none'
+
+  if [[ "${sample_rc}" -ne 0 ]]; then
+    sample_error=1
+    anomaly="$(append_pool_timeseries_anomaly "${anomaly}" "sample_rc_${sample_rc}")"
+  fi
+
+  if [[ -z "${pool_line}" ]]; then
+    sample_error=1
+    anomaly="$(append_pool_timeseries_anomaly "${anomaly}" 'pool_line_missing')"
+  else
+    state="$(pool_timeseries_metric "${pool_line}" 'state' 'NA')"
+    state_code="$(pool_timeseries_metric "${pool_line}" 'state_code' 'NA')"
+    ring_has_data="$(pool_timeseries_metric "${pool_line}" 'ring_has_data' 'NA')"
+    total_pages="$(pool_timeseries_metric "${pool_line}" 'total_pages' 'NA')"
+    used_pages="$(pool_timeseries_metric "${pool_line}" 'used_pages' 'NA')"
+    free_pages="$(pool_timeseries_metric "${pool_line}" 'free_pages' 'NA')"
+    dirty_pages="$(pool_timeseries_metric "${pool_line}" 'dirty_pages' 'NA')"
+    pinned_pages="$(pool_timeseries_metric "${pool_line}" 'pinned_pages' 'NA')"
+    dirty_orphan_files="$(pool_timeseries_metric "${pool_line}" 'dirty_orphan_files' 'NA')"
+    backpressure_gate_state="$(pool_timeseries_metric "${pool_line}" 'backpressure_gate_state' 'NA')"
+    backpressure_gate_state_code="$(pool_timeseries_metric "${pool_line}" 'backpressure_gate_state_code' 'NA')"
+    backpressure_high_pages="$(pool_timeseries_metric "${pool_line}" 'backpressure_high_pages' 'NA')"
+    backpressure_low_pages="$(pool_timeseries_metric "${pool_line}" 'backpressure_low_pages' 'NA')"
+  fi
+
+  if [[ "${state}" != 'NA' && "${state}" != 'READY' ]]; then
+    abnormal_state=1
+    anomaly="$(append_pool_timeseries_anomaly "${anomaly}" "state_${state}")"
+  fi
+  if [[ "${backpressure_gate_state}" == 'THROTTLED' ]]; then
+    abnormal_state=1
+    anomaly="$(append_pool_timeseries_anomaly "${anomaly}" 'gate_throttled')"
+  fi
+  if [[ "${total_pages}" =~ ^[0-9]+$ && "${used_pages}" =~ ^[0-9]+$ && "${free_pages}" =~ ^[0-9]+$ ]]; then
+    if (( used_pages + free_pages != total_pages )); then
+      abnormal_state=1
+      anomaly="$(append_pool_timeseries_anomaly "${anomaly}" 'accounting_mismatch')"
+    fi
+  fi
+  if [[ "${used_pages}" =~ ^[0-9]+$ && "${dirty_pages}" =~ ^[0-9]+$ ]] && (( dirty_pages > used_pages )); then
+    abnormal_state=1
+    anomaly="$(append_pool_timeseries_anomaly "${anomaly}" 'dirty_gt_used')"
+  fi
+  if [[ "${used_pages}" =~ ^[0-9]+$ && "${pinned_pages}" =~ ^[0-9]+$ ]] && (( pinned_pages > used_pages )); then
+    abnormal_state=1
+    anomaly="$(append_pool_timeseries_anomaly "${anomaly}" 'pinned_gt_used')"
+  fi
+
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    "${sample_epoch}" "${sample_utc}" "${sample_rc}" "${shm_name}" \
+    "${state}" "${state_code}" "${ring_has_data}" "${total_pages}" \
+    "${used_pages}" "${free_pages}" "${dirty_pages}" "${pinned_pages}" \
+    "${dirty_orphan_files}" "${backpressure_gate_state}" "${backpressure_gate_state_code}" \
+    "${backpressure_high_pages}" "${backpressure_low_pages}" \
+    "${sample_error}" "${abnormal_state}" "${anomaly}" >> "${POOL_TIMESERIES_FILE}"
+
+  if (( sample_error == 1 )); then
+    printf '[POOL_TS] sample_epoch=%s sample_rc=%s shm_name=%s anomaly=%s\n' \
+      "${sample_epoch}" "${sample_rc}" "${shm_name}" "${anomaly}" >> "${POOL_TIMESERIES_LOG}"
+    printf '%s\n' "${sample_output}" >> "${POOL_TIMESERIES_LOG}"
+  fi
+}
+
+pool_timeseries_loop() {
+  local main_pid="$1"
+  local interval_s="$2"
+
+  while kill -0 "${main_pid}" >/dev/null 2>&1; do
+    append_pool_timeseries_sample
+    sleep "${interval_s}"
+  done
+}
+
+start_pool_timeseries_sidecar() {
+  local sampler_pid
+
+  if (( POOL_TIMESERIES_ACTIVE == 1 )); then
+    return 0
+  fi
+  if ! [[ "${POOL_SAMPLE_INTERVAL_SEC}" =~ ^[0-9]+$ ]] || (( POOL_SAMPLE_INTERVAL_SEC <= 0 )); then
+    log "pool_timeseries_sidecar_disabled invalid_interval_sec=${POOL_SAMPLE_INTERVAL_SEC}"
+    printf '%s\n' 'DISABLED' > "${POOL_TIMESERIES_PID_FILE}"
+    return 0
+  fi
+
+  printf '%s\n' 'sample_epoch,sample_utc,sample_rc,shm_name,state,state_code,ring_has_data,total_pages,used_pages,free_pages,dirty_pages,pinned_pages,dirty_orphan_files,backpressure_gate_state,backpressure_gate_state_code,backpressure_high_pages,backpressure_low_pages,sample_error,abnormal_state,anomaly' > "${POOL_TIMESERIES_FILE}"
+  : > "${POOL_TIMESERIES_LOG}"
+  pool_timeseries_loop "$$" "${POOL_SAMPLE_INTERVAL_SEC}" >> "${POOL_TIMESERIES_LOG}" 2>&1 &
+  sampler_pid="$!"
+  POOL_TIMESERIES_PID="${sampler_pid}"
+  POOL_TIMESERIES_ACTIVE=1
+  printf '%s\n' "${sampler_pid}" > "${POOL_TIMESERIES_PID_FILE}"
+  log "pool_timeseries_sidecar_started pid=${sampler_pid} csv=${POOL_TIMESERIES_FILE} interval_sec=${POOL_SAMPLE_INTERVAL_SEC}"
+}
+
+stop_pool_timeseries_sidecar() {
+  local sampler_pid
+
+  sampler_pid="$(cat "${POOL_TIMESERIES_PID_FILE}" 2>/dev/null || true)"
+  if [[ "${sampler_pid}" =~ ^[0-9]+$ ]]; then
+    kill "${sampler_pid}" >/dev/null 2>&1 || true
+    wait "${sampler_pid}" 2>/dev/null || true
+  fi
+  POOL_TIMESERIES_ACTIVE=0
+}
+
+record_pool_timeseries_summary() {
+  POOL_TIMESERIES_SAMPLE_COUNT="$(awk -F ',' 'NR > 1 { count++ } END { print count + 0 }' "${POOL_TIMESERIES_FILE}" 2>/dev/null)"
+  POOL_TIMESERIES_SAMPLE_ERROR_COUNT="$(awk -F ',' 'NR > 1 && $18 == 1 { count++ } END { print count + 0 }' "${POOL_TIMESERIES_FILE}" 2>/dev/null)"
+  POOL_TIMESERIES_ABNORMAL_STATE_COUNT="$(awk -F ',' 'NR > 1 && $19 == 1 { count++ } END { print count + 0 }' "${POOL_TIMESERIES_FILE}" 2>/dev/null)"
+  POOL_TIMESERIES_GATE_THROTTLED_COUNT="$(awk -F ',' 'NR > 1 && $14 == "THROTTLED" { count++ } END { print count + 0 }' "${POOL_TIMESERIES_FILE}" 2>/dev/null)"
+  POOL_TIMESERIES_MAX_USED_PAGES="$(awk -F ',' 'NR > 1 && $9 ~ /^[0-9]+$/ { if ($9 > max_value) { max_value = $9 } } END { print max_value + 0 }' "${POOL_TIMESERIES_FILE}" 2>/dev/null)"
+  POOL_TIMESERIES_MAX_DIRTY_PAGES="$(awk -F ',' 'NR > 1 && $11 ~ /^[0-9]+$/ { if ($11 > max_value) { max_value = $11 } } END { print max_value + 0 }' "${POOL_TIMESERIES_FILE}" 2>/dev/null)"
+  POOL_TIMESERIES_MAX_PINNED_PAGES="$(awk -F ',' 'NR > 1 && $12 ~ /^[0-9]+$/ { if ($12 > max_value) { max_value = $12 } } END { print max_value + 0 }' "${POOL_TIMESERIES_FILE}" 2>/dev/null)"
+  POOL_TIMESERIES_LAST_STATE="$(awk -F ',' 'NR > 1 { last_state = $5 } END { if (last_state == "") { last_state = "NA" } print last_state }' "${POOL_TIMESERIES_FILE}" 2>/dev/null)"
+  POOL_TIMESERIES_LAST_GATE_STATE="$(awk -F ',' 'NR > 1 { last_gate_state = $14 } END { if (last_gate_state == "") { last_gate_state = "NA" } print last_gate_state }' "${POOL_TIMESERIES_FILE}" 2>/dev/null)"
+  if (( POOL_TIMESERIES_ABNORMAL_STATE_COUNT > 0 )); then
+    POOL_TIMESERIES_ABNORMAL_STATE_SEEN=1
+  else
+    POOL_TIMESERIES_ABNORMAL_STATE_SEEN=0
+  fi
+
+  printf 'POOL_TIMESERIES path=%s samples=%s sample_errors=%s abnormal_state_seen=%s abnormal_state_count=%s gate_throttled_samples=%s max_used_pages=%s max_dirty_pages=%s max_pinned_pages=%s last_state=%s last_gate_state=%s\n' \
+    "${POOL_TIMESERIES_FILE}" "${POOL_TIMESERIES_SAMPLE_COUNT}" \
+    "${POOL_TIMESERIES_SAMPLE_ERROR_COUNT}" "${POOL_TIMESERIES_ABNORMAL_STATE_SEEN}" \
+    "${POOL_TIMESERIES_ABNORMAL_STATE_COUNT}" "${POOL_TIMESERIES_GATE_THROTTLED_COUNT}" \
+    "${POOL_TIMESERIES_MAX_USED_PAGES}" "${POOL_TIMESERIES_MAX_DIRTY_PAGES}" \
+    "${POOL_TIMESERIES_MAX_PINNED_PAGES}" "${POOL_TIMESERIES_LAST_STATE}" \
+    "${POOL_TIMESERIES_LAST_GATE_STATE}" >> "${SUMMARY_LOG}"
+  log "pool_timeseries_summary path=${POOL_TIMESERIES_FILE} samples=${POOL_TIMESERIES_SAMPLE_COUNT} abnormal_state_seen=${POOL_TIMESERIES_ABNORMAL_STATE_SEEN}"
 }
 
 launch_watchdog() {
@@ -939,6 +1156,7 @@ run_single_session_soak() {
 
   single_shm_name="${H6B2_SINGLE_SESSION_SHM_NAME:-tachyon_h6b2_single_${RUN_ID}}"
   export TACHYON_SHM_NAME="${single_shm_name}"
+  write_pool_timeseries_shm_name "${single_shm_name}"
   rm -f "/dev/shm/${single_shm_name#/}" >/dev/null 2>&1 || true
 
   log "__H6B2_EXEC_MODEL=single_session_soak"
@@ -968,6 +1186,7 @@ run_single_session_soak() {
   WORKER_EXIT_REASON='READY'
   write_fault_injection_status
   write_status 'RUNNING' 'single_session:worker_ready'
+  start_pool_timeseries_sidecar
   launch_fault_injector
 
   while true; do
@@ -1119,6 +1338,11 @@ finalize_and_exit() {
   local bench_read_mbps bench_write_mbps bench_read_iops bench_write_iops
   local wait_source bench_source effective_recommendation nonzero_gate_hit nonzero_gate_enforced
   sync_fault_injection_state
+  if (( POOL_TIMESERIES_ACTIVE == 1 )); then
+    append_pool_timeseries_sample
+    stop_pool_timeseries_sidecar
+  fi
+  record_pool_timeseries_summary
   end_epoch="$(date +%s)"
   end_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   duration=$((end_epoch - START_EPOCH))
@@ -1191,6 +1415,17 @@ H6B2_FAULT_INJECTION_REQUESTED=${FAULT_INJECTION_REQUESTED}
 H6B2_FAULT_INJECTION_TRIGGERED=${FAULT_INJECTION_TRIGGERED}
 H6B2_FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
 H6B2_FAULT_INJECTION_REASON=${FAULT_INJECTION_REASON}
+H6B2_POOL_TIMESERIES_FILE=${POOL_TIMESERIES_FILE}
+H6B2_POOL_TIMESERIES_SAMPLE_COUNT=${POOL_TIMESERIES_SAMPLE_COUNT}
+H6B2_POOL_TIMESERIES_SAMPLE_ERROR_COUNT=${POOL_TIMESERIES_SAMPLE_ERROR_COUNT}
+H6B2_POOL_TIMESERIES_ABNORMAL_STATE_SEEN=${POOL_TIMESERIES_ABNORMAL_STATE_SEEN}
+H6B2_POOL_TIMESERIES_ABNORMAL_STATE_COUNT=${POOL_TIMESERIES_ABNORMAL_STATE_COUNT}
+H6B2_POOL_TIMESERIES_GATE_THROTTLED_COUNT=${POOL_TIMESERIES_GATE_THROTTLED_COUNT}
+H6B2_POOL_TIMESERIES_MAX_USED_PAGES=${POOL_TIMESERIES_MAX_USED_PAGES}
+H6B2_POOL_TIMESERIES_MAX_DIRTY_PAGES=${POOL_TIMESERIES_MAX_DIRTY_PAGES}
+H6B2_POOL_TIMESERIES_MAX_PINNED_PAGES=${POOL_TIMESERIES_MAX_PINNED_PAGES}
+H6B2_POOL_TIMESERIES_LAST_STATE=${POOL_TIMESERIES_LAST_STATE}
+H6B2_POOL_TIMESERIES_LAST_GATE_STATE=${POOL_TIMESERIES_LAST_GATE_STATE}
 lock_wait_sample_count=${wait_count}
 lock_wait_sample_source=${wait_source}
 lock_wait_p50_ms=${wait_p50}
@@ -1207,6 +1442,17 @@ bench_read_mbps=${bench_read_mbps}
 bench_write_mbps=${bench_write_mbps}
 bench_read_iops=${bench_read_iops}
 bench_write_iops=${bench_write_iops}
+pool_timeseries_file=${POOL_TIMESERIES_FILE}
+pool_timeseries_sample_count=${POOL_TIMESERIES_SAMPLE_COUNT}
+pool_timeseries_sample_error_count=${POOL_TIMESERIES_SAMPLE_ERROR_COUNT}
+pool_timeseries_abnormal_state_seen=${POOL_TIMESERIES_ABNORMAL_STATE_SEEN}
+pool_timeseries_abnormal_state_count=${POOL_TIMESERIES_ABNORMAL_STATE_COUNT}
+pool_timeseries_gate_throttled_count=${POOL_TIMESERIES_GATE_THROTTLED_COUNT}
+pool_timeseries_max_used_pages=${POOL_TIMESERIES_MAX_USED_PAGES}
+pool_timeseries_max_dirty_pages=${POOL_TIMESERIES_MAX_DIRTY_PAGES}
+pool_timeseries_max_pinned_pages=${POOL_TIMESERIES_MAX_PINNED_PAGES}
+pool_timeseries_last_state=${POOL_TIMESERIES_LAST_STATE}
+pool_timeseries_last_gate_state=${POOL_TIMESERIES_LAST_GATE_STATE}
 H6B2_FINAL_SUCCESS_ROUND=${FINAL_SUCCESS_ROUND}
 H6B2_RECOMMENDATION=${effective_recommendation}
 EOF_DECISION
@@ -1315,6 +1561,18 @@ LAST_WAIT_SAMPLE_SOURCE='none'
 LAST_WAIT_SAMPLE_COUNT=0
 LAST_BENCH_SAMPLE_SOURCE='none'
 LAST_BENCH_SAMPLE_COUNT=0
+POOL_TIMESERIES_ACTIVE=0
+POOL_TIMESERIES_PID='UNSET'
+POOL_TIMESERIES_SAMPLE_COUNT=0
+POOL_TIMESERIES_SAMPLE_ERROR_COUNT=0
+POOL_TIMESERIES_ABNORMAL_STATE_COUNT=0
+POOL_TIMESERIES_ABNORMAL_STATE_SEEN=0
+POOL_TIMESERIES_GATE_THROTTLED_COUNT=0
+POOL_TIMESERIES_MAX_USED_PAGES=0
+POOL_TIMESERIES_MAX_DIRTY_PAGES=0
+POOL_TIMESERIES_MAX_PINNED_PAGES=0
+POOL_TIMESERIES_LAST_STATE='NA'
+POOL_TIMESERIES_LAST_GATE_STATE='NA'
 WAIT_WORKER_LOG_LAST_LINE=0
 LAST_CASE='NA'
 LAST_RC='NA'
@@ -1332,6 +1590,11 @@ if [[ "${guard_rc}" -ne 0 ]]; then
 fi
 
 write_status 'RUNNING' 'initialized'
+
+if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]]; then
+  write_pool_timeseries_shm_name "${TACHYON_SHM_NAME:-UNSET}"
+  start_pool_timeseries_sidecar
+fi
 
 if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]]; then
   log '__H6B2_EXEC_MODEL=short_matrix_loop'
