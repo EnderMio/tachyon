@@ -94,6 +94,8 @@ FAULT_INJECTION_PHASE='DISABLED'
 FAULT_INJECTION_RESULT='DISABLED'
 FAULT_INJECTION_REASON='not_requested'
 FINAL_RECOMMENDATION='UNSET'
+ACTIVE_SINGLE_SESSION_SHM_NAME=''
+SINGLE_SESSION_SHM_CLEANUP_DONE=0
 
 if [[ "${FAULT_INJECT_MODE}" == 'kill_worker' ]]; then
   FAULT_INJECTION_REQUESTED=1
@@ -144,6 +146,99 @@ log() {
   local ts
   ts="$(date '+%Y-%m-%d %H:%M:%S %Z')"
   echo "[${ts}] ${msg}" | tee -a "${TRACE_LOG}"
+}
+
+single_session_shm_path() {
+  local shm_name="$1"
+  if [[ -z "${shm_name}" ]] || [[ "${shm_name}" == 'UNSET' ]]; then
+    return 1
+  fi
+  printf '/dev/shm/%s\n' "${shm_name#/}"
+}
+
+cleanup_single_session_shm() {
+  local shm_name="$1"
+  local shm_path cleanup_state
+
+  if [[ -z "${shm_name}" ]] || [[ "${shm_name}" == 'UNSET' ]]; then
+    return 0
+  fi
+  if (( SINGLE_SESSION_SHM_CLEANUP_DONE == 1 )) && [[ "${shm_name}" == "${ACTIVE_SINGLE_SESSION_SHM_NAME:-}" ]]; then
+    return 0
+  fi
+
+  shm_path="$(single_session_shm_path "${shm_name}")" || return 0
+  cleanup_state='not_present'
+  if [[ -e "${shm_path}" ]]; then
+    if rm -f "${shm_path}" >/dev/null 2>&1; then
+      cleanup_state='removed'
+    else
+      cleanup_state='remove_failed'
+    fi
+  else
+    rm -f "${shm_path}" >/dev/null 2>&1 || true
+  fi
+
+  log "single_session_shm_cleanup shm_name=${shm_name} shm_path=${shm_path} result=${cleanup_state}"
+  if [[ "${shm_name}" == "${ACTIVE_SINGLE_SESSION_SHM_NAME:-}" ]]; then
+    SINGLE_SESSION_SHM_CLEANUP_DONE=1
+  fi
+}
+
+cleanup_single_session_shm_on_exit() {
+  cleanup_single_session_shm "${ACTIVE_SINGLE_SESSION_SHM_NAME:-}"
+}
+
+single_session_shm_preflight() {
+  local shm_name="$1"
+  local shm_path probe_path avail_kb pool_size_bytes required_kb
+
+  shm_path="$(single_session_shm_path "${shm_name}")" || return 1
+  pool_size_bytes="${TACHYON_POOL_SIZE:-}"
+  if [[ -n "${pool_size_bytes}" ]] && ! [[ "${pool_size_bytes}" =~ ^[0-9]+$ ]]; then
+    pool_size_bytes="$(numfmt --from=auto "${pool_size_bytes}" 2>/dev/null || true)"
+  fi
+  if [[ -z "${pool_size_bytes}" ]] || ! [[ "${pool_size_bytes}" =~ ^[0-9]+$ ]]; then
+    log '__H6B2_SHM_PREFLIGHT_OK=0'
+    log '__H6B2_SHM_PREFLIGHT_REASON=invalid_pool_size'
+    log "__H6B2_SHM_PREFLIGHT_TACHYON_POOL_SIZE=${TACHYON_POOL_SIZE:-UNSET}"
+    log '__SKIP_STEP=shm_capacity_preflight'
+    return 1
+  fi
+
+  probe_path="/dev/shm/h6b2_single_probe_${RUN_ID}_$$"
+  if ! ( : > "${probe_path}" ) 2>/dev/null; then
+    log '__H6B2_SHM_PREFLIGHT_OK=0'
+    log '__H6B2_SHM_PREFLIGHT_REASON=shm_preflight_rw'
+    log '__SKIP_STEP=shm_preflight_rw'
+    return 1
+  fi
+  rm -f "${probe_path}" >/dev/null 2>&1 || true
+
+  avail_kb="$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 { print $4 }')"
+  if [[ -z "${avail_kb}" ]] || ! [[ "${avail_kb}" =~ ^[0-9]+$ ]]; then
+    log '__H6B2_SHM_PREFLIGHT_OK=0'
+    log '__H6B2_SHM_PREFLIGHT_REASON=shm_df_unavailable'
+    return 1
+  fi
+
+  required_kb=$(((pool_size_bytes + 1023) / 1024))
+  log "__H6B2_SHM_PREFLIGHT_SHM_NAME=${shm_name}"
+  log "__H6B2_SHM_PREFLIGHT_SHM_PATH=${shm_path}"
+  log "__H6B2_SHM_PREFLIGHT_AVAILABLE_KB=${avail_kb}"
+  log "__H6B2_SHM_PREFLIGHT_REQUIRED_KB=${required_kb}"
+  if (( avail_kb < required_kb )); then
+    ENOSPC_BLOCKED_ENV_HIT=1
+    log '__H6B2_SHM_PREFLIGHT_OK=0'
+    log '__H6B2_SHM_PREFLIGHT_REASON=insufficient_dev_shm_space'
+    log '__SKIP_STEP=shm_capacity_preflight'
+    log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=single_session_preflight shm_name=${shm_name} available_kb=${avail_kb} required_kb=${required_kb}"
+    return 1
+  fi
+
+  log '__H6B2_SHM_PREFLIGHT_OK=1'
+  log '__H6B2_SHM_PREFLIGHT_REASON=OK'
+  return 0
 }
 
 resolve_fd_target() {
@@ -1401,14 +1496,24 @@ wait_for_worker_ready_single_session() {
   local worker_pid="$1"
   local worker_log="$2"
   local timeout_s="${3:-15}"
-  local start_ts now elapsed stats state
+  local start_ts now elapsed stats state shm_name shm_path
   start_ts="$(date +%s)"
+  shm_name="${TACHYON_SHM_NAME:-}"
+  shm_path=''
+  if [[ -n "${shm_name}" ]]; then
+    shm_path="/dev/shm/${shm_name#/}"
+  fi
 
   while true; do
     if ! kill -0 "${worker_pid}" >/dev/null 2>&1; then
       log 'single_session worker exited before READY'
       tail -n 120 "${worker_log}" | tee -a "${TRACE_LOG}" >/dev/null 2>&1 || true
       return 1
+    fi
+
+    if [[ -n "${shm_path}" ]] && [[ ! -e "${shm_path}" ]]; then
+      sleep 0.2
+      continue
     fi
 
     timeout 10 bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && ./build/src/tachyon_recover stats" > "${RUN_DIR}/single_session_ready_stats.out" 2>&1
@@ -1506,7 +1611,7 @@ run_single_session_soak() {
   local bench_bin='./build/tests/thesis_io_workload'
   local worker_log="${RUN_DIR}/single_session_worker.log"
   local single_case_log single_bench_log rc klass bench_rc bench_klass
-  local single_shm_name
+  local single_shm_name single_shm_path
   local worker_pid=''
 
   if [[ ! -x "${shim_lib}" ]]; then
@@ -1521,13 +1626,27 @@ run_single_session_soak() {
   fi
 
   single_shm_name="${H6B2_SINGLE_SESSION_SHM_NAME:-tachyon_h6b2_single_${RUN_ID}}"
+  ACTIVE_SINGLE_SESSION_SHM_NAME="${single_shm_name}"
+  SINGLE_SESSION_SHM_CLEANUP_DONE=0
   export TACHYON_SHM_NAME="${single_shm_name}"
   write_pool_timeseries_shm_name "${single_shm_name}"
-  rm -f "/dev/shm/${single_shm_name#/}" >/dev/null 2>&1 || true
+  single_shm_path="$(single_session_shm_path "${single_shm_name}")"
+  rm -f "${single_shm_path}" >/dev/null 2>&1 || true
 
   log "__H6B2_EXEC_MODEL=single_session_soak"
   log '__H6B2_SINGLE_SESSION_NO_CASE_LOOP=1'
   log "__H6B2_SINGLE_SESSION_SHM_NAME=${single_shm_name}"
+
+  if ! single_session_shm_preflight "${single_shm_name}"; then
+    LAST_CLASS='BLOCKED_ENV'
+    LAST_CASE='single_session_preflight'
+    LAST_RC=77
+    LAST_LOG="${TRACE_LOG}"
+    WORKER_EXIT_REASON='SHM_PREFLIGHT_FAILED'
+    write_fault_injection_status
+    write_status 'RUNNING' 'single_session:shm_preflight_failed'
+    return 1
+  fi
 
   ./build/src/tachyon_worker >"${worker_log}" 2>&1 &
   worker_pid="$!"
@@ -1866,6 +1985,7 @@ abort_handler() {
   exit 130
 }
 trap abort_handler INT TERM
+trap cleanup_single_session_shm_on_exit EXIT
 
 require_cmd() {
   local name="$1"
