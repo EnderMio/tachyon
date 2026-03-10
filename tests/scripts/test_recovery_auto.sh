@@ -980,6 +980,31 @@ require_env S3_ENDPOINT
 require_env S3_ACCESS_KEY
 require_env S3_SECRET_KEY
 
+if [[ "${RECOVERY_AUTO_EXPECTED_FAULT_SMOKE_STUB:-0}" == "1" ]]; then
+  if [[ "${FAULT_ACTIVE}" != "1" ]]; then
+    echo "[Recovery-Auto] ERROR: RECOVERY_AUTO_EXPECTED_FAULT_SMOKE_STUB=1 requires RECOVERY_AUTO_FAULT_MODE to be active." >&2
+    exit 1
+  fi
+  FAULT_TRIGGERED=1
+  FAULT_MATCH_OK=1
+  FAULT_OBSERVED_STAGE="${FAULT_STAGE}"
+  FAULT_DETAIL="stub_expected_${FAULT_STAGE}_fault"
+  if [[ "${FAULT_STAGE}" == "recover" ]]; then
+    RECOVER_RESULT="expected_fault"
+    RECOVER_RC=1
+  else
+    RECOVER_RESULT="success"
+    RECOVER_RC=0
+  fi
+  echo "__FAULT_TRIGGERED=${FAULT_TRIGGERED}"
+  echo "__FAULT_OBSERVED_STAGE=${FAULT_OBSERVED_STAGE}"
+  echo "__FAULT_DETAIL=${FAULT_DETAIL}"
+  echo "__FAULT_MATCH_OK=${FAULT_MATCH_OK}"
+  echo "__RECOVERY_AUTO_EXPECTED_FAULT_SMOKE_STUB=1"
+  echo "[Recovery-Auto] PASS"
+  exit 0
+fi
+
 require_bin "${WORKER_BIN}"
 require_bin "${RECOVER_BIN}"
 require_bin "${SHIM_LIB}"

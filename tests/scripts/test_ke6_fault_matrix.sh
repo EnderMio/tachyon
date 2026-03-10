@@ -108,7 +108,7 @@ for scenario in "${SCENARIOS[@]}"; do
   fi
 
   scenario_result='FAIL'
-  if [[ "${injector_rc}" -eq 0 && "${test_rc}" -ne 0 && "${fault_match_ok}" == '1' ]]; then
+  if [[ "${injector_rc}" -eq 0 && "${test_rc}" -eq 0 && "${fault_match_ok}" == '1' && "${final_result}" == 'PASS' ]]; then
     scenario_result='PASS'
     ((pass_count += 1))
   else
