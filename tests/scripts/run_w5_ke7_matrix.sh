@@ -88,7 +88,7 @@ compute_target_bytes() {
 }
 
 write_index_header() {
-  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	bp_high_pages	bp_low_pages	bp_wait_timeout_ms	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync' > "${INDEX_FILE}"
+  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	bp_high_pages	bp_low_pages	bp_wait_timeout_ms	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync	bench_seq_read_ops_total	bench_rand_read_ops_total	bench_hot_write_ops_total	bench_cold_write_ops_total	bench_mixed_split_summary	mechanism_file_dirty_pages_max	mechanism_file_pinned_pages_max	mechanism_queue_depth_samples_max	mechanism_queue_depth_sum_max	mechanism_queue_pending_max	mechanism_queue_inflight_max	mechanism_queue_pending_peak_max	mechanism_queue_inflight_peak_max	mechanism_queue_depth_nonzero_samples_max	mechanism_queue_depth_ge_2_samples_max	mechanism_queue_depth_ge_4_samples_max	mechanism_backpressure_notify_open_total_max	mechanism_backpressure_enter_throttled_total_max	mechanism_backpressure_exit_throttled_total_max	mechanism_backpressure_wait_wakeup_total_max	mechanism_backpressure_wait_timeout_total_max	mechanism_dirty_pinned_summary	mechanism_queue_backpressure_summary	mechanism_consistency_summary' > "${INDEX_FILE}"
 }
 
 append_index_row() {
@@ -124,6 +124,16 @@ run_profile() {
   local read_miss_max range_get_requests_max range_get_bytes_max range_get_avg_bytes_max queue_depth_peak_max
   local pool_min_free_pages pool_max_dirty_pages pool_max_pinned_pages pool_gate_throttled_count
   local tail_latency_sample_count tail_latency_drift_summary mechanism_last_gate_state
+  local bench_seq_read_ops_total bench_rand_read_ops_total bench_hot_write_ops_total bench_cold_write_ops_total
+  local bench_mixed_split_summary
+  local mechanism_file_dirty_pages_max mechanism_file_pinned_pages_max
+  local mechanism_queue_depth_samples_max mechanism_queue_depth_sum_max
+  local mechanism_queue_pending_max mechanism_queue_inflight_max
+  local mechanism_queue_pending_peak_max mechanism_queue_inflight_peak_max
+  local mechanism_queue_depth_nonzero_samples_max mechanism_queue_depth_ge_2_samples_max mechanism_queue_depth_ge_4_samples_max
+  local mechanism_backpressure_notify_open_total_max mechanism_backpressure_enter_throttled_total_max
+  local mechanism_backpressure_exit_throttled_total_max mechanism_backpressure_wait_wakeup_total_max mechanism_backpressure_wait_timeout_total_max
+  local mechanism_dirty_pinned_summary mechanism_queue_backpressure_summary mechanism_consistency_summary
   local -a run_env
 
   log "profile=${profile_label} target_bytes=${target_bytes} io_size_bytes=${IO_SIZE_BYTES} read_pct=${read_pct} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} run_id=${run_id}"
@@ -171,6 +181,30 @@ run_profile() {
     tail_latency_sample_count="$(read_key "${decision_file}" 'H6B2_TAIL_LATENCY_TIMESERIES_SAMPLE_COUNT' '0')"
     tail_latency_drift_summary="$(read_key "${decision_file}" 'H6B2_TAIL_LATENCY_DRIFT_SUMMARY' 'UNKNOWN')"
     mechanism_last_gate_state="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_LAST_GATE_STATE' 'NA')"
+    bench_seq_read_ops_total="$(read_key "${decision_file}" 'H6B2_BENCH_SEQ_READ_OPS_TOTAL' '0')"
+    bench_rand_read_ops_total="$(read_key "${decision_file}" 'H6B2_BENCH_RAND_READ_OPS_TOTAL' '0')"
+    bench_hot_write_ops_total="$(read_key "${decision_file}" 'H6B2_BENCH_HOT_WRITE_OPS_TOTAL' '0')"
+    bench_cold_write_ops_total="$(read_key "${decision_file}" 'H6B2_BENCH_COLD_WRITE_OPS_TOTAL' '0')"
+    bench_mixed_split_summary="$(read_key "${decision_file}" 'H6B2_BENCH_MIXED_SPLIT_SUMMARY' 'NA')"
+    mechanism_file_dirty_pages_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_FILE_DIRTY_PAGES' '0')"
+    mechanism_file_pinned_pages_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_FILE_PINNED_PAGES' '0')"
+    mechanism_queue_depth_samples_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SAMPLES' '0')"
+    mechanism_queue_depth_sum_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SUM' '0')"
+    mechanism_queue_pending_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING' '0')"
+    mechanism_queue_inflight_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT' '0')"
+    mechanism_queue_pending_peak_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING_PEAK' '0')"
+    mechanism_queue_inflight_peak_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT_PEAK' '0')"
+    mechanism_queue_depth_nonzero_samples_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_NONZERO_SAMPLES' '0')"
+    mechanism_queue_depth_ge_2_samples_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_2_SAMPLES' '0')"
+    mechanism_queue_depth_ge_4_samples_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_4_SAMPLES' '0')"
+    mechanism_backpressure_notify_open_total_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_BACKPRESSURE_NOTIFY_OPEN_TOTAL' '0')"
+    mechanism_backpressure_enter_throttled_total_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_BACKPRESSURE_ENTER_THROTTLED_TOTAL' '0')"
+    mechanism_backpressure_exit_throttled_total_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL' '0')"
+    mechanism_backpressure_wait_wakeup_total_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL' '0')"
+    mechanism_backpressure_wait_timeout_total_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL' '0')"
+    mechanism_dirty_pinned_summary="$(read_key "${decision_file}" 'H6B2_MECHANISM_DIRTY_PINNED_SUMMARY' 'NA')"
+    mechanism_queue_backpressure_summary="$(read_key "${decision_file}" 'H6B2_MECHANISM_QUEUE_BACKPRESSURE_SUMMARY' 'NA')"
+    mechanism_consistency_summary="$(read_key "${decision_file}" 'H6B2_MECHANISM_CONSISTENCY_SUMMARY' 'NA')"
   elif [[ -r "${status_file}" ]]; then
     recommendation="$(read_key "${status_file}" 'FINAL_RECOMMENDATION' 'MISSING_DECISION')"
     read_miss_max='0'
@@ -185,6 +219,30 @@ run_profile() {
     tail_latency_sample_count='0'
     tail_latency_drift_summary='MISSING_DECISION'
     mechanism_last_gate_state='NA'
+    bench_seq_read_ops_total='0'
+    bench_rand_read_ops_total='0'
+    bench_hot_write_ops_total='0'
+    bench_cold_write_ops_total='0'
+    bench_mixed_split_summary='NA'
+    mechanism_file_dirty_pages_max='0'
+    mechanism_file_pinned_pages_max='0'
+    mechanism_queue_depth_samples_max='0'
+    mechanism_queue_depth_sum_max='0'
+    mechanism_queue_pending_max='0'
+    mechanism_queue_inflight_max='0'
+    mechanism_queue_pending_peak_max='0'
+    mechanism_queue_inflight_peak_max='0'
+    mechanism_queue_depth_nonzero_samples_max='0'
+    mechanism_queue_depth_ge_2_samples_max='0'
+    mechanism_queue_depth_ge_4_samples_max='0'
+    mechanism_backpressure_notify_open_total_max='0'
+    mechanism_backpressure_enter_throttled_total_max='0'
+    mechanism_backpressure_exit_throttled_total_max='0'
+    mechanism_backpressure_wait_wakeup_total_max='0'
+    mechanism_backpressure_wait_timeout_total_max='0'
+    mechanism_dirty_pinned_summary='NA'
+    mechanism_queue_backpressure_summary='NA'
+    mechanism_consistency_summary='MISSING_DECISION'
   else
     recommendation='MISSING_STATUS_AND_DECISION'
     read_miss_max='0'
@@ -199,6 +257,30 @@ run_profile() {
     tail_latency_sample_count='0'
     tail_latency_drift_summary='MISSING_STATUS_AND_DECISION'
     mechanism_last_gate_state='NA'
+    bench_seq_read_ops_total='0'
+    bench_rand_read_ops_total='0'
+    bench_hot_write_ops_total='0'
+    bench_cold_write_ops_total='0'
+    bench_mixed_split_summary='NA'
+    mechanism_file_dirty_pages_max='0'
+    mechanism_file_pinned_pages_max='0'
+    mechanism_queue_depth_samples_max='0'
+    mechanism_queue_depth_sum_max='0'
+    mechanism_queue_pending_max='0'
+    mechanism_queue_inflight_max='0'
+    mechanism_queue_pending_peak_max='0'
+    mechanism_queue_inflight_peak_max='0'
+    mechanism_queue_depth_nonzero_samples_max='0'
+    mechanism_queue_depth_ge_2_samples_max='0'
+    mechanism_queue_depth_ge_4_samples_max='0'
+    mechanism_backpressure_notify_open_total_max='0'
+    mechanism_backpressure_enter_throttled_total_max='0'
+    mechanism_backpressure_exit_throttled_total_max='0'
+    mechanism_backpressure_wait_wakeup_total_max='0'
+    mechanism_backpressure_wait_timeout_total_max='0'
+    mechanism_dirty_pinned_summary='NA'
+    mechanism_queue_backpressure_summary='NA'
+    mechanism_consistency_summary='MISSING_STATUS_AND_DECISION'
   fi
 
   append_index_row \
@@ -237,7 +319,31 @@ run_profile() {
     "${BENCH_TIMEOUT_SEC}" \
     "${PREFILL_IO_SIZE_BYTES}" \
     "${PREFILL_FSYNC_INTERVAL_OPS}" \
-    "${SKIP_PREFILL_FINAL_FSYNC}"
+    "${SKIP_PREFILL_FINAL_FSYNC}" \
+    "${bench_seq_read_ops_total}" \
+    "${bench_rand_read_ops_total}" \
+    "${bench_hot_write_ops_total}" \
+    "${bench_cold_write_ops_total}" \
+    "${bench_mixed_split_summary}" \
+    "${mechanism_file_dirty_pages_max}" \
+    "${mechanism_file_pinned_pages_max}" \
+    "${mechanism_queue_depth_samples_max}" \
+    "${mechanism_queue_depth_sum_max}" \
+    "${mechanism_queue_pending_max}" \
+    "${mechanism_queue_inflight_max}" \
+    "${mechanism_queue_pending_peak_max}" \
+    "${mechanism_queue_inflight_peak_max}" \
+    "${mechanism_queue_depth_nonzero_samples_max}" \
+    "${mechanism_queue_depth_ge_2_samples_max}" \
+    "${mechanism_queue_depth_ge_4_samples_max}" \
+    "${mechanism_backpressure_notify_open_total_max}" \
+    "${mechanism_backpressure_enter_throttled_total_max}" \
+    "${mechanism_backpressure_exit_throttled_total_max}" \
+    "${mechanism_backpressure_wait_wakeup_total_max}" \
+    "${mechanism_backpressure_wait_timeout_total_max}" \
+    "${mechanism_dirty_pinned_summary}" \
+    "${mechanism_queue_backpressure_summary}" \
+    "${mechanism_consistency_summary}"
 
   return "${run_rc}"
 }
