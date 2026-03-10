@@ -226,16 +226,24 @@ def parse_workloads(raw: str) -> List[str]:
     return selected
 
 
-def case_paths(backend: str, workload: str) -> CasePaths:
-    baseline_source_path = f"/tmp/fits_real_world_{workload}_baseline.fits"
+def default_target_root(backend: str) -> pathlib.Path:
     if backend == "native_posix":
-        target_source_path = f"/tmp/fits_real_world_{workload}_native_posix.fits"
-    elif backend == "shm_only":
-        target_source_path = f"/tachyon/fits_real_world_{workload}_shm_only.fits"
-    elif backend == "tachyon":
-        target_source_path = f"/tachyon/fits_real_world_{workload}_tachyon.fits"
-    else:
-        raise ValueError(f"Unsupported backend: {backend}")
+        return pathlib.Path("/tmp")
+    if backend in ("shm_only", "tachyon"):
+        return pathlib.Path("/tachyon")
+    raise ValueError(f"Unsupported backend: {backend}")
+
+
+def case_paths(
+    backend: str,
+    workload: str,
+    run_id: str,
+    target_root: Optional[str] = None,
+) -> CasePaths:
+    baseline_source_path = f"/tmp/fits_real_world_{workload}_baseline.fits"
+    root = pathlib.Path(target_root) if target_root else default_target_root(backend)
+    target_name = f"fits_real_world_{sanitize_isolation_token(run_id)}_{workload}_{backend}.fits"
+    target_source_path = str(root / target_name)
     return CasePaths(
         baseline_source_path=baseline_source_path,
         target_source_path=target_source_path,
@@ -291,11 +299,16 @@ def start_isolated_worker(
     return start_worker(repo_root, log_path, env=env)
 
 
-def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dict[str, str]]:
+def planned_cases(
+    backends: Sequence[str],
+    workloads: Sequence[str],
+    run_id: str,
+    target_root: Optional[str],
+) -> List[Dict[str, str]]:
     cases: List[Dict[str, str]] = []
     for workload in workloads:
         for backend in backends:
-            paths = case_paths(backend, workload)
+            paths = case_paths(backend, workload, run_id, target_root)
             cases.append(
                 {
                     "backend": backend,
@@ -1141,6 +1154,7 @@ def write_manifest(
             "bench_bin_exists": bench_bin.exists(),
             "bench_entry": "tests/benchmarks/fits_real_world_bench.cpp",
             "capture_strace_summary": args.capture_strace_summary,
+            "target_root": args.target_root,
             "dry_run": args.dry_run,
             "width": args.width,
             "height": args.height,
@@ -1148,7 +1162,7 @@ def write_manifest(
             "backends": list(backends),
             "workloads": list(workloads),
             "result_columns": result_columns(),
-            "planned_cases": planned_cases(backends, workloads),
+            "planned_cases": planned_cases(backends, workloads, artifacts.run_id, args.target_root),
             "result_parser_contract": {
                 "preferred": "RESULT key=value ...",
                 "fallback": "legacy FITS-Bench stdout parser",
@@ -1191,9 +1205,10 @@ def run_single(
     flush_interval_rows: int,
     capture_strace_summary: bool,
     logs_dir: pathlib.Path,
+    target_root: Optional[str],
 ) -> ResultRow:
     timestamp = utc_iso()
-    paths = case_paths(backend, workload)
+    paths = case_paths(backend, workload, run_id, target_root)
     remove_if_exists(paths.source_path)
     remove_if_exists(paths.transformed_path)
 
@@ -1393,9 +1408,11 @@ def build_dry_run_rows(
     width: int,
     height: int,
     flush_interval_rows: int,
+    run_id: str,
+    target_root: Optional[str],
 ) -> List[ResultRow]:
     rows: List[ResultRow] = []
-    for case in planned_cases(backends, workloads):
+    for case in planned_cases(backends, workloads, run_id, target_root):
         rows.append(
             ResultRow(
                 timestamp_utc=utc_iso(),
@@ -1505,6 +1522,13 @@ def parse_args() -> argparse.Namespace:
         help="Stable run identifier to record in manifest/decision outputs.",
     )
     parser.add_argument(
+        "--target-root",
+        help=(
+            "Optional root directory/prefix for generated target FITS files. "
+            "When omitted, the suite uses a run-unique default path."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Create the run artifact contract without executing the benchmark binary or tachyon_worker.",
@@ -1522,6 +1546,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     repo_root = pathlib.Path(__file__).resolve().parents[2]
+    if args.target_root:
+        args.target_root = str(resolve_path(repo_root, args.target_root))
 
     started_at_dt = utc_now()
     run_id = args.run_id or default_run_id(started_at_dt)
@@ -1546,6 +1572,8 @@ def main() -> int:
                 args.width,
                 args.height,
                 args.flush_interval_rows,
+                artifacts.run_id,
+                args.target_root,
             )
             plan_log = artifacts.logs_dir / "dry_run_plan.log"
             plan_lines = [
@@ -1557,7 +1585,7 @@ def main() -> int:
                 f"height={args.height}",
                 f"flush_interval_rows={args.flush_interval_rows}",
             ]
-            for case in planned_cases(selected_backends, selected_workloads):
+            for case in planned_cases(selected_backends, selected_workloads, artifacts.run_id, args.target_root):
                 isolation = build_case_isolation(artifacts.run_id, case["backend"], case["workload"])
                 command = bench_command(
                     repo_root,
@@ -1636,6 +1664,7 @@ def main() -> int:
                             flush_interval_rows=args.flush_interval_rows,
                             capture_strace_summary=args.capture_strace_summary,
                             logs_dir=artifacts.logs_dir,
+                            target_root=args.target_root,
                         )
                         rows.append(row)
                         if row.status == "ok":

@@ -283,6 +283,8 @@ def build_case_config(
     flush_interval_ops: int,
     update_bytes: int,
     update_count: int,
+    run_id: str,
+    target_root: Optional[str],
 ) -> CaseConfig:
     case_id = build_case_id(
         profile=profile,
@@ -299,7 +301,7 @@ def build_case_config(
         profile=profile,
         backend=backend,
         workload=workload,
-        target_path=workload_target_path(backend, workload),
+        target_path=workload_target_path(backend, workload, run_id, case_id, target_root),
         image_bytes=image_bytes,
         block_bytes=block_bytes,
         header_update_interval_bytes=header_update_interval_bytes,
@@ -313,6 +315,7 @@ def build_cases(
     backends: Sequence[str],
     workloads: Sequence[str],
     args: argparse.Namespace,
+    run_id: str,
 ) -> List[CaseConfig]:
     cases: List[CaseConfig] = []
     workload_filter = set(workloads)
@@ -341,6 +344,8 @@ def build_cases(
                     flush_interval_ops=flush_interval_ops,
                     update_bytes=update_bytes,
                     update_count=update_count,
+                    run_id=run_id,
+                    target_root=args.target_root,
                 )
             )
 
@@ -441,14 +446,27 @@ def planned_cases(cases: Sequence[CaseConfig]) -> List[Dict[str, Any]]:
     ]
 
 
-def workload_target_path(backend: str, workload: str) -> str:
+def default_target_root(backend: str) -> pathlib.Path:
     if backend == "native_posix":
-        return f"/tmp/tachyon_cfitsio_{workload}_native.fits"
-    if backend == "shm_only":
-        return f"/tachyon/tachyon_cfitsio_{workload}_shm_only.fits"
-    if backend == "tachyon":
-        return f"/tachyon/tachyon_cfitsio_{workload}.fits"
+        return pathlib.Path("/tmp")
+    if backend in ("shm_only", "tachyon"):
+        return pathlib.Path("/tachyon")
     raise ValueError(f"Unsupported backend: {backend}")
+
+
+def workload_target_path(
+    backend: str,
+    workload: str,
+    run_id: str,
+    case_id: str,
+    target_root: Optional[str] = None,
+) -> str:
+    root = pathlib.Path(target_root) if target_root else default_target_root(backend)
+    filename = (
+        f"tachyon_cfitsio_{sanitize_shm_token(run_id)}_"
+        f"{sanitize_shm_token(f'{backend}_{workload}_{case_id}')}.fits"
+    )
+    return str(root / filename)
 
 
 def backend_env(run_id: str, case: CaseConfig) -> Optional[Dict[str, str]]:
@@ -1413,6 +1431,7 @@ def write_manifest(
             "seed": args.seed,
             "reopen_wait_ms": args.reopen_wait_ms,
             "capture_strace_summary": args.capture_strace_summary,
+            "target_root": args.target_root,
             "result_columns": result_columns(),
             "planned_cases": planned_cases(cases),
             "total_cases": len(rows),
@@ -1521,6 +1540,13 @@ def parse_args() -> argparse.Namespace:
         help="Stable run identifier to record in manifest/decision outputs.",
     )
     parser.add_argument(
+        "--target-root",
+        help=(
+            "Optional root directory/prefix for generated target FITS files. "
+            "When omitted, the suite uses a run-unique default path."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Create the run artifact contract without executing the benchmark binary or tachyon_worker.",
@@ -1531,6 +1557,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     repo_root = pathlib.Path(__file__).resolve().parents[2]
+    if args.target_root:
+        args.target_root = str(resolve_path(repo_root, args.target_root))
 
     if args.image_bytes <= 0:
         print("Error: --image-bytes must be > 0", file=sys.stderr)
@@ -1561,7 +1589,7 @@ def main() -> int:
     mode = "DRY_RUN" if args.dry_run else "EXECUTION"
     selected_backends = list(args.backends)
     selected_workloads = list(args.workloads)
-    selected_cases = build_cases(selected_backends, selected_workloads, args)
+    selected_cases = build_cases(selected_backends, selected_workloads, args, artifacts.run_id)
 
     ensure_run_layout(artifacts)
     write_env_summary(artifacts.env_summary_path, args, repo_root, artifacts, mode)
