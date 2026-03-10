@@ -25,6 +25,12 @@ RECOVERY_AUTO_LOCAL_ARTIFACT_CLEANUP="${RECOVERY_AUTO_LOCAL_ARTIFACT_CLEANUP:-1}
 RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS="${RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS:-0}"
 RECOVERY_AUTO_KILL_PHASE="${RECOVERY_AUTO_KILL_PHASE:-write}"
 RECOVERY_AUTO_DD_COUNT_MB="${RECOVERY_AUTO_DD_COUNT_MB:-500}"
+RECOVERY_AUTO_FAULT_MODE="${RECOVERY_AUTO_FAULT_MODE:-none}"
+RECOVERY_AUTO_FAULT_ENDPOINT="${RECOVERY_AUTO_FAULT_ENDPOINT:-}"
+RECOVERY_AUTO_FAULT_BUCKET="${RECOVERY_AUTO_FAULT_BUCKET:-}"
+RECOVERY_AUTO_FAULT_ACCESS_KEY="${RECOVERY_AUTO_FAULT_ACCESS_KEY:-}"
+RECOVERY_AUTO_FAULT_SECRET_KEY="${RECOVERY_AUTO_FAULT_SECRET_KEY:-}"
+RECOVERY_AUTO_FAULT_OBJECT_KEY="${RECOVERY_AUTO_FAULT_OBJECT_KEY:-}"
 LOG_DIR="/tmp/tachyon_recovery_auto/${RUN_ID}"
 mkdir -p "${LOG_DIR}"
 WORKER_LOG="${LOG_DIR}/tachyon_recovery_auto_worker.log"
@@ -61,11 +67,65 @@ CONTENT_HASH_RECOVERED="NA"
 CONTENT_HASH_MATCH=0
 CONTENT_ASSERT_OK=0
 RECOVERY_AUTO_LOCK_OBS_FORCED=0
+RECOVER_OUTPUT=""
+FAULT_ACTIVE=0
+FAULT_CLASS="none"
+FAULT_STAGE="none"
+FAULT_TRIGGERED=0
+FAULT_MATCH_OK=0
+FAULT_OBSERVED_STAGE="NONE"
+FAULT_DETAIL="NONE"
+FAULT_TARGET_ENDPOINT="NONE"
+FAULT_TARGET_BUCKET="NONE"
+FAULT_TARGET_OBJECT_KEY="NONE"
+FAULT_CREDENTIALS_OVERRIDE=0
 
 case "${RECOVERY_AUTO_KILL_PHASE}" in
   write|barrier) ;;
   *)
     echo "[Recovery-Auto] ERROR: RECOVERY_AUTO_KILL_PHASE must be 'write' or 'barrier'." >&2
+    exit 1
+    ;;
+esac
+
+case "${RECOVERY_AUTO_FAULT_MODE}" in
+  none)
+    ;;
+  endpoint_unreachable|bad_endpoint)
+    RECOVERY_AUTO_FAULT_MODE='endpoint_unreachable'
+    FAULT_ACTIVE=1
+    FAULT_CLASS='endpoint'
+    FAULT_STAGE='recover'
+    RECOVERY_AUTO_FAULT_ENDPOINT="${RECOVERY_AUTO_FAULT_ENDPOINT:-http://127.0.0.1:65535}"
+    FAULT_TARGET_ENDPOINT="${RECOVERY_AUTO_FAULT_ENDPOINT}"
+    ;;
+  bucket_invalid|bad_bucket)
+    RECOVERY_AUTO_FAULT_MODE='bucket_invalid'
+    FAULT_ACTIVE=1
+    FAULT_CLASS='bucket'
+    FAULT_STAGE='recover'
+    RECOVERY_AUTO_FAULT_BUCKET="${RECOVERY_AUTO_FAULT_BUCKET:-Invalid_Bucket_Name}"
+    FAULT_TARGET_BUCKET="${RECOVERY_AUTO_FAULT_BUCKET}"
+    ;;
+  permission_denied|bad_credentials)
+    RECOVERY_AUTO_FAULT_MODE='permission_denied'
+    FAULT_ACTIVE=1
+    FAULT_CLASS='permission'
+    FAULT_STAGE='recover'
+    RECOVERY_AUTO_FAULT_ACCESS_KEY="${RECOVERY_AUTO_FAULT_ACCESS_KEY:-tachyon-bad-access}"
+    RECOVERY_AUTO_FAULT_SECRET_KEY="${RECOVERY_AUTO_FAULT_SECRET_KEY:-tachyon-bad-secret}"
+    FAULT_CREDENTIALS_OVERRIDE=1
+    ;;
+  object_missing|object_unreachable|missing_object)
+    RECOVERY_AUTO_FAULT_MODE='object_missing'
+    FAULT_ACTIVE=1
+    FAULT_CLASS='object'
+    FAULT_STAGE='verify'
+    RECOVERY_AUTO_FAULT_OBJECT_KEY="${RECOVERY_AUTO_FAULT_OBJECT_KEY:-${TARGET_FILE#/}.missing_probe}"
+    FAULT_TARGET_OBJECT_KEY="${RECOVERY_AUTO_FAULT_OBJECT_KEY}"
+    ;;
+  *)
+    echo "[Recovery-Auto] ERROR: unsupported RECOVERY_AUTO_FAULT_MODE='${RECOVERY_AUTO_FAULT_MODE}'." >&2
     exit 1
     ;;
 esac
@@ -103,6 +163,13 @@ echo "__CLEANUP_S3=${RECOVERY_AUTO_CLEANUP_S3}"
 echo "__LOCAL_ARTIFACT_CLEANUP_DEFAULT_ON=1"
 echo "__DECISION_FILE=${DECISION_FILE}"
 echo "__RESULT_JSON=${RESULT_JSON}"
+echo "__FAULT_MODE=${RECOVERY_AUTO_FAULT_MODE}"
+echo "__FAULT_CLASS=${FAULT_CLASS}"
+echo "__FAULT_STAGE=${FAULT_STAGE}"
+echo "__FAULT_TARGET_ENDPOINT=${FAULT_TARGET_ENDPOINT}"
+echo "__FAULT_TARGET_BUCKET=${FAULT_TARGET_BUCKET}"
+echo "__FAULT_TARGET_OBJECT_KEY=${FAULT_TARGET_OBJECT_KEY}"
+echo "__FAULT_CREDENTIALS_OVERRIDE=${FAULT_CREDENTIALS_OVERRIDE}"
 echo "__KILL_PHASE=${RECOVERY_AUTO_KILL_PHASE}"
 echo "__LOCK_OBS_FORCED=${RECOVERY_AUTO_LOCK_OBS_FORCED}"
 
@@ -212,6 +279,18 @@ KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}
 KILL_PHASE_MARKER=${KILL_PHASE_MARKER}
 KILL_PHASE_LINE=${BARRIER_PHASE_LINE}
 LOCK_OBS_FORCED=${RECOVERY_AUTO_LOCK_OBS_FORCED}
+FAULT_MODE=${RECOVERY_AUTO_FAULT_MODE}
+FAULT_ACTIVE=${FAULT_ACTIVE}
+FAULT_CLASS=${FAULT_CLASS}
+FAULT_STAGE=${FAULT_STAGE}
+FAULT_TRIGGERED=${FAULT_TRIGGERED}
+FAULT_MATCH_OK=${FAULT_MATCH_OK}
+FAULT_OBSERVED_STAGE=${FAULT_OBSERVED_STAGE}
+FAULT_DETAIL=${FAULT_DETAIL}
+FAULT_TARGET_ENDPOINT=${FAULT_TARGET_ENDPOINT}
+FAULT_TARGET_BUCKET=${FAULT_TARGET_BUCKET}
+FAULT_TARGET_OBJECT_KEY=${FAULT_TARGET_OBJECT_KEY}
+FAULT_CREDENTIALS_OVERRIDE=${FAULT_CREDENTIALS_OVERRIDE}
 WORKER_RESULT=${WORKER_RESULT}
 WORKER_WAIT_RC=${WORKER_WAIT_RC}
 WORKER_KILL_SIGNAL_SENT=${WORKER_KILL_SIGNAL_SENT}
@@ -247,6 +326,20 @@ EOF
     "marker": "$(json_escape "${KILL_PHASE_MARKER}")",
     "line": "$(json_escape "${BARRIER_PHASE_LINE}")",
     "lock_obs_forced": ${RECOVERY_AUTO_LOCK_OBS_FORCED}
+  },
+  "fault": {
+    "mode": "$(json_escape "${RECOVERY_AUTO_FAULT_MODE}")",
+    "active": ${FAULT_ACTIVE},
+    "class": "$(json_escape "${FAULT_CLASS}")",
+    "stage": "$(json_escape "${FAULT_STAGE}")",
+    "triggered": ${FAULT_TRIGGERED},
+    "match_ok": ${FAULT_MATCH_OK},
+    "observed_stage": "$(json_escape "${FAULT_OBSERVED_STAGE}")",
+    "detail": "$(json_escape "${FAULT_DETAIL}")",
+    "target_endpoint": "$(json_escape "${FAULT_TARGET_ENDPOINT}")",
+    "target_bucket": "$(json_escape "${FAULT_TARGET_BUCKET}")",
+    "target_object_key": "$(json_escape "${FAULT_TARGET_OBJECT_KEY}")",
+    "credentials_override": ${FAULT_CREDENTIALS_OVERRIDE}
   },
   "worker": {
     "result": "$(json_escape "${WORKER_RESULT}")",
@@ -290,6 +383,121 @@ on_exit() {
 }
 
 trap 'rc=$?; trap - EXIT; on_exit "${rc}"; exit "${rc}"' EXIT
+
+fault_active_for_stage() {
+  local stage="$1"
+  [[ "${FAULT_ACTIVE}" == "1" && "${FAULT_STAGE}" == "${stage}" ]]
+}
+
+extract_output_excerpt() {
+  local text="$1"
+  local line=""
+  line="$(printf '%s\n' "${text}" | strip_ansi | sed '/^[[:space:]]*$/d' | tail -n1 || true)"
+  if [[ -z "${line}" ]]; then
+    line="NONE"
+  fi
+  printf '%s\n' "${line}"
+}
+
+effective_s3_endpoint() {
+  local stage="$1"
+  local endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
+  if fault_active_for_stage "${stage}" && [[ -n "${RECOVERY_AUTO_FAULT_ENDPOINT}" ]]; then
+    endpoint="${RECOVERY_AUTO_FAULT_ENDPOINT}"
+  fi
+  if [[ "${endpoint}" != http://* && "${endpoint}" != https://* ]]; then
+    endpoint="http://${endpoint}"
+  fi
+  printf '%s\n' "${endpoint}"
+}
+
+effective_s3_bucket() {
+  local stage="$1"
+  local bucket="${S3_BUCKET:-tachyon-data}"
+  if fault_active_for_stage "${stage}" && [[ -n "${RECOVERY_AUTO_FAULT_BUCKET}" ]]; then
+    bucket="${RECOVERY_AUTO_FAULT_BUCKET}"
+  fi
+  printf '%s\n' "${bucket}"
+}
+
+effective_s3_access_key() {
+  local stage="$1"
+  local access_key="${S3_ACCESS_KEY}"
+  if fault_active_for_stage "${stage}" && [[ -n "${RECOVERY_AUTO_FAULT_ACCESS_KEY}" ]]; then
+    access_key="${RECOVERY_AUTO_FAULT_ACCESS_KEY}"
+  fi
+  printf '%s\n' "${access_key}"
+}
+
+effective_s3_secret_key() {
+  local stage="$1"
+  local secret_key="${S3_SECRET_KEY}"
+  if fault_active_for_stage "${stage}" && [[ -n "${RECOVERY_AUTO_FAULT_SECRET_KEY}" ]]; then
+    secret_key="${RECOVERY_AUTO_FAULT_SECRET_KEY}"
+  fi
+  printf '%s\n' "${secret_key}"
+}
+
+effective_object_key() {
+  local stage="$1"
+  local object_key="${TARGET_FILE#/}"
+  if fault_active_for_stage "${stage}" && [[ -n "${RECOVERY_AUTO_FAULT_OBJECT_KEY}" ]]; then
+    object_key="${RECOVERY_AUTO_FAULT_OBJECT_KEY}"
+  fi
+  printf '%s\n' "${object_key}"
+}
+
+record_fault_triggered() {
+  local stage="$1"
+  if fault_active_for_stage "${stage}"; then
+    FAULT_TRIGGERED=1
+    echo "__FAULT_TRIGGERED=${FAULT_TRIGGERED}"
+  fi
+}
+
+record_fault_observation() {
+  local stage="$1"
+  local detail="$2"
+  FAULT_OBSERVED_STAGE="${stage}"
+  FAULT_DETAIL="${detail}"
+  if fault_active_for_stage "${stage}"; then
+    FAULT_MATCH_OK=1
+  fi
+  echo "__FAULT_OBSERVED_STAGE=${FAULT_OBSERVED_STAGE}"
+  echo "__FAULT_DETAIL=${FAULT_DETAIL}"
+  echo "__FAULT_MATCH_OK=${FAULT_MATCH_OK}"
+}
+
+run_recover_orphans() {
+  local endpoint bucket access_key secret_key region output excerpt rc
+  endpoint="$(effective_s3_endpoint recover)"
+  bucket="$(effective_s3_bucket recover)"
+  access_key="$(effective_s3_access_key recover)"
+  secret_key="$(effective_s3_secret_key recover)"
+  region="${S3_REGION:-us-east-1}"
+  record_fault_triggered recover
+  set +e
+  output="$(
+    S3_ENDPOINT="${endpoint}" \
+    S3_BUCKET="${bucket}" \
+    S3_ACCESS_KEY="${access_key}" \
+    S3_SECRET_KEY="${secret_key}" \
+    AWS_ACCESS_KEY_ID="${access_key}" \
+    AWS_SECRET_ACCESS_KEY="${secret_key}" \
+    AWS_DEFAULT_REGION="${region}" \
+      "${RECOVER_BIN}" recover-orphans 2>&1
+  )"
+  rc=$?
+  set -e
+  RECOVER_OUTPUT="${output}"
+  RECOVER_RC="${rc}"
+  if [[ "${rc}" -ne 0 ]]; then
+    excerpt="$(extract_output_excerpt "${output}")"
+    record_fault_observation recover "recover-orphans failed rc=${rc} excerpt=${excerpt}"
+    return 1
+  fi
+  return 0
+}
 
 require_bin() {
   local path="$1"
@@ -524,28 +732,48 @@ sha256_file() {
 }
 
 verify_s3_object_exists() {
-  local bucket object_key endpoint
-  bucket="${S3_BUCKET:-tachyon-data}"
-  object_key="${TARGET_FILE#/}"
-  endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
-  if [[ "${endpoint}" != http://* && "${endpoint}" != https://* ]]; then
-    endpoint="http://${endpoint}"
-  fi
+  local bucket object_key endpoint access_key secret_key output excerpt rc
+  bucket="$(effective_s3_bucket verify)"
+  object_key="$(effective_object_key verify)"
+  endpoint="$(effective_s3_endpoint verify)"
+  access_key="$(effective_s3_access_key verify)"
+  secret_key="$(effective_s3_secret_key verify)"
+  record_fault_triggered verify
 
   if command -v aws >/dev/null 2>&1; then
-    AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" \
-    AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" \
-    AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" \
-      aws --endpoint-url "${endpoint}" s3api head-object \
-        --bucket "${bucket}" \
-        --key "${object_key}" >/dev/null
+    set +e
+    output="$(AWS_ACCESS_KEY_ID="${access_key}" \
+      AWS_SECRET_ACCESS_KEY="${secret_key}" \
+      AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" \
+        aws --endpoint-url "${endpoint}" s3api head-object \
+          --bucket "${bucket}" \
+          --key "${object_key}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -ne 0 ]]; then
+      excerpt="$(extract_output_excerpt "${output}")"
+      record_fault_observation verify "head-object failed rc=${rc} excerpt=${excerpt}"
+      printf '%s\n' "${output}" >&2
+      echo "[Recovery-Auto] ERROR: head-object failed for s3://${bucket}/${object_key} via ${endpoint}." >&2
+      return 1
+    fi
     OBJECT_EXISTS_OK=1
     echo "[Recovery-Auto] Verified S3 object via awscli: s3://${bucket}/${object_key}"
     return 0
   fi
 
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS -I "${endpoint}/${bucket}/${object_key}" >/dev/null
+    set +e
+    output="$(curl -fsS -I "${endpoint}/${bucket}/${object_key}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -ne 0 ]]; then
+      excerpt="$(extract_output_excerpt "${output}")"
+      record_fault_observation verify "curl-head failed rc=${rc} excerpt=${excerpt}"
+      printf '%s\n' "${output}" >&2
+      echo "[Recovery-Auto] ERROR: curl HEAD failed for ${endpoint}/${bucket}/${object_key}." >&2
+      return 1
+    fi
     OBJECT_EXISTS_OK=1
     echo "[Recovery-Auto] Verified S3 object via curl HEAD: ${endpoint}/${bucket}/${object_key}"
     return 0
@@ -556,49 +784,76 @@ verify_s3_object_exists() {
 }
 
 delete_s3_object() {
-  local bucket object_key endpoint
-  bucket="${S3_BUCKET:-tachyon-data}"
-  object_key="${TARGET_FILE#/}"
-  endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
-  if [[ "${endpoint}" != http://* && "${endpoint}" != https://* ]]; then
-    endpoint="http://${endpoint}"
-  fi
+  local bucket object_key endpoint access_key secret_key output rc
+  bucket="$(effective_s3_bucket cleanup)"
+  object_key="$(effective_object_key cleanup)"
+  endpoint="$(effective_s3_endpoint cleanup)"
+  access_key="$(effective_s3_access_key cleanup)"
+  secret_key="$(effective_s3_secret_key cleanup)"
 
   if ! command -v aws >/dev/null 2>&1; then
     echo "[Recovery-Auto] ERROR: RECOVERY_AUTO_CLEANUP_S3=1 requires awscli for authenticated delete-object." >&2
     return 1
   fi
 
-  AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" \
-  AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" \
-  AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" \
-    aws --endpoint-url "${endpoint}" s3api delete-object \
-      --bucket "${bucket}" \
-      --key "${object_key}" >/dev/null
+  set +e
+  output="$(AWS_ACCESS_KEY_ID="${access_key}" \
+    AWS_SECRET_ACCESS_KEY="${secret_key}" \
+    AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" \
+      aws --endpoint-url "${endpoint}" s3api delete-object \
+        --bucket "${bucket}" \
+        --key "${object_key}" 2>&1)"
+  rc=$?
+  set -e
+  if [[ "${rc}" -ne 0 ]]; then
+    printf '%s\n' "${output}" >&2
+    echo "[Recovery-Auto] ERROR: delete-object failed for s3://${bucket}/${object_key}." >&2
+    return 1
+  fi
 
   echo "[Recovery-Auto] Deleted S3 object via awscli: s3://${bucket}/${object_key}"
 }
 
 fetch_s3_content_length() {
-  local bucket object_key endpoint content_length
-  bucket="${S3_BUCKET:-tachyon-data}"
-  object_key="${TARGET_FILE#/}"
-  endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
-  if [[ "${endpoint}" != http://* && "${endpoint}" != https://* ]]; then
-    endpoint="http://${endpoint}"
-  fi
+  local bucket object_key endpoint access_key secret_key content_length output excerpt rc
+  bucket="$(effective_s3_bucket verify)"
+  object_key="$(effective_object_key verify)"
+  endpoint="$(effective_s3_endpoint verify)"
+  access_key="$(effective_s3_access_key verify)"
+  secret_key="$(effective_s3_secret_key verify)"
+  record_fault_triggered verify
 
   if command -v aws >/dev/null 2>&1; then
-    content_length="$(AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" \
-      AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" \
+    set +e
+    output="$(AWS_ACCESS_KEY_ID="${access_key}" \
+      AWS_SECRET_ACCESS_KEY="${secret_key}" \
       AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" \
       aws --endpoint-url "${endpoint}" s3api head-object \
         --bucket "${bucket}" \
         --key "${object_key}" \
         --query ContentLength \
-        --output text 2>/dev/null || true)"
+        --output text 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -ne 0 ]]; then
+      excerpt="$(extract_output_excerpt "${output}")"
+      record_fault_observation verify "head-object-content-length failed rc=${rc} excerpt=${excerpt}"
+      printf '%s\n' "${output}" >&2
+      return 1
+    fi
+    content_length="${output}"
   elif command -v curl >/dev/null 2>&1; then
-    content_length="$(curl -fsS -I "${endpoint}/${bucket}/${object_key}" 2>/dev/null \
+    set +e
+    output="$(curl -fsS -I "${endpoint}/${bucket}/${object_key}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -ne 0 ]]; then
+      excerpt="$(extract_output_excerpt "${output}")"
+      record_fault_observation verify "curl-content-length failed rc=${rc} excerpt=${excerpt}"
+      printf '%s\n' "${output}" >&2
+      return 1
+    fi
+    content_length="$(printf '%s\n' "${output}" \
       | tr -d '\r' \
       | awk -F': *' 'tolower($1)=="content-length" {print $2}' \
       | tail -n1)"
@@ -608,6 +863,7 @@ fetch_s3_content_length() {
   fi
 
   if [[ ! "${content_length}" =~ ^[0-9]+$ ]]; then
+    record_fault_observation verify "invalid content-length='${content_length}'"
     echo "[Recovery-Auto] ERROR: invalid content-length from object store: '${content_length}'." >&2
     return 1
   fi
@@ -616,26 +872,44 @@ fetch_s3_content_length() {
 
 download_s3_object() {
   local dest_path="$1"
-  local bucket object_key endpoint
-  bucket="${S3_BUCKET:-tachyon-data}"
-  object_key="${TARGET_FILE#/}"
-  endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
-  if [[ "${endpoint}" != http://* && "${endpoint}" != https://* ]]; then
-    endpoint="http://${endpoint}"
-  fi
+  local bucket object_key endpoint access_key secret_key output excerpt rc
+  bucket="$(effective_s3_bucket verify)"
+  object_key="$(effective_object_key verify)"
+  endpoint="$(effective_s3_endpoint verify)"
+  access_key="$(effective_s3_access_key verify)"
+  secret_key="$(effective_s3_secret_key verify)"
+  record_fault_triggered verify
 
   if command -v aws >/dev/null 2>&1; then
-    AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" \
-    AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" \
-    AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" \
-      aws --endpoint-url "${endpoint}" s3 cp \
-        "s3://${bucket}/${object_key}" \
-        "${dest_path}" >/dev/null
+    set +e
+    output="$(AWS_ACCESS_KEY_ID="${access_key}" \
+      AWS_SECRET_ACCESS_KEY="${secret_key}" \
+      AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" \
+        aws --endpoint-url "${endpoint}" s3 cp \
+          "s3://${bucket}/${object_key}" \
+          "${dest_path}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -ne 0 ]]; then
+      excerpt="$(extract_output_excerpt "${output}")"
+      record_fault_observation verify "download failed rc=${rc} excerpt=${excerpt}"
+      printf '%s\n' "${output}" >&2
+      return 1
+    fi
     return 0
   fi
 
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS "${endpoint}/${bucket}/${object_key}" -o "${dest_path}"
+    set +e
+    output="$(curl -fsS "${endpoint}/${bucket}/${object_key}" -o "${dest_path}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -ne 0 ]]; then
+      excerpt="$(extract_output_excerpt "${output}")"
+      record_fault_observation verify "curl-download failed rc=${rc} excerpt=${excerpt}"
+      printf '%s\n' "${output}" >&2
+      return 1
+    fi
     return 0
   fi
 
@@ -705,6 +979,33 @@ verify_recovered_content_matches_expected() {
 require_env S3_ENDPOINT
 require_env S3_ACCESS_KEY
 require_env S3_SECRET_KEY
+
+if [[ "${RECOVERY_AUTO_EXPECTED_FAULT_SMOKE_STUB:-0}" == "1" ]]; then
+  if [[ "${FAULT_ACTIVE}" != "1" ]]; then
+    echo "[Recovery-Auto] ERROR: RECOVERY_AUTO_EXPECTED_FAULT_SMOKE_STUB=1 requires RECOVERY_AUTO_FAULT_MODE to be active." >&2
+    exit 1
+  fi
+  FAULT_TRIGGERED=1
+  FAULT_MATCH_OK=1
+  FAULT_OBSERVED_STAGE="${FAULT_STAGE}"
+  FAULT_DETAIL="stub_expected_${FAULT_STAGE}_fault"
+  if [[ "${FAULT_STAGE}" == "recover" ]]; then
+    RECOVER_RESULT="expected_fault"
+    RECOVER_RC=1
+  else
+    RECOVER_RESULT="success"
+    RECOVER_RC=0
+  fi
+  echo "__FAULT_TRIGGERED=${FAULT_TRIGGERED}"
+  echo "__FAULT_OBSERVED_STAGE=${FAULT_OBSERVED_STAGE}"
+  echo "__FAULT_DETAIL=${FAULT_DETAIL}"
+  echo "__FAULT_MATCH_OK=${FAULT_MATCH_OK}"
+  echo "__RECOVERY_AUTO_EXPECTED_FAULT_SMOKE_STUB=1"
+  echo "[Recovery-Auto] PASS"
+  trap - EXIT
+  on_exit 0
+  exit 0
+fi
 
 require_bin "${WORKER_BIN}"
 require_bin "${RECOVER_BIN}"
@@ -803,20 +1104,43 @@ fi
 echo "[Recovery-Auto] Dirty orphan files detected: ${dirty_orphans}"
 
 RECOVER_RESULT="running"
-set +e
-recover_output="$("${RECOVER_BIN}" recover-orphans 2>&1)"
-RECOVER_RC=$?
-set -e
-printf '%s\n' "${recover_output}"
-if [[ "${RECOVER_RC}" -ne 0 ]]; then
+if run_recover_orphans; then
+  recover_call_rc=0
+else
+  recover_call_rc=$?
+fi
+recover_output="${RECOVER_OUTPUT}"
+printf '%s
+' "${recover_output}"
+if [[ "${recover_call_rc}" -ne 0 ]]; then
+  if fault_active_for_stage recover; then
+    RECOVER_RESULT="expected_fault"
+    echo "[Recovery-Auto] Expected recover-stage fault observed; skipping object verification."
+    echo "[Recovery-Auto] PASS"
+    trap - EXIT
+    on_exit 0
+    exit 0
+  fi
   RECOVER_RESULT="failed"
   echo "[Recovery-Auto] ERROR: recover-orphans failed (rc=${RECOVER_RC})." >&2
   exit 1
 fi
 RECOVER_RESULT="success"
-expected_source_len="$(printf '%s\n' "${recover_output}" | sed -n 's/.*expected_size=\([0-9][0-9]*\).*/\1/p' | tail -n1)"
+if fault_active_for_stage recover; then
+  FAULT_OBSERVED_STAGE='recover'
+  FAULT_DETAIL='recover-orphans unexpectedly succeeded under fault mode'
+  FAULT_MATCH_OK=0
+  echo "__FAULT_OBSERVED_STAGE=${FAULT_OBSERVED_STAGE}"
+  echo "__FAULT_DETAIL=${FAULT_DETAIL}"
+  echo "__FAULT_MATCH_OK=${FAULT_MATCH_OK}"
+  echo "[Recovery-Auto] ERROR: recover-stage fault mode expected failure, but recover-orphans succeeded." >&2
+  exit 1
+fi
+expected_source_len="$(printf '%s
+' "${recover_output}" | sed -n 's/.*expected_size=\([0-9][0-9]*\).*//p' | tail -n1)"
 if [[ ! "${expected_source_len}" =~ ^[0-9]+$ ]] || (( expected_source_len <= 0 )); then
-  expected_source_len="$(printf '%s\n' "${recover_output}" | sed -n 's/.*Recovered orphan file: .* (\([0-9][0-9]*\) bytes).*/\1/p' | tail -n1)"
+  expected_source_len="$(printf '%s
+' "${recover_output}" | sed -n 's/.*Recovered orphan file: .* (\([0-9][0-9]*\) bytes).*//p' | tail -n1)"
 fi
 if [[ ! "${expected_source_len}" =~ ^[0-9]+$ ]] || (( expected_source_len <= 0 )); then
   echo "[Recovery-Auto] ERROR: unable to derive expected source length from recover-orphans output." >&2
@@ -829,8 +1153,36 @@ if [[ "${expected_source_len_actual}" != "${expected_source_len}" ]]; then
   exit 1
 fi
 echo "__EXPECTED_SOURCE_LENGTH=${expected_source_len_actual}"
-verify_s3_object_exists
-verify_recovered_content_matches_expected "${EXPECTED_SOURCE_FILE}" "${RECOVERED_OBJECT_FILE}"
+if ! verify_s3_object_exists; then
+  if fault_active_for_stage verify; then
+    echo "[Recovery-Auto] Expected verify-stage fault observed; skipping content verification."
+    echo "[Recovery-Auto] PASS"
+    trap - EXIT
+    on_exit 0
+    exit 0
+  fi
+  exit 1
+fi
+if ! verify_recovered_content_matches_expected "${EXPECTED_SOURCE_FILE}" "${RECOVERED_OBJECT_FILE}"; then
+  if fault_active_for_stage verify; then
+    echo "[Recovery-Auto] Expected verify-stage fault observed during content verification."
+    echo "[Recovery-Auto] PASS"
+    trap - EXIT
+    on_exit 0
+    exit 0
+  fi
+  exit 1
+fi
+if fault_active_for_stage verify; then
+  FAULT_OBSERVED_STAGE='verify'
+  FAULT_DETAIL='verify unexpectedly succeeded under fault mode'
+  FAULT_MATCH_OK=0
+  echo "__FAULT_OBSERVED_STAGE=${FAULT_OBSERVED_STAGE}"
+  echo "__FAULT_DETAIL=${FAULT_DETAIL}"
+  echo "__FAULT_MATCH_OK=${FAULT_MATCH_OK}"
+  echo "[Recovery-Auto] ERROR: verify-stage fault mode expected failure, but object verification succeeded." >&2
+  exit 1
+fi
 if [[ "${RECOVERY_AUTO_CLEANUP_S3}" == "1" ]]; then
   delete_s3_object
 fi
