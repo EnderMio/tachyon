@@ -48,6 +48,7 @@ DECISION_FILE="${RUN_DIR}/decision.out"
 WAIT_SAMPLES_FILE="${RUN_DIR}/lock_wait_samples_ms.log"
 BENCH_SAMPLES_FILE="${RUN_DIR}/bench_samples.log"
 TAIL_LATENCY_TIMESERIES_FILE="${RUN_DIR}/tail_latency_timeseries.csv"
+MECHANISM_TIMESERIES_FILE="${RUN_DIR}/mechanism_timeseries.csv"
 POOL_TIMESERIES_FILE="${RUN_DIR}/pool_timeseries.csv"
 POOL_TIMESERIES_LOG="${RUN_DIR}/pool_timeseries_sampler.log"
 POOL_TIMESERIES_PID_FILE="${RUN_DIR}/pool_timeseries.pid"
@@ -74,6 +75,7 @@ touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
   "${FAULT_INJECTION_LOG}" "${FAULT_INJECTION_STATUS_FILE}" \
   "${POOL_TIMESERIES_LOG}"
 printf '%s\n' 'round,sample_epoch,sample_utc,source,write_p95_us,write_p99_us,read_p95_us,read_p99_us,fsync_p95_us,fsync_p99_us' > "${TAIL_LATENCY_TIMESERIES_FILE}"
+printf '%s\n' 'round,sample_epoch,sample_utc,source,event_read_miss_total,range_get_requests,range_get_bytes,range_get_avg_bytes,mpu_queue_depth_samples,mpu_queue_depth_sum,mpu_queue_depth_peak,backpressure_gate_state' > "${MECHANISM_TIMESERIES_FILE}"
 echo "$$" > "${PID_FILE}"
 
 HEARTBEAT_INTERVAL_SEC="${H6B2_HEARTBEAT_INTERVAL_SEC:-5}"
@@ -300,6 +302,29 @@ start_heartbeat_sidecar() {
   heartbeat_loop "$$" "${HEARTBEAT_INTERVAL_SEC}" &
 }
 
+kv_line_metric() {
+  local kv_line="$1"
+  local metric_key="$2"
+  local fallback="$3"
+  local metric_value
+
+  metric_value="$(printf '%s\n' "${kv_line}" | awk -v search_key="${metric_key}" '
+    {
+      for (field_idx = 1; field_idx <= NF; ++field_idx) {
+        split($field_idx, key_value, "=")
+        if (key_value[1] == search_key) {
+          print substr($field_idx, length(search_key) + 2)
+          exit
+        }
+      }
+    }
+  ')"
+  if [[ -z "${metric_value}" ]]; then
+    metric_value="${fallback}"
+  fi
+  printf '%s\n' "${metric_value}"
+}
+
 write_pool_timeseries_shm_name() {
   local shm_name="$1"
   cat > "${POOL_TIMESERIES_SHM_NAME_FILE}.tmp" <<EOF_POOL_SHM
@@ -315,26 +340,7 @@ current_pool_timeseries_shm_name() {
 }
 
 pool_timeseries_metric() {
-  local pool_line="$1"
-  local metric_key="$2"
-  local fallback="$3"
-  local metric_value
-
-  metric_value="$(printf '%s\n' "${pool_line}" | awk -v search_key="${metric_key}" '
-    {
-      for (field_idx = 1; field_idx <= NF; ++field_idx) {
-        split($field_idx, key_value, "=")
-        if (key_value[1] == search_key) {
-          print substr($field_idx, length(search_key) + 2)
-          exit
-        }
-      }
-    }
-  ')"
-  if [[ -z "${metric_value}" ]]; then
-    metric_value="${fallback}"
-  fi
-  printf '%s\n' "${metric_value}"
+  kv_line_metric "$@"
 }
 
 append_pool_timeseries_anomaly() {
@@ -515,6 +521,21 @@ record_pool_timeseries_summary() {
   log "pool_timeseries_summary path=${POOL_TIMESERIES_FILE} samples=${POOL_TIMESERIES_SAMPLE_COUNT} abnormal_state_seen=${POOL_TIMESERIES_ABNORMAL_STATE_SEEN}"
 }
 
+record_mechanism_timeseries_summary() {
+  MECHANISM_TIMESERIES_SAMPLE_COUNT="$(awk -F ',' 'NR > 1 { count++ } END { print count + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_EVENT_READ_MISS_TOTAL="$(awk -F ',' 'NR > 1 && $5 ~ /^[0-9]+$/ { if ($5 > max_value) { max_value = $5 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_RANGE_GET_REQUESTS="$(awk -F ',' 'NR > 1 && $6 ~ /^[0-9]+$/ { if ($6 > max_value) { max_value = $6 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK="$(awk -F ',' 'NR > 1 && $11 ~ /^[0-9]+$/ { if ($11 > max_value) { max_value = $11 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_LAST_GATE_STATE="$(awk -F ',' 'NR > 1 { last_gate_state = $12 } END { if (last_gate_state == "") { last_gate_state = "NA" } print last_gate_state }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+
+  printf 'MECHANISM_TIMESERIES path=%s samples=%s max_event_read_miss_total=%s max_range_get_requests=%s max_mpu_queue_depth_peak=%s last_gate_state=%s last_source=%s\n' \
+    "${MECHANISM_TIMESERIES_FILE}" "${MECHANISM_TIMESERIES_SAMPLE_COUNT}" \
+    "${MECHANISM_TIMESERIES_MAX_EVENT_READ_MISS_TOTAL}" "${MECHANISM_TIMESERIES_MAX_RANGE_GET_REQUESTS}" \
+    "${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK}" "${MECHANISM_TIMESERIES_LAST_GATE_STATE}" \
+    "${LAST_MECHANISM_SAMPLE_SOURCE:-none}" >> "${SUMMARY_LOG}"
+  log "mechanism_timeseries_summary path=${MECHANISM_TIMESERIES_FILE} samples=${MECHANISM_TIMESERIES_SAMPLE_COUNT}"
+}
+
 launch_watchdog() {
   local watchdog_pid
   if [[ "${WATCHDOG_ENABLE}" != '1' ]]; then
@@ -576,9 +597,15 @@ H6B2_MODEL_GUARD_OK=0
 H6B2_MODEL_GUARD_REASON=terminal_long_window_requires_single_session_soak
 H6B2_TAIL_LATENCY_TIMESERIES_FILE=${TAIL_LATENCY_TIMESERIES_FILE}
 H6B2_TAIL_LATENCY_TIMESERIES_SAMPLE_COUNT=0
+H6B2_MECHANISM_TIMESERIES_FILE=${MECHANISM_TIMESERIES_FILE}
+H6B2_MECHANISM_TIMESERIES_SAMPLE_COUNT=0
+H6B2_TAIL_LATENCY_DRIFT_SUMMARY=insufficient_data
 H6B2_RECOMMENDATION=KEEP_BLOCKED
 tail_latency_timeseries_file=${TAIL_LATENCY_TIMESERIES_FILE}
 tail_latency_timeseries_sample_count=0
+mechanism_timeseries_file=${MECHANISM_TIMESERIES_FILE}
+mechanism_timeseries_sample_count=0
+tail_latency_drift_summary=insufficient_data
 EOF_GUARD
     return 64
   fi
@@ -1099,6 +1126,185 @@ mean_from_bench_samples() {
   ' "${samples_file}"
 }
 
+compute_tail_latency_drift_summary() {
+  local csv_file="$1"
+
+  if [[ ! -s "${csv_file}" ]]; then
+    printf '%s\n' 'insufficient_data'
+    return 0
+  fi
+
+  awk -F ',' '
+    function observe(metric_name, metric_value,    numeric_value) {
+      if (metric_value !~ /^[0-9]+([.][0-9]+)?$/) {
+        return
+      }
+
+      numeric_value = metric_value + 0
+      if (!(metric_name in seen)) {
+        seen[metric_name] = 1
+        first[metric_name] = numeric_value
+        min_value[metric_name] = numeric_value
+        max_value[metric_name] = numeric_value
+      }
+      last[metric_name] = numeric_value
+      if (numeric_value < min_value[metric_name]) {
+        min_value[metric_name] = numeric_value
+      }
+      if (numeric_value > max_value[metric_name]) {
+        max_value[metric_name] = numeric_value
+      }
+    }
+
+    NR > 1 {
+      observe("write_p99", $6)
+      observe("read_p99", $8)
+      observe("fsync_p99", $10)
+    }
+
+    END {
+      if (!("write_p99" in seen) && !("read_p99" in seen) && !("fsync_p99" in seen)) {
+        print "insufficient_data"
+        exit
+      }
+
+      sep = ""
+      split("write_p99 read_p99 fsync_p99", ordered_metrics, " ")
+      for (metric_idx = 1; metric_idx <= 3; ++metric_idx) {
+        metric_name = ordered_metrics[metric_idx]
+        if (!(metric_name in seen)) {
+          continue
+        }
+        printf "%s%s_first_last_delta_us=%.3f;%s_span_us=%.3f", \
+          sep, metric_name, last[metric_name] - first[metric_name], metric_name, max_value[metric_name] - min_value[metric_name]
+        sep = ";"
+      }
+      printf "\n"
+    }
+  ' "${csv_file}"
+}
+
+collect_mechanism_samples() {
+  local sample_file source_tag result_source mechanism_line result_line
+  local sample_count sample_epoch sample_utc worker_log total_lines start_line
+  local event_read_miss_total range_get_requests range_get_bytes range_get_avg_bytes
+  local mpu_queue_depth_samples mpu_queue_depth_sum mpu_queue_depth_peak backpressure_gate_state
+  local read_ops write_ops transfer_bytes avg_io_bytes total_ops
+  local -a round_case_logs
+
+  sample_file="${RUN_DIR}/round_${ROUND}_mechanism_samples.out"
+  source_tag='none'
+  result_source='none'
+  : > "${sample_file}"
+
+  shopt -s nullglob
+  round_case_logs=("${RUN_DIR}"/round_"${ROUND}"_*.log)
+  shopt -u nullglob
+
+  if [[ "${#round_case_logs[@]}" -gt 0 ]]; then
+    grep -h 'bench_q3_v1' "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
+    result_line="$(grep -h '^RESULT ' "${round_case_logs[@]}" 2>/dev/null | tail -n 1 || true)"
+    if [[ -n "${result_line}" ]]; then
+      result_source='round_case_logs'
+    fi
+  else
+    result_line=''
+  fi
+
+  sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
+  if [[ "${sample_count}" -gt 0 ]]; then
+    source_tag='round_case_logs'
+  fi
+
+  if [[ "${sample_count}" -eq 0 ]] && [[ "${EXEC_MODEL}" == 'single_session_soak' ]]; then
+    worker_log="${RUN_DIR}/single_session_worker.log"
+    if [[ -f "${worker_log}" ]]; then
+      total_lines="$(wc -l < "${worker_log}" | tr -d ' ')"
+      if [[ -z "${total_lines}" ]]; then
+        total_lines=0
+      fi
+      start_line=$((MECHANISM_WORKER_LOG_LAST_LINE + 1))
+      if (( total_lines >= start_line )); then
+        sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null \
+          | grep 'bench_q3_v1' >> "${sample_file}" || true
+      fi
+      MECHANISM_WORKER_LOG_LAST_LINE="${total_lines}"
+      sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
+      if [[ "${sample_count}" -gt 0 ]]; then
+        source_tag='single_session_worker_log'
+      fi
+    fi
+  fi
+
+  mechanism_line="$(tail -n 1 "${sample_file}" 2>/dev/null || true)"
+
+  event_read_miss_total=0
+  range_get_requests=0
+  range_get_bytes=0
+  range_get_avg_bytes=0
+  mpu_queue_depth_samples=0
+  mpu_queue_depth_sum=0
+  mpu_queue_depth_peak=0
+  backpressure_gate_state='NA'
+  read_ops=0
+  write_ops=0
+  transfer_bytes=0
+  avg_io_bytes=''
+
+  if [[ -n "${mechanism_line}" ]]; then
+    event_read_miss_total="$(kv_line_metric "${mechanism_line}" 'event_read_miss_total' '0')"
+    mpu_queue_depth_samples="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_samples' '0')"
+    mpu_queue_depth_sum="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_sum' '0')"
+    mpu_queue_depth_peak="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_peak' '0')"
+    backpressure_gate_state="$(kv_line_metric "${mechanism_line}" 'backpressure_gate_state' 'NA')"
+  fi
+
+  if [[ -n "${result_line}" ]]; then
+    read_ops="$(kv_line_metric "${result_line}" 'read_ops' '0')"
+    write_ops="$(kv_line_metric "${result_line}" 'write_ops' '0')"
+    transfer_bytes="$(kv_line_metric "${result_line}" 'transfer_bytes' '0')"
+
+    if [[ "${read_ops}" =~ ^[0-9]+$ && "${write_ops}" =~ ^[0-9]+$ && "${transfer_bytes}" =~ ^[0-9]+$ ]]; then
+      total_ops=$((read_ops + write_ops))
+      if (( total_ops > 0 )); then
+        avg_io_bytes="$(awk -v transfer_bytes="${transfer_bytes}" -v total_ops="${total_ops}" 'BEGIN { printf "%.3f", transfer_bytes / total_ops }')"
+      fi
+    fi
+  fi
+
+  if [[ -n "${mechanism_line}" ]]; then
+    range_get_requests="${event_read_miss_total}"
+  elif [[ "${read_ops}" =~ ^[0-9]+$ ]] && (( read_ops > 0 )); then
+    range_get_requests="${read_ops}"
+  fi
+
+  if [[ "${range_get_requests}" =~ ^[0-9]+$ ]] && (( range_get_requests > 0 )) && [[ "${avg_io_bytes}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    range_get_bytes="$(awk -v request_count="${range_get_requests}" -v avg_io_bytes="${avg_io_bytes}" 'BEGIN { printf "%.0f", request_count * avg_io_bytes }')"
+    range_get_avg_bytes="${avg_io_bytes}"
+  fi
+
+  if [[ "${source_tag}" == 'none' ]]; then
+    source_tag="${result_source}"
+  elif [[ "${result_source}" != 'none' && "${result_source}" != "${source_tag}" ]]; then
+    source_tag="${source_tag}+${result_source}"
+  fi
+
+  sample_count=0
+  if [[ "${source_tag}" != 'none' ]]; then
+    sample_epoch="$(date +%s)"
+    sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+      "${ROUND}" "${sample_epoch}" "${sample_utc}" "${source_tag}" \
+      "${event_read_miss_total}" "${range_get_requests}" "${range_get_bytes}" "${range_get_avg_bytes}" \
+      "${mpu_queue_depth_samples}" "${mpu_queue_depth_sum}" "${mpu_queue_depth_peak}" "${backpressure_gate_state}" >> "${MECHANISM_TIMESERIES_FILE}"
+    sample_count=1
+  fi
+
+  log "round=${ROUND} mechanism_timeseries source=${source_tag} count=${sample_count}"
+  LAST_MECHANISM_SAMPLE_SOURCE="${source_tag}"
+  LAST_MECHANISM_SAMPLE_COUNT="${sample_count}"
+}
+
 wait_for_worker_ready_single_session() {
   local worker_pid="$1"
   local worker_log="$2"
@@ -1214,10 +1420,6 @@ run_single_session_soak() {
     log "single_session missing benchmark binary: ${bench_bin}"
     LAST_CLASS='BLOCKED_ENV'
     return 1
-  fi
-  if [[ "${SINGLE_SESSION_BENCH_WORKLOAD}" != 'sequential' ]]; then
-    log "single_session bench workload '${SINGLE_SESSION_BENCH_WORKLOAD}' is unsupported for read/write split; fallback to sequential"
-    SINGLE_SESSION_BENCH_WORKLOAD='sequential'
   fi
 
   single_shm_name="${H6B2_SINGLE_SESSION_SHM_NAME:-tachyon_h6b2_single_${RUN_ID}}"
@@ -1356,6 +1558,7 @@ run_single_session_soak() {
     collect_wait_samples
     collect_round_lock_health
     collect_benchmark_samples
+    collect_mechanism_samples
     if (( ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT > 0 )); then
       round_ok=0
       LAST_CLASS='LOCK_TIMEOUT'
@@ -1403,13 +1606,14 @@ finalize_and_exit() {
   local wait_p50 wait_p95 wait_p99 wait_p999 lock_timeout_rate_ppm
   local bench_read_mbps bench_write_mbps bench_read_iops bench_write_iops
   local wait_source bench_source effective_recommendation nonzero_gate_hit nonzero_gate_enforced
-  local tail_latency_count tail_latency_source tail_latency_nonzero_gate_hit
+  local tail_latency_count tail_latency_source tail_latency_nonzero_gate_hit tail_latency_drift_summary
   sync_fault_injection_state
   if (( POOL_TIMESERIES_ACTIVE == 1 )); then
     append_pool_timeseries_sample
     stop_pool_timeseries_sidecar
   fi
   record_pool_timeseries_summary
+  record_mechanism_timeseries_summary
   end_epoch="$(date +%s)"
   end_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   duration=$((end_epoch - START_EPOCH))
@@ -1431,6 +1635,7 @@ finalize_and_exit() {
   wait_source="${LAST_WAIT_SAMPLE_SOURCE:-none}"
   bench_source="${LAST_BENCH_SAMPLE_SOURCE:-none}"
   tail_latency_source="${LAST_TAIL_LATENCY_SAMPLE_SOURCE:-none}"
+  tail_latency_drift_summary="$(compute_tail_latency_drift_summary "${TAIL_LATENCY_TIMESERIES_FILE}")"
   nonzero_gate_enforced=1
   nonzero_gate_hit=0
   tail_latency_nonzero_gate_hit=0
@@ -1482,6 +1687,7 @@ H6B2_BENCH_WRITE_IOPS=${bench_write_iops}
 H6B2_TAIL_LATENCY_TIMESERIES_FILE=${TAIL_LATENCY_TIMESERIES_FILE}
 H6B2_TAIL_LATENCY_TIMESERIES_SAMPLE_COUNT=${tail_latency_count}
 H6B2_TAIL_LATENCY_SOURCE=${tail_latency_source}
+H6B2_TAIL_LATENCY_DRIFT_SUMMARY=${tail_latency_drift_summary}
 H6B2_TAIL_LATENCY_NONZERO_GATE_ENFORCED=${nonzero_gate_enforced}
 H6B2_TAIL_LATENCY_NONZERO_GATE_HIT=${tail_latency_nonzero_gate_hit}
 H6B2_NONZERO_GATE_ENFORCED=${nonzero_gate_enforced}
@@ -1504,6 +1710,8 @@ H6B2_POOL_TIMESERIES_MAX_DIRTY_PAGES=${POOL_TIMESERIES_MAX_DIRTY_PAGES}
 H6B2_POOL_TIMESERIES_MAX_PINNED_PAGES=${POOL_TIMESERIES_MAX_PINNED_PAGES}
 H6B2_POOL_TIMESERIES_LAST_STATE=${POOL_TIMESERIES_LAST_STATE}
 H6B2_POOL_TIMESERIES_LAST_GATE_STATE=${POOL_TIMESERIES_LAST_GATE_STATE}
+H6B2_MECHANISM_TIMESERIES_FILE=${MECHANISM_TIMESERIES_FILE}
+H6B2_MECHANISM_TIMESERIES_SAMPLE_COUNT=${MECHANISM_TIMESERIES_SAMPLE_COUNT}
 lock_wait_sample_count=${wait_count}
 lock_wait_sample_source=${wait_source}
 lock_wait_p50_ms=${wait_p50}
@@ -1523,6 +1731,7 @@ bench_write_iops=${bench_write_iops}
 tail_latency_timeseries_file=${TAIL_LATENCY_TIMESERIES_FILE}
 tail_latency_timeseries_sample_count=${tail_latency_count}
 tail_latency_sample_source=${tail_latency_source}
+tail_latency_drift_summary=${tail_latency_drift_summary}
 tail_latency_nonzero_gate_enforced=${nonzero_gate_enforced}
 tail_latency_nonzero_gate_hit=${tail_latency_nonzero_gate_hit}
 pool_timeseries_file=${POOL_TIMESERIES_FILE}
@@ -1536,9 +1745,13 @@ pool_timeseries_max_dirty_pages=${POOL_TIMESERIES_MAX_DIRTY_PAGES}
 pool_timeseries_max_pinned_pages=${POOL_TIMESERIES_MAX_PINNED_PAGES}
 pool_timeseries_last_state=${POOL_TIMESERIES_LAST_STATE}
 pool_timeseries_last_gate_state=${POOL_TIMESERIES_LAST_GATE_STATE}
+mechanism_timeseries_file=${MECHANISM_TIMESERIES_FILE}
+mechanism_timeseries_sample_count=${MECHANISM_TIMESERIES_SAMPLE_COUNT}
 H6B2_FINAL_SUCCESS_ROUND=${FINAL_SUCCESS_ROUND}
 H6B2_RECOMMENDATION=${effective_recommendation}
 EOF_DECISION
+
+  printf 'TAIL_LATENCY_DRIFT summary=%s\n' "${tail_latency_drift_summary}" >> "${SUMMARY_LOG}"
 
   LAST_CLASS='DONE'
   LAST_EVENT="finalized:${effective_recommendation}"
@@ -1546,7 +1759,7 @@ EOF_DECISION
   write_status 'COMPLETED' "${LAST_EVENT}"
   log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} tail_latency_source=${tail_latency_source} tail_latency_count=${tail_latency_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
   log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"
-  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE}"
+  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE} mechanism=${MECHANISM_TIMESERIES_FILE}"
 }
 
 abort_handler() {
@@ -1589,9 +1802,15 @@ H6B2_STDOUT_SINK_TARGET=${STDOUT_SINK_TARGET}
 H6B2_STDERR_SINK_TARGET=${STDERR_SINK_TARGET}
 H6B2_TAIL_LATENCY_TIMESERIES_FILE=${TAIL_LATENCY_TIMESERIES_FILE}
 H6B2_TAIL_LATENCY_TIMESERIES_SAMPLE_COUNT=0
+H6B2_MECHANISM_TIMESERIES_FILE=${MECHANISM_TIMESERIES_FILE}
+H6B2_MECHANISM_TIMESERIES_SAMPLE_COUNT=0
+H6B2_TAIL_LATENCY_DRIFT_SUMMARY=insufficient_data
 H6B2_RECOMMENDATION=KEEP_BLOCKED
 tail_latency_timeseries_file=${TAIL_LATENCY_TIMESERIES_FILE}
 tail_latency_timeseries_sample_count=0
+mechanism_timeseries_file=${MECHANISM_TIMESERIES_FILE}
+mechanism_timeseries_sample_count=0
+tail_latency_drift_summary=insufficient_data
 EOF_SINK_FAIL
   echo "[H6B2] ERROR: refusing to run because stdout/stderr sink resolves to /dev/null (stdout=${STDOUT_SINK_TARGET} stderr=${STDERR_SINK_TARGET})." >&2
   exit 65
@@ -1650,6 +1869,8 @@ LAST_BENCH_SAMPLE_SOURCE='none'
 LAST_BENCH_SAMPLE_COUNT=0
 LAST_TAIL_LATENCY_SAMPLE_SOURCE='none'
 LAST_TAIL_LATENCY_SAMPLE_COUNT=0
+LAST_MECHANISM_SAMPLE_SOURCE='none'
+LAST_MECHANISM_SAMPLE_COUNT=0
 POOL_TIMESERIES_ACTIVE=0
 POOL_TIMESERIES_PID='UNSET'
 POOL_TIMESERIES_SAMPLE_COUNT=0
@@ -1662,7 +1883,13 @@ POOL_TIMESERIES_MAX_DIRTY_PAGES=0
 POOL_TIMESERIES_MAX_PINNED_PAGES=0
 POOL_TIMESERIES_LAST_STATE='NA'
 POOL_TIMESERIES_LAST_GATE_STATE='NA'
+MECHANISM_TIMESERIES_SAMPLE_COUNT=0
+MECHANISM_TIMESERIES_MAX_EVENT_READ_MISS_TOTAL=0
+MECHANISM_TIMESERIES_MAX_RANGE_GET_REQUESTS=0
+MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK=0
+MECHANISM_TIMESERIES_LAST_GATE_STATE='NA'
 WAIT_WORKER_LOG_LAST_LINE=0
+MECHANISM_WORKER_LOG_LAST_LINE=0
 LAST_CASE='NA'
 LAST_RC='NA'
 LAST_CLASS='INIT'
@@ -1718,6 +1945,7 @@ if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]]; then
     collect_wait_samples
     collect_round_lock_health
     collect_benchmark_samples
+    collect_mechanism_samples
     if (( ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT > 0 )); then
       round_ok=0
       LAST_CLASS='LOCK_TIMEOUT'
