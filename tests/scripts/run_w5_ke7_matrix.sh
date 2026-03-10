@@ -38,6 +38,16 @@ ensure_positive_uint() {
   fi
 }
 
+ensure_ratio_pct() {
+  local name="$1"
+  local value="$2"
+
+  if ! is_uint "${value}" || (( value <= 0 || value >= 100 )); then
+    echo "[W5KE7] ERROR: ${name} must be an integer in [1,99] (got '${value}')." >&2
+    exit 2
+  fi
+}
+
 read_key() {
   local file="$1"
   local key="$2"
@@ -69,24 +79,100 @@ compute_target_bytes() {
 }
 
 write_index_header() {
-  printf '%s\n' 'profile	target_bytes	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation' > "${INDEX_FILE}"
+  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state' > "${INDEX_FILE}"
 }
 
 append_index_row() {
-  local profile="$1"
-  local target_bytes="$2"
-  local run_dir="$3"
-  local decision_file="$4"
-  local tail_latency_timeseries="$5"
-  local pool_timeseries="$6"
-  local mechanism_timeseries="$7"
-  local status_file="$8"
-  local run_rc="$9"
-  local recommendation="${10}"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" "${17}" "${18}" "${19}" "${20}" "${21}" "${22}" "${23}" "${24}" "${25}" "${26}" "${27}" \
+    >> "${INDEX_FILE}"
+}
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "${profile}" \
+run_profile() {
+  local ws_scope="$1"
+  local profile_slug="$2"
+  local target_bytes="$3"
+  local read_pct="$4"
+  local write_pct="$((100 - read_pct))"
+  local profile_label="${ws_scope}+read${read_pct}_write${write_pct}"
+  local run_id="${MATRIX_RUN_ID}_${profile_slug}"
+  local run_dir="${RUNS_ROOT}/${run_id}"
+  local decision_file="${run_dir}/decision.out"
+  local status_file="${run_dir}/status.env"
+  local tail_latency_timeseries="${run_dir}/tail_latency_timeseries.csv"
+  local pool_timeseries="${run_dir}/pool_timeseries.csv"
+  local mechanism_timeseries="${run_dir}/mechanism_timeseries.csv"
+  local run_rc recommendation
+  local read_miss_max range_get_requests_max range_get_bytes_max range_get_avg_bytes_max queue_depth_peak_max
+  local pool_min_free_pages pool_max_dirty_pages pool_max_pinned_pages pool_gate_throttled_count
+  local tail_latency_sample_count tail_latency_drift_summary mechanism_last_gate_state
+
+  log "profile=${profile_label} target_bytes=${target_bytes} io_size_bytes=${IO_SIZE_BYTES} read_pct=${read_pct} run_id=${run_id}"
+  H6B2_LOG_ROOT="${RUNS_ROOT}" \
+    H6B2_RUN_ID="${run_id}" \
+    H6B2_EXEC_MODEL="${EXEC_MODEL}" \
+    H6B2_SINGLE_SESSION_BENCH_WORKLOAD="${BENCH_WORKLOAD}" \
+    H6B2_SINGLE_SESSION_BENCH_TOTAL_BYTES="${target_bytes}" \
+    H6B2_SINGLE_SESSION_BENCH_IO_SIZE_BYTES="${IO_SIZE_BYTES}" \
+    H6B2_SINGLE_SESSION_BENCH_MIXED_READ_PCT="${read_pct}" \
+    H6B2_SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT="${MIXED_SEQ_READ_PCT}" \
+    H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT="${MIXED_HOT_WRITE_PCT}" \
+    H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES="${MIXED_HOT_REGION_BYTES}" \
+    bash tests/scripts/run_h6b2_10h_window.sh
+  run_rc=$?
+
+  if [[ -r "${decision_file}" ]]; then
+    recommendation="$(read_key "${decision_file}" 'H6B2_RECOMMENDATION' "$(read_key "${decision_file}" 'recommendation' 'UNKNOWN')")"
+    read_miss_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_EVENT_READ_MISS_TOTAL' '0')"
+    range_get_requests_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_RANGE_GET_REQUESTS' '0')"
+    range_get_bytes_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_RANGE_GET_BYTES' '0')"
+    range_get_avg_bytes_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_RANGE_GET_AVG_BYTES' '0')"
+    queue_depth_peak_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK' '0')"
+    pool_min_free_pages="$(read_key "${decision_file}" 'H6B2_POOL_TIMESERIES_MIN_FREE_PAGES' '0')"
+    pool_max_dirty_pages="$(read_key "${decision_file}" 'H6B2_POOL_TIMESERIES_MAX_DIRTY_PAGES' '0')"
+    pool_max_pinned_pages="$(read_key "${decision_file}" 'H6B2_POOL_TIMESERIES_MAX_PINNED_PAGES' '0')"
+    pool_gate_throttled_count="$(read_key "${decision_file}" 'H6B2_POOL_TIMESERIES_GATE_THROTTLED_COUNT' '0')"
+    tail_latency_sample_count="$(read_key "${decision_file}" 'H6B2_TAIL_LATENCY_TIMESERIES_SAMPLE_COUNT' '0')"
+    tail_latency_drift_summary="$(read_key "${decision_file}" 'H6B2_TAIL_LATENCY_DRIFT_SUMMARY' 'UNKNOWN')"
+    mechanism_last_gate_state="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_LAST_GATE_STATE' 'NA')"
+  elif [[ -r "${status_file}" ]]; then
+    recommendation="$(read_key "${status_file}" 'FINAL_RECOMMENDATION' 'MISSING_DECISION')"
+    read_miss_max='0'
+    range_get_requests_max='0'
+    range_get_bytes_max='0'
+    range_get_avg_bytes_max='0'
+    queue_depth_peak_max='0'
+    pool_min_free_pages='0'
+    pool_max_dirty_pages='0'
+    pool_max_pinned_pages='0'
+    pool_gate_throttled_count='0'
+    tail_latency_sample_count='0'
+    tail_latency_drift_summary='MISSING_DECISION'
+    mechanism_last_gate_state='NA'
+  else
+    recommendation='MISSING_STATUS_AND_DECISION'
+    read_miss_max='0'
+    range_get_requests_max='0'
+    range_get_bytes_max='0'
+    range_get_avg_bytes_max='0'
+    queue_depth_peak_max='0'
+    pool_min_free_pages='0'
+    pool_max_dirty_pages='0'
+    pool_max_pinned_pages='0'
+    pool_gate_throttled_count='0'
+    tail_latency_sample_count='0'
+    tail_latency_drift_summary='MISSING_STATUS_AND_DECISION'
+    mechanism_last_gate_state='NA'
+  fi
+
+  append_index_row \
+    "${profile_label}" \
+    "${ws_scope}" \
+    "${read_pct}" \
+    "${write_pct}" \
     "${target_bytes}" \
+    "${IO_SIZE_BYTES}" \
+    "${MIXED_HOT_REGION_BYTES}" \
     "${run_dir}" \
     "${decision_file}" \
     "${tail_latency_timeseries}" \
@@ -95,52 +181,18 @@ append_index_row() {
     "${status_file}" \
     "${run_rc}" \
     "${recommendation}" \
-    >> "${INDEX_FILE}"
-}
-
-run_profile() {
-  local profile_label="$1"
-  local profile_slug="$2"
-  local target_bytes="$3"
-  local run_id="${MATRIX_RUN_ID}_${profile_slug}"
-  local run_dir="${RUNS_ROOT}/${run_id}"
-  local decision_file="${run_dir}/decision.out"
-  local status_file="${run_dir}/status.env"
-  local tail_latency_timeseries="${run_dir}/tail_latency_timeseries.csv"
-  local pool_timeseries="${run_dir}/pool_timeseries.csv"
-  local mechanism_timeseries="${run_dir}/mechanism_timeseries.csv"
-  local run_rc
-  local recommendation
-
-  log "profile=${profile_label} target_bytes=${target_bytes} run_id=${run_id}"
-  H6B2_LOG_ROOT="${RUNS_ROOT}" \
-    H6B2_RUN_ID="${run_id}" \
-    H6B2_EXEC_MODEL="${EXEC_MODEL}" \
-    H6B2_SINGLE_SESSION_BENCH_WORKLOAD="${BENCH_WORKLOAD}" \
-    H6B2_SINGLE_SESSION_BENCH_TOTAL_BYTES="${target_bytes}" \
-    bash tests/scripts/run_h6b2_10h_window.sh
-  run_rc=$?
-
-
-  if [[ -r "${decision_file}" ]]; then
-    recommendation="$(read_key "${decision_file}" 'H6B2_RECOMMENDATION' "$(read_key "${decision_file}" 'recommendation' 'UNKNOWN')")"
-  elif [[ -r "${status_file}" ]]; then
-    recommendation="$(read_key "${status_file}" 'FINAL_RECOMMENDATION' 'MISSING_DECISION')"
-  else
-    recommendation='MISSING_STATUS_AND_DECISION'
-  fi
-
-  append_index_row \
-    "${profile_label}" \
-    "${target_bytes}" \
-    "${run_dir}" \
-    "${decision_file}" \
-    "${tail_latency_timeseries}" \
-    "${pool_timeseries}" \
-    "${mechanism_timeseries}" \
-    "${status_file}" \
-    "${run_rc}" \
-    "${recommendation}"
+    "${read_miss_max}" \
+    "${range_get_requests_max}" \
+    "${range_get_bytes_max}" \
+    "${range_get_avg_bytes_max}" \
+    "${queue_depth_peak_max}" \
+    "${pool_min_free_pages}" \
+    "${pool_max_dirty_pages}" \
+    "${pool_max_pinned_pages}" \
+    "${pool_gate_throttled_count}" \
+    "${tail_latency_sample_count}" \
+    "${tail_latency_drift_summary}" \
+    "${mechanism_last_gate_state}"
 
   return "${run_rc}"
 }
@@ -169,31 +221,51 @@ fi
 
 EXEC_MODEL="${H6B2_EXEC_MODEL:-single_session_soak}"
 BENCH_WORKLOAD="${H6B2_SINGLE_SESSION_BENCH_WORKLOAD:-mixed}"
+MIXED_READ_PCTS_RAW="${W5_KE7_MIXED_READ_PCTS:-30 50}"
+IO_SIZE_BYTES="${W5_KE7_IO_SIZE_BYTES:-65536}"
+MIXED_SEQ_READ_PCT="${W5_KE7_MIXED_SEQ_READ_PCT:-50}"
+MIXED_HOT_WRITE_PCT="${W5_KE7_MIXED_HOT_WRITE_PCT:-80}"
+MIXED_HOT_REGION_BYTES="${W5_KE7_MIXED_HOT_REGION_BYTES:-1048576}"
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 MATRIX_RUN_ID="${W5_KE7_RUN_ID:-w5_ke7_${RUN_TS}_$$_${RANDOM}}"
 LOG_ROOT_BASE="${W5_KE7_LOG_ROOT:-/tmp/tachyon_w5_ke7_matrix}"
 MATRIX_ROOT="${LOG_ROOT_BASE}/${MATRIX_RUN_ID}"
 RUNS_ROOT="${MATRIX_ROOT}/runs"
-INDEX_FILE="${W5_KE7_INDEX_FILE:-${MATRIX_ROOT}/matrix_index.tsv}"
+INDEX_FILE="${W5_KE7_INDEX_FILE:-${MATRIX_ROOT}/matrix_summary.tsv}"
+
+ensure_positive_uint 'W5_KE7_IO_SIZE_BYTES' "${IO_SIZE_BYTES}"
+ensure_positive_uint 'W5_KE7_MIXED_HOT_REGION_BYTES' "${MIXED_HOT_REGION_BYTES}"
+ensure_ratio_pct 'W5_KE7_MIXED_SEQ_READ_PCT' "${MIXED_SEQ_READ_PCT}"
+ensure_ratio_pct 'W5_KE7_MIXED_HOT_WRITE_PCT' "${MIXED_HOT_WRITE_PCT}"
+
+read -r -a READ_PCTS <<< "${MIXED_READ_PCTS_RAW//,/ }"
+if (( ${#READ_PCTS[@]} == 0 )); then
+  echo "[W5KE7] ERROR: W5_KE7_MIXED_READ_PCTS must provide at least one ratio." >&2
+  exit 2
+fi
 
 mkdir -p "${RUNS_ROOT}" "$(dirname "${INDEX_FILE}")"
 write_index_header
 
-log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD}"
+log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
 
 OVERALL_RC=0
+for read_pct in "${READ_PCTS[@]}"; do
+  ensure_ratio_pct 'W5_KE7_MIXED_READ_PCT' "${read_pct}"
+  write_pct=$((100 - read_pct))
 
-run_profile '<SHM' 'lt_shm' "${LT_SHM_TARGET_BYTES}"
-LT_RC=$?
-if (( LT_RC != 0 )); then
-  OVERALL_RC=1
-fi
+  run_profile '<SHM' "lt_shm_read${read_pct}_write${write_pct}" "${LT_SHM_TARGET_BYTES}" "${read_pct}"
+  profile_rc=$?
+  if (( profile_rc != 0 )); then
+    OVERALL_RC=1
+  fi
 
-run_profile '>SHM' 'gt_shm' "${GT_SHM_TARGET_BYTES}"
-GT_RC=$?
-if (( GT_RC != 0 )); then
-  OVERALL_RC=1
-fi
+  run_profile '>SHM' "gt_shm_read${read_pct}_write${write_pct}" "${GT_SHM_TARGET_BYTES}" "${read_pct}"
+  profile_rc=$?
+  if (( profile_rc != 0 )); then
+    OVERALL_RC=1
+  fi
+done
 
 log "matrix_root=${MATRIX_ROOT}"
 log "index_file=${INDEX_FILE}"
