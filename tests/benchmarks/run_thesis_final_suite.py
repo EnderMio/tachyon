@@ -89,6 +89,9 @@ WORKER_LOG_RESULT_FIELDS = (
     "backpressure_wait_timeout_total",
     "event_write_total",
     "event_read_miss_total",
+    "range_get_requests",
+    "range_get_bytes",
+    "range_get_avg_bytes",
     "event_fsync_total",
     "event_close_total",
 )
@@ -212,6 +215,9 @@ class ResultRow:
     backpressure_wait_timeout_total: Optional[int] = None
     event_write_total: Optional[int] = None
     event_read_miss_total: Optional[int] = None
+    range_get_requests: Optional[int] = None
+    range_get_bytes: Optional[int] = None
+    range_get_avg_bytes: Optional[float] = None
     event_fsync_total: Optional[int] = None
     event_close_total: Optional[int] = None
     object_head_ok: Optional[int] = None
@@ -859,6 +865,9 @@ def parse_worker_log_summary(path: pathlib.Path) -> Dict[str, Any]:
         summary["backpressure_wait_timeout_total"] = 0
         summary["event_write_total"] = 0
         summary["event_read_miss_total"] = 0
+        summary["range_get_requests"] = 0
+        summary["range_get_bytes"] = 0
+        summary["range_get_avg_bytes"] = 0.0
         summary["event_fsync_total"] = 0
         summary["event_close_total"] = 0
 
@@ -906,6 +915,8 @@ def parse_worker_log_summary(path: pathlib.Path) -> Dict[str, Any]:
                 "backpressure_wait_timeout_total",
                 "event_write_total",
                 "event_read_miss_total",
+                "range_get_requests",
+                "range_get_bytes",
                 "event_fsync_total",
                 "event_close_total",
             ):
@@ -918,7 +929,12 @@ def parse_worker_log_summary(path: pathlib.Path) -> Dict[str, Any]:
 
         logical_dirty_bytes_total = int(summary["logical_dirty_bytes"] or 0)
         upload_bytes_total = int(summary["upload_bytes"] or 0)
+        range_get_requests_total = int(summary["range_get_requests"] or 0)
+        range_get_bytes_total = int(summary["range_get_bytes"] or 0)
         summary["write_amplification"] = 0.0 if logical_dirty_bytes_total <= 0 else upload_bytes_total / logical_dirty_bytes_total
+        summary["range_get_avg_bytes"] = (
+            0.0 if range_get_requests_total <= 0 else range_get_bytes_total / range_get_requests_total
+        )
         summary["flush_trigger_reason"] = ",".join(reasons) if reasons else None
         summary["status"] = "ok"
         return summary
@@ -1814,6 +1830,9 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.backpressure_wait_timeout_total is None else str(row.backpressure_wait_timeout_total),
         "" if row.event_write_total is None else str(row.event_write_total),
         "" if row.event_read_miss_total is None else str(row.event_read_miss_total),
+        "" if row.range_get_requests is None else str(row.range_get_requests),
+        "" if row.range_get_bytes is None else str(row.range_get_bytes),
+        "" if row.range_get_avg_bytes is None else f"{row.range_get_avg_bytes:.6f}",
         "" if row.event_fsync_total is None else str(row.event_fsync_total),
         "" if row.event_close_total is None else str(row.event_close_total),
         "" if row.throughput_mib_per_s is None else f"{row.throughput_mib_per_s:.6f}",
