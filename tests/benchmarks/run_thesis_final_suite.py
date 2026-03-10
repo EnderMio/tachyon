@@ -839,10 +839,12 @@ def resolve_trace_replay_inputs(
 ) -> Tuple[Optional[pathlib.Path], Optional[pathlib.Path]]:
     if workload != W3_CFITSIO_TRACE_WORKLOAD:
         return None, None
-    trace_path = resolve_path(repo_root, args.trace_path) if args.trace_path else (repo_root / DEFAULT_W3_TRACE_PATH).resolve()
+    trace_path_arg = getattr(args, "trace_path", None)
+    golden_path_arg = getattr(args, "golden_path", None)
+    trace_path = resolve_path(repo_root, trace_path_arg) if trace_path_arg else (repo_root / DEFAULT_W3_TRACE_PATH).resolve()
     golden_path = (
-        resolve_path(repo_root, args.golden_path)
-        if args.golden_path
+        resolve_path(repo_root, golden_path_arg)
+        if golden_path_arg
         else (repo_root / DEFAULT_W3_GOLDEN_PATH).resolve()
     )
     return trace_path, golden_path
