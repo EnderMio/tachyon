@@ -48,6 +48,15 @@ ensure_ratio_pct() {
   fi
 }
 
+ensure_optional_positive_uint() {
+  local name="$1"
+  local value="$2"
+
+  if [[ -n "${value}" ]]; then
+    ensure_positive_uint "${name}" "${value}"
+  fi
+}
+
 read_key() {
   local file="$1"
   local key="$2"
@@ -79,13 +88,22 @@ compute_target_bytes() {
 }
 
 write_index_header() {
-  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync' > "${INDEX_FILE}"
+  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	bp_high_pages	bp_low_pages	bp_wait_timeout_ms	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync' > "${INDEX_FILE}"
 }
 
 append_index_row() {
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" "${17}" "${18}" "${19}" "${20}" "${21}" "${22}" "${23}" "${24}" "${25}" "${26}" "${27}" "${28}" "${29}" "${30}" "${31}" "${32}" "${33}" \
-    >> "${INDEX_FILE}"
+  local first=1
+  local value
+
+  for value in "$@"; do
+    if (( first == 1 )); then
+      printf '%s' "${value}"
+      first=0
+    else
+      printf '\t%s' "${value}"
+    fi
+  done >> "${INDEX_FILE}"
+  printf '\n' >> "${INDEX_FILE}"
 }
 
 run_profile() {
@@ -106,25 +124,37 @@ run_profile() {
   local read_miss_max range_get_requests_max range_get_bytes_max range_get_avg_bytes_max queue_depth_peak_max
   local pool_min_free_pages pool_max_dirty_pages pool_max_pinned_pages pool_gate_throttled_count
   local tail_latency_sample_count tail_latency_drift_summary mechanism_last_gate_state
+  local -a run_env
 
-  log "profile=${profile_label} target_bytes=${target_bytes} io_size_bytes=${IO_SIZE_BYTES} read_pct=${read_pct} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} run_id=${run_id}"
-  H6B2_LOG_ROOT="${RUNS_ROOT}" \
-    H6B2_RUN_ID="${run_id}" \
-    H6B2_TARGET_SEC="${TARGET_SEC}" \
-    H6B2_EXEC_MODEL="${EXEC_MODEL}" \
-    H6B2_SINGLE_SESSION_BENCH_WORKLOAD="${BENCH_WORKLOAD}" \
-    H6B2_SINGLE_SESSION_BENCH_TOTAL_BYTES="${target_bytes}" \
-    H6B2_SINGLE_SESSION_BENCH_IO_SIZE_BYTES="${IO_SIZE_BYTES}" \
-    H6B2_SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES="${PREFILL_IO_SIZE_BYTES}" \
-    H6B2_SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS="${PREFILL_FSYNC_INTERVAL_OPS}" \
-    H6B2_SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC="${SKIP_PREFILL_FINAL_FSYNC}" \
-    H6B2_SINGLE_SESSION_BENCH_DURATION_SEC="${BENCH_DURATION_SEC}" \
-    H6B2_SINGLE_SESSION_BENCH_TIMEOUT="${BENCH_TIMEOUT_SEC}" \
-    H6B2_SINGLE_SESSION_BENCH_MIXED_READ_PCT="${read_pct}" \
-    H6B2_SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT="${MIXED_SEQ_READ_PCT}" \
-    H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT="${MIXED_HOT_WRITE_PCT}" \
-    H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES="${MIXED_HOT_REGION_BYTES}" \
-    bash tests/scripts/run_h6b2_10h_window.sh
+  log "profile=${profile_label} target_bytes=${target_bytes} io_size_bytes=${IO_SIZE_BYTES} read_pct=${read_pct} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} run_id=${run_id}"
+  run_env=(
+    "H6B2_LOG_ROOT=${RUNS_ROOT}"
+    "H6B2_RUN_ID=${run_id}"
+    "H6B2_TARGET_SEC=${TARGET_SEC}"
+    "H6B2_EXEC_MODEL=${EXEC_MODEL}"
+    "H6B2_SINGLE_SESSION_BENCH_WORKLOAD=${BENCH_WORKLOAD}"
+    "H6B2_SINGLE_SESSION_BENCH_TOTAL_BYTES=${target_bytes}"
+    "H6B2_SINGLE_SESSION_BENCH_IO_SIZE_BYTES=${IO_SIZE_BYTES}"
+    "H6B2_SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES=${PREFILL_IO_SIZE_BYTES}"
+    "H6B2_SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS=${PREFILL_FSYNC_INTERVAL_OPS}"
+    "H6B2_SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC=${SKIP_PREFILL_FINAL_FSYNC}"
+    "H6B2_SINGLE_SESSION_BENCH_DURATION_SEC=${BENCH_DURATION_SEC}"
+    "H6B2_SINGLE_SESSION_BENCH_TIMEOUT=${BENCH_TIMEOUT_SEC}"
+    "H6B2_SINGLE_SESSION_BENCH_MIXED_READ_PCT=${read_pct}"
+    "H6B2_SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT=${MIXED_SEQ_READ_PCT}"
+    "H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT=${MIXED_HOT_WRITE_PCT}"
+    "H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES=${MIXED_HOT_REGION_BYTES}"
+  )
+  if [[ -n "${BP_HIGH_PAGES}" ]]; then
+    run_env+=(
+      "TACHYON_BP_HIGH_PAGES=${BP_HIGH_PAGES}"
+      "TACHYON_BP_LOW_PAGES=${BP_LOW_PAGES}"
+    )
+  fi
+  if [[ -n "${BP_WAIT_TIMEOUT_MS}" ]]; then
+    run_env+=("TACHYON_BP_WAIT_TIMEOUT_MS=${BP_WAIT_TIMEOUT_MS}")
+  fi
+  env "${run_env[@]}" bash tests/scripts/run_h6b2_10h_window.sh
   run_rc=$?
 
   if [[ -r "${decision_file}" ]]; then
@@ -179,6 +209,9 @@ run_profile() {
     "${target_bytes}" \
     "${IO_SIZE_BYTES}" \
     "${MIXED_HOT_REGION_BYTES}" \
+    "${BP_HIGH_PAGES_SUMMARY}" \
+    "${BP_LOW_PAGES_SUMMARY}" \
+    "${BP_WAIT_TIMEOUT_MS_SUMMARY}" \
     "${run_dir}" \
     "${decision_file}" \
     "${tail_latency_timeseries}" \
@@ -244,6 +277,9 @@ PREFILL_IO_SIZE_BYTES="${W5_KE7_PREFILL_IO_SIZE_BYTES:-1048576}"
 PREFILL_BARRIER_BYTES="${W5_KE7_PREFILL_BARRIER_BYTES:-536870912}"
 PREFILL_FSYNC_INTERVAL_OPS="${W5_KE7_PREFILL_FSYNC_INTERVAL_OPS:-}"
 SKIP_PREFILL_FINAL_FSYNC="${W5_KE7_SKIP_PREFILL_FINAL_FSYNC:-0}"
+BP_HIGH_PAGES="${W5_KE7_BP_HIGH_PAGES:-}"
+BP_LOW_PAGES="${W5_KE7_BP_LOW_PAGES:-}"
+BP_WAIT_TIMEOUT_MS="${W5_KE7_BP_WAIT_TIMEOUT_MS:-}"
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 MATRIX_RUN_ID="${W5_KE7_RUN_ID:-w5_ke7_${RUN_TS}_$$_${RANDOM}}"
 LOG_ROOT_BASE="${W5_KE7_LOG_ROOT:-/tmp/tachyon_w5_ke7_matrix}"
@@ -276,6 +312,24 @@ fi
 ensure_positive_uint 'W5_KE7_MIXED_HOT_REGION_BYTES' "${MIXED_HOT_REGION_BYTES}"
 ensure_ratio_pct 'W5_KE7_MIXED_SEQ_READ_PCT' "${MIXED_SEQ_READ_PCT}"
 ensure_ratio_pct 'W5_KE7_MIXED_HOT_WRITE_PCT' "${MIXED_HOT_WRITE_PCT}"
+ensure_optional_positive_uint 'W5_KE7_BP_HIGH_PAGES' "${BP_HIGH_PAGES}"
+ensure_optional_positive_uint 'W5_KE7_BP_LOW_PAGES' "${BP_LOW_PAGES}"
+ensure_optional_positive_uint 'W5_KE7_BP_WAIT_TIMEOUT_MS' "${BP_WAIT_TIMEOUT_MS}"
+
+if [[ -n "${BP_HIGH_PAGES}" || -n "${BP_LOW_PAGES}" ]]; then
+  if [[ -z "${BP_HIGH_PAGES}" || -z "${BP_LOW_PAGES}" ]]; then
+    echo "[W5KE7] ERROR: W5_KE7_BP_HIGH_PAGES and W5_KE7_BP_LOW_PAGES must be set together." >&2
+    exit 2
+  fi
+  if (( BP_LOW_PAGES > BP_HIGH_PAGES )); then
+    echo "[W5KE7] ERROR: W5_KE7_BP_LOW_PAGES must be <= W5_KE7_BP_HIGH_PAGES (${BP_LOW_PAGES} > ${BP_HIGH_PAGES})." >&2
+    exit 2
+  fi
+fi
+
+BP_HIGH_PAGES_SUMMARY="${BP_HIGH_PAGES:-INHERIT}"
+BP_LOW_PAGES_SUMMARY="${BP_LOW_PAGES:-INHERIT}"
+BP_WAIT_TIMEOUT_MS_SUMMARY="${BP_WAIT_TIMEOUT_MS:-INHERIT}"
 
 read -r -a READ_PCTS <<< "${MIXED_READ_PCTS_RAW//,/ }"
 if (( ${#READ_PCTS[@]} == 0 )); then
@@ -286,7 +340,7 @@ fi
 mkdir -p "${RUNS_ROOT}" "$(dirname "${INDEX_FILE}")"
 write_index_header
 
-log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
+log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
 
 OVERALL_RC=0
 for read_pct in "${READ_PCTS[@]}"; do
