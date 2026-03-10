@@ -100,10 +100,15 @@ inline bool compute_file_crc32_snapshot(SharedMemoryManager& shm,
                                         const SuperBlock* sb,
                                         const FileMeta* meta,
                                         uint32_t* out_crc32,
-                                        std::string* out_err_msg) {
+                                        std::string* out_err_msg,
+                                        bool* out_snapshot_complete = nullptr) {
     if (!sb || !meta || !out_crc32) {
         if (out_err_msg) *out_err_msg = "invalid arguments for compute_file_crc32_snapshot";
         return false;
+    }
+
+    if (out_snapshot_complete) {
+        *out_snapshot_complete = true;
     }
 
     const uint64_t file_size = meta->file_size;
@@ -156,6 +161,19 @@ inline bool compute_file_crc32_snapshot(SharedMemoryManager& shm,
             return a.file_offset < b.file_offset;
         });
 
+    const auto mark_snapshot_incomplete = [&](uint64_t gap_start, uint64_t gap_end) {
+        if (out_snapshot_complete) {
+            *out_snapshot_complete = false;
+            *out_crc32 = kTachyonEmptyFileCrc32;
+            if (out_err_msg) {
+                *out_err_msg = "resident snapshot incomplete while computing CRC32: gap_start=" +
+                               std::to_string(gap_start) + ", gap_end=" + std::to_string(gap_end);
+            }
+            return true;
+        }
+        return false;
+    };
+
     uint64_t cursor = 0;
     uint32_t crc = tachyon_crc32_init();
 
@@ -165,6 +183,9 @@ inline bool compute_file_crc32_snapshot(SharedMemoryManager& shm,
         }
 
         if (span.file_offset > cursor) {
+            if (mark_snapshot_incomplete(cursor, span.file_offset)) {
+                return true;
+            }
             crc = crc32_update_zeros(crc, span.file_offset - cursor);
             cursor = span.file_offset;
         }
@@ -188,6 +209,9 @@ inline bool compute_file_crc32_snapshot(SharedMemoryManager& shm,
     }
 
     if (cursor < file_size) {
+        if (mark_snapshot_incomplete(cursor, file_size)) {
+            return true;
+        }
         crc = crc32_update_zeros(crc, file_size - cursor);
     }
 
