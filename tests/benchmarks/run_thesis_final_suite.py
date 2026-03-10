@@ -10,6 +10,7 @@ import math
 import os
 import pathlib
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -57,6 +58,12 @@ TRACE_REPLAY_RESULT_FIELDS = (
     "golden_bytes",
     "trace_consistency_ok",
     "golden_verify_ok",
+)
+RUSAGE_RESULT_FIELDS = (
+    "app_user_cpu_seconds",
+    "app_system_cpu_seconds",
+    "worker_user_cpu_seconds",
+    "worker_system_cpu_seconds",
 )
 TRACE_REPLAY_STRING_FIELDS = ("trace_replay_status", "trace_path", "golden_path")
 TRACE_REPLAY_NUMERIC_FIELDS = tuple(
@@ -197,6 +204,10 @@ class ResultRow:
     strace_seek_calls: Optional[int] = None
     strace_fsync_calls: Optional[int] = None
     strace_close_calls: Optional[int] = None
+    app_user_cpu_seconds: Optional[float] = None
+    app_system_cpu_seconds: Optional[float] = None
+    worker_user_cpu_seconds: Optional[float] = None
+    worker_system_cpu_seconds: Optional[float] = None
     trace_replay_status: Optional[str] = None
     trace_path: Optional[str] = None
     golden_path: Optional[str] = None
@@ -777,6 +788,109 @@ def stop_worker(proc: subprocess.Popen) -> None:
             log_fp.close()
         except Exception:
             pass
+
+
+@dataclass
+class ProcessRusage:
+    user_cpu_seconds: float
+    system_cpu_seconds: float
+
+
+def process_rusage_from_struct(rusage: resource.struct_rusage) -> ProcessRusage:
+    return ProcessRusage(
+        user_cpu_seconds=float(rusage.ru_utime),
+        system_cpu_seconds=float(rusage.ru_stime),
+    )
+
+
+def process_rusage_fields(prefix: str, rusage: Optional[ProcessRusage]) -> Dict[str, Optional[Any]]:
+    if rusage is None:
+        return {
+            f"{prefix}_user_cpu_seconds": None,
+            f"{prefix}_system_cpu_seconds": None,
+        }
+    return {
+        f"{prefix}_user_cpu_seconds": rusage.user_cpu_seconds,
+        f"{prefix}_system_cpu_seconds": rusage.system_cpu_seconds,
+    }
+
+
+def apply_process_rusage(
+    row: ResultRow,
+    app_rusage: Optional[ProcessRusage],
+    worker_rusage: Optional[ProcessRusage],
+) -> ResultRow:
+    for key, value in process_rusage_fields("app", app_rusage).items():
+        setattr(row, key, value)
+    for key, value in process_rusage_fields("worker", worker_rusage).items():
+        setattr(row, key, value)
+    return row
+
+
+def wait_process_with_rusage(proc: subprocess.Popen) -> Tuple[int, Optional[ProcessRusage]]:
+    if hasattr(os, "wait4"):
+        while True:
+            try:
+                _, status, rusage = os.wait4(proc.pid, 0)
+                returncode = os.waitstatus_to_exitcode(status)
+                proc.returncode = returncode
+                return returncode, process_rusage_from_struct(rusage)
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                break
+    return proc.wait(), None
+
+
+def run_cmd_with_rusage(
+    cmd: Sequence[str],
+    cwd: pathlib.Path,
+    stdout_log: pathlib.Path,
+    stderr_log: pathlib.Path,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[subprocess.CompletedProcess, Optional[ProcessRusage]]:
+    stdout_log.parent.mkdir(parents=True, exist_ok=True)
+    stderr_log.parent.mkdir(parents=True, exist_ok=True)
+    with stdout_log.open("w") as stdout_fp, stderr_log.open("w") as stderr_fp:
+        proc = subprocess.Popen(
+            list(cmd),
+            cwd=str(cwd),
+            env=env,
+            stdout=stdout_fp,
+            stderr=stderr_fp,
+            text=True,
+        )
+        returncode, rusage = wait_process_with_rusage(proc)
+    return (
+        subprocess.CompletedProcess(
+            args=list(cmd),
+            returncode=returncode,
+            stdout=stdout_log.read_text(encoding="utf-8", errors="replace"),
+            stderr=stderr_log.read_text(encoding="utf-8", errors="replace"),
+        ),
+        rusage,
+    )
+
+
+def stop_worker_with_rusage(proc: subprocess.Popen) -> Optional[ProcessRusage]:
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        pass
+
+    try:
+        _, rusage = wait_process_with_rusage(proc)
+        return rusage
+    finally:
+        log_fp = getattr(proc, "_tachyon_log_fp", None)
+        if log_fp is not None:
+            try:
+                log_fp.close()
+            except Exception:
+                pass
 
 
 def parse_result_line(stdout: str) -> Optional[Dict[str, str]]:
@@ -1621,6 +1735,9 @@ def run_single(
     strace_summary: Optional[Dict[str, Any]] = None
     worker_log_summary: Optional[Dict[str, Any]] = None
     parsed: Optional[Dict[str, str]] = None
+    app_rusage: Optional[ProcessRusage] = None
+    worker_rusage: Optional[ProcessRusage] = None
+    row: Optional[ResultRow] = None
     trace_config_values = merged_trace_replay_values(workload, trace_path, golden_path)
 
     try:
@@ -1682,9 +1799,13 @@ def run_single(
             ]
 
         write_case_log(command_log, shell_join(actual_cmd) + "\n")
-        proc = run_cmd(actual_cmd, cwd=repo_root, env=extra_env)
-        write_case_log(stdout_log, proc.stdout)
-        write_case_log(stderr_log, proc.stderr)
+        proc, app_rusage = run_cmd_with_rusage(
+            actual_cmd,
+            cwd=repo_root,
+            stdout_log=stdout_log,
+            stderr_log=stderr_log,
+            env=extra_env,
+        )
         if capture_strace_summary:
             strace_summary = parse_strace_summary(strace_log)
         if backend in ("tachyon", "shm_only"):
@@ -1785,6 +1906,11 @@ def run_single(
         apply_protocol_sample(row, sample)
         finalize_trace_replay_row(row)
 
+        if worker_proc is not None:
+            worker_rusage = stop_worker_with_rusage(worker_proc)
+            worker_proc = None
+        apply_process_rusage(row, app_rusage, worker_rusage)
+
         if row.status == "ok" and backend == "tachyon":
             barrier_metrics = verify_tachyon_object_barrier(repo_root, path)
             apply_barrier_object_metrics(row, barrier_metrics)
@@ -1813,6 +1939,8 @@ def run_single(
                 **merged_trace_replay_values(workload, trace_path, golden_path, parsed=parsed),
                 **worker_log_result_values(worker_log_summary),
                 **strace_result_values(strace_summary),
+                **process_rusage_fields("app", app_rusage),
+                **process_rusage_fields("worker", worker_rusage),
                 **{field: getattr(row, field) for field in TRACE_REPLAY_RESULT_FIELDS},
                 **{field: getattr(row, field) for field in BARRIER_OBJECT_RESULT_FIELDS},
             },
@@ -1913,6 +2041,7 @@ def result_columns() -> List[str]:
         "fsync_count",
         "final_fsync_enabled",
         *STRACE_RESULT_FIELDS,
+        *RUSAGE_RESULT_FIELDS,
         *TRACE_REPLAY_RESULT_FIELDS,
         "write_seconds",
         "read_seconds",
@@ -2010,6 +2139,10 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_seek_calls is None else str(row.strace_seek_calls),
         "" if row.strace_fsync_calls is None else str(row.strace_fsync_calls),
         "" if row.strace_close_calls is None else str(row.strace_close_calls),
+        "" if row.app_user_cpu_seconds is None else f"{row.app_user_cpu_seconds:.6f}",
+        "" if row.app_system_cpu_seconds is None else f"{row.app_system_cpu_seconds:.6f}",
+        "" if row.worker_user_cpu_seconds is None else f"{row.worker_user_cpu_seconds:.6f}",
+        "" if row.worker_system_cpu_seconds is None else f"{row.worker_system_cpu_seconds:.6f}",
         "" if row.trace_replay_status is None else row.trace_replay_status,
         "" if row.trace_path is None else row.trace_path,
         "" if row.golden_path is None else row.golden_path,
