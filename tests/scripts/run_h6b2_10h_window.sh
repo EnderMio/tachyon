@@ -1225,8 +1225,7 @@ collect_mechanism_samples() {
       fi
       start_line=$((MECHANISM_WORKER_LOG_LAST_LINE + 1))
       if (( total_lines >= start_line )); then
-        sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null \
-          | grep 'bench_q3_v1' >> "${sample_file}" || true
+        sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null           | grep 'bench_q3_v1' >> "${sample_file}" || true
       fi
       MECHANISM_WORKER_LOG_LAST_LINE="${total_lines}"
       sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
@@ -1253,6 +1252,8 @@ collect_mechanism_samples() {
 
   if [[ -n "${mechanism_line}" ]]; then
     event_read_miss_total="$(kv_line_metric "${mechanism_line}" 'event_read_miss_total' '0')"
+    range_get_requests="$(kv_line_metric "${mechanism_line}" 'range_get_requests' '0')"
+    range_get_bytes="$(kv_line_metric "${mechanism_line}" 'range_get_bytes' '0')"
     mpu_queue_depth_samples="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_samples' '0')"
     mpu_queue_depth_sum="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_sum' '0')"
     mpu_queue_depth_peak="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_peak' '0')"
@@ -1272,15 +1273,20 @@ collect_mechanism_samples() {
     fi
   fi
 
-  if [[ -n "${mechanism_line}" ]]; then
-    range_get_requests="${event_read_miss_total}"
-  elif [[ "${read_ops}" =~ ^[0-9]+$ ]] && (( read_ops > 0 )); then
-    range_get_requests="${read_ops}"
+  if ! [[ "${range_get_requests}" =~ ^[0-9]+$ ]] || (( range_get_requests == 0 )); then
+    if [[ "${read_ops}" =~ ^[0-9]+$ ]] && (( read_ops > 0 )); then
+      range_get_requests="${read_ops}"
+    fi
   fi
 
-  if [[ "${range_get_requests}" =~ ^[0-9]+$ ]] && (( range_get_requests > 0 )) && [[ "${avg_io_bytes}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-    range_get_bytes="$(awk -v request_count="${range_get_requests}" -v avg_io_bytes="${avg_io_bytes}" 'BEGIN { printf "%.0f", request_count * avg_io_bytes }')"
-    range_get_avg_bytes="${avg_io_bytes}"
+  if ! [[ "${range_get_bytes}" =~ ^[0-9]+$ ]] || (( range_get_bytes == 0 )); then
+    if [[ "${range_get_requests}" =~ ^[0-9]+$ ]] && (( range_get_requests > 0 )) && [[ "${avg_io_bytes}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      range_get_bytes="$(awk -v request_count="${range_get_requests}" -v avg_io_bytes="${avg_io_bytes}" 'BEGIN { printf "%.0f", request_count * avg_io_bytes }')"
+    fi
+  fi
+
+  if [[ "${range_get_requests}" =~ ^[0-9]+$ ]] && (( range_get_requests > 0 )) && [[ "${range_get_bytes}" =~ ^[0-9]+$ ]]; then
+    range_get_avg_bytes="$(awk -v total_bytes="${range_get_bytes}" -v request_count="${range_get_requests}" 'BEGIN { printf "%.3f", total_bytes / request_count }')"
   fi
 
   if [[ "${source_tag}" == 'none' ]]; then
@@ -1293,10 +1299,8 @@ collect_mechanism_samples() {
   if [[ "${source_tag}" != 'none' ]]; then
     sample_epoch="$(date +%s)"
     sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-      "${ROUND}" "${sample_epoch}" "${sample_utc}" "${source_tag}" \
-      "${event_read_miss_total}" "${range_get_requests}" "${range_get_bytes}" "${range_get_avg_bytes}" \
-      "${mpu_queue_depth_samples}" "${mpu_queue_depth_sum}" "${mpu_queue_depth_peak}" "${backpressure_gate_state}" >> "${MECHANISM_TIMESERIES_FILE}"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+'       "${ROUND}" "${sample_epoch}" "${sample_utc}" "${source_tag}"       "${event_read_miss_total}" "${range_get_requests}" "${range_get_bytes}" "${range_get_avg_bytes}"       "${mpu_queue_depth_samples}" "${mpu_queue_depth_sum}" "${mpu_queue_depth_peak}" "${backpressure_gate_state}" >> "${MECHANISM_TIMESERIES_FILE}"
     sample_count=1
   fi
 
@@ -1343,8 +1347,8 @@ run_single_session_benchmark() {
   local single_shm_name="$1"
   local bench_log="$2"
   local bench_target_file bench_rc result_line
-  local throughput_mib elapsed_seconds transfer_bytes
-  local read_mbps write_mbps total_iops read_iops write_iops
+  local throughput_mib elapsed_seconds transfer_bytes logical_write_bytes read_bytes
+  local write_ops read_ops read_mbps write_mbps read_iops write_iops
   local write_p95_us write_p99_us read_p95_us read_p99_us fsync_p95_us fsync_p99_us
 
   bench_target_file="/tachyon/h6b2_single_bench_${RUN_ID}.dat"
@@ -1367,6 +1371,9 @@ run_single_session_benchmark() {
   throughput_mib="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="throughput_mib_per_s"){print a[2]; exit}}}')"
   elapsed_seconds="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="elapsed_seconds"){print a[2]; exit}}}')"
   transfer_bytes="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="transfer_bytes"){print a[2]; exit}}}')"
+  logical_write_bytes="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="logical_write_bytes"){print a[2]; exit}}}')"
+  write_ops="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="write_ops"){print a[2]; exit}}}')"
+  read_ops="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="read_ops"){print a[2]; exit}}}')"
   write_p95_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="write_p95_us"){print a[2]; exit}}}')"
   write_p99_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="write_p99_us"){print a[2]; exit}}}')"
   read_p95_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="read_p95_us"){print a[2]; exit}}}')"
@@ -1377,6 +1384,9 @@ run_single_session_benchmark() {
   if ! [[ "${throughput_mib}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
      ! [[ "${elapsed_seconds}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
      ! [[ "${transfer_bytes}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${logical_write_bytes}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${write_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${read_ops}" =~ ^[0-9]+$ ]] || \
      ! [[ "${write_p95_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
      ! [[ "${write_p99_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
      ! [[ "${read_p95_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
@@ -1387,11 +1397,11 @@ run_single_session_benchmark() {
     return 1
   fi
 
-  read_mbps="$(awk -v t="${throughput_mib}" 'BEGIN{printf "%.6f", t / 2.0}')"
-  write_mbps="${read_mbps}"
-  total_iops="$(awk -v b="${transfer_bytes}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", (b / 65536.0) / e }}')"
-  read_iops="$(awk -v t="${total_iops}" 'BEGIN{printf "%.6f", t / 2.0}')"
-  write_iops="${read_iops}"
+  read_bytes="$(awk -v total="${transfer_bytes}" -v written="${logical_write_bytes}" 'BEGIN{value = total - written; if (value < 0) value = 0; printf "%.0f", value}')"
+  read_mbps="$(awk -v b="${read_bytes}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", (b / 1048576.0) / e }}')"
+  write_mbps="$(awk -v b="${logical_write_bytes}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", (b / 1048576.0) / e }}')"
+  read_iops="$(awk -v ops="${read_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
+  write_iops="$(awk -v ops="${write_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
 
   printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s\n' \
     "${SINGLE_SESSION_BENCH_WORKLOAD}" "${read_mbps}" "${write_mbps}" "${read_iops}" "${write_iops}" \
