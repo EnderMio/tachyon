@@ -55,6 +55,43 @@ STRACE_CATEGORY_NAMES = ("open", "read", "write", "seek", "fsync", "close")
 STRACE_CATEGORY_FIELD_NAMES = tuple(
     f"strace_{category}_calls" for category in STRACE_CATEGORY_NAMES
 )
+WORKER_ARTIFACT_FIELD_NAMES = (
+    "flush_trigger_reason",
+    "object_putobject_calls",
+    "object_multipart_create_calls",
+    "object_upload_part_calls",
+    "object_complete_multipart_calls",
+    "object_abort_multipart_calls",
+    "logical_dirty_bytes",
+    "upload_bytes",
+    "write_amplification",
+    "worker_retry_events",
+    "worker_retry_max",
+)
+
+WORKER_UPLOAD_REASON_RE = re.compile(r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\]")
+WORKER_SYNCING_BYTES_RE = re.compile(
+    r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\] Syncing .* \((?P<bytes>\d+) bytes\)\.\.\."
+)
+WORKER_MPU_STATS_RE = re.compile(
+    r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\] MPU Stats .*"
+    r"successful_upload_parts=(?P<successful_upload_parts>\d+), "
+    r"logical_mib=(?P<logical_mib>[-+]?\d+(?:\.\d+)?), "
+    r"physical_mib=(?P<physical_mib>[-+]?\d+(?:\.\d+)?), "
+    r"write_amp=(?P<write_amp>[-+]?\d+(?:\.\d+)?)"
+)
+WORKER_PUTOBJECT_SUCCESS_RE = re.compile(
+    r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\] Success: .* \(PutObject\)"
+)
+WORKER_PUTOBJECT_FAILURE_RE = re.compile(
+    r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\] Attempt \d+ failed:"
+)
+WORKER_MPU_SUCCESS_RE = re.compile(
+    r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\] Success: .* \(MPU parts=(?P<parts>\d+)\)"
+)
+WORKER_RETRY_OBS_RE = re.compile(
+    r"obs_v1 component=worker .* retry_idx=(?P<retry_idx>-?\d+) retry_max=(?P<retry_max>-?\d+)"
+)
 
 
 @dataclass(frozen=True)
@@ -137,6 +174,17 @@ class ResultRow:
     worker_maxrss_kib: Optional[int] = None
     worker_voluntary_ctx_switches: Optional[int] = None
     worker_involuntary_ctx_switches: Optional[int] = None
+    flush_trigger_reason: Optional[str] = None
+    object_putobject_calls: Optional[int] = None
+    object_multipart_create_calls: Optional[int] = None
+    object_upload_part_calls: Optional[int] = None
+    object_complete_multipart_calls: Optional[int] = None
+    object_abort_multipart_calls: Optional[int] = None
+    logical_dirty_bytes: Optional[int] = None
+    upload_bytes: Optional[int] = None
+    write_amplification: Optional[float] = None
+    worker_retry_events: Optional[int] = None
+    worker_retry_max: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -571,6 +619,160 @@ def strace_summary_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Option
     }
 
 
+def default_worker_artifact_metrics(backend: str) -> Dict[str, Optional[Any]]:
+    if backend == "native_posix":
+        return {field: None for field in WORKER_ARTIFACT_FIELD_NAMES}
+    return {
+        "flush_trigger_reason": None,
+        "object_putobject_calls": 0,
+        "object_multipart_create_calls": 0,
+        "object_upload_part_calls": 0,
+        "object_complete_multipart_calls": 0,
+        "object_abort_multipart_calls": 0,
+        "logical_dirty_bytes": 0,
+        "upload_bytes": 0,
+        "write_amplification": 0.0,
+        "worker_retry_events": 0,
+        "worker_retry_max": 0,
+    }
+
+
+def apply_worker_artifact_metrics(row: ResultRow, metrics: Dict[str, Optional[Any]]) -> ResultRow:
+    for field in WORKER_ARTIFACT_FIELD_NAMES:
+        setattr(row, field, metrics.get(field))
+    return row
+
+
+def parse_worker_artifact_metrics(
+    log_path: pathlib.Path,
+    backend: str,
+    logical_dirty_bytes_hint: Optional[int] = None,
+) -> Dict[str, Optional[Any]]:
+    metrics = default_worker_artifact_metrics(backend)
+    if backend == "native_posix":
+        return metrics
+
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return metrics
+
+    last_reason: Optional[str] = None
+    putobject_calls = 0
+    create_failures = 0
+    upload_part_failures = 0
+    complete_failures = 0
+    abort_failures = 0
+    successful_upload_parts = 0
+    saw_mpu_activity = False
+    saw_successful_mpu_completion = False
+    logical_dirty_bytes: Optional[int] = None
+    upload_bytes: Optional[int] = None
+    write_amplification: Optional[float] = None
+
+    for line in lines:
+        reason_match = WORKER_UPLOAD_REASON_RE.search(line)
+        if reason_match is not None:
+            last_reason = reason_match.group("reason")
+        elif "[SPEAR][Evict] Emergency flush" in line:
+            last_reason = "EMERGENCY_FLUSH"
+
+        retry_match = WORKER_RETRY_OBS_RE.search(line)
+        if retry_match is not None:
+            retry_idx = optional_int(retry_match.group("retry_idx"))
+            retry_max = optional_int(retry_match.group("retry_max"))
+            if retry_idx is not None and retry_idx > 0:
+                metrics["worker_retry_events"] = int(metrics["worker_retry_events"] or 0) + 1
+            if retry_max is not None:
+                metrics["worker_retry_max"] = max(int(metrics["worker_retry_max"] or 0), retry_max)
+
+        syncing_match = WORKER_SYNCING_BYTES_RE.search(line)
+        if syncing_match is not None:
+            last_reason = syncing_match.group("reason")
+            logical_dirty_bytes = int(syncing_match.group("bytes"))
+            continue
+
+        stats_match = WORKER_MPU_STATS_RE.search(line)
+        if stats_match is not None:
+            last_reason = stats_match.group("reason")
+            successful_upload_parts += int(stats_match.group("successful_upload_parts"))
+            logical_dirty_bytes = int(round(float(stats_match.group("logical_mib")) * MIB_BYTES))
+            upload_bytes = int(round(float(stats_match.group("physical_mib")) * MIB_BYTES))
+            write_amplification = float(stats_match.group("write_amp"))
+            saw_mpu_activity = True
+            saw_successful_mpu_completion = True
+            continue
+
+        if WORKER_MPU_SUCCESS_RE.search(line) is not None:
+            saw_mpu_activity = True
+            saw_successful_mpu_completion = True
+            continue
+
+        if WORKER_PUTOBJECT_SUCCESS_RE.search(line) is not None:
+            putobject_calls += 1
+            continue
+
+        if WORKER_PUTOBJECT_FAILURE_RE.search(line) is not None:
+            putobject_calls += 1
+            continue
+
+        if "CreateMultipartUpload failed" in line or "CreateMultipartUpload blocked" in line:
+            create_failures += 1
+            continue
+
+        if "UploadPart failed" in line or "UploadPart blocked" in line:
+            upload_part_failures += 1
+            saw_mpu_activity = True
+            continue
+
+        if "CompleteMultipartUpload failed" in line or "CompleteMultipartUpload blocked" in line:
+            complete_failures += 1
+            saw_mpu_activity = True
+            continue
+
+        if "AbortMultipartUpload failed" in line:
+            abort_failures += 1
+            continue
+
+        if any(
+            token in line
+            for token in (
+                "MPU wait failed",
+                "Missing ETag for part",
+                "Invalid non-final part size for part",
+                "Failed to scan dirty MPU parts",
+                "Failed to acquire per-file lock for finalize dirty-check",
+                "Finalization rounds exceeded",
+            )
+        ):
+            saw_mpu_activity = True
+
+    if logical_dirty_bytes is None and putobject_calls > 0:
+        logical_dirty_bytes = logical_dirty_bytes_hint
+    if upload_bytes is None and putobject_calls > 0:
+        upload_bytes = logical_dirty_bytes
+    if write_amplification is None:
+        if logical_dirty_bytes not in (None, 0) and upload_bytes is not None:
+            write_amplification = float(upload_bytes) / float(logical_dirty_bytes)
+        elif logical_dirty_bytes == 0 and upload_bytes == 0:
+            write_amplification = 0.0
+
+    metrics.update(
+        {
+            "flush_trigger_reason": last_reason,
+            "object_putobject_calls": putobject_calls,
+            "object_multipart_create_calls": create_failures + (1 if saw_mpu_activity else 0),
+            "object_upload_part_calls": upload_part_failures + successful_upload_parts,
+            "object_complete_multipart_calls": complete_failures + (1 if saw_successful_mpu_completion else 0),
+            "object_abort_multipart_calls": abort_failures,
+            "logical_dirty_bytes": logical_dirty_bytes,
+            "upload_bytes": upload_bytes,
+            "write_amplification": write_amplification,
+        }
+    )
+    return metrics
+
+
 def apply_process_rusage(
     row: ResultRow,
     app_rusage: Optional[ProcessRusage],
@@ -690,6 +892,7 @@ def result_columns() -> List[str]:
         "strace_total_calls",
         "strace_total_errors",
         *STRACE_CATEGORY_FIELD_NAMES,
+        *WORKER_ARTIFACT_FIELD_NAMES,
         "status",
         "error",
     ]
@@ -746,6 +949,23 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_seek_calls is None else str(row.strace_seek_calls),
         "" if row.strace_fsync_calls is None else str(row.strace_fsync_calls),
         "" if row.strace_close_calls is None else str(row.strace_close_calls),
+        "" if row.flush_trigger_reason is None else row.flush_trigger_reason,
+        "" if row.object_putobject_calls is None else str(row.object_putobject_calls),
+        ""
+        if row.object_multipart_create_calls is None
+        else str(row.object_multipart_create_calls),
+        "" if row.object_upload_part_calls is None else str(row.object_upload_part_calls),
+        ""
+        if row.object_complete_multipart_calls is None
+        else str(row.object_complete_multipart_calls),
+        ""
+        if row.object_abort_multipart_calls is None
+        else str(row.object_abort_multipart_calls),
+        "" if row.logical_dirty_bytes is None else str(row.logical_dirty_bytes),
+        "" if row.upload_bytes is None else str(row.upload_bytes),
+        "" if row.write_amplification is None else f"{row.write_amplification:.6f}",
+        "" if row.worker_retry_events is None else str(row.worker_retry_events),
+        "" if row.worker_retry_max is None else str(row.worker_retry_max),
         row.status,
         row.error,
     ]
@@ -1030,6 +1250,13 @@ def run_single(
             worker_rusage = stop_worker_with_rusage(worker_proc)
             if row is not None:
                 apply_process_rusage(row, app_rusage, worker_rusage)
+        worker_artifact_metrics = parse_worker_artifact_metrics(
+            worker_log,
+            case.backend,
+            logical_dirty_bytes_hint=(None if row is None else row.logical_write_bytes),
+        )
+        if row is not None:
+            apply_worker_artifact_metrics(row, worker_artifact_metrics)
         write_json(
             metrics_log,
             {
@@ -1056,6 +1283,7 @@ def run_single(
                 "elapsed_wall_seconds": elapsed_wall_seconds,
                 "parsed_result": parsed,
                 "hdu_switch_count": None if parsed is None else parse_optional_int(parsed, "hdu_switch_count"),
+                **worker_artifact_metrics,
                 **strace_summary_fields(strace_summary),
                 "strace_summary": strace_summary,
                 **process_rusage_fields("app", app_rusage),
