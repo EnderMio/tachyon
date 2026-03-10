@@ -34,6 +34,7 @@ struct BenchOptions {
     uint32_t mixed_seq_read_pct = 0;
     uint32_t mixed_hot_write_pct = 50;
     uint64_t mixed_hot_region_bytes = 1024 * 1024;
+    uint64_t prefill_fsync_interval_ops = 16384;
 };
 
 struct LatencyPercentiles {
@@ -65,6 +66,7 @@ struct BenchMetrics {
     uint32_t mixed_hot_write_pct = 0;
     uint64_t mixed_hot_region_bytes = 0;
     uint64_t mixed_hot_block_count = 0;
+    uint64_t prefill_fsync_interval_ops = 0;
     LatencyPercentiles write_latency{};
     LatencyPercentiles read_latency{};
     LatencyPercentiles fsync_latency{};
@@ -288,11 +290,22 @@ bool flush_remaining_writes(int fd,
     return timed_fsync(fd, metrics);
 }
 
-bool prefill_blocks(int fd, uint64_t block_count, std::vector<char>& block_buf) {
+bool prefill_blocks(int fd,
+                   uint64_t block_count,
+                   std::vector<char>& block_buf,
+                   uint64_t prefill_fsync_interval_ops) {
+    uint64_t writes_since_fsync = 0;
     for (uint64_t block = 0; block < block_count; ++block) {
         fill_block_pattern(block_buf, block);
         if (!write_full(fd, block_buf.data(), block_buf.size())) {
             return false;
+        }
+        writes_since_fsync += 1;
+        if (prefill_fsync_interval_ops > 0 && writes_since_fsync >= prefill_fsync_interval_ops) {
+            if (::fsync(fd) != 0) {
+                return false;
+            }
+            writes_since_fsync = 0;
         }
     }
     return ::fsync(fd) == 0;
@@ -379,7 +392,7 @@ bool run_random64k(int fd,
     out->block_count = block_count;
     out->op_count = op_count;
 
-    if (!prefill_blocks(fd, block_count, block_buf)) {
+    if (!prefill_blocks(fd, block_count, block_buf, options.prefill_fsync_interval_ops)) {
         return false;
     }
 
@@ -457,7 +470,7 @@ bool run_mixed(int fd,
     out->mixed_hot_region_bytes = hot_region_bytes;
     out->mixed_hot_block_count = hot_block_count;
 
-    if (!prefill_blocks(fd, block_count, block_buf)) {
+    if (!prefill_blocks(fd, block_count, block_buf, options.prefill_fsync_interval_ops)) {
         return false;
     }
 
@@ -584,6 +597,14 @@ bool parse_options(int start_index, int argc, char** argv, BenchOptions* options
             ++i;
             continue;
         }
+        if (arg == "--prefill-fsync-interval-ops") {
+            if (i + 1 >= argc || !parse_uint64_arg(argv[i + 1], &options->prefill_fsync_interval_ops)) {
+                std::cerr << "Error: --prefill-fsync-interval-ops requires an unsigned integer value" << std::endl;
+                return false;
+            }
+            ++i;
+            continue;
+        }
         if (arg == "--skip-final-fsync") {
             options->final_fsync_enabled = false;
             continue;
@@ -600,7 +621,7 @@ void print_usage(const char* prog) {
               << " [--fsync-interval-ops N] [--io-size-bytes N]"
               << " [--mixed-read-pct N] [--mixed-seq-read-pct N]"
               << " [--mixed-hot-write-pct N] [--mixed-hot-region-bytes N]"
-              << " [--skip-final-fsync]"
+              << " [--prefill-fsync-interval-ops N] [--skip-final-fsync]"
               << std::endl;
 }
 
@@ -729,6 +750,7 @@ int main(int argc, char** argv) {
               << " mixed_hot_write_pct=" << metrics.mixed_hot_write_pct
               << " mixed_hot_region_bytes=" << metrics.mixed_hot_region_bytes
               << " mixed_hot_block_count=" << metrics.mixed_hot_block_count
+              << " prefill_fsync_interval_ops=" << options.prefill_fsync_interval_ops
               << " write_p50_us=" << metrics.write_latency.p50_us
               << " write_p95_us=" << metrics.write_latency.p95_us
               << " write_p99_us=" << metrics.write_latency.p99_us

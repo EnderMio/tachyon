@@ -153,6 +153,34 @@ log() {
   echo "[${ts}] ${msg}" | tee -a "${TRACE_LOG}"
 }
 
+extract_result_token() {
+  local line="$1"
+  local key="$2"
+  printf '%s
+' "${line}" | awk -v want="${key}" '{for (i = 1; i <= NF; ++i) { split($i, kv, "="); if (kv[1] == want) { print kv[2]; exit } }}'
+}
+
+normalize_float_token() {
+  local value="$1"
+  awk -v value="${value}" 'BEGIN {
+    if (value ~ /^[-+]?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$/) {
+      printf "%.6f", value + 0
+    }
+  }'
+}
+
+normalize_uint_token() {
+  local value="$1"
+  if [[ "${value}" =~ ^[0-9]+$ ]]; then
+    printf '%s
+' "${value}"
+  fi
+}
+
+is_plain_float_token() {
+  [[ "$1" =~ ^[-+]?[0-9]+([.][0-9]+)?$ ]]
+}
+
 single_session_shm_path() {
   local shm_name="$1"
   if [[ -z "${shm_name}" ]] || [[ "${shm_name}" == 'UNSET' ]]; then
@@ -1550,31 +1578,31 @@ run_single_session_benchmark() {
     return 1
   fi
 
-  throughput_mib="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="throughput_mib_per_s"){print a[2]; exit}}}')"
-  elapsed_seconds="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="elapsed_seconds"){print a[2]; exit}}}')"
-  transfer_bytes="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="transfer_bytes"){print a[2]; exit}}}')"
-  logical_write_bytes="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="logical_write_bytes"){print a[2]; exit}}}')"
-  write_ops="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="write_ops"){print a[2]; exit}}}')"
-  read_ops="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="read_ops"){print a[2]; exit}}}')"
-  write_p95_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="write_p95_us"){print a[2]; exit}}}')"
-  write_p99_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="write_p99_us"){print a[2]; exit}}}')"
-  read_p95_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="read_p95_us"){print a[2]; exit}}}')"
-  read_p99_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="read_p99_us"){print a[2]; exit}}}')"
-  fsync_p95_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="fsync_p95_us"){print a[2]; exit}}}')"
-  fsync_p99_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="fsync_p99_us"){print a[2]; exit}}}')"
+  throughput_mib="$(normalize_float_token "$(extract_result_token "${result_line}" 'throughput_mib_per_s')")"
+  elapsed_seconds="$(normalize_float_token "$(extract_result_token "${result_line}" 'elapsed_seconds')")"
+  transfer_bytes="$(normalize_uint_token "$(extract_result_token "${result_line}" 'transfer_bytes')")"
+  logical_write_bytes="$(normalize_uint_token "$(extract_result_token "${result_line}" 'logical_write_bytes')")"
+  write_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'write_ops')")"
+  read_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'read_ops')")"
+  write_p95_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'write_p95_us')")"
+  write_p99_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'write_p99_us')")"
+  read_p95_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'read_p95_us')")"
+  read_p99_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'read_p99_us')")"
+  fsync_p95_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'fsync_p95_us')")"
+  fsync_p99_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'fsync_p99_us')")"
 
-  if ! [[ "${throughput_mib}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
-     ! [[ "${elapsed_seconds}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+  if ! is_plain_float_token "${throughput_mib}" || \
+     ! is_plain_float_token "${elapsed_seconds}" || \
      ! [[ "${transfer_bytes}" =~ ^[0-9]+$ ]] || \
      ! [[ "${logical_write_bytes}" =~ ^[0-9]+$ ]] || \
      ! [[ "${write_ops}" =~ ^[0-9]+$ ]] || \
      ! [[ "${read_ops}" =~ ^[0-9]+$ ]] || \
-     ! [[ "${write_p95_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
-     ! [[ "${write_p99_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
-     ! [[ "${read_p95_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
-     ! [[ "${read_p99_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
-     ! [[ "${fsync_p95_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
-     ! [[ "${fsync_p99_us}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+     ! is_plain_float_token "${write_p95_us}" || \
+     ! is_plain_float_token "${write_p99_us}" || \
+     ! is_plain_float_token "${read_p95_us}" || \
+     ! is_plain_float_token "${read_p99_us}" || \
+     ! is_plain_float_token "${fsync_p95_us}" || \
+     ! is_plain_float_token "${fsync_p99_us}"; then
     log "round=${ROUND} single_session_bench source=single_session_bench rc=0 status=invalid_result_tokens line='${result_line}'"
     return 1
   fi
