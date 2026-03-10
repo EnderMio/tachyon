@@ -16,6 +16,13 @@ FAULT_STATUS_FILE="${RUN_DIR}/fault_injection.status.env"
 TIMEOUT_SEC="${H6B2_FAULT_INJECT_TIMEOUT_SEC:-120}"
 POLL_SEC="${H6B2_FAULT_INJECT_POLL_SEC:-1}"
 MODE="${H6B2_FAULT_INJECT_MODE:-kill_worker}"
+FAULT_CLASS='none'
+FAULT_STAGE='none'
+FAULT_HINT='NONE'
+FAULT_TARGET_ENDPOINT='NONE'
+FAULT_TARGET_BUCKET='NONE'
+FAULT_TARGET_OBJECT_KEY='NONE'
+FAULT_CREDENTIALS_OVERRIDE=0
 
 read_kv_file() {
   local file="$1"
@@ -30,6 +37,7 @@ read_kv_file() {
 }
 
 write_fault_status() {
+  mkdir -p "${RUN_DIR}"
   cat > "${FAULT_STATUS_FILE}.tmp" <<EOF_STATUS
 RUN_DIR=${RUN_DIR}
 MODE=${MODE}
@@ -43,12 +51,94 @@ TARGET_PID_ALIVE=${worker_alive}
 STATUS_LAST_EVENT_SEEN=${last_event}
 WATCHDOG_STATE_SEEN=${watchdog_state}
 HEARTBEAT_LINE_COUNT=${heartbeat_line_count}
+FAULT_CLASS=${FAULT_CLASS}
+FAULT_STAGE=${FAULT_STAGE}
+FAULT_HINT=${FAULT_HINT}
+FAULT_TARGET_ENDPOINT=${FAULT_TARGET_ENDPOINT}
+FAULT_TARGET_BUCKET=${FAULT_TARGET_BUCKET}
+FAULT_TARGET_OBJECT_KEY=${FAULT_TARGET_OBJECT_KEY}
+FAULT_CREDENTIALS_OVERRIDE=${FAULT_CREDENTIALS_OVERRIDE}
 UPDATED_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 EOF_STATUS
   mv "${FAULT_STATUS_FILE}.tmp" "${FAULT_STATUS_FILE}"
 }
 
-if [[ "${MODE}" != 'kill_worker' ]]; then
+case "${MODE}" in
+  kill_worker)
+    ;;
+  endpoint_unreachable|bad_endpoint)
+    triggered=1
+    phase='CONFIGURED'
+    result='CONFIGURED'
+    reason='recovery_auto_fault_mode_requires_endpoint_override'
+    worker_pid=''
+    worker_alive=0
+    last_event='not_applicable'
+    watchdog_state='NOT_APPLICABLE'
+    heartbeat_line_count=0
+    FAULT_CLASS='endpoint'
+    FAULT_STAGE='recover'
+    FAULT_HINT='override_s3_endpoint_for_recover'
+    FAULT_TARGET_ENDPOINT="${H6B2_FAULT_ENDPOINT:-http://127.0.0.1:65535}"
+    write_fault_status
+    echo "[H6B2-FAULT] configured mode=${MODE} endpoint=${FAULT_TARGET_ENDPOINT}"
+    exit 0
+    ;;
+  bucket_invalid|bad_bucket)
+    triggered=1
+    phase='CONFIGURED'
+    result='CONFIGURED'
+    reason='recovery_auto_fault_mode_requires_bucket_override'
+    worker_pid=''
+    worker_alive=0
+    last_event='not_applicable'
+    watchdog_state='NOT_APPLICABLE'
+    heartbeat_line_count=0
+    FAULT_CLASS='bucket'
+    FAULT_STAGE='recover'
+    FAULT_HINT='override_s3_bucket_for_recover'
+    FAULT_TARGET_BUCKET="${H6B2_FAULT_BUCKET:-Invalid_Bucket_Name}"
+    write_fault_status
+    echo "[H6B2-FAULT] configured mode=${MODE} bucket=${FAULT_TARGET_BUCKET}"
+    exit 0
+    ;;
+  permission_denied|bad_credentials)
+    triggered=1
+    phase='CONFIGURED'
+    result='CONFIGURED'
+    reason='recovery_auto_fault_mode_requires_credentials_override'
+    worker_pid=''
+    worker_alive=0
+    last_event='not_applicable'
+    watchdog_state='NOT_APPLICABLE'
+    heartbeat_line_count=0
+    FAULT_CLASS='permission'
+    FAULT_STAGE='recover'
+    FAULT_HINT='override_s3_credentials_for_recover'
+    FAULT_CREDENTIALS_OVERRIDE=1
+    write_fault_status
+    echo "[H6B2-FAULT] configured mode=${MODE} credentials_override=${FAULT_CREDENTIALS_OVERRIDE}"
+    exit 0
+    ;;
+  object_missing|object_unreachable|missing_object)
+    triggered=1
+    phase='CONFIGURED'
+    result='CONFIGURED'
+    reason='recovery_auto_fault_mode_requires_object_key_override'
+    worker_pid=''
+    worker_alive=0
+    last_event='not_applicable'
+    watchdog_state='NOT_APPLICABLE'
+    heartbeat_line_count=0
+    FAULT_CLASS='object'
+    FAULT_STAGE='verify'
+    FAULT_HINT='override_object_key_for_verify'
+    FAULT_TARGET_OBJECT_KEY="${H6B2_FAULT_OBJECT_KEY:-fault_probe_missing_object}"
+    write_fault_status
+    echo "[H6B2-FAULT] configured mode=${MODE} object_key=${FAULT_TARGET_OBJECT_KEY}"
+    exit 0
+    ;;
+  *)
   triggered=0
   phase='FAILED'
   result='FAILED'
@@ -61,7 +151,8 @@ if [[ "${MODE}" != 'kill_worker' ]]; then
   write_fault_status
   echo "[H6B2-FAULT] unsupported mode: ${MODE}" >&2
   exit 2
-fi
+    ;;
+esac
 
 start_epoch="$(date +%s)"
 triggered=0
