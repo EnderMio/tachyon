@@ -52,9 +52,22 @@ WORKER_LOG_RESULT_FIELDS = (
     "write_amplification",
     "worker_retry_events",
     "worker_retry_max",
+    "pool_total_pages",
+    "pool_used_pages",
+    "pool_free_pages",
+    "file_dirty_pages",
+    "file_pinned_pages",
+    "mpu_queue_pending",
+    "mpu_queue_inflight",
+    "mpu_queue_pending_peak",
+    "mpu_queue_inflight_peak",
+    "backpressure_gate_state",
+    "backpressure_high_pages",
+    "backpressure_low_pages",
+    "backpressure_notify_open_total",
 )
 WORKER_LOG_NUMERIC_FIELDS = tuple(
-    field for field in WORKER_LOG_RESULT_FIELDS if field != "flush_trigger_reason"
+    field for field in WORKER_LOG_RESULT_FIELDS if field not in ("flush_trigger_reason", "backpressure_gate_state")
 )
 WORKER_LOG_FLOAT_PATTERN = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
 WORKER_LOG_SYNCING_RE = re.compile(
@@ -148,6 +161,19 @@ class ResultRow:
     write_amplification: Optional[float] = None
     worker_retry_events: Optional[int] = None
     worker_retry_max: Optional[int] = None
+    pool_total_pages: Optional[int] = None
+    pool_used_pages: Optional[int] = None
+    pool_free_pages: Optional[int] = None
+    file_dirty_pages: Optional[int] = None
+    file_pinned_pages: Optional[int] = None
+    mpu_queue_pending: Optional[int] = None
+    mpu_queue_inflight: Optional[int] = None
+    mpu_queue_pending_peak: Optional[int] = None
+    mpu_queue_inflight_peak: Optional[int] = None
+    backpressure_gate_state: Optional[str] = None
+    backpressure_high_pages: Optional[int] = None
+    backpressure_low_pages: Optional[int] = None
+    backpressure_notify_open_total: Optional[int] = None
 
 
 @dataclass
@@ -551,6 +577,19 @@ def parse_worker_log_summary(path: pathlib.Path) -> Dict[str, Any]:
         summary["write_amplification"] = None
         summary["worker_retry_events"] = 0
         summary["worker_retry_max"] = 0
+        summary["pool_total_pages"] = 0
+        summary["pool_used_pages"] = 0
+        summary["pool_free_pages"] = 0
+        summary["file_dirty_pages"] = 0
+        summary["file_pinned_pages"] = 0
+        summary["mpu_queue_pending"] = 0
+        summary["mpu_queue_inflight"] = 0
+        summary["mpu_queue_pending_peak"] = 0
+        summary["mpu_queue_inflight_peak"] = 0
+        summary["backpressure_gate_state"] = None
+        summary["backpressure_high_pages"] = 0
+        summary["backpressure_low_pages"] = 0
+        summary["backpressure_notify_open_total"] = 0
 
         for line in bench_q3_lines:
             kv = parse_log_key_values(line)
@@ -566,6 +605,31 @@ def parse_worker_log_summary(path: pathlib.Path) -> Dict[str, Any]:
             summary["upload_bytes"] += int(kv.get("upload_bytes", "0"))
             summary["worker_retry_events"] += int(kv.get("retries_triggered", "0"))
             summary["worker_retry_max"] = max(int(summary["worker_retry_max"] or 0), int(kv.get("retry_max", "0")))
+            for field in (
+                "pool_total_pages",
+                "pool_used_pages",
+                "pool_free_pages",
+                "mpu_queue_pending",
+                "mpu_queue_inflight",
+                "backpressure_high_pages",
+                "backpressure_low_pages",
+            ):
+                raw = kv.get(field)
+                if raw not in (None, ""):
+                    summary[field] = int(raw)
+            for field in (
+                "file_dirty_pages",
+                "file_pinned_pages",
+                "mpu_queue_pending_peak",
+                "mpu_queue_inflight_peak",
+                "backpressure_notify_open_total",
+            ):
+                raw = kv.get(field)
+                if raw not in (None, ""):
+                    summary[field] = max(int(summary[field] or 0), int(raw))
+            gate_state = kv.get("backpressure_gate_state")
+            if gate_state:
+                summary["backpressure_gate_state"] = gate_state
 
         logical_dirty_bytes_total = int(summary["logical_dirty_bytes"] or 0)
         upload_bytes_total = int(summary["upload_bytes"] or 0)
@@ -1295,6 +1359,19 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.write_amplification is None else f"{row.write_amplification:.6f}",
         "" if row.worker_retry_events is None else str(row.worker_retry_events),
         "" if row.worker_retry_max is None else str(row.worker_retry_max),
+        "" if row.pool_total_pages is None else str(row.pool_total_pages),
+        "" if row.pool_used_pages is None else str(row.pool_used_pages),
+        "" if row.pool_free_pages is None else str(row.pool_free_pages),
+        "" if row.file_dirty_pages is None else str(row.file_dirty_pages),
+        "" if row.file_pinned_pages is None else str(row.file_pinned_pages),
+        "" if row.mpu_queue_pending is None else str(row.mpu_queue_pending),
+        "" if row.mpu_queue_inflight is None else str(row.mpu_queue_inflight),
+        "" if row.mpu_queue_pending_peak is None else str(row.mpu_queue_pending_peak),
+        "" if row.mpu_queue_inflight_peak is None else str(row.mpu_queue_inflight_peak),
+        "" if row.backpressure_gate_state is None else row.backpressure_gate_state,
+        "" if row.backpressure_high_pages is None else str(row.backpressure_high_pages),
+        "" if row.backpressure_low_pages is None else str(row.backpressure_low_pages),
+        "" if row.backpressure_notify_open_total is None else str(row.backpressure_notify_open_total),
         "" if row.throughput_mib_per_s is None else f"{row.throughput_mib_per_s:.6f}",
         ""
         if row.application_write_throughput_mib_per_s is None

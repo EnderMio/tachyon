@@ -67,6 +67,19 @@ WORKER_ARTIFACT_FIELD_NAMES = (
     "write_amplification",
     "worker_retry_events",
     "worker_retry_max",
+    "pool_total_pages",
+    "pool_used_pages",
+    "pool_free_pages",
+    "file_dirty_pages",
+    "file_pinned_pages",
+    "mpu_queue_pending",
+    "mpu_queue_inflight",
+    "mpu_queue_pending_peak",
+    "mpu_queue_inflight_peak",
+    "backpressure_gate_state",
+    "backpressure_high_pages",
+    "backpressure_low_pages",
+    "backpressure_notify_open_total",
 )
 
 WORKER_UPLOAD_REASON_RE = re.compile(r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\]")
@@ -185,6 +198,19 @@ class ResultRow:
     write_amplification: Optional[float] = None
     worker_retry_events: Optional[int] = None
     worker_retry_max: Optional[int] = None
+    pool_total_pages: Optional[int] = None
+    pool_used_pages: Optional[int] = None
+    pool_free_pages: Optional[int] = None
+    file_dirty_pages: Optional[int] = None
+    file_pinned_pages: Optional[int] = None
+    mpu_queue_pending: Optional[int] = None
+    mpu_queue_inflight: Optional[int] = None
+    mpu_queue_pending_peak: Optional[int] = None
+    mpu_queue_inflight_peak: Optional[int] = None
+    backpressure_gate_state: Optional[str] = None
+    backpressure_high_pages: Optional[int] = None
+    backpressure_low_pages: Optional[int] = None
+    backpressure_notify_open_total: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -652,6 +678,19 @@ def default_worker_artifact_metrics(backend: str) -> Dict[str, Optional[Any]]:
         "write_amplification": 0.0,
         "worker_retry_events": 0,
         "worker_retry_max": 0,
+        "pool_total_pages": 0,
+        "pool_used_pages": 0,
+        "pool_free_pages": 0,
+        "file_dirty_pages": 0,
+        "file_pinned_pages": 0,
+        "mpu_queue_pending": 0,
+        "mpu_queue_inflight": 0,
+        "mpu_queue_pending_peak": 0,
+        "mpu_queue_inflight_peak": 0,
+        "backpressure_gate_state": None,
+        "backpressure_high_pages": 0,
+        "backpressure_low_pages": 0,
+        "backpressure_notify_open_total": 0,
     }
 
 
@@ -697,6 +736,31 @@ def parse_worker_artifact_metrics(
             metrics["upload_bytes"] = int(metrics["upload_bytes"] or 0) + int(parsed.get("upload_bytes", "0"))
             metrics["worker_retry_events"] = int(metrics["worker_retry_events"] or 0) + int(parsed.get("retries_triggered", "0"))
             metrics["worker_retry_max"] = max(int(metrics["worker_retry_max"] or 0), int(parsed.get("retry_max", "0")))
+            for field in (
+                "pool_total_pages",
+                "pool_used_pages",
+                "pool_free_pages",
+                "mpu_queue_pending",
+                "mpu_queue_inflight",
+                "backpressure_high_pages",
+                "backpressure_low_pages",
+            ):
+                parsed_value = optional_int(parsed.get(field))
+                if parsed_value is not None:
+                    metrics[field] = parsed_value
+            for field in (
+                "file_dirty_pages",
+                "file_pinned_pages",
+                "mpu_queue_pending_peak",
+                "mpu_queue_inflight_peak",
+                "backpressure_notify_open_total",
+            ):
+                parsed_value = optional_int(parsed.get(field))
+                if parsed_value is not None:
+                    metrics[field] = max(int(metrics[field] or 0), parsed_value)
+            gate_state = parsed.get("backpressure_gate_state")
+            if gate_state:
+                metrics["backpressure_gate_state"] = gate_state
 
         logical_dirty_bytes = int(metrics["logical_dirty_bytes"] or 0)
         upload_bytes = int(metrics["upload_bytes"] or 0)
@@ -999,6 +1063,19 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.write_amplification is None else f"{row.write_amplification:.6f}",
         "" if row.worker_retry_events is None else str(row.worker_retry_events),
         "" if row.worker_retry_max is None else str(row.worker_retry_max),
+        "" if row.pool_total_pages is None else str(row.pool_total_pages),
+        "" if row.pool_used_pages is None else str(row.pool_used_pages),
+        "" if row.pool_free_pages is None else str(row.pool_free_pages),
+        "" if row.file_dirty_pages is None else str(row.file_dirty_pages),
+        "" if row.file_pinned_pages is None else str(row.file_pinned_pages),
+        "" if row.mpu_queue_pending is None else str(row.mpu_queue_pending),
+        "" if row.mpu_queue_inflight is None else str(row.mpu_queue_inflight),
+        "" if row.mpu_queue_pending_peak is None else str(row.mpu_queue_pending_peak),
+        "" if row.mpu_queue_inflight_peak is None else str(row.mpu_queue_inflight_peak),
+        "" if row.backpressure_gate_state is None else row.backpressure_gate_state,
+        "" if row.backpressure_high_pages is None else str(row.backpressure_high_pages),
+        "" if row.backpressure_low_pages is None else str(row.backpressure_low_pages),
+        "" if row.backpressure_notify_open_total is None else str(row.backpressure_notify_open_total),
         row.status,
         row.error,
     ]

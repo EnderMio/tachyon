@@ -60,6 +60,7 @@
 #include "core/backpressure.hpp"
 
 std::atomic<bool> g_running{true};
+std::atomic<uint64_t> g_bench_q3_backpressure_notify_open_total{0};
 
 void signal_handler(int) {
     g_running.store(false, std::memory_order_relaxed);
@@ -586,6 +587,29 @@ struct BenchQ3UploadCounters {
     int retries_triggered = 0;
 };
 
+struct BenchQ3MechanismSnapshot {
+    uint32_t pool_total_pages = 0;
+    uint32_t pool_used_pages = 0;
+    uint32_t pool_free_pages = 0;
+    uint32_t file_dirty_pages = 0;
+    uint32_t file_pinned_pages = 0;
+    uint64_t mpu_queue_pending = 0;
+    uint64_t mpu_queue_inflight = 0;
+    uint64_t mpu_queue_pending_peak = 0;
+    uint64_t mpu_queue_inflight_peak = 0;
+    uint32_t backpressure_high_pages = 0;
+    uint32_t backpressure_low_pages = 0;
+    const char* backpressure_gate_state = "DISABLED";
+    uint64_t backpressure_notify_open_total = 0;
+};
+
+struct BackgroundFlushPoolStats {
+    uint64_t pending = 0;
+    uint64_t inflight = 0;
+    uint64_t pending_peak = 0;
+    uint64_t inflight_peak = 0;
+};
+
 int bench_q3_retry_max() {
     return std::max(0, g_worker_runtime_tuning.upload_retry_count.value - 1);
 }
@@ -607,6 +631,7 @@ void emit_bench_q3_v1(std::ostream& os,
                       uint32_t meta_offset,
                       bool finalize_upload,
                       const BenchQ3UploadCounters& counters,
+                      const BenchQ3MechanismSnapshot& mechanism,
                       uint64_t upload_bytes) {
     os << "bench_q3_v1"
        << " reason_tag=" << (reason_tag ? reason_tag : "UNKNOWN")
@@ -626,6 +651,19 @@ void emit_bench_q3_v1(std::ostream& os,
        << format_bench_q3_write_amplification(counters.logical_dirty_bytes, upload_bytes)
        << " retry_max=" << counters.retry_max
        << " retries_triggered=" << counters.retries_triggered
+       << " pool_total_pages=" << mechanism.pool_total_pages
+       << " pool_used_pages=" << mechanism.pool_used_pages
+       << " pool_free_pages=" << mechanism.pool_free_pages
+       << " file_dirty_pages=" << mechanism.file_dirty_pages
+       << " file_pinned_pages=" << mechanism.file_pinned_pages
+       << " mpu_queue_pending=" << mechanism.mpu_queue_pending
+       << " mpu_queue_inflight=" << mechanism.mpu_queue_inflight
+       << " mpu_queue_pending_peak=" << mechanism.mpu_queue_pending_peak
+       << " mpu_queue_inflight_peak=" << mechanism.mpu_queue_inflight_peak
+       << " backpressure_gate_state=" << (mechanism.backpressure_gate_state ? mechanism.backpressure_gate_state : "DISABLED")
+       << " backpressure_high_pages=" << mechanism.backpressure_high_pages
+       << " backpressure_low_pages=" << mechanism.backpressure_low_pages
+       << " backpressure_notify_open_total=" << mechanism.backpressure_notify_open_total
        << std::endl;
 }
 
@@ -675,6 +713,8 @@ struct BenchQ3UploadSnapshot {
     BenchQ3UploadCounters counters;
     uint64_t upload_bytes = 0;
 };
+
+class BackgroundFlushPool;
 
 BenchQ3UploadSnapshot snapshot_bench_q3_upload(const std::shared_ptr<MPUState>& state) {
     BenchQ3UploadSnapshot snapshot;
@@ -754,8 +794,20 @@ public:
         queue_.push(task);
         dedupe_keys_.insert(dedupe_key);
         pending_by_meta_[task.meta_offset]++;
+        pending_total_++;
+        pending_peak_ = std::max<uint64_t>(pending_peak_, pending_total_);
         cv_.notify_one();
         return true;
+    }
+
+    BackgroundFlushPoolStats stats() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return BackgroundFlushPoolStats{
+            pending_total_,
+            inflight_total_,
+            pending_peak_,
+            inflight_peak_,
+        };
     }
 
     void wait_for_file(uint32_t meta_offset) {
@@ -826,12 +878,17 @@ private:
 
                 task = queue_.front();
                 queue_.pop();
+                if (pending_total_ > 0) {
+                    pending_total_--;
+                }
 
                 const uint64_t dedupe_key =
                     (static_cast<uint64_t>(task.meta_offset) << 32) | static_cast<uint64_t>(task.page_offset);
                 dedupe_keys_.erase(dedupe_key);
                 dec_and_cleanup_unlocked(pending_by_meta_, task.meta_offset);
                 inflight_by_meta_[task.meta_offset]++;
+                inflight_total_++;
+                inflight_peak_ = std::max<uint64_t>(inflight_peak_, inflight_total_);
             }
 
             handler_(task);
@@ -839,6 +896,9 @@ private:
             {
                 std::lock_guard<std::mutex> guard(mutex_);
                 dec_and_cleanup_unlocked(inflight_by_meta_, task.meta_offset);
+                if (inflight_total_ > 0) {
+                    inflight_total_--;
+                }
                 if (get_count_unlocked(pending_by_meta_, task.meta_offset) == 0 &&
                     get_count_unlocked(inflight_by_meta_, task.meta_offset) == 0) {
                     idle_cv_.notify_all();
@@ -856,6 +916,10 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::condition_variable idle_cv_;
+    uint64_t pending_total_ = 0;
+    uint64_t inflight_total_ = 0;
+    uint64_t pending_peak_ = 0;
+    uint64_t inflight_peak_ = 0;
     bool stopping_ = false;
 };
 
@@ -923,6 +987,11 @@ private:
 };
 
 namespace {
+
+[[maybe_unused]] BenchQ3MechanismSnapshot capture_bench_q3_mechanism_snapshot(SharedMemoryManager& shm,
+                                                             const SuperBlock* sb,
+                                                             FileMeta* meta,
+                                                             BackgroundFlushPool* mpu_part_pool);
 
 uint32_t page_desc_area_start(const SuperBlock* sb) {
     return sb->file_index_offset + sb->file_index_capacity * sizeof(uint32_t);
@@ -1358,6 +1427,78 @@ bool file_has_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileM
     }
 
     return false;
+}
+
+uint32_t count_file_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
+    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return 0;
+    }
+
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    uint32_t dirty_pages = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during dirty-page count." << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return dirty_pages;
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset during dirty-page count: " << current << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return dirty_pages;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page_has_unflushed_writes(page)) {
+            dirty_pages++;
+        }
+        current = page->next_offset;
+    }
+
+    return dirty_pages;
+}
+
+uint32_t count_file_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
+    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return 0;
+    }
+
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    uint32_t pinned_pages = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during pinned-page count." << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return pinned_pages;
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset during pinned-page count: " << current << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return pinned_pages;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page->pin_count.load(std::memory_order_acquire) != 0) {
+            pinned_pages++;
+        }
+        current = page->next_offset;
+    }
+
+    return pinned_pages;
 }
 
 Aws::String key_from_meta(const FileMeta* meta) {
@@ -2432,6 +2573,9 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     std::lock_guard<std::mutex> upload_guard(*upload_lock);
     BenchQ3UploadCounters local_bench_q3;
     local_bench_q3.retry_max = bench_q3_retry_max();
+    auto capture_mechanism_snapshot = [&]() {
+        return capture_bench_q3_mechanism_snapshot(shm, sb, meta, mpu_part_pool);
+    };
 
     PerFileRWLockTable lock_table(shm.get_base());
     const std::string obs_path = meta->filename;
@@ -2524,6 +2668,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                     meta_offset,
                     finalize_upload,
                     local_bench_q3,
+                    capture_mechanism_snapshot(),
                     meta->file_size
                 );
                 std::cout << "[Upload][" << reason_tag << "] Success: " << key_name << " (PutObject)" << std::endl;
@@ -2543,6 +2688,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             meta_offset,
             finalize_upload,
             local_bench_q3,
+            capture_mechanism_snapshot(),
             0
         );
         return false;
@@ -2571,6 +2717,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             meta_offset,
             finalize_upload,
             local_bench_q3,
+            capture_mechanism_snapshot(),
             0
         );
         std::cerr << "[Upload][" << reason_tag << "] " << ensure_state_err
@@ -2641,6 +2788,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             meta_offset,
             finalize_upload,
             snapshot.counters,
+            capture_mechanism_snapshot(),
             snapshot.upload_bytes
         );
         std::lock_guard<std::mutex> guard(state->mutex);
@@ -2661,6 +2809,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 meta_offset,
                 finalize_upload,
                 snapshot.counters,
+                capture_mechanism_snapshot(),
                 snapshot.upload_bytes
             );
             std::cerr << "[Upload][" << reason_tag << "] MPU wait failed for "
@@ -2780,6 +2929,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 meta_offset,
                 finalize_upload,
                 snapshot.counters,
+                capture_mechanism_snapshot(),
                 snapshot.upload_bytes
             );
             std::cerr << "[Upload][" << reason_tag << "] CompleteMultipartUpload failed for "
@@ -2813,6 +2963,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             meta_offset,
             finalize_upload,
             snapshot.counters,
+            capture_mechanism_snapshot(),
             snapshot.upload_bytes
         );
         std::cout << "[Upload][" << reason_tag << "] MPU Stats for " << key_name
@@ -3024,12 +3175,51 @@ bool is_low_value_page_for_eviction(const FileMeta* meta, uint32_t page_idx) {
     return abs_delta > kFallbackKeepWindowPages;
 }
 
-uint32_t read_used_pages_with_allocator_lock(SuperBlock* sb) {
+uint32_t read_used_pages_with_allocator_lock(const SuperBlock* sb) {
     if (!sb) {
         return 0;
     }
-    WorkerAllocatorLockGuard guard(sb->allocator_lock);
-    return sb->used_pages;
+    SuperBlock* mutable_sb = const_cast<SuperBlock*>(sb);
+    WorkerAllocatorLockGuard guard(mutable_sb->allocator_lock);
+    return mutable_sb->used_pages;
+}
+
+[[maybe_unused]] BenchQ3MechanismSnapshot capture_bench_q3_mechanism_snapshot(SharedMemoryManager& shm,
+                                                             const SuperBlock* sb,
+                                                             FileMeta* meta,
+                                                             BackgroundFlushPool* mpu_part_pool) {
+    BenchQ3MechanismSnapshot snapshot;
+    if (!sb) {
+        return snapshot;
+    }
+
+    snapshot.pool_total_pages = sb->total_pages;
+    snapshot.pool_used_pages = read_used_pages_with_allocator_lock(sb);
+    snapshot.pool_free_pages =
+        (snapshot.pool_used_pages <= snapshot.pool_total_pages)
+            ? (snapshot.pool_total_pages - snapshot.pool_used_pages)
+            : 0;
+
+    if (meta) {
+        snapshot.file_dirty_pages = count_file_dirty_pages(shm, sb, meta);
+        snapshot.file_pinned_pages = count_file_pinned_pages(shm, sb, meta);
+    }
+
+    if (mpu_part_pool) {
+        const BackgroundFlushPoolStats pool_stats = mpu_part_pool->stats();
+        snapshot.mpu_queue_pending = pool_stats.pending;
+        snapshot.mpu_queue_inflight = pool_stats.inflight;
+        snapshot.mpu_queue_pending_peak = pool_stats.pending_peak;
+        snapshot.mpu_queue_inflight_peak = pool_stats.inflight_peak;
+    }
+
+    const BackpressureSnapshot backpressure = read_backpressure_snapshot(sb);
+    snapshot.backpressure_high_pages = backpressure.high_watermark_pages;
+    snapshot.backpressure_low_pages = backpressure.low_watermark_pages;
+    snapshot.backpressure_gate_state = backpressure_gate_state_to_cstr(backpressure.gate_state);
+    snapshot.backpressure_notify_open_total =
+        g_bench_q3_backpressure_notify_open_total.load(std::memory_order_acquire);
+    return snapshot;
 }
 
 void maybe_notify_backpressure_gate_open(SuperBlock* sb, const char* source_tag) {
@@ -3056,12 +3246,15 @@ void maybe_notify_backpressure_gate_open(SuperBlock* sb, const char* source_tag)
     }
 
     const uint32_t wakeup_seq = notify_backpressure_waiters(sb);
+    const uint64_t notify_open_total =
+        g_bench_q3_backpressure_notify_open_total.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::cout << "[Worker][Backpressure] event=notify_open source="
               << (source_tag ? source_tag : "unknown")
               << " used_pages=" << used_pages
               << " high_pages=" << snapshot.high_watermark_pages
               << " low_pages=" << snapshot.low_watermark_pages
               << " wakeup_seq=" << wakeup_seq
+              << " notify_open_total=" << notify_open_total
               << " gate_state=" << backpressure_gate_state_to_cstr(BackpressureGateState::OPEN)
               << std::endl;
 }
