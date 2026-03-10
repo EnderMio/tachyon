@@ -1056,7 +1056,32 @@ int main(int argc, char** argv) {
         const auto& config = TachyonConfig::Get();
         print_recover_runtime_settings();
 
-        SharedMemoryManager shm(config.shm_name, config.pool_size);
+        SharedMemoryManager::OpenOptions shm_options;
+        if (cmd == "stats") {
+            shm_options.create_if_missing = false;
+            shm_options.writable = false;
+            shm_options.resize_if_needed = false;
+        }
+
+        std::unique_ptr<SharedMemoryManager> shm_holder;
+        try {
+            shm_holder = std::make_unique<SharedMemoryManager>(
+                config.shm_name,
+                config.pool_size,
+                shm_options
+            );
+        } catch (const std::exception& e) {
+            if (cmd == "stats") {
+                std::cerr << "[Recover][stats] Failed to open existing shared memory read-only: "
+                          << e.what()
+                          << ". Refusing to create or format shared memory for stats."
+                          << std::endl;
+                return 1;
+            }
+            throw;
+        }
+
+        SharedMemoryManager& shm = *shm_holder;
         auto* sb = static_cast<SuperBlock*>(shm.get_base());
         if (shm.is_creator()) {
             std::cerr << "[Recover] Shared memory missing; formatting fresh layout before command."
