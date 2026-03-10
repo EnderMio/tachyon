@@ -67,6 +67,8 @@ std::atomic<uint64_t> g_bench_q3_backpressure_wait_wakeup_total{0};
 std::atomic<uint64_t> g_bench_q3_backpressure_wait_timeout_total{0};
 std::atomic<uint64_t> g_bench_q3_event_write_total{0};
 std::atomic<uint64_t> g_bench_q3_event_read_miss_total{0};
+std::atomic<uint64_t> g_bench_q3_range_get_requests{0};
+std::atomic<uint64_t> g_bench_q3_range_get_bytes{0};
 std::atomic<uint64_t> g_bench_q3_event_fsync_total{0};
 std::atomic<uint64_t> g_bench_q3_event_close_total{0};
 
@@ -630,6 +632,8 @@ struct BenchQ3MechanismSnapshot {
     uint64_t backpressure_wait_timeout_total = 0;
     uint64_t event_write_total = 0;
     uint64_t event_read_miss_total = 0;
+    uint64_t range_get_requests = 0;
+    uint64_t range_get_bytes = 0;
     uint64_t event_fsync_total = 0;
     uint64_t event_close_total = 0;
 };
@@ -780,6 +784,8 @@ void emit_bench_q3_v1(std::ostream& os,
        << " backpressure_wait_timeout_total=" << mechanism.backpressure_wait_timeout_total
        << " event_write_total=" << mechanism.event_write_total
        << " event_read_miss_total=" << mechanism.event_read_miss_total
+       << " range_get_requests=" << mechanism.range_get_requests
+       << " range_get_bytes=" << mechanism.range_get_bytes
        << " event_fsync_total=" << mechanism.event_fsync_total
        << " event_close_total=" << mechanism.event_close_total
        << std::endl;
@@ -2010,6 +2016,7 @@ bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
     range_ss << "bytes=" << range_start << "-" << (range_start + range_len - 1);
     request.SetRange(range_ss.str().c_str());
 
+    g_bench_q3_range_get_requests.fetch_add(1, std::memory_order_acq_rel);
     const auto outcome = s3_client.GetObject(request);
     if (!outcome.IsSuccess()) {
         if (err_msg) *err_msg = "GetObject failed: " + outcome.GetError().GetMessage();
@@ -2019,6 +2026,7 @@ bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
     auto& stream = outcome.GetResult().GetBody();
     stream.read(dst, static_cast<std::streamsize>(range_len));
     const size_t bytes_read = static_cast<size_t>(stream.gcount());
+    g_bench_q3_range_get_bytes.fetch_add(static_cast<uint64_t>(bytes_read), std::memory_order_acq_rel);
     if (bytes_read != range_len) {
         if (err_msg) {
             std::ostringstream oss;
@@ -3586,6 +3594,8 @@ uint32_t read_used_pages_with_allocator_lock(const SuperBlock* sb) {
         g_bench_q3_backpressure_wait_timeout_total.load(std::memory_order_acquire);
     snapshot.event_write_total = g_bench_q3_event_write_total.load(std::memory_order_acquire);
     snapshot.event_read_miss_total = g_bench_q3_event_read_miss_total.load(std::memory_order_acquire);
+    snapshot.range_get_requests = g_bench_q3_range_get_requests.load(std::memory_order_acquire);
+    snapshot.range_get_bytes = g_bench_q3_range_get_bytes.load(std::memory_order_acquire);
     snapshot.event_fsync_total = g_bench_q3_event_fsync_total.load(std::memory_order_acquire);
     snapshot.event_close_total = g_bench_q3_event_close_total.load(std::memory_order_acquire);
     return snapshot;
@@ -4194,6 +4204,7 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
     request.SetRange(range_ss.str().c_str());
 
     // 3. 执行下载
+    g_bench_q3_range_get_requests.fetch_add(1, std::memory_order_acq_rel);
     auto outcome = s3_client.GetObject(request);
     
     if (outcome.IsSuccess()) {
@@ -4202,6 +4213,7 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
         
         stream.read(data_ptr, config.page_size);
         size_t bytes_read = stream.gcount();
+        g_bench_q3_range_get_bytes.fetch_add(static_cast<uint64_t>(bytes_read), std::memory_order_acq_rel);
         page->data_len = bytes_read;
         const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
         page->committed_epoch.store(current_epoch, std::memory_order_release);
