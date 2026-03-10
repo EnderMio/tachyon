@@ -830,6 +830,7 @@ LAST_EVENT=${last_event}
 LAST_CASE=${LAST_CASE}
 LAST_RC=${LAST_RC}
 LAST_CLASS=${LAST_CLASS}
+LAST_CLASS_LEGACY=$(failure_class_legacy "${LAST_CLASS}")
 LAST_LOG=${LAST_LOG}
 FINAL_SUCCESS_ROUND=${FINAL_SUCCESS_ROUND}
 SINK_PREFLIGHT_OK=${SINK_PREFLIGHT_OK}
@@ -850,6 +851,22 @@ EOF_STATUS
 detect_enospc() {
   local log_file="$1"
   grep -Eiq '(No space left on device|ENOSPC)' "${log_file}" 2>/dev/null
+}
+
+detect_backpressure_timeout() {
+  local log_file="$1"
+  grep -Eiq '(\[Shim\]\[Backpressure\].*event=timeout|__BP_TIMEOUT_OK=1|__BP_CONTEXT_ASSERT_(PASS|RESULT)=.*timeout=1)' "${log_file}" 2>/dev/null
+}
+
+failure_class_legacy() {
+  case "$1" in
+    BACKPRESSURE_TIMEOUT)
+      printf '%s\n' 'LOCK_TIMEOUT'
+      ;;
+    *)
+      printf '%s\n' "$1"
+      ;;
+  esac
 }
 
 classify_failure() {
@@ -876,6 +893,10 @@ classify_failure() {
   fi
   if grep -Eiq 'pool usage did not exceed 0 within' "${log_file}" 2>/dev/null; then
     echo "POOL_USAGE_TIMEOUT"
+    return 0
+  fi
+  if detect_backpressure_timeout "${log_file}"; then
+    echo "BACKPRESSURE_TIMEOUT"
     return 0
   fi
   if grep -Eiq 'Connection timed out' "${log_file}" 2>/dev/null; then
@@ -919,9 +940,9 @@ repair_for_class() {
         >/tmp/h6b2_warmup_read_miss.out 2>&1 || true
       sleep 2
       ;;
-    LOCK_TIMEOUT)
+    LOCK_TIMEOUT|BACKPRESSURE_TIMEOUT)
       cleanup_stale_processes
-      log 'repair LOCK_TIMEOUT: clean stale workers and retry'
+      log "repair ${klass}: clean stale workers and retry"
       sleep 2
       ;;
     *)
@@ -952,7 +973,7 @@ run_case_with_retries() {
     if [[ "${rc}" -eq 0 ]]; then
       LAST_CLASS='OK'
       write_status 'RUNNING' "case=${case_name} attempt=${attempt} rc=0"
-      echo "ROUND=${ROUND} CASE=${case_name} ATTEMPT=${attempt} RC=0 CLASS=OK LOG=${log_file}" >> "${SUMMARY_LOG}"
+      echo "ROUND=${ROUND} CASE=${case_name} ATTEMPT=${attempt} RC=0 CLASS=OK CLASS_LEGACY=OK LOG=${log_file}" >> "${SUMMARY_LOG}"
       return 0
     fi
 
@@ -962,7 +983,7 @@ run_case_with_retries() {
       log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=${case_name} attempt=${attempt}"
     fi
     write_status 'RUNNING' "case=${case_name} attempt=${attempt} rc=${rc} class=${klass}"
-    echo "ROUND=${ROUND} CASE=${case_name} ATTEMPT=${attempt} RC=${rc} CLASS=${klass} LOG=${log_file}" >> "${SUMMARY_LOG}"
+    echo "ROUND=${ROUND} CASE=${case_name} ATTEMPT=${attempt} RC=${rc} CLASS=${klass} CLASS_LEGACY=$(failure_class_legacy "${klass}") LOG=${log_file}" >> "${SUMMARY_LOG}"
     if [[ "${rc}" -eq 77 ]]; then
       RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
     fi
@@ -1788,7 +1809,7 @@ run_single_session_soak() {
       fi
       LAST_CLASS="${klass}"
       CASE_FAILURES=$((CASE_FAILURES + 1))
-      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=${rc} CLASS=${klass} LOG=${single_case_log}" >> "${SUMMARY_LOG}"
+      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=${rc} CLASS=${klass} CLASS_LEGACY=$(failure_class_legacy "${klass}") LOG=${single_case_log}" >> "${SUMMARY_LOG}"
       if [[ "${rc}" -eq 77 ]]; then
         RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
       fi
@@ -1798,12 +1819,12 @@ run_single_session_soak() {
       log "round=${ROUND} model=single_session_soak case failed rc=${rc} class=${klass}"
     else
       LAST_CLASS='OK'
-      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=0 CLASS=OK LOG=${single_case_log}" >> "${SUMMARY_LOG}"
+      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=0 CLASS=OK CLASS_LEGACY=OK LOG=${single_case_log}" >> "${SUMMARY_LOG}"
 
       if [[ "${SINGLE_SESSION_BENCH_ENABLE}" == '1' ]]; then
         single_bench_log="${RUN_DIR}/round_${ROUND}_single_session_bench.log"
         if run_single_session_benchmark "${single_shm_name}" "${single_bench_log}"; then
-          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=0 CLASS=OK LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
+          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=0 CLASS=OK CLASS_LEGACY=OK LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
         else
           bench_rc=$?
           bench_klass="$(classify_failure "${bench_rc}" "${single_bench_log}")"
@@ -1813,7 +1834,7 @@ run_single_session_soak() {
           LAST_CLASS="${bench_klass}"
           CASE_FAILURES=$((CASE_FAILURES + 1))
           round_ok=0
-          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=${bench_rc} CLASS=${bench_klass} LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
+          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=${bench_rc} CLASS=${bench_klass} CLASS_LEGACY=$(failure_class_legacy "${bench_klass}") LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
           if [[ "${bench_rc}" -eq 77 ]]; then
             RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
           fi
@@ -1994,6 +2015,8 @@ H6B2_MECHANISM_TIMESERIES_MAX_RANGE_GET_BYTES=${MECHANISM_TIMESERIES_MAX_RANGE_G
 H6B2_MECHANISM_TIMESERIES_MAX_RANGE_GET_AVG_BYTES=${MECHANISM_TIMESERIES_MAX_RANGE_GET_AVG_BYTES}
 H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK}
 H6B2_MECHANISM_TIMESERIES_LAST_GATE_STATE=${MECHANISM_TIMESERIES_LAST_GATE_STATE}
+H6B2_LAST_CLASS=${LAST_CLASS}
+H6B2_LAST_CLASS_LEGACY=$(failure_class_legacy "${LAST_CLASS}")
 lock_wait_sample_count=${wait_count}
 lock_wait_sample_source=${wait_source}
 lock_wait_p50_ms=${wait_p50}
@@ -2036,6 +2059,8 @@ mechanism_timeseries_max_range_get_bytes=${MECHANISM_TIMESERIES_MAX_RANGE_GET_BY
 mechanism_timeseries_max_range_get_avg_bytes=${MECHANISM_TIMESERIES_MAX_RANGE_GET_AVG_BYTES}
 mechanism_timeseries_max_mpu_queue_depth_peak=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK}
 mechanism_timeseries_last_gate_state=${MECHANISM_TIMESERIES_LAST_GATE_STATE}
+last_class=${LAST_CLASS}
+last_class_legacy=$(failure_class_legacy "${LAST_CLASS}")
 H6B2_FINAL_SUCCESS_ROUND=${FINAL_SUCCESS_ROUND}
 H6B2_RECOMMENDATION=${effective_recommendation}
 EOF_DECISION
