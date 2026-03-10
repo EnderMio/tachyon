@@ -68,24 +68,6 @@ compute_target_bytes() {
   printf '%s\n' "${value}"
 }
 
-build_mechanism_timeseries() {
-  local pool_file="$1"
-  local out_file="$2"
-
-  mkdir -p "$(dirname "${out_file}")"
-  printf '%s\n' 'sample_epoch	sample_utc	state	state_code	used_pages	free_pages	dirty_pages	pinned_pages	dirty_orphan_files	backpressure_gate_state	backpressure_gate_state_code	abnormal_state	anomaly' > "${out_file}"
-  if [[ ! -r "${pool_file}" ]]; then
-    return 0
-  fi
-
-  awk -F ',' '
-    NR > 1 {
-      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-        $1, $2, $5, $6, $9, $10, $11, $12, $13, $14, $15, $19, $20
-    }
-  ' "${pool_file}" >> "${out_file}"
-}
-
 write_index_header() {
   printf '%s\n' 'profile	target_bytes	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation' > "${INDEX_FILE}"
 }
@@ -126,7 +108,7 @@ run_profile() {
   local status_file="${run_dir}/status.env"
   local tail_latency_timeseries="${run_dir}/tail_latency_timeseries.csv"
   local pool_timeseries="${run_dir}/pool_timeseries.csv"
-  local mechanism_timeseries="${run_dir}/mechanism_timeseries.tsv"
+  local mechanism_timeseries="${run_dir}/mechanism_timeseries.csv"
   local run_rc
   local recommendation
 
@@ -139,7 +121,6 @@ run_profile() {
     bash tests/scripts/run_h6b2_10h_window.sh
   run_rc=$?
 
-  build_mechanism_timeseries "${pool_timeseries}" "${mechanism_timeseries}"
 
   if [[ -r "${decision_file}" ]]; then
     recommendation="$(read_key "${decision_file}" 'H6B2_RECOMMENDATION' "$(read_key "${decision_file}" 'recommendation' 'UNKNOWN')")"
