@@ -1154,6 +1154,8 @@ def run_single(
     command_log = logs_dir / f"{log_stem}.command.txt"
     metrics_log = logs_dir / f"{log_stem}.metrics.json"
     strace_log = logs_dir / f"{log_stem}.strace_summary.log"
+    strace_detail_log = logs_dir / f"{log_stem}.strace_detail.log"
+    event_log = logs_dir / f"{log_stem}.events.jsonl"
     strace_summary: Optional[Dict[str, Any]] = None
     app_rusage: Optional[ProcessRusage] = None
     worker_rusage: Optional[ProcessRusage] = None
@@ -1186,6 +1188,8 @@ def run_single(
             str(args.seed),
             "--reopen-wait-ms",
             str(args.reopen_wait_ms),
+            "--event-log",
+            str(event_log),
             "--overwrite",
         ]
         if case.backend in ("tachyon", "shm_only"):
@@ -1209,7 +1213,23 @@ def run_single(
             cmd = demo_cmd
 
         actual_cmd = list(cmd)
-        if args.capture_strace_summary:
+        if args.capture_strace_detail:
+            if shutil.which("strace") is None:
+                raise RuntimeError("strace not found in PATH while --capture-strace-detail is enabled")
+            actual_cmd = [
+                "strace",
+                "-f",
+                "-ttt",
+                "-T",
+                "-yy",
+                "-o",
+                str(strace_detail_log),
+                "-e",
+                "trace=open,openat,read,pread64,write,pwrite64,lseek,fsync,fdatasync,close",
+                "--",
+                *actual_cmd,
+            ]
+        elif args.capture_strace_summary:
             if shutil.which("strace") is None:
                 raise RuntimeError("strace not found in PATH while --capture-strace-summary is enabled")
             actual_cmd = ["strace", "-f", "-c", "-o", str(strace_log), "--", *actual_cmd]
@@ -1300,6 +1320,8 @@ def run_single(
                 "command": actual_cmd,
                 "returncode": None if proc is None else proc.returncode,
                 "target_path": target_path,
+                "event_log": str(event_log),
+                "strace_detail_log": (str(strace_detail_log) if args.capture_strace_detail else None),
                 "worker_shm_name": None if isolation is None else isolation.shm_name,
                 "worker_shm_object_path": None if isolation is None else isolation.shm_object_path,
                 "sync_strategy": case_sync_strategy(case.workload, case.flush_interval_ops),
@@ -1431,6 +1453,7 @@ def write_manifest(
             "seed": args.seed,
             "reopen_wait_ms": args.reopen_wait_ms,
             "capture_strace_summary": args.capture_strace_summary,
+            "capture_strace_detail": args.capture_strace_detail,
             "target_root": args.target_root,
             "result_columns": result_columns(),
             "planned_cases": planned_cases(cases),
@@ -1523,6 +1546,11 @@ def parse_args() -> argparse.Namespace:
         help="Capture application-side syscall summary via `strace -f -c` and store it as a sidecar log/metric.",
     )
     parser.add_argument(
+        "--capture-strace-detail",
+        action="store_true",
+        help="Capture raw syscall traces via `strace -f -ttt -T` for W4 syscall-level evidence.",
+    )
+    parser.add_argument(
         "--bench-bin",
         default="build/tests/demo_cfitsio",
         help="Path to the CFITSIO benchmark binary.",
@@ -1559,6 +1587,10 @@ def main() -> int:
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     if args.target_root:
         args.target_root = str(resolve_path(repo_root, args.target_root))
+
+    if args.capture_strace_summary and args.capture_strace_detail:
+        print("Error: --capture-strace-summary and --capture-strace-detail are mutually exclusive", file=sys.stderr)
+        return 1
 
     if args.image_bytes <= 0:
         print("Error: --image-bytes must be > 0", file=sys.stderr)

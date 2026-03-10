@@ -930,6 +930,7 @@ def bench_command(
     width: int,
     height: int,
     flush_interval_rows: int,
+    event_log: pathlib.Path,
 ) -> List[str]:
     cmd = [
         str(bench_bin),
@@ -946,6 +947,8 @@ def bench_command(
         str(height),
         "--flush-interval-rows",
         str(flush_interval_rows),
+        "--event-log",
+        str(event_log),
     ]
     if backend in ("tachyon", "shm_only"):
         return [str(repo_root / "run_shim.sh"), *cmd]
@@ -962,9 +965,28 @@ def actual_command(
     height: int,
     flush_interval_rows: int,
     capture_strace_summary: bool,
+    capture_strace_detail: bool,
     strace_log: pathlib.Path,
+    strace_detail_log: pathlib.Path,
+    event_log: pathlib.Path,
 ) -> List[str]:
-    cmd = bench_command(repo_root, bench_bin, backend, workload, paths, width, height, flush_interval_rows)
+    cmd = bench_command(repo_root, bench_bin, backend, workload, paths, width, height, flush_interval_rows, event_log)
+    if capture_strace_detail:
+        if shutil.which("strace") is None:
+            raise RuntimeError("strace not found in PATH while --capture-strace-detail is enabled")
+        return [
+            "strace",
+            "-f",
+            "-ttt",
+            "-T",
+            "-yy",
+            "-o",
+            str(strace_detail_log),
+            "-e",
+            "trace=open,openat,read,pread64,write,pwrite64,lseek,fsync,fdatasync,close",
+            "--",
+            *cmd,
+        ]
     if not capture_strace_summary:
         return cmd
     if shutil.which("strace") is None:
@@ -1154,6 +1176,7 @@ def write_manifest(
             "bench_bin_exists": bench_bin.exists(),
             "bench_entry": "tests/benchmarks/fits_real_world_bench.cpp",
             "capture_strace_summary": args.capture_strace_summary,
+            "capture_strace_detail": args.capture_strace_detail,
             "target_root": args.target_root,
             "dry_run": args.dry_run,
             "width": args.width,
@@ -1204,6 +1227,7 @@ def run_single(
     height: int,
     flush_interval_rows: int,
     capture_strace_summary: bool,
+    capture_strace_detail: bool,
     logs_dir: pathlib.Path,
     target_root: Optional[str],
 ) -> ResultRow:
@@ -1224,6 +1248,8 @@ def run_single(
     command_log = logs_dir / f"{log_stem}.command.txt"
     metrics_log = logs_dir / f"{log_stem}.metrics.json"
     strace_log = logs_dir / f"{log_stem}.strace_summary.log"
+    strace_detail_log = logs_dir / f"{log_stem}.strace_detail.log"
+    event_log = logs_dir / f"{log_stem}.events.jsonl"
     strace_summary: Optional[Dict[str, Any]] = None
     actual_cmd: Optional[List[str]] = None
     elapsed_wall_seconds: Optional[float] = None
@@ -1258,7 +1284,10 @@ def run_single(
                 height=height,
                 flush_interval_rows=flush_interval_rows,
                 capture_strace_summary=capture_strace_summary,
+                capture_strace_detail=capture_strace_detail,
                 strace_log=strace_log,
+                strace_detail_log=strace_detail_log,
+                event_log=event_log,
             )
             write_case_log(command_log, shell_join(actual_cmd) + "\n")
 
@@ -1375,6 +1404,8 @@ def run_single(
                     "baseline_source_path": paths.baseline_source_path,
                     "target_source_path": paths.target_source_path,
                     "target_transformed_path": paths.target_transformed_path,
+                    "event_log": str(event_log),
+                    "strace_detail_log": (str(strace_detail_log) if capture_strace_detail else None),
                     "shm_name": None if isolation is None else isolation.shm_name,
                     "shm_object_path": None if isolation is None else isolation.shm_object_path,
                     "result_parser": result_parser,
@@ -1487,6 +1518,11 @@ def parse_args() -> argparse.Namespace:
         help="Capture application-side syscall summary via `strace -f -c` and store it as a sidecar log/metric.",
     )
     parser.add_argument(
+        "--capture-strace-detail",
+        action="store_true",
+        help="Capture raw syscall traces via `strace -f -ttt -T` for W4 syscall-level evidence.",
+    )
+    parser.add_argument(
         "--bench-bin",
         default="build/tests/fits_real_world_bench",
         help="Path to the FITS real-world benchmark binary.",
@@ -1548,6 +1584,9 @@ def main() -> int:
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     if args.target_root:
         args.target_root = str(resolve_path(repo_root, args.target_root))
+    if args.capture_strace_summary and args.capture_strace_detail:
+        print("Error: --capture-strace-summary and --capture-strace-detail are mutually exclusive", file=sys.stderr)
+        return 1
 
     started_at_dt = utc_now()
     run_id = args.run_id or default_run_id(started_at_dt)
@@ -1663,6 +1702,7 @@ def main() -> int:
                             height=args.height,
                             flush_interval_rows=args.flush_interval_rows,
                             capture_strace_summary=args.capture_strace_summary,
+                            capture_strace_detail=args.capture_strace_detail,
                             logs_dir=artifacts.logs_dir,
                             target_root=args.target_root,
                         )

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -31,6 +32,7 @@ constexpr size_t kVerifySampleCount = 64;
 struct Options {
     std::string path = kDefaultPath;
     std::string mode = "create";
+    std::string event_log_path;
     uint64_t image_bytes = kDefaultImageBytes;
     uint64_t block_bytes = kDefaultBlockBytes;
     uint64_t header_update_interval_bytes = kDefaultHeaderUpdateIntervalBytes;
@@ -66,6 +68,131 @@ struct UpdateRecord {
     uint64_t operation_index = 0;
 };
 
+struct EventField {
+    std::string key;
+    std::string value;
+    bool quoted = false;
+};
+
+EventField string_field(const char* key, const std::string& value) {
+    return EventField{key == nullptr ? "" : key, value, true};
+}
+
+EventField string_field(const char* key, const char* value) {
+    return EventField{key == nullptr ? "" : key, value == nullptr ? "" : value, true};
+}
+
+EventField u64_field(const char* key, uint64_t value) {
+    return EventField{key == nullptr ? "" : key, std::to_string(value), false};
+}
+
+EventField int_field(const char* key, int value) {
+    return EventField{key == nullptr ? "" : key, std::to_string(value), false};
+}
+
+EventField bool_field(const char* key, bool value) {
+    return EventField{key == nullptr ? "" : key, value ? "true" : "false", false};
+}
+
+void write_json_string(std::ostream& out, const std::string& value) {
+    out << '"';
+    for (char ch : value) {
+        switch (ch) {
+            case '"':
+                out << "\\\"";
+                break;
+            case '\\':
+                out << "\\\\";
+                break;
+            case '\b':
+                out << "\\b";
+                break;
+            case '\f':
+                out << "\\f";
+                break;
+            case '\n':
+                out << "\\n";
+                break;
+            case '\r':
+                out << "\\r";
+                break;
+            case '\t':
+                out << "\\t";
+                break;
+            default:
+                if (static_cast<unsigned char>(ch) < 0x20U) {
+                    char escaped[8];
+                    std::snprintf(escaped, sizeof(escaped), "\\u%04x", static_cast<unsigned int>(static_cast<unsigned char>(ch)));
+                    out << escaped;
+                } else {
+                    out << ch;
+                }
+                break;
+        }
+    }
+    out << '"';
+}
+
+class EventLogger {
+public:
+    bool initialize(const Options& options) {
+        if (options.event_log_path.empty()) {
+            return true;
+        }
+
+        stream_.open(options.event_log_path, std::ios::out | std::ios::trunc);
+        if (!stream_) {
+            std::cerr << "[CFITSIO] Failed to open event log path=" << options.event_log_path << std::endl;
+            return false;
+        }
+
+        enabled_ = true;
+        started_ = Clock::now();
+        return true;
+    }
+
+    void log(const char* event_name,
+             const std::string& mode,
+             const char* phase,
+             std::initializer_list<EventField> fields = {}) {
+        if (!enabled_) {
+            return;
+        }
+
+        stream_ << "{\"ts_us\":" << timestamp_us() << ",\"event\":";
+        write_json_string(stream_, event_name == nullptr ? "" : event_name);
+        stream_ << ",\"mode\":";
+        write_json_string(stream_, mode);
+        if (phase != nullptr && phase[0] != '\0') {
+            stream_ << ",\"phase\":";
+            write_json_string(stream_, phase);
+        }
+
+        for (const EventField& field : fields) {
+            stream_ << ",\"" << field.key << "\":";
+            if (field.quoted) {
+                write_json_string(stream_, field.value);
+            } else {
+                stream_ << field.value;
+            }
+        }
+
+        stream_ << "}\n";
+        stream_.flush();
+    }
+
+private:
+    uint64_t timestamp_us() const {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started_).count()
+        );
+    }
+
+    std::ofstream stream_;
+    Clock::time_point started_ = Clock::now();
+    bool enabled_ = false;
+};
+
 constexpr int kPrimaryHduNumber = 1;
 constexpr int kAuxHduNumber = 2;
 
@@ -80,6 +207,38 @@ bool report_fits_error(const char* stage, int status) {
     std::cerr << "[CFITSIO] " << stage << " failed with status " << status << std::endl;
     fits_report_error(stderr, status);
     return false;
+}
+
+void log_event(EventLogger* logger,
+               const Options& options,
+               const char* phase,
+               const char* event_name,
+               std::initializer_list<EventField> fields = {}) {
+    if (logger == nullptr) {
+        return;
+    }
+    logger->log(event_name, options.mode, phase, fields);
+}
+
+void log_verify_end(EventLogger* logger,
+                    const Options& options,
+                    const Metrics& metrics,
+                    bool success,
+                    const char* reason) {
+    log_event(
+        logger,
+        options,
+        "verify",
+        "verify_end",
+        {
+            bool_field("success", success),
+            bool_field("reopen_ok", metrics.reopen_ok),
+            bool_field("keyword_ok", metrics.keyword_ok),
+            bool_field("data_ok", metrics.data_ok),
+            u64_field("verify_sample_count", metrics.verify_sample_count),
+            string_field("reason", reason)
+        }
+    );
 }
 
 std::string make_create_spec(const std::string& path) {
@@ -160,6 +319,7 @@ void print_usage(const char* argv0) {
         << "Options:\n"
         << "  --path <path>\n"
         << "  --mode <create|update>\n"
+        << "  --event-log <path>\n"
         << "  --image-bytes <bytes>\n"
         << "  --block-bytes <bytes>\n"
         << "  --header-update-interval-bytes <bytes>\n"
@@ -200,6 +360,14 @@ bool parse_options(int argc, char** argv, Options* options) {
                 return false;
             }
             options->mode = argv[++index];
+            continue;
+        }
+        if (arg == "--event-log") {
+            if (index + 1 >= argc) {
+                print_usage(argv[0]);
+                return false;
+            }
+            options->event_log_path = argv[++index];
             continue;
         }
         if (arg == "--image-bytes") {
@@ -276,7 +444,12 @@ bool parse_options(int argc, char** argv, Options* options) {
     }
     return true;
 }
-bool update_keywords(fitsfile* fptr, const Options& options, const Metrics& metrics, uint64_t last_offset_bytes) {
+bool update_keywords(fitsfile* fptr,
+                     const Options& options,
+                     const Metrics& metrics,
+                     uint64_t last_offset_bytes,
+                     EventLogger* logger,
+                     const char* phase) {
     int status = 0;
     long header_updates = static_cast<long>(std::min<uint64_t>(metrics.header_update_count, static_cast<uint64_t>(std::numeric_limits<long>::max())));
     long data_ops = static_cast<long>(std::min<uint64_t>(metrics.data_write_ops, static_cast<uint64_t>(std::numeric_limits<long>::max())));
@@ -320,10 +493,30 @@ bool update_keywords(fitsfile* fptr, const Options& options, const Metrics& metr
     if (!report_fits_error("fits_update_key(SEED)", status)) {
         return false;
     }
+
+    log_event(
+        logger,
+        options,
+        phase,
+        "header_update",
+        {
+            string_field("kind", "workload_keywords"),
+            u64_field("header_update_count", metrics.header_update_count),
+            u64_field("data_write_ops", metrics.data_write_ops),
+            u64_field("flush_count", metrics.flush_count),
+            u64_field("last_offset_bytes", last_offset_bytes),
+            u64_field("block_bytes", options.block_bytes),
+            u64_field("update_bytes", options.update_bytes)
+        }
+    );
     return true;
 }
 
-bool flush_if_needed(fitsfile* fptr, const Options& options, Metrics* metrics) {
+bool flush_if_needed(fitsfile* fptr,
+                     const Options& options,
+                     Metrics* metrics,
+                     EventLogger* logger,
+                     const char* phase) {
     if (metrics == nullptr) {
         return false;
     }
@@ -336,10 +529,27 @@ bool flush_if_needed(fitsfile* fptr, const Options& options, Metrics* metrics) {
     fits_flush_file(fptr, &status);
     metrics->flush_seconds += std::chrono::duration<double>(Clock::now() - started).count();
     metrics->flush_count += 1;
+    log_event(
+        logger,
+        options,
+        phase,
+        "fits_flush_file",
+        {
+            int_field("status", status),
+            u64_field("flush_count", metrics->flush_count),
+            u64_field("data_write_ops", metrics->data_write_ops)
+        }
+    );
     return report_fits_error("fits_flush_file", status);
 }
 
-bool move_to_hdu(fitsfile* fptr, int target_hdu, Metrics* metrics, const char* stage) {
+bool move_to_hdu(fitsfile* fptr,
+                 const Options& options,
+                 int target_hdu,
+                 Metrics* metrics,
+                 EventLogger* logger,
+                 const char* phase,
+                 const char* stage) {
     if (fptr == nullptr || metrics == nullptr) {
         return false;
     }
@@ -358,10 +568,26 @@ bool move_to_hdu(fitsfile* fptr, int target_hdu, Metrics* metrics, const char* s
     }
 
     metrics->hdu_switch_count += 1;
+    log_event(
+        logger,
+        options,
+        phase,
+        "hdu_switch",
+        {
+            string_field("stage", stage),
+            int_field("from_hdu", current_hdu),
+            int_field("to_hdu", target_hdu),
+            int_field("hdu_type", hdu_type),
+            u64_field("hdu_switch_count", metrics->hdu_switch_count)
+        }
+    );
     return true;
 }
 
-bool ensure_update_aux_hdu(fitsfile* fptr, Metrics* metrics) {
+bool ensure_update_aux_hdu(fitsfile* fptr,
+                           const Options& options,
+                           Metrics* metrics,
+                           EventLogger* logger) {
     if (fptr == nullptr || metrics == nullptr) {
         return false;
     }
@@ -379,18 +605,52 @@ bool ensure_update_aux_hdu(fitsfile* fptr, Metrics* metrics) {
         if (!report_fits_error("fits_create_img(update_aux)", status)) {
             return false;
         }
+        log_event(
+            logger,
+            options,
+            "update",
+            "fits_create_img",
+            {
+                string_field("purpose", "update_aux"),
+                int_field("bitpix", BYTE_IMG),
+                int_field("naxis", 1),
+                u64_field("axis0_pixels", 1)
+            }
+        );
 
         char extname[] = "UPDAUX";
         fits_update_key(fptr, TSTRING, const_cast<char*>("EXTNAME"), extname, nullptr, &status);
         if (!report_fits_error("fits_update_key(EXTNAME)", status)) {
             return false;
         }
+        log_event(
+            logger,
+            options,
+            "update",
+            "header_update",
+            {
+                string_field("kind", "aux_metadata"),
+                string_field("key", "EXTNAME"),
+                string_field("value", extname)
+            }
+        );
     }
 
-    return move_to_hdu(fptr, kPrimaryHduNumber, metrics, "fits_movabs_hdu(update->primary)");
+    return move_to_hdu(
+        fptr,
+        options,
+        kPrimaryHduNumber,
+        metrics,
+        logger,
+        "update",
+        "fits_movabs_hdu(update->primary)"
+    );
 }
 
-bool touch_aux_hdu(fitsfile* fptr, uint64_t operation_index) {
+bool touch_aux_hdu(fitsfile* fptr,
+                   const Options& options,
+                   uint64_t operation_index,
+                   EventLogger* logger) {
     if (fptr == nullptr) {
         return false;
     }
@@ -400,7 +660,22 @@ bool touch_aux_hdu(fitsfile* fptr, uint64_t operation_index) {
         std::min<uint64_t>(operation_index, static_cast<uint64_t>(std::numeric_limits<long>::max()))
     );
     fits_update_key(fptr, TLONG, const_cast<char*>("AUXOP"), &aux_operation, nullptr, &status);
-    return report_fits_error("fits_update_key(AUXOP)", status);
+    if (!report_fits_error("fits_update_key(AUXOP)", status)) {
+        return false;
+    }
+
+    log_event(
+        logger,
+        options,
+        "update",
+        "header_update",
+        {
+            string_field("kind", "aux_metadata"),
+            string_field("key", "AUXOP"),
+            u64_field("operation_index", operation_index)
+        }
+    );
+    return true;
 }
 
 bool verify_keywords(fitsfile* fptr, const Options& options, const Metrics& metrics) {
@@ -479,7 +754,9 @@ bool verify_data(fitsfile* fptr,
 bool create_image_file(const Options& options,
                        Metrics* metrics,
                        std::vector<UpdateRecord>* update_records,
-                       double* prepare_seconds_out) {
+                       double* prepare_seconds_out,
+                       EventLogger* logger,
+                       const char* phase) {
     if (metrics == nullptr || update_records == nullptr || prepare_seconds_out == nullptr) {
         return false;
     }
@@ -494,12 +771,35 @@ bool create_image_file(const Options& options,
 
     const std::string create_spec = make_create_spec(options.path);
     fits_create_file(&fptr, create_spec.c_str(), &status);
+    log_event(
+        logger,
+        options,
+        phase,
+        "fits_create_file",
+        {
+            string_field("path", options.path),
+            string_field("create_spec", create_spec),
+            int_field("status", status)
+        }
+    );
     if (!report_fits_error("fits_create_file", status)) {
         return false;
     }
 
     long naxes[1] = {static_cast<long>(total_pixels)};
     fits_create_img(fptr, LONG_IMG, 1, naxes, &status);
+    log_event(
+        logger,
+        options,
+        phase,
+        "fits_create_img",
+        {
+            int_field("bitpix", LONG_IMG),
+            int_field("naxis", 1),
+            u64_field("axis0_pixels", total_pixels),
+            u64_field("image_bytes", total_pixels * sizeof(int32_t))
+        }
+    );
     if (!report_fits_error("fits_create_img", status)) {
         fits_close_file(fptr, &status);
         return false;
@@ -512,6 +812,7 @@ bool create_image_file(const Options& options,
 
     while (written_pixels < total_pixels) {
         const uint64_t chunk_pixels = std::min<uint64_t>(buffer.size(), total_pixels - written_pixels);
+        const uint64_t chunk_offset_pixels = written_pixels;
         for (uint64_t offset = 0; offset < chunk_pixels; ++offset) {
             buffer[static_cast<size_t>(offset)] = base_value(written_pixels + offset);
         }
@@ -533,10 +834,23 @@ bool create_image_file(const Options& options,
         metrics->data_write_ops += 1;
         metrics->logical_write_bytes += chunk_pixels * sizeof(int32_t);
         metrics->transfer_bytes = metrics->logical_write_bytes;
+        log_event(
+            logger,
+            options,
+            phase,
+            "data_write",
+            {
+                u64_field("offset_pixels", chunk_offset_pixels),
+                u64_field("length_pixels", chunk_pixels),
+                u64_field("offset_bytes", chunk_offset_pixels * sizeof(int32_t)),
+                u64_field("length_bytes", chunk_pixels * sizeof(int32_t)),
+                u64_field("data_write_ops", metrics->data_write_ops)
+            }
+        );
 
         while (metrics->logical_write_bytes >= next_header_threshold) {
             metrics->header_update_count += 1;
-            if (!update_keywords(fptr, options, *metrics, written_pixels * sizeof(int32_t))) {
+            if (!update_keywords(fptr, options, *metrics, written_pixels * sizeof(int32_t), logger, phase)) {
                 fits_close_file(fptr, &status);
                 return false;
             }
@@ -547,14 +861,14 @@ bool create_image_file(const Options& options,
             }
         }
 
-        if (!flush_if_needed(fptr, options, metrics)) {
+        if (!flush_if_needed(fptr, options, metrics, logger, phase)) {
             fits_close_file(fptr, &status);
             return false;
         }
     }
 
     metrics->header_update_count += 1;
-    if (!update_keywords(fptr, options, *metrics, metrics->logical_write_bytes)) {
+    if (!update_keywords(fptr, options, *metrics, metrics->logical_write_bytes, logger, phase)) {
         fits_close_file(fptr, &status);
         return false;
     }
@@ -562,6 +876,18 @@ bool create_image_file(const Options& options,
     const auto close_started = Clock::now();
     fits_close_file(fptr, &status);
     metrics->close_seconds += std::chrono::duration<double>(Clock::now() - close_started).count();
+    log_event(
+        logger,
+        options,
+        phase,
+        "fits_close_file",
+        {
+            int_field("status", status),
+            u64_field("data_write_ops", metrics->data_write_ops),
+            u64_field("header_update_count", metrics->header_update_count),
+            u64_field("flush_count", metrics->flush_count)
+        }
+    );
     if (!report_fits_error("fits_close_file(create)", status)) {
         return false;
     }
@@ -573,7 +899,8 @@ bool create_image_file(const Options& options,
 bool run_update_stage(const Options& options,
                       Metrics* metrics,
                       std::vector<UpdateRecord>* update_records,
-                      double* write_seconds_out) {
+                      double* write_seconds_out,
+                      EventLogger* logger) {
     if (metrics == nullptr || update_records == nullptr || write_seconds_out == nullptr) {
         return false;
     }
@@ -588,7 +915,7 @@ bool run_update_stage(const Options& options,
     if (!report_fits_error("fits_open_file(update)", status)) {
         return false;
     }
-    if (!ensure_update_aux_hdu(fptr, metrics)) {
+    if (!ensure_update_aux_hdu(fptr, options, metrics, logger)) {
         fits_close_file(fptr, &status);
         return false;
     }
@@ -607,15 +934,15 @@ bool run_update_stage(const Options& options,
             buffer[static_cast<size_t>(offset)] = updated_value(pixel_index, operation_index);
         }
 
-        if (!move_to_hdu(fptr, kAuxHduNumber, metrics, "fits_movabs_hdu(update->aux)")) {
+        if (!move_to_hdu(fptr, options, kAuxHduNumber, metrics, logger, "update", "fits_movabs_hdu(update->aux)")) {
             fits_close_file(fptr, &status);
             return false;
         }
-        if (!touch_aux_hdu(fptr, operation_index)) {
+        if (!touch_aux_hdu(fptr, options, operation_index, logger)) {
             fits_close_file(fptr, &status);
             return false;
         }
-        if (!move_to_hdu(fptr, kPrimaryHduNumber, metrics, "fits_movabs_hdu(aux->primary)")) {
+        if (!move_to_hdu(fptr, options, kPrimaryHduNumber, metrics, logger, "update", "fits_movabs_hdu(aux->primary)")) {
             fits_close_file(fptr, &status);
             return false;
         }
@@ -638,10 +965,24 @@ bool run_update_stage(const Options& options,
         metrics->logical_write_bytes += chunk_pixels * sizeof(int32_t);
         metrics->transfer_bytes = metrics->logical_write_bytes;
         logical_update_bytes += chunk_pixels * sizeof(int32_t);
+        log_event(
+            logger,
+            options,
+            "update",
+            "data_write",
+            {
+                u64_field("operation_index", operation_index),
+                u64_field("offset_pixels", offset_pixels),
+                u64_field("length_pixels", chunk_pixels),
+                u64_field("offset_bytes", offset_pixels * sizeof(int32_t)),
+                u64_field("length_bytes", chunk_pixels * sizeof(int32_t)),
+                u64_field("data_write_ops", metrics->data_write_ops)
+            }
+        );
 
         while (logical_update_bytes >= next_header_threshold) {
             metrics->header_update_count += 1;
-            if (!update_keywords(fptr, options, *metrics, offset_pixels * sizeof(int32_t))) {
+            if (!update_keywords(fptr, options, *metrics, offset_pixels * sizeof(int32_t), logger, "update")) {
                 fits_close_file(fptr, &status);
                 return false;
             }
@@ -652,14 +993,14 @@ bool run_update_stage(const Options& options,
             }
         }
 
-        if (!flush_if_needed(fptr, options, metrics)) {
+        if (!flush_if_needed(fptr, options, metrics, logger, "update")) {
             fits_close_file(fptr, &status);
             return false;
         }
     }
 
     metrics->header_update_count += 1;
-    if (!update_keywords(fptr, options, *metrics, metrics->logical_write_bytes)) {
+    if (!update_keywords(fptr, options, *metrics, metrics->logical_write_bytes, logger, "update")) {
         fits_close_file(fptr, &status);
         return false;
     }
@@ -667,6 +1008,18 @@ bool run_update_stage(const Options& options,
     const auto close_started = Clock::now();
     fits_close_file(fptr, &status);
     metrics->close_seconds += std::chrono::duration<double>(Clock::now() - close_started).count();
+    log_event(
+        logger,
+        options,
+        "update",
+        "fits_close_file",
+        {
+            int_field("status", status),
+            u64_field("data_write_ops", metrics->data_write_ops),
+            u64_field("header_update_count", metrics->header_update_count),
+            u64_field("flush_count", metrics->flush_count)
+        }
+    );
     if (!report_fits_error("fits_close_file(update)", status)) {
         return false;
     }
@@ -678,7 +1031,8 @@ bool run_update_stage(const Options& options,
 bool verify_image(const Options& options,
                   const Metrics& expected_metrics,
                   const std::vector<UpdateRecord>& updates,
-                  Metrics* metrics) {
+                  Metrics* metrics,
+                  EventLogger* logger) {
     if (metrics == nullptr) {
         return false;
     }
@@ -687,10 +1041,23 @@ bool verify_image(const Options& options,
         std::this_thread::sleep_for(std::chrono::milliseconds(options.post_close_sleep_ms));
     }
 
+    log_event(
+        logger,
+        options,
+        "verify",
+        "verify_start",
+        {
+            string_field("path", options.path),
+            u64_field("image_bytes", options.image_bytes),
+            u64_field("post_close_sleep_ms", options.post_close_sleep_ms)
+        }
+    );
+
     fitsfile* fptr = nullptr;
     int status = 0;
     fits_open_file(&fptr, options.path.c_str(), READONLY, &status);
     if (!report_fits_error("fits_open_file(verify)", status)) {
+        log_verify_end(logger, options, *metrics, false, "fits_open_file");
         return false;
     }
     metrics->reopen_ok = true;
@@ -700,11 +1067,13 @@ bool verify_image(const Options& options,
     fits_get_img_dim(fptr, &naxis, &status);
     if (!report_fits_error("fits_get_img_dim", status)) {
         fits_close_file(fptr, &status);
+        log_verify_end(logger, options, *metrics, false, "fits_get_img_dim");
         return false;
     }
     fits_get_img_size(fptr, 1, naxes, &status);
     if (!report_fits_error("fits_get_img_size", status)) {
         fits_close_file(fptr, &status);
+        log_verify_end(logger, options, *metrics, false, "fits_get_img_size");
         return false;
     }
 
@@ -714,6 +1083,7 @@ bool verify_image(const Options& options,
                   << " size=" << naxes[0]
                   << " expected=" << total_pixels << std::endl;
         fits_close_file(fptr, &status);
+        log_verify_end(logger, options, *metrics, false, "unexpected_image_shape");
         return false;
     }
 
@@ -721,19 +1091,35 @@ bool verify_image(const Options& options,
     if (!metrics->keyword_ok) {
         std::cerr << "[CFITSIO] Keyword verification failed." << std::endl;
         fits_close_file(fptr, &status);
+        log_verify_end(logger, options, *metrics, false, "keyword_verification_failed");
         return false;
     }
 
     metrics->data_ok = verify_data(fptr, options, updates, total_pixels, metrics);
     if (!metrics->data_ok) {
         fits_close_file(fptr, &status);
+        log_verify_end(logger, options, *metrics, false, "data_verification_failed");
         return false;
     }
 
     fits_close_file(fptr, &status);
+    log_event(
+        logger,
+        options,
+        "verify",
+        "fits_close_file",
+        {
+            int_field("status", status),
+            bool_field("reopen_ok", metrics->reopen_ok),
+            bool_field("keyword_ok", metrics->keyword_ok),
+            bool_field("data_ok", metrics->data_ok)
+        }
+    );
     if (!report_fits_error("fits_close_file(verify)", status)) {
+        log_verify_end(logger, options, *metrics, false, "fits_close_file");
         return false;
     }
+    log_verify_end(logger, options, *metrics, true, "ok");
     return true;
 }
 
@@ -742,16 +1128,21 @@ bool run_workload(const Options& options, Metrics* metrics) {
         return false;
     }
 
+    EventLogger logger;
+    if (!logger.initialize(options)) {
+        return false;
+    }
+
     const auto total_started = Clock::now();
     std::vector<UpdateRecord> updates;
 
     if (options.mode == "create") {
-        if (!create_image_file(options, metrics, &updates, &metrics->write_stage_seconds)) {
+        if (!create_image_file(options, metrics, &updates, &metrics->write_stage_seconds, &logger, "create")) {
             return false;
         }
     } else {
         Metrics prepare_metrics;
-        if (!create_image_file(options, &prepare_metrics, &updates, &metrics->prepare_seconds)) {
+        if (!create_image_file(options, &prepare_metrics, &updates, &metrics->prepare_seconds, &logger, "prepare")) {
             return false;
         }
         metrics->close_seconds = 0.0;
@@ -762,13 +1153,13 @@ bool run_workload(const Options& options, Metrics* metrics) {
         metrics->header_update_count = 0;
         metrics->flush_count = 0;
         updates.clear();
-        if (!run_update_stage(options, metrics, &updates, &metrics->write_stage_seconds)) {
+        if (!run_update_stage(options, metrics, &updates, &metrics->write_stage_seconds, &logger)) {
             return false;
         }
     }
 
     const Metrics expected = *metrics;
-    if (!verify_image(options, expected, updates, metrics)) {
+    if (!verify_image(options, expected, updates, metrics, &logger)) {
         return false;
     }
 

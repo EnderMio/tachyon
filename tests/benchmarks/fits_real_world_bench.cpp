@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -25,6 +26,7 @@ struct SingleCaseOptions {
     std::string label = "SingleCase";
     std::string source_path = kDefaultNativeSource;
     std::string transformed_path = std::string(kDefaultNativeSource) + ".xform.fits";
+    std::string event_log_path;
     long width = kDefaultImageWidth;
     long height = kDefaultImageHeight;
     long flush_interval_rows = 0;
@@ -54,6 +56,104 @@ struct BenchResult {
     bool transformed_reopen_ok = false;
     bool data_ok = false;
     bool ok = false;
+};
+
+uint64_t monotonic_timestamp_ns() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+}
+
+std::string json_escape(const std::string& value) {
+    std::string escaped;
+    escaped.reserve(value.size() + 8);
+    for (unsigned char ch : value) {
+        switch (ch) {
+            case '"':
+                escaped += "\\\"";
+                break;
+            case '\\':
+                escaped += "\\\\";
+                break;
+            case '\b':
+                escaped += "\\b";
+                break;
+            case '\f':
+                escaped += "\\f";
+                break;
+            case '\n':
+                escaped += "\\n";
+                break;
+            case '\r':
+                escaped += "\\r";
+                break;
+            case '\t':
+                escaped += "\\t";
+                break;
+            default:
+                if (ch < 0x20) {
+                    constexpr char kHexDigits[] = "0123456789abcdef";
+                    escaped += "\\u00";
+                    escaped += kHexDigits[(ch >> 4) & 0x0f];
+                    escaped += kHexDigits[ch & 0x0f];
+                } else {
+                    escaped += static_cast<char>(ch);
+                }
+                break;
+        }
+    }
+    return escaped;
+}
+
+class EventLogger {
+public:
+    bool open(const std::string& path) {
+        stream_.open(path, std::ios::out | std::ios::trunc);
+        return stream_.is_open();
+    }
+
+    bool enabled() const {
+        return stream_.is_open();
+    }
+
+    bool log(const std::string& event,
+             const std::string& label,
+             const std::string& path,
+             const char* target,
+             long row = -1,
+             long count = -1,
+             const char* stage = nullptr,
+             int ok = -1) {
+        if (!enabled()) {
+            return true;
+        }
+
+        stream_ << "{\"ts_monotonic_ns\":" << monotonic_timestamp_ns()
+                << ",\"event\":\"" << json_escape(event) << "\""
+                << ",\"label\":\"" << json_escape(label) << "\"";
+        if (target != nullptr && target[0] != '\0') {
+            stream_ << ",\"target\":\"" << json_escape(target) << "\"";
+        }
+        if (!path.empty()) {
+            stream_ << ",\"path\":\"" << json_escape(path) << "\"";
+        }
+        if (row >= 0) {
+            stream_ << ",\"row\":" << row;
+        }
+        if (count >= 0) {
+            stream_ << ",\"count\":" << count;
+        }
+        if (stage != nullptr && stage[0] != '\0') {
+            stream_ << ",\"stage\":\"" << json_escape(stage) << "\"";
+        }
+        if (ok >= 0) {
+            stream_ << ",\"ok\":" << ok;
+        }
+        stream_ << "}\n";
+        return stream_.good();
+    }
+
+private:
+    std::ofstream stream_;
 };
 
 bool has_flag_args(int argc, char** argv) {
@@ -126,6 +226,7 @@ void print_usage(const char* argv0) {
         << "  --label <text>\n"
         << "  --source-path <path>\n"
         << "  --transformed-path <path>\n"
+        << "  --event-log <path>\n"
         << "  --width <pixels>\n"
         << "  --height <pixels>\n"
         << "  --flush-interval-rows <count>\n"
@@ -160,6 +261,13 @@ bool parse_single_case_options(int argc, char** argv, SingleCaseOptions* options
                 return false;
             }
             options->transformed_path = argv[++index];
+            continue;
+        }
+        if (arg == "--event-log") {
+            if (index + 1 >= argc) {
+                return false;
+            }
+            options->event_log_path = argv[++index];
             continue;
         }
         if (arg == "--width") {
@@ -197,7 +305,14 @@ bool parse_single_case_options(int argc, char** argv, SingleCaseOptions* options
     return true;
 }
 
-bool maybe_flush(fitsfile* file_ptr, long flush_interval_rows, long completed_rows, BenchResult* out_result) {
+bool maybe_flush(fitsfile* file_ptr,
+                 long flush_interval_rows,
+                 long completed_rows,
+                 BenchResult* out_result,
+                 EventLogger* event_logger,
+                 const std::string& label,
+                 const std::string& path,
+                 const char* target) {
     if (file_ptr == nullptr || out_result == nullptr || flush_interval_rows <= 0 || completed_rows <= 0) {
         return true;
     }
@@ -209,10 +324,19 @@ bool maybe_flush(fitsfile* file_ptr, long flush_interval_rows, long completed_ro
     fits_flush_file(file_ptr, &status);
     out_result->flush_seconds += std::chrono::duration<double>(Clock::now() - flush_start).count();
     out_result->flush_count += 1;
-    return report_fits_error("fits_flush_file", status);
+    if (!report_fits_error("fits_flush_file", status)) {
+        return false;
+    }
+    return event_logger == nullptr || event_logger->log("flush", label, path, target, completed_rows, flush_interval_rows);
 }
 
-bool close_with_timing(fitsfile* file_ptr, const char* stage, BenchResult* out_result) {
+bool close_with_timing(fitsfile* file_ptr,
+                       const char* stage,
+                       BenchResult* out_result,
+                       EventLogger* event_logger = nullptr,
+                       const std::string& label = std::string(),
+                       const std::string& path = std::string(),
+                       const char* target = nullptr) {
     if (file_ptr == nullptr || out_result == nullptr) {
         return true;
     }
@@ -220,18 +344,33 @@ bool close_with_timing(fitsfile* file_ptr, const char* stage, BenchResult* out_r
     const auto close_start = Clock::now();
     fits_close_file(file_ptr, &status);
     out_result->close_seconds += std::chrono::duration<double>(Clock::now() - close_start).count();
-    return report_fits_error(stage, status);
+    if (!report_fits_error(stage, status)) {
+        return false;
+    }
+    return event_logger == nullptr || event_logger->log("close", label, path, target, -1, -1, stage);
 }
 
-bool verify_transformed_output(const SingleCaseOptions& options, BenchResult* out_result) {
+bool verify_transformed_output(const SingleCaseOptions& options, BenchResult* out_result, EventLogger* event_logger = nullptr) {
     if (out_result == nullptr || options.skip_transform_write) {
         return true;
+    }
+
+    if (event_logger != nullptr &&
+        !event_logger->log("verify_start", options.label, options.transformed_path, "transform", -1, options.height)) {
+        return false;
     }
 
     fitsfile* transformed = nullptr;
     int status = 0;
     fits_open_file(&transformed, options.transformed_path.c_str(), READONLY, &status);
     if (!report_fits_error("fits_open_file(transform-verify)", status)) {
+        return false;
+    }
+    if (event_logger != nullptr &&
+        !event_logger->log("open", options.label, options.transformed_path, "transform", -1, -1,
+                           "fits_open_file(transform-verify)")) {
+        close_with_timing(transformed, "fits_close_file(transform-verify)", out_result, event_logger,
+                          options.label, options.transformed_path, "transform");
         return false;
     }
     out_result->transformed_reopen_ok = true;
@@ -245,7 +384,8 @@ bool verify_transformed_output(const SingleCaseOptions& options, BenchResult* ou
         long fpixel[2] = {1, y + 1};
         fits_read_pix(transformed, TINT, fpixel, options.width, nullptr, row.data(), &anynul, &status);
         if (!report_fits_error("fits_read_pix(transform-verify)", status)) {
-            close_with_timing(transformed, "fits_close_file(transform-verify)", out_result);
+            close_with_timing(transformed, "fits_close_file(transform-verify)", out_result, event_logger,
+                              options.label, options.transformed_path, "transform");
             return false;
         }
         for (long x = 0; x < options.width; ++x) {
@@ -260,10 +400,16 @@ bool verify_transformed_output(const SingleCaseOptions& options, BenchResult* ou
     out_result->verify_seconds = std::chrono::duration<double>(Clock::now() - verify_start).count();
     out_result->verify_checksum = checksum;
     out_result->data_ok = data_ok && (checksum == out_result->checksum);
-    return close_with_timing(transformed, "fits_close_file(transform-verify)", out_result);
+    if (!close_with_timing(transformed, "fits_close_file(transform-verify)", out_result, event_logger,
+                           options.label, options.transformed_path, "transform")) {
+        return false;
+    }
+    return event_logger == nullptr ||
+           event_logger->log("verify_end", options.label, options.transformed_path, "transform", -1,
+                             options.height, nullptr, out_result->data_ok ? 1 : 0);
 }
 
-bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result) {
+bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, EventLogger* event_logger = nullptr) {
     if (out_result == nullptr) {
         return false;
     }
@@ -299,11 +445,19 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result) 
     if (!report_fits_error("fits_create_file(source)", status)) {
         return false;
     }
+    if (event_logger != nullptr &&
+        !event_logger->log("create", options.label, options.source_path, "source", -1, -1,
+                           "fits_create_file(source)")) {
+        close_with_timing(source_writer, "fits_close_file(source-abort)", out_result, event_logger,
+                          options.label, options.source_path, "source");
+        return false;
+    }
 
     long naxes[2] = {options.width, options.height};
     fits_create_img(source_writer, LONG_IMG, 2, naxes, &status);
     if (!report_fits_error("fits_create_img(source)", status)) {
-        close_with_timing(source_writer, "fits_close_file(source-abort)", out_result);
+        close_with_timing(source_writer, "fits_close_file(source-abort)", out_result, event_logger,
+                          options.label, options.source_path, "source");
         return false;
     }
 
@@ -314,16 +468,26 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result) 
         long fpixel[2] = {1, y + 1};
         fits_write_pix(source_writer, TINT, fpixel, options.width, row.data(), &status);
         if (!report_fits_error("fits_write_pix(source)", status)) {
-            close_with_timing(source_writer, "fits_close_file(source-abort)", out_result);
+            close_with_timing(source_writer, "fits_close_file(source-abort)", out_result, event_logger,
+                              options.label, options.source_path, "source");
             return false;
         }
-        if (!maybe_flush(source_writer, options.flush_interval_rows, y + 1, out_result)) {
-            close_with_timing(source_writer, "fits_close_file(source-abort)", out_result);
+        if (event_logger != nullptr &&
+            !event_logger->log("write_row", options.label, options.source_path, "source", y + 1, options.width)) {
+            close_with_timing(source_writer, "fits_close_file(source-abort)", out_result, event_logger,
+                              options.label, options.source_path, "source");
+            return false;
+        }
+        if (!maybe_flush(source_writer, options.flush_interval_rows, y + 1, out_result, event_logger,
+                         options.label, options.source_path, "source")) {
+            close_with_timing(source_writer, "fits_close_file(source-abort)", out_result, event_logger,
+                              options.label, options.source_path, "source");
             return false;
         }
     }
 
-    if (!close_with_timing(source_writer, "fits_close_file(source)", out_result)) {
+    if (!close_with_timing(source_writer, "fits_close_file(source)", out_result, event_logger,
+                           options.label, options.source_path, "source")) {
         return false;
     }
     source_writer = nullptr;
@@ -333,19 +497,38 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result) 
     if (!report_fits_error("fits_open_file(source)", status)) {
         return false;
     }
+    if (event_logger != nullptr &&
+        !event_logger->log("open", options.label, options.source_path, "source", -1, -1,
+                           "fits_open_file(source)")) {
+        close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
+                          options.label, options.source_path, "source");
+        return false;
+    }
     out_result->source_reopen_ok = true;
 
     if (!options.skip_transform_write) {
         std::string transformed_create_spec = make_create_spec(options.transformed_path);
         fits_create_file(&transformed_writer, transformed_create_spec.c_str(), &status);
         if (!report_fits_error("fits_create_file(transform)", status)) {
-            close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result);
+            close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
+                              options.label, options.source_path, "source");
+            return false;
+        }
+        if (event_logger != nullptr &&
+            !event_logger->log("create", options.label, options.transformed_path, "transform", -1, -1,
+                               "fits_create_file(transform)")) {
+            close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
+                              options.label, options.source_path, "source");
+            close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result, event_logger,
+                              options.label, options.transformed_path, "transform");
             return false;
         }
         fits_create_img(transformed_writer, LONG_IMG, 2, naxes, &status);
         if (!report_fits_error("fits_create_img(transform)", status)) {
-            close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result);
-            close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result);
+            close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
+                              options.label, options.source_path, "source");
+            close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result, event_logger,
+                              options.label, options.transformed_path, "transform");
             return false;
         }
     }
@@ -357,9 +540,11 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result) 
         long fpixel[2] = {1, y + 1};
         fits_read_pix(source_reader, TINT, fpixel, options.width, nullptr, row.data(), &anynul, &status);
         if (!report_fits_error("fits_read_pix(source)", status)) {
-            close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result);
+            close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
+                              options.label, options.source_path, "source");
             if (transformed_writer != nullptr) {
-                close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result);
+                close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result, event_logger,
+                                  options.label, options.transformed_path, "transform");
             }
             return false;
         }
@@ -371,13 +556,27 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result) 
         if (!options.skip_transform_write) {
             fits_write_pix(transformed_writer, TINT, fpixel, options.width, row.data(), &status);
             if (!report_fits_error("fits_write_pix(transform)", status)) {
-                close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result);
-                close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result);
+                close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
+                                  options.label, options.source_path, "source");
+                close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result, event_logger,
+                                  options.label, options.transformed_path, "transform");
                 return false;
             }
-            if (!maybe_flush(transformed_writer, options.flush_interval_rows, y + 1, out_result)) {
-                close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result);
-                close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result);
+            if (event_logger != nullptr &&
+                !event_logger->log("write_row", options.label, options.transformed_path, "transform", y + 1,
+                                   options.width)) {
+                close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
+                                  options.label, options.source_path, "source");
+                close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result, event_logger,
+                                  options.label, options.transformed_path, "transform");
+                return false;
+            }
+            if (!maybe_flush(transformed_writer, options.flush_interval_rows, y + 1, out_result, event_logger,
+                             options.label, options.transformed_path, "transform")) {
+                close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
+                                  options.label, options.source_path, "source");
+                close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result, event_logger,
+                                  options.label, options.transformed_path, "transform");
                 return false;
             }
         }
@@ -385,20 +584,23 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result) 
     out_result->checksum = checksum;
     out_result->read_transform_seconds = std::chrono::duration<double>(Clock::now() - read_transform_start).count();
 
-    if (!close_with_timing(source_reader, "fits_close_file(source-read)", out_result)) {
+    if (!close_with_timing(source_reader, "fits_close_file(source-read)", out_result, event_logger,
+                           options.label, options.source_path, "source")) {
         if (transformed_writer != nullptr) {
-            close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result);
+            close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result, event_logger,
+                              options.label, options.transformed_path, "transform");
         }
         return false;
     }
     source_reader = nullptr;
 
     if (!options.skip_transform_write) {
-        if (!close_with_timing(transformed_writer, "fits_close_file(transform)", out_result)) {
+        if (!close_with_timing(transformed_writer, "fits_close_file(transform)", out_result, event_logger,
+                               options.label, options.transformed_path, "transform")) {
             return false;
         }
         transformed_writer = nullptr;
-        if (!verify_transformed_output(options, out_result)) {
+        if (!verify_transformed_output(options, out_result, event_logger)) {
             return false;
         }
     } else {
@@ -466,6 +668,7 @@ bool run_legacy_compare(int argc, char** argv) {
         .label = "NativeDisk",
         .source_path = native_source,
         .transformed_path = with_suffix(native_source, ".xform.fits"),
+        .event_log_path = "",
         .width = kDefaultImageWidth,
         .height = kDefaultImageHeight,
         .flush_interval_rows = 0,
@@ -475,6 +678,7 @@ bool run_legacy_compare(int argc, char** argv) {
         .label = "Tachyon",
         .source_path = tachyon_source,
         .transformed_path = with_suffix(tachyon_source, ".xform.fits"),
+        .event_log_path = "",
         .width = kDefaultImageWidth,
         .height = kDefaultImageHeight,
         .flush_interval_rows = 0,
@@ -521,8 +725,18 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    EventLogger event_logger;
+    EventLogger* event_logger_ptr = nullptr;
+    if (!options.event_log_path.empty()) {
+        if (!event_logger.open(options.event_log_path)) {
+            std::cerr << "[FITS-Bench] failed to open event log: " << options.event_log_path << std::endl;
+            return 1;
+        }
+        event_logger_ptr = &event_logger;
+    }
+
     BenchResult result;
-    if (!run_single_case(options, &result)) {
+    if (!run_single_case(options, &result, event_logger_ptr)) {
         return 1;
     }
     print_result_line(options, result);
