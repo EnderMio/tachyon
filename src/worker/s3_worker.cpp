@@ -61,6 +61,23 @@
 
 std::atomic<bool> g_running{true};
 std::atomic<uint64_t> g_bench_q3_backpressure_notify_open_total{0};
+std::atomic<uint64_t> g_bench_q3_backpressure_enter_throttled_total{0};
+std::atomic<uint64_t> g_bench_q3_backpressure_exit_throttled_total{0};
+std::atomic<uint64_t> g_bench_q3_backpressure_wait_wakeup_total{0};
+std::atomic<uint64_t> g_bench_q3_backpressure_wait_timeout_total{0};
+std::atomic<uint64_t> g_bench_q3_event_write_total{0};
+std::atomic<uint64_t> g_bench_q3_event_read_miss_total{0};
+std::atomic<uint64_t> g_bench_q3_event_fsync_total{0};
+std::atomic<uint64_t> g_bench_q3_event_close_total{0};
+
+struct BenchQ3BackpressureObserverState {
+    std::mutex mutex;
+    bool initialized = false;
+    BackpressureGateState last_gate_state = BackpressureGateState::DISABLED;
+    uint32_t last_wakeup_seq = 0;
+};
+
+BenchQ3BackpressureObserverState g_bench_q3_backpressure_observer_state;
 
 void signal_handler(int) {
     g_running.store(false, std::memory_order_relaxed);
@@ -597,10 +614,24 @@ struct BenchQ3MechanismSnapshot {
     uint64_t mpu_queue_inflight = 0;
     uint64_t mpu_queue_pending_peak = 0;
     uint64_t mpu_queue_inflight_peak = 0;
+    uint64_t mpu_queue_depth_samples = 0;
+    uint64_t mpu_queue_depth_sum = 0;
+    uint64_t mpu_queue_depth_nonzero_samples = 0;
+    uint64_t mpu_queue_depth_ge_2_samples = 0;
+    uint64_t mpu_queue_depth_ge_4_samples = 0;
+    uint64_t mpu_queue_depth_peak = 0;
     uint32_t backpressure_high_pages = 0;
     uint32_t backpressure_low_pages = 0;
     const char* backpressure_gate_state = "DISABLED";
     uint64_t backpressure_notify_open_total = 0;
+    uint64_t backpressure_enter_throttled_total = 0;
+    uint64_t backpressure_exit_throttled_total = 0;
+    uint64_t backpressure_wait_wakeup_total = 0;
+    uint64_t backpressure_wait_timeout_total = 0;
+    uint64_t event_write_total = 0;
+    uint64_t event_read_miss_total = 0;
+    uint64_t event_fsync_total = 0;
+    uint64_t event_close_total = 0;
 };
 
 struct BackgroundFlushPoolStats {
@@ -608,7 +639,80 @@ struct BackgroundFlushPoolStats {
     uint64_t inflight = 0;
     uint64_t pending_peak = 0;
     uint64_t inflight_peak = 0;
+    uint64_t depth_samples = 0;
+    uint64_t depth_sum = 0;
+    uint64_t depth_nonzero_samples = 0;
+    uint64_t depth_ge_2_samples = 0;
+    uint64_t depth_ge_4_samples = 0;
+    uint64_t depth_peak = 0;
 };
+
+void record_bench_q3_event(EventType type) {
+    switch (type) {
+        case EventType::WRITE_PAGE:
+            g_bench_q3_event_write_total.fetch_add(1, std::memory_order_acq_rel);
+            break;
+        case EventType::READ_MISS:
+            g_bench_q3_event_read_miss_total.fetch_add(1, std::memory_order_acq_rel);
+            break;
+        case EventType::FSYNC:
+            g_bench_q3_event_fsync_total.fetch_add(1, std::memory_order_acq_rel);
+            break;
+        case EventType::FILE_CLOSE:
+            g_bench_q3_event_close_total.fetch_add(1, std::memory_order_acq_rel);
+            break;
+        default:
+            break;
+    }
+}
+
+void initialize_bench_q3_backpressure_observer(const SuperBlock* sb) {
+    std::lock_guard<std::mutex> guard(g_bench_q3_backpressure_observer_state.mutex);
+    g_bench_q3_backpressure_observer_state.initialized = true;
+    if (!sb) {
+        g_bench_q3_backpressure_observer_state.last_gate_state = BackpressureGateState::DISABLED;
+        g_bench_q3_backpressure_observer_state.last_wakeup_seq = 0;
+        return;
+    }
+
+    const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
+    g_bench_q3_backpressure_observer_state.last_gate_state = snapshot.gate_state;
+    g_bench_q3_backpressure_observer_state.last_wakeup_seq = read_backpressure_wakeup_seq(sb);
+}
+
+void observe_bench_q3_backpressure(const SuperBlock* sb) {
+    if (!sb) {
+        return;
+    }
+
+    const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
+    const uint32_t wakeup_seq = read_backpressure_wakeup_seq(sb);
+
+    std::lock_guard<std::mutex> guard(g_bench_q3_backpressure_observer_state.mutex);
+    if (!g_bench_q3_backpressure_observer_state.initialized) {
+        g_bench_q3_backpressure_observer_state.initialized = true;
+        g_bench_q3_backpressure_observer_state.last_gate_state = snapshot.gate_state;
+        g_bench_q3_backpressure_observer_state.last_wakeup_seq = wakeup_seq;
+        return;
+    }
+
+    if (snapshot.gate_state != g_bench_q3_backpressure_observer_state.last_gate_state) {
+        if (snapshot.gate_state == BackpressureGateState::THROTTLED) {
+            g_bench_q3_backpressure_enter_throttled_total.fetch_add(1, std::memory_order_acq_rel);
+        } else if (g_bench_q3_backpressure_observer_state.last_gate_state == BackpressureGateState::THROTTLED &&
+                   snapshot.gate_state == BackpressureGateState::OPEN) {
+            g_bench_q3_backpressure_exit_throttled_total.fetch_add(1, std::memory_order_acq_rel);
+        }
+        g_bench_q3_backpressure_observer_state.last_gate_state = snapshot.gate_state;
+    }
+
+    const uint64_t wakeup_delta =
+        static_cast<uint64_t>(static_cast<uint32_t>(wakeup_seq - g_bench_q3_backpressure_observer_state.last_wakeup_seq));
+    if (wakeup_delta != 0) {
+        g_bench_q3_backpressure_wait_wakeup_total.fetch_add(wakeup_delta, std::memory_order_acq_rel);
+        g_bench_q3_backpressure_observer_state.last_wakeup_seq = wakeup_seq;
+    }
+}
 
 int bench_q3_retry_max() {
     return std::max(0, g_worker_runtime_tuning.upload_retry_count.value - 1);
@@ -660,10 +764,24 @@ void emit_bench_q3_v1(std::ostream& os,
        << " mpu_queue_inflight=" << mechanism.mpu_queue_inflight
        << " mpu_queue_pending_peak=" << mechanism.mpu_queue_pending_peak
        << " mpu_queue_inflight_peak=" << mechanism.mpu_queue_inflight_peak
+       << " mpu_queue_depth_samples=" << mechanism.mpu_queue_depth_samples
+       << " mpu_queue_depth_sum=" << mechanism.mpu_queue_depth_sum
+       << " mpu_queue_depth_nonzero_samples=" << mechanism.mpu_queue_depth_nonzero_samples
+       << " mpu_queue_depth_ge_2_samples=" << mechanism.mpu_queue_depth_ge_2_samples
+       << " mpu_queue_depth_ge_4_samples=" << mechanism.mpu_queue_depth_ge_4_samples
+       << " mpu_queue_depth_peak=" << mechanism.mpu_queue_depth_peak
        << " backpressure_gate_state=" << (mechanism.backpressure_gate_state ? mechanism.backpressure_gate_state : "DISABLED")
        << " backpressure_high_pages=" << mechanism.backpressure_high_pages
        << " backpressure_low_pages=" << mechanism.backpressure_low_pages
        << " backpressure_notify_open_total=" << mechanism.backpressure_notify_open_total
+       << " backpressure_enter_throttled_total=" << mechanism.backpressure_enter_throttled_total
+       << " backpressure_exit_throttled_total=" << mechanism.backpressure_exit_throttled_total
+       << " backpressure_wait_wakeup_total=" << mechanism.backpressure_wait_wakeup_total
+       << " backpressure_wait_timeout_total=" << mechanism.backpressure_wait_timeout_total
+       << " event_write_total=" << mechanism.event_write_total
+       << " event_read_miss_total=" << mechanism.event_read_miss_total
+       << " event_fsync_total=" << mechanism.event_fsync_total
+       << " event_close_total=" << mechanism.event_close_total
        << std::endl;
 }
 
@@ -764,6 +882,7 @@ public:
 
     BackgroundFlushPool(size_t thread_count, FlushTaskHandler handler)
         : handler_(std::move(handler)) {
+        record_queue_depth_sample_unlocked();
         const size_t actual_threads = std::max<size_t>(1, thread_count);
         workers_.reserve(actual_threads);
         for (size_t i = 0; i < actual_threads; ++i) {
@@ -796,6 +915,7 @@ public:
         pending_by_meta_[task.meta_offset]++;
         pending_total_++;
         pending_peak_ = std::max<uint64_t>(pending_peak_, pending_total_);
+        record_queue_depth_sample_unlocked();
         cv_.notify_one();
         return true;
     }
@@ -807,6 +927,12 @@ public:
             inflight_total_,
             pending_peak_,
             inflight_peak_,
+            queue_depth_samples_,
+            queue_depth_sum_,
+            queue_depth_nonzero_samples_,
+            queue_depth_ge_2_samples_,
+            queue_depth_ge_4_samples_,
+            queue_depth_peak_,
         };
     }
 
@@ -863,6 +989,22 @@ private:
         }
     }
 
+    void record_queue_depth_sample_unlocked() {
+        const uint64_t depth = pending_total_ + inflight_total_;
+        queue_depth_samples_++;
+        queue_depth_sum_ += depth;
+        if (depth != 0) {
+            queue_depth_nonzero_samples_++;
+        }
+        if (depth >= 2) {
+            queue_depth_ge_2_samples_++;
+        }
+        if (depth >= 4) {
+            queue_depth_ge_4_samples_++;
+        }
+        queue_depth_peak_ = std::max<uint64_t>(queue_depth_peak_, depth);
+    }
+
     void worker_loop() {
         while (true) {
             PageFlushTask task{};
@@ -899,6 +1041,7 @@ private:
                 if (inflight_total_ > 0) {
                     inflight_total_--;
                 }
+                record_queue_depth_sample_unlocked();
                 if (get_count_unlocked(pending_by_meta_, task.meta_offset) == 0 &&
                     get_count_unlocked(inflight_by_meta_, task.meta_offset) == 0) {
                     idle_cv_.notify_all();
@@ -920,6 +1063,12 @@ private:
     uint64_t inflight_total_ = 0;
     uint64_t pending_peak_ = 0;
     uint64_t inflight_peak_ = 0;
+    uint64_t queue_depth_samples_ = 0;
+    uint64_t queue_depth_sum_ = 0;
+    uint64_t queue_depth_nonzero_samples_ = 0;
+    uint64_t queue_depth_ge_2_samples_ = 0;
+    uint64_t queue_depth_ge_4_samples_ = 0;
+    uint64_t queue_depth_peak_ = 0;
     bool stopping_ = false;
 };
 
@@ -3211,14 +3360,33 @@ uint32_t read_used_pages_with_allocator_lock(const SuperBlock* sb) {
         snapshot.mpu_queue_inflight = pool_stats.inflight;
         snapshot.mpu_queue_pending_peak = pool_stats.pending_peak;
         snapshot.mpu_queue_inflight_peak = pool_stats.inflight_peak;
+        snapshot.mpu_queue_depth_samples = pool_stats.depth_samples;
+        snapshot.mpu_queue_depth_sum = pool_stats.depth_sum;
+        snapshot.mpu_queue_depth_nonzero_samples = pool_stats.depth_nonzero_samples;
+        snapshot.mpu_queue_depth_ge_2_samples = pool_stats.depth_ge_2_samples;
+        snapshot.mpu_queue_depth_ge_4_samples = pool_stats.depth_ge_4_samples;
+        snapshot.mpu_queue_depth_peak = pool_stats.depth_peak;
     }
 
+    observe_bench_q3_backpressure(sb);
     const BackpressureSnapshot backpressure = read_backpressure_snapshot(sb);
     snapshot.backpressure_high_pages = backpressure.high_watermark_pages;
     snapshot.backpressure_low_pages = backpressure.low_watermark_pages;
     snapshot.backpressure_gate_state = backpressure_gate_state_to_cstr(backpressure.gate_state);
     snapshot.backpressure_notify_open_total =
         g_bench_q3_backpressure_notify_open_total.load(std::memory_order_acquire);
+    snapshot.backpressure_enter_throttled_total =
+        g_bench_q3_backpressure_enter_throttled_total.load(std::memory_order_acquire);
+    snapshot.backpressure_exit_throttled_total =
+        g_bench_q3_backpressure_exit_throttled_total.load(std::memory_order_acquire);
+    snapshot.backpressure_wait_wakeup_total =
+        g_bench_q3_backpressure_wait_wakeup_total.load(std::memory_order_acquire);
+    snapshot.backpressure_wait_timeout_total =
+        g_bench_q3_backpressure_wait_timeout_total.load(std::memory_order_acquire);
+    snapshot.event_write_total = g_bench_q3_event_write_total.load(std::memory_order_acquire);
+    snapshot.event_read_miss_total = g_bench_q3_event_read_miss_total.load(std::memory_order_acquire);
+    snapshot.event_fsync_total = g_bench_q3_event_fsync_total.load(std::memory_order_acquire);
+    snapshot.event_close_total = g_bench_q3_event_close_total.load(std::memory_order_acquire);
     return snapshot;
 }
 
@@ -3875,6 +4043,7 @@ void run_shm_only_event_loop(SharedMemoryManager& shm, SuperBlock* sb) {
         }
 
         const EventType type = evt.type.load(std::memory_order_relaxed);
+        record_bench_q3_event(type);
         if (type == EventType::FSYNC) {
             const uint32_t meta_offset = evt.arg1;
             const uint32_t req_seq = evt.arg2;
@@ -3992,6 +4161,7 @@ int main() {
             sb->state.store(SharedMemoryState::READY, std::memory_order_release);
             std::cout << "[Worker] State transitioned to READY. System fully operational." << std::endl;
             std::cout << "[Worker] SHM-only mode ready; S3 disabled." << std::endl;
+            initialize_bench_q3_backpressure_observer(sb);
             run_shm_only_event_loop(shm, sb);
             Aws::ShutdownAPI(options);
             return 0;
@@ -4055,6 +4225,8 @@ int main() {
                       << ", capacity=" << sb->per_file_lock_area_capacity
                       << ")." << std::endl;
         }
+
+        initialize_bench_q3_backpressure_observer(sb);
 
         BackgroundFlushPool* mpu_part_pool_ptr = nullptr;
         BackgroundFlushPool mpu_part_pool(
@@ -4146,6 +4318,7 @@ int main() {
             BufferEvent evt;
             if (sb->ring_buffer.pop(evt)) {
                 const EventType type = evt.type.load(std::memory_order_relaxed);
+                record_bench_q3_event(type);
 
                 if (type == EventType::FSYNC) {
                     const uint32_t meta_offset = evt.arg1;
@@ -4408,6 +4581,7 @@ int main() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
 
+            observe_bench_q3_backpressure(sb);
             const auto now = std::chrono::steady_clock::now();
             if ((now - last_eviction_tick) >= std::chrono::milliseconds(kEvictionTickMs)) {
                 maybe_run_adaptive_eviction(
