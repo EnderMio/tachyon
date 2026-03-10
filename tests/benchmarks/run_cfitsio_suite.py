@@ -53,7 +53,7 @@ RUSAGE_FIELD_NAMES = (
 
 STRACE_CATEGORY_NAMES = ("open", "read", "write", "seek", "fsync", "close")
 STRACE_CATEGORY_FIELD_NAMES = tuple(
-    f"strace_{category}_count" for category in STRACE_CATEGORY_NAMES
+    f"strace_{category}_calls" for category in STRACE_CATEGORY_NAMES
 )
 
 
@@ -119,12 +119,12 @@ class ResultRow:
     strace_capture_status: Optional[str]
     strace_total_calls: Optional[int]
     strace_total_errors: Optional[int]
-    strace_open_count: Optional[int]
-    strace_read_count: Optional[int]
-    strace_write_count: Optional[int]
-    strace_seek_count: Optional[int]
-    strace_fsync_count: Optional[int]
-    strace_close_count: Optional[int]
+    strace_open_calls: Optional[int]
+    strace_read_calls: Optional[int]
+    strace_write_calls: Optional[int]
+    strace_seek_calls: Optional[int]
+    strace_fsync_calls: Optional[int]
+    strace_close_calls: Optional[int]
     status: str
     error: str
     app_user_cpu_seconds: Optional[float] = None
@@ -534,7 +534,7 @@ def strace_category_count(summary: Optional[Dict[str, Any]], category: str) -> O
             candidates.append(nested)
 
     for candidate in candidates:
-        for key in (f"strace_{category}_count", f"{category}_count", category):
+        for key in (f"strace_{category}_calls", f"{category}_count", category):
             value = candidate.get(key)
             if isinstance(value, dict):
                 for nested_key in ("count", "calls", "total_calls"):
@@ -550,7 +550,7 @@ def strace_category_count(summary: Optional[Dict[str, Any]], category: str) -> O
 
 def strace_category_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Optional[int]]:
     return {
-        f"strace_{category}_count": strace_category_count(summary, category)
+        f"strace_{category}_calls": strace_category_count(summary, category)
         for category in STRACE_CATEGORY_NAMES
     }
 
@@ -740,12 +740,12 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_capture_status is None else row.strace_capture_status,
         "" if row.strace_total_calls is None else str(row.strace_total_calls),
         "" if row.strace_total_errors is None else str(row.strace_total_errors),
-        "" if row.strace_open_count is None else str(row.strace_open_count),
-        "" if row.strace_read_count is None else str(row.strace_read_count),
-        "" if row.strace_write_count is None else str(row.strace_write_count),
-        "" if row.strace_seek_count is None else str(row.strace_seek_count),
-        "" if row.strace_fsync_count is None else str(row.strace_fsync_count),
-        "" if row.strace_close_count is None else str(row.strace_close_count),
+        "" if row.strace_open_calls is None else str(row.strace_open_calls),
+        "" if row.strace_read_calls is None else str(row.strace_read_calls),
+        "" if row.strace_write_calls is None else str(row.strace_write_calls),
+        "" if row.strace_seek_calls is None else str(row.strace_seek_calls),
+        "" if row.strace_fsync_calls is None else str(row.strace_fsync_calls),
+        "" if row.strace_close_calls is None else str(row.strace_close_calls),
         row.status,
         row.error,
     ]

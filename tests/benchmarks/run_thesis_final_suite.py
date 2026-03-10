@@ -24,6 +24,20 @@ DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
 BENCH_BLOCK_SIZE_BYTES = 64 * 1024
 DEFAULT_TACHYON_SHM_NAME = "tachyon_shm_pool"
 MAX_TACHYON_SHM_NAME_LEN = 255
+STRACE_CATEGORY_SYSCALLS = {
+    "strace_open_calls": ("open", "openat", "openat2"),
+    "strace_read_calls": ("read", "pread", "pread64", "preadv", "preadv2"),
+    "strace_write_calls": ("write", "pwrite", "pwrite64", "pwritev", "pwritev2"),
+    "strace_seek_calls": ("lseek", "_llseek"),
+    "strace_fsync_calls": ("fsync", "fdatasync"),
+    "strace_close_calls": ("close", "close_range"),
+}
+STRACE_CATEGORY_FIELDS = tuple(STRACE_CATEGORY_SYSCALLS.keys())
+STRACE_RESULT_FIELDS = (
+    "strace_capture_status",
+    "strace_total_calls",
+    "strace_total_errors",
+) + STRACE_CATEGORY_FIELDS
 
 
 @dataclass
@@ -63,6 +77,12 @@ class ResultRow:
     strace_total_calls: Optional[int] = None
     strace_total_errors: Optional[int] = None
     strace_capture_status: Optional[str] = None
+    strace_open_calls: Optional[int] = None
+    strace_read_calls: Optional[int] = None
+    strace_write_calls: Optional[int] = None
+    strace_seek_calls: Optional[int] = None
+    strace_fsync_calls: Optional[int] = None
+    strace_close_calls: Optional[int] = None
 
 
 @dataclass
@@ -414,34 +434,121 @@ def parse_optional_float(parsed: Dict[str, str], key: str) -> Optional[float]:
     return float(value)
 
 
+def strace_result_values(strace_summary: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    values: Dict[str, Any] = {
+        "strace_capture_status": None,
+        "strace_total_calls": None,
+        "strace_total_errors": None,
+    }
+    for field in STRACE_CATEGORY_FIELDS:
+        values[field] = None
+    if strace_summary is None:
+        return values
+
+    values["strace_capture_status"] = strace_summary.get("status")
+    values["strace_total_calls"] = strace_summary.get("total_calls")
+    values["strace_total_errors"] = strace_summary.get("total_errors")
+    for field in STRACE_CATEGORY_FIELDS:
+        values[field] = strace_summary.get(field)
+    return values
+
+
 def parse_strace_summary(path: pathlib.Path) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {
+        "status": "missing",
+        "path": str(path),
+        "total_calls": None,
+        "total_errors": None,
+    }
+    for field in STRACE_CATEGORY_FIELDS:
+        summary[field] = None
+
     if not path.exists():
-        return {"status": "missing"}
+        return summary
 
     lines = [line.rstrip("\n") for line in path.read_text().splitlines() if line.strip()]
     total_calls: Optional[int] = None
     total_errors: Optional[int] = None
+    syscall_counts: Dict[str, int] = {}
+    syscall_errors: Dict[str, int] = {}
     for line in lines:
         parts = line.split()
-        if not parts or parts[-1] != "total":
+        if not parts:
             continue
-        if len(parts) >= 4:
-            try:
-                total_calls = int(parts[3])
-            except ValueError:
-                total_calls = None
-        if len(parts) >= 5:
-            try:
-                total_errors = int(parts[4])
-            except ValueError:
-                total_errors = None
-        break
 
+        if parts[-1] == "total":
+            numeric_fields = parts[:-1]
+            if len(numeric_fields) >= 4:
+                try:
+                    total_calls = int(numeric_fields[3])
+                except ValueError:
+                    total_calls = None
+            if len(numeric_fields) >= 5:
+                try:
+                    total_errors = int(numeric_fields[4])
+                except ValueError:
+                    total_errors = None
+            continue
+
+        numeric_fields = parts[:-1]
+        if len(numeric_fields) < 4:
+            continue
+
+        syscall_name = parts[-1]
+        try:
+            call_count = int(numeric_fields[3])
+        except ValueError:
+            continue
+
+        error_count = 0
+        if len(numeric_fields) >= 5:
+            try:
+                error_count = int(numeric_fields[4])
+            except ValueError:
+                error_count = 0
+
+        syscall_counts[syscall_name] = syscall_counts.get(syscall_name, 0) + call_count
+        syscall_errors[syscall_name] = syscall_errors.get(syscall_name, 0) + error_count
+
+    if total_calls is None and syscall_counts:
+        total_calls = sum(syscall_counts.values())
+    if total_errors is None and syscall_errors:
+        total_errors = sum(syscall_errors.values())
+
+    summary["status"] = "ok" if total_calls is not None else "unparsed"
+    summary["total_calls"] = total_calls
+    summary["total_errors"] = total_errors
+    if syscall_counts:
+        for field, syscall_names in STRACE_CATEGORY_SYSCALLS.items():
+            summary[field] = sum(syscall_counts.get(syscall_name, 0) for syscall_name in syscall_names)
+    elif total_calls is not None:
+        for field in STRACE_CATEGORY_FIELDS:
+            summary[field] = 0
+    return summary
+
+
+def null_result_metric_fields() -> Dict[str, Any]:
     return {
-        "status": "ok" if total_calls is not None else "unparsed",
-        "path": str(path),
-        "total_calls": total_calls,
-        "total_errors": total_errors,
+        "elapsed_seconds": None,
+        "transfer_bytes": None,
+        "throughput_mib_per_s": None,
+        "checksum": None,
+        "write_ops": None,
+        "read_ops": None,
+        "fsync_count": None,
+        "write_seconds": None,
+        "read_seconds": None,
+        "barrier_seconds": None,
+        "close_seconds": None,
+        "write_p50_us": None,
+        "write_p95_us": None,
+        "write_p99_us": None,
+        "read_p50_us": None,
+        "read_p95_us": None,
+        "read_p99_us": None,
+        "fsync_p50_us": None,
+        "fsync_p95_us": None,
+        "fsync_p99_us": None,
     }
 
 
@@ -599,6 +706,7 @@ def run_single(
                     workload=workload,
                     total_bytes=total_bytes,
                     fsync_interval_ops=fsync_interval_ops,
+                    **null_result_metric_fields(),
                     status="failed",
                     error=error,
                 )
@@ -647,20 +755,20 @@ def run_single(
             strace_summary = parse_strace_summary(strace_log)
 
         parsed = parse_result_line(proc.stdout)
-        if parsed:
-            write_json(
-                metrics_log,
-                {
-                    "backend": backend,
-                    "workload": workload,
-                    "shm_name": worker_shm_name,
-                    "total_bytes": total_bytes,
-                    "fsync_interval_ops": fsync_interval_ops,
-                    "skip_final_fsync": skip_final_fsync,
-                    "parsed_result": parsed,
-                    "strace_summary": strace_summary,
-                },
-            )
+        write_json(
+            metrics_log,
+            {
+                "backend": backend,
+                "workload": workload,
+                "shm_name": worker_shm_name,
+                "total_bytes": total_bytes,
+                "fsync_interval_ops": fsync_interval_ops,
+                "skip_final_fsync": skip_final_fsync,
+                "parsed_result": parsed,
+                "strace_summary": strace_summary,
+                **strace_result_values(strace_summary),
+            },
+        )
         if proc.returncode != 0:
             error = f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}"
             return ResultRow(
@@ -669,11 +777,10 @@ def run_single(
                 workload=workload,
                 total_bytes=total_bytes,
                 fsync_interval_ops=fsync_interval_ops,
+                **null_result_metric_fields(),
                 fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
                 final_fsync_enabled=0 if skip_final_fsync else 1,
-                strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
-                strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
-                strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+                **strace_result_values(strace_summary),
                 status="failed",
                 error=error,
             )
@@ -685,11 +792,10 @@ def run_single(
                 workload=workload,
                 total_bytes=total_bytes,
                 fsync_interval_ops=fsync_interval_ops,
+                **null_result_metric_fields(),
                 fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
                 final_fsync_enabled=0 if skip_final_fsync else 1,
-                strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
-                strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
-                strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+                **strace_result_values(strace_summary),
                 status="failed",
                 error=error,
             )
@@ -745,9 +851,7 @@ def run_single(
                 parsed,
                 "write_stage_throughput_mib_per_s",
             ),
-            strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
-            strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
-            strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+            **strace_result_values(strace_summary),
         )
     except Exception as exc:  # pylint: disable=broad-except
         write_case_log(stderr_log, f"{exc}\n")
@@ -757,11 +861,10 @@ def run_single(
             workload=workload,
             total_bytes=total_bytes,
             fsync_interval_ops=fsync_interval_ops,
+            **null_result_metric_fields(),
             fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
             final_fsync_enabled=0 if skip_final_fsync else 1,
-            strace_capture_status=None if strace_summary is None else strace_summary.get("status"),
-            strace_total_calls=None if strace_summary is None else strace_summary.get("total_calls"),
-            strace_total_errors=None if strace_summary is None else strace_summary.get("total_errors"),
+            **strace_result_values(strace_summary),
             status="failed",
             error=str(exc),
         )
@@ -812,93 +915,101 @@ def build_dry_run_rows(
     return rows
 
 
+def result_columns() -> List[str]:
+    return [
+        "timestamp_utc",
+        "backend",
+        "workload",
+        "total_bytes",
+        "fsync_interval_ops",
+        "fsync_interval_bytes",
+        "elapsed_seconds",
+        "transfer_bytes",
+        "logical_write_bytes",
+        "throughput_mib_per_s",
+        "application_write_throughput_mib_per_s",
+        "write_stage_throughput_mib_per_s",
+        "checksum",
+        "write_ops",
+        "read_ops",
+        "fsync_count",
+        "final_fsync_enabled",
+        *STRACE_RESULT_FIELDS,
+        "write_seconds",
+        "read_seconds",
+        "barrier_seconds",
+        "close_seconds",
+        "write_p50_us",
+        "write_p95_us",
+        "write_p99_us",
+        "read_p50_us",
+        "read_p95_us",
+        "read_p99_us",
+        "fsync_p50_us",
+        "fsync_p95_us",
+        "fsync_p99_us",
+        "status",
+        "error",
+    ]
+
+
+def row_to_csv(row: ResultRow) -> List[Any]:
+    return [
+        row.timestamp_utc,
+        row.backend,
+        row.workload,
+        row.total_bytes,
+        "" if row.fsync_interval_ops is None else str(row.fsync_interval_ops),
+        "" if row.fsync_interval_bytes is None else str(row.fsync_interval_bytes),
+        "" if row.elapsed_seconds is None else f"{row.elapsed_seconds:.6f}",
+        "" if row.transfer_bytes is None else str(row.transfer_bytes),
+        "" if row.logical_write_bytes is None else str(row.logical_write_bytes),
+        "" if row.throughput_mib_per_s is None else f"{row.throughput_mib_per_s:.6f}",
+        ""
+        if row.application_write_throughput_mib_per_s is None
+        else f"{row.application_write_throughput_mib_per_s:.6f}",
+        ""
+        if row.write_stage_throughput_mib_per_s is None
+        else f"{row.write_stage_throughput_mib_per_s:.6f}",
+        "" if row.checksum is None else str(row.checksum),
+        "" if row.write_ops is None else str(row.write_ops),
+        "" if row.read_ops is None else str(row.read_ops),
+        "" if row.fsync_count is None else str(row.fsync_count),
+        "" if row.final_fsync_enabled is None else str(row.final_fsync_enabled),
+        "" if row.strace_capture_status is None else row.strace_capture_status,
+        "" if row.strace_total_calls is None else str(row.strace_total_calls),
+        "" if row.strace_total_errors is None else str(row.strace_total_errors),
+        "" if row.strace_open_calls is None else str(row.strace_open_calls),
+        "" if row.strace_read_calls is None else str(row.strace_read_calls),
+        "" if row.strace_write_calls is None else str(row.strace_write_calls),
+        "" if row.strace_seek_calls is None else str(row.strace_seek_calls),
+        "" if row.strace_fsync_calls is None else str(row.strace_fsync_calls),
+        "" if row.strace_close_calls is None else str(row.strace_close_calls),
+        "" if row.write_seconds is None else f"{row.write_seconds:.6f}",
+        "" if row.read_seconds is None else f"{row.read_seconds:.6f}",
+        "" if row.barrier_seconds is None else f"{row.barrier_seconds:.6f}",
+        "" if row.close_seconds is None else f"{row.close_seconds:.6f}",
+        "" if row.write_p50_us is None else f"{row.write_p50_us:.3f}",
+        "" if row.write_p95_us is None else f"{row.write_p95_us:.3f}",
+        "" if row.write_p99_us is None else f"{row.write_p99_us:.3f}",
+        "" if row.read_p50_us is None else f"{row.read_p50_us:.3f}",
+        "" if row.read_p95_us is None else f"{row.read_p95_us:.3f}",
+        "" if row.read_p99_us is None else f"{row.read_p99_us:.3f}",
+        "" if row.fsync_p50_us is None else f"{row.fsync_p50_us:.3f}",
+        "" if row.fsync_p95_us is None else f"{row.fsync_p95_us:.3f}",
+        "" if row.fsync_p99_us is None else f"{row.fsync_p99_us:.3f}",
+        row.status,
+        row.error,
+    ]
+
+
 def write_csv(output_path: pathlib.Path, rows: List[ResultRow]) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", newline="") as fp:
         writer = csv.writer(fp)
-        writer.writerow(
-            [
-                "timestamp_utc",
-                "backend",
-                "workload",
-                "total_bytes",
-                "fsync_interval_ops",
-                "fsync_interval_bytes",
-                "elapsed_seconds",
-                "transfer_bytes",
-                "logical_write_bytes",
-                "throughput_mib_per_s",
-                "application_write_throughput_mib_per_s",
-                "write_stage_throughput_mib_per_s",
-                "checksum",
-                "write_ops",
-                "read_ops",
-                "fsync_count",
-                "final_fsync_enabled",
-                "strace_capture_status",
-                "strace_total_calls",
-                "strace_total_errors",
-                "write_seconds",
-                "read_seconds",
-                "barrier_seconds",
-                "close_seconds",
-                "write_p50_us",
-                "write_p95_us",
-                "write_p99_us",
-                "read_p50_us",
-                "read_p95_us",
-                "read_p99_us",
-                "fsync_p50_us",
-                "fsync_p95_us",
-                "fsync_p99_us",
-                "status",
-                "error",
-            ]
-        )
+        writer.writerow(result_columns())
         for row in rows:
-            writer.writerow(
-                [
-                    row.timestamp_utc,
-                    row.backend,
-                    row.workload,
-                    row.total_bytes,
-                    "" if row.fsync_interval_ops is None else str(row.fsync_interval_ops),
-                    "" if row.fsync_interval_bytes is None else str(row.fsync_interval_bytes),
-                    "" if row.elapsed_seconds is None else f"{row.elapsed_seconds:.6f}",
-                    "" if row.transfer_bytes is None else str(row.transfer_bytes),
-                    "" if row.logical_write_bytes is None else str(row.logical_write_bytes),
-                    "" if row.throughput_mib_per_s is None else f"{row.throughput_mib_per_s:.6f}",
-                    ""
-                    if row.application_write_throughput_mib_per_s is None
-                    else f"{row.application_write_throughput_mib_per_s:.6f}",
-                    ""
-                    if row.write_stage_throughput_mib_per_s is None
-                    else f"{row.write_stage_throughput_mib_per_s:.6f}",
-                    "" if row.checksum is None else str(row.checksum),
-                    "" if row.write_ops is None else str(row.write_ops),
-                    "" if row.read_ops is None else str(row.read_ops),
-                    "" if row.fsync_count is None else str(row.fsync_count),
-                    "" if row.final_fsync_enabled is None else str(row.final_fsync_enabled),
-                    "" if row.strace_capture_status is None else row.strace_capture_status,
-                    "" if row.strace_total_calls is None else str(row.strace_total_calls),
-                    "" if row.strace_total_errors is None else str(row.strace_total_errors),
-                    "" if row.write_seconds is None else f"{row.write_seconds:.6f}",
-                    "" if row.read_seconds is None else f"{row.read_seconds:.6f}",
-                    "" if row.barrier_seconds is None else f"{row.barrier_seconds:.6f}",
-                    "" if row.close_seconds is None else f"{row.close_seconds:.6f}",
-                    "" if row.write_p50_us is None else f"{row.write_p50_us:.3f}",
-                    "" if row.write_p95_us is None else f"{row.write_p95_us:.3f}",
-                    "" if row.write_p99_us is None else f"{row.write_p99_us:.3f}",
-                    "" if row.read_p50_us is None else f"{row.read_p50_us:.3f}",
-                    "" if row.read_p95_us is None else f"{row.read_p95_us:.3f}",
-                    "" if row.read_p99_us is None else f"{row.read_p99_us:.3f}",
-                    "" if row.fsync_p50_us is None else f"{row.fsync_p50_us:.3f}",
-                    "" if row.fsync_p95_us is None else f"{row.fsync_p95_us:.3f}",
-                    "" if row.fsync_p99_us is None else f"{row.fsync_p99_us:.3f}",
-                    row.status,
-                    row.error,
-                ]
-            )
+            writer.writerow(row_to_csv(row))
 
 
 def maybe_write_legacy_csv(output_path: Optional[pathlib.Path], rows: List[ResultRow], canonical_csv: pathlib.Path) -> None:
@@ -949,43 +1060,7 @@ def write_manifest(
         "bench_bin_exists": bench_bin.exists(),
         "backends": list(backends),
         "workloads": list(workloads),
-        "result_columns": [
-            "timestamp_utc",
-            "backend",
-            "workload",
-            "total_bytes",
-            "fsync_interval_ops",
-            "fsync_interval_bytes",
-            "elapsed_seconds",
-            "transfer_bytes",
-            "logical_write_bytes",
-            "throughput_mib_per_s",
-            "application_write_throughput_mib_per_s",
-            "write_stage_throughput_mib_per_s",
-            "checksum",
-            "write_ops",
-            "read_ops",
-            "fsync_count",
-            "final_fsync_enabled",
-            "strace_capture_status",
-            "strace_total_calls",
-            "strace_total_errors",
-            "write_seconds",
-            "read_seconds",
-            "barrier_seconds",
-            "close_seconds",
-            "write_p50_us",
-            "write_p95_us",
-            "write_p99_us",
-            "read_p50_us",
-            "read_p95_us",
-            "read_p99_us",
-            "fsync_p50_us",
-            "fsync_p95_us",
-            "fsync_p99_us",
-            "status",
-            "error",
-        ],
+        "result_columns": result_columns(),
         "planned_cases": planned_cases(backends, workloads),
         "total_cases": len(rows),
         "failed_cases": sum(1 for row in rows if row.status == "failed"),
