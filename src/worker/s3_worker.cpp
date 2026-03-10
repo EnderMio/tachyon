@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <functional>
 #include <cstring>
+#include <iomanip>
 #include <mutex>
 #include <queue>
 #include <unordered_map>
@@ -574,6 +575,60 @@ void emit_obs_v1(std::ostream& os,
        << std::endl;
 }
 
+struct BenchQ3UploadCounters {
+    uint64_t put_object_requests = 0;
+    uint64_t create_multipart_upload_requests = 0;
+    uint64_t upload_part_requests = 0;
+    uint64_t complete_multipart_upload_requests = 0;
+    uint64_t abort_multipart_upload_requests = 0;
+    uint64_t logical_dirty_bytes = 0;
+    int retry_max = 0;
+    int retries_triggered = 0;
+};
+
+int bench_q3_retry_max() {
+    return std::max(0, g_worker_runtime_tuning.upload_retry_count.value - 1);
+}
+
+std::string format_bench_q3_write_amplification(uint64_t logical_dirty_bytes, uint64_t upload_bytes) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(6)
+       << ((logical_dirty_bytes == 0)
+               ? 0.0
+               : (static_cast<double>(upload_bytes) / static_cast<double>(logical_dirty_bytes)));
+    return os.str();
+}
+
+void emit_bench_q3_v1(std::ostream& os,
+                      const char* reason_tag,
+                      const char* result,
+                      const char* mode,
+                      const Aws::String& key_name,
+                      uint32_t meta_offset,
+                      bool finalize_upload,
+                      const BenchQ3UploadCounters& counters,
+                      uint64_t upload_bytes) {
+    os << "bench_q3_v1"
+       << " reason_tag=" << (reason_tag ? reason_tag : "UNKNOWN")
+       << " result=" << (result ? result : "unknown")
+       << " mode=" << (mode ? mode : "unknown")
+       << " key=" << sanitize_obs_value(key_name.c_str())
+       << " meta_offset=" << meta_offset
+       << " finalize_upload=" << (finalize_upload ? 1 : 0)
+       << " put_object_requests=" << counters.put_object_requests
+       << " create_multipart_upload_requests=" << counters.create_multipart_upload_requests
+       << " upload_part_requests=" << counters.upload_part_requests
+       << " complete_multipart_upload_requests=" << counters.complete_multipart_upload_requests
+       << " abort_multipart_upload_requests=" << counters.abort_multipart_upload_requests
+       << " logical_dirty_bytes=" << counters.logical_dirty_bytes
+       << " upload_bytes=" << upload_bytes
+       << " write_amplification="
+       << format_bench_q3_write_amplification(counters.logical_dirty_bytes, upload_bytes)
+       << " retry_max=" << counters.retry_max
+       << " retries_triggered=" << counters.retries_triggered
+       << std::endl;
+}
+
 class WorkerAllocatorLockGuard {
 public:
     explicit WorkerAllocatorLockGuard(SpinLock& lock) : lock_(lock) {
@@ -611,9 +666,27 @@ struct MPUState {
     std::vector<uint64_t> uploaded_part_sizes;
     uint64_t successful_upload_parts = 0;
     uint64_t successful_upload_bytes = 0;
+    BenchQ3UploadCounters bench_q3;
     std::mutex mutex;
     std::condition_variable cv;
 };
+
+struct BenchQ3UploadSnapshot {
+    BenchQ3UploadCounters counters;
+    uint64_t upload_bytes = 0;
+};
+
+BenchQ3UploadSnapshot snapshot_bench_q3_upload(const std::shared_ptr<MPUState>& state) {
+    BenchQ3UploadSnapshot snapshot;
+    if (!state) {
+        return snapshot;
+    }
+
+    std::lock_guard<std::mutex> guard(state->mutex);
+    snapshot.counters = state->bench_q3;
+    snapshot.upload_bytes = state->successful_upload_bytes;
+    return snapshot;
+}
 
 struct DirtyPageCommitInfo {
     uint32_t page_offset = TachyonConfig::NULL_OFFSET;
@@ -1154,6 +1227,55 @@ inline bool page_has_unflushed_writes(const Page* page) {
     return write_epoch != committed_epoch;
 }
 
+uint64_t logical_bytes_for_page(const FileMeta* meta, const Page* page, size_t page_size) {
+    if (!meta || !page || page_size == 0 || page->file_offset >= meta->file_size) {
+        return 0;
+    }
+
+    const uint64_t remaining = meta->file_size - page->file_offset;
+    return std::min<uint64_t>(static_cast<uint64_t>(page_size), remaining);
+}
+
+uint64_t compute_file_logical_dirty_bytes(SharedMemoryManager& shm,
+                                          const SuperBlock* sb,
+                                          FileMeta* meta,
+                                          size_t page_size) {
+    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET || meta->file_size == 0) {
+        return 0;
+    }
+
+    uint64_t logical_dirty_bytes = 0;
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during logical dirty-byte scan." << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return logical_dirty_bytes;
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset in logical dirty-byte scan: " << current
+                      << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return logical_dirty_bytes;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page_has_unflushed_writes(page)) {
+            logical_dirty_bytes += logical_bytes_for_page(meta, page, page_size);
+        }
+        current = page->next_offset;
+    }
+
+    return logical_dirty_bytes;
+}
+
 void acknowledge_sync_request(FileMeta* meta, uint32_t req_seq, int ack_errno) {
     if (!meta || req_seq == 0) {
         return;
@@ -1689,6 +1811,7 @@ struct DirtyPartPlan {
     uint32_t part_number = 0;
     uint64_t part_offset = 0;
     uint64_t part_size = 0;
+    uint64_t logical_dirty_bytes = 0;
     std::vector<DirtyPageCommitInfo> dirty_pages;
 };
 
@@ -1747,6 +1870,7 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
                              uint64_t part_size,
                              MPURuntimeContext& mpu_ctx,
                              const char* reason_tag,
+                             BenchQ3UploadCounters* bench_q3_counters,
                              std::shared_ptr<MPUState>* out_state,
                              std::string* err_msg) {
     if (!meta || !out_state) {
@@ -1757,6 +1881,7 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
     if (auto existing = find_active_mpu_state(mpu_ctx, meta_offset)) {
         std::lock_guard<std::mutex> guard(existing->mutex);
         existing->file_size = std::max<uint64_t>(existing->file_size, meta->file_size);
+        existing->bench_q3.retry_max = std::max(existing->bench_q3.retry_max, bench_q3_retry_max());
         if (!ensure_part_trackers_unlocked(
                 *existing,
                 compute_part_count_for_file(existing->file_size, existing->part_size, err_msg),
@@ -1781,6 +1906,11 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
         return false;
     }
 
+    if (bench_q3_counters) {
+        bench_q3_counters->create_multipart_upload_requests++;
+        bench_q3_counters->retry_max = std::max(bench_q3_counters->retry_max, bench_q3_retry_max());
+    }
+
     const auto create_outcome = s3_client.CreateMultipartUpload(create_req);
     if (!create_outcome.IsSuccess()) {
         if (err_msg) {
@@ -1795,6 +1925,10 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
     state->upload_id = create_outcome.GetResult().GetUploadId();
     state->file_size = meta->file_size;
     state->part_size = part_size;
+    state->bench_q3.retry_max = bench_q3_retry_max();
+    if (bench_q3_counters) {
+        state->bench_q3 = *bench_q3_counters;
+    }
 
     const uint32_t part_count = compute_part_count_for_file(meta->file_size, part_size, err_msg);
     {
@@ -1832,6 +1966,7 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
     }
 
     std::unordered_map<uint32_t, size_t> plan_index_by_part;
+    const size_t page_size = TachyonConfig::Get().page_size;
 
     SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
     WorkerAllocatorLockGuard guard(sb_mut->allocator_lock);
@@ -1885,6 +2020,7 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
                 .part_number = part_number,
                 .part_offset = part_offset,
                 .part_size = this_part_size,
+                .logical_dirty_bytes = 0,
                 .dirty_pages = {}
             });
             plan_idx = out_plans.size() - 1;
@@ -1892,6 +2028,7 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
         } else {
             plan_idx = it->second;
         }
+        out_plans[plan_idx].logical_dirty_bytes += logical_bytes_for_page(meta, page, page_size);
         out_plans[plan_idx].dirty_pages.push_back(DirtyPageCommitInfo{
             .page_offset = static_cast<uint32_t>(shm.get_offset(page)),
             .write_epoch = page->write_epoch.load(std::memory_order_acquire)
@@ -1979,6 +2116,7 @@ size_t enqueue_dirty_part_tasks(BackgroundFlushPool* mpu_part_pool,
 
             state->inflight_parts[idx] = true;
             state->pending_parts++;
+            state->bench_q3.logical_dirty_bytes += plan.logical_dirty_bytes;
             should_submit = true;
         }
 
@@ -2008,6 +2146,11 @@ size_t enqueue_dirty_part_tasks(BackgroundFlushPool* mpu_part_pool,
 #endif
             } else {
                 state->pending_parts--;
+            }
+            if (state->bench_q3.logical_dirty_bytes >= plan.logical_dirty_bytes) {
+                state->bench_q3.logical_dirty_bytes -= plan.logical_dirty_bytes;
+            } else {
+                state->bench_q3.logical_dirty_bytes = 0;
             }
             continue;
         }
@@ -2150,6 +2293,10 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
         if (!verify_network_call_outside_allocator_lock("MPU_PART", "UploadPart")) {
             upload_error_message = "UploadPart blocked by allocator_lock guard";
         } else {
+            {
+                std::lock_guard<std::mutex> guard(state->mutex);
+                state->bench_q3.upload_part_requests++;
+            }
             const auto outcome = s3_client.UploadPart(request);
             if (outcome.IsSuccess()) {
                 upload_success = true;
@@ -2235,6 +2382,11 @@ void unregister_active_mpu_state(MPURuntimeContext& mpu_ctx, uint32_t meta_offse
     abort_req.SetKey(state->key);
     abort_req.SetUploadId(state->upload_id);
 
+    {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        state->bench_q3.abort_multipart_upload_requests++;
+    }
+
     auto abort_outcome = s3_client.AbortMultipartUpload(abort_req);
     if (!abort_outcome.IsSuccess()) {
         std::cerr << "[Upload][" << reason_tag << "] AbortMultipartUpload failed for "
@@ -2278,6 +2430,8 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
 
     std::shared_ptr<std::mutex> upload_lock = get_or_create_upload_lock(mpu_ctx, meta_offset);
     std::lock_guard<std::mutex> upload_guard(*upload_lock);
+    BenchQ3UploadCounters local_bench_q3;
+    local_bench_q3.retry_max = bench_q3_retry_max();
 
     PerFileRWLockTable lock_table(shm.get_base());
     const std::string obs_path = meta->filename;
@@ -2302,6 +2456,9 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     const uint64_t file_size = meta->file_size;
     const bool has_active_mpu = static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
     const bool has_dirty_pages = file_has_dirty_pages(shm, sb, meta);
+    const uint64_t logical_dirty_bytes =
+        has_dirty_pages ? compute_file_logical_dirty_bytes(shm, sb, meta, TachyonConfig::Get().page_size) : 0;
+    local_bench_q3.logical_dirty_bytes = logical_dirty_bytes;
     if (!has_dirty_pages && !has_active_mpu) {
         precheck_guard.release();
         return true;
@@ -2324,6 +2481,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         const int retry_limit = g_worker_runtime_tuning.upload_retry_count.value;
         const int retry_base_delay_ms = g_worker_runtime_tuning.upload_retry_base_delay_ms.value;
         for (int attempt = 0; attempt < retry_limit; ++attempt) {
+            local_bench_q3.retries_triggered = attempt;
             if (attempt > 0) {
                 const int backoff_shift = std::min(attempt, 20);
                 const uint64_t scaled_delay_ms =
@@ -2354,8 +2512,20 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 return false;
             }
 
+            local_bench_q3.put_object_requests++;
             auto outcome = s3_client.PutObject(request);
             if (outcome.IsSuccess()) {
+                emit_bench_q3_v1(
+                    std::cout,
+                    reason_tag,
+                    "success",
+                    "put_object",
+                    key_name,
+                    meta_offset,
+                    finalize_upload,
+                    local_bench_q3,
+                    meta->file_size
+                );
                 std::cout << "[Upload][" << reason_tag << "] Success: " << key_name << " (PutObject)" << std::endl;
                 return true;
             }
@@ -2364,6 +2534,17 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                       << " failed: " << outcome.GetError().GetMessage() << std::endl;
         }
         errno = EIO;
+        emit_bench_q3_v1(
+            std::cerr,
+            reason_tag,
+            "failure",
+            "put_object",
+            key_name,
+            meta_offset,
+            finalize_upload,
+            local_bench_q3,
+            0
+        );
         return false;
     }
 
@@ -2378,8 +2559,20 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             part_size,
             mpu_ctx,
             reason_tag,
+            &local_bench_q3,
             &state,
             &ensure_state_err)) {
+        emit_bench_q3_v1(
+            std::cerr,
+            reason_tag,
+            "failure",
+            "mpu",
+            key_name,
+            meta_offset,
+            finalize_upload,
+            local_bench_q3,
+            0
+        );
         std::cerr << "[Upload][" << reason_tag << "] " << ensure_state_err
                   << " for " << key_name << std::endl;
         return false;
@@ -2438,6 +2631,18 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     }
 
     if (!finalize_upload) {
+        const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
+        emit_bench_q3_v1(
+            std::cout,
+            reason_tag,
+            "scheduled",
+            "mpu",
+            key_name,
+            meta_offset,
+            finalize_upload,
+            snapshot.counters,
+            snapshot.upload_bytes
+        );
         std::lock_guard<std::mutex> guard(state->mutex);
         return !state->failed;
     }
@@ -2446,6 +2651,18 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     for (int round = 0; round < kFinalizeRounds; ++round) {
         std::string wait_err;
         if (!wait_for_all_mpu_parts(state, &wait_err)) {
+            const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
+            emit_bench_q3_v1(
+                std::cerr,
+                reason_tag,
+                "failure",
+                "mpu",
+                key_name,
+                meta_offset,
+                finalize_upload,
+                snapshot.counters,
+                snapshot.upload_bytes
+            );
             std::cerr << "[Upload][" << reason_tag << "] MPU wait failed for "
                       << key_name << ": " << wait_err << std::endl;
             return false;
@@ -2545,9 +2762,26 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             return false;
         }
 
+        {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            state->bench_q3.complete_multipart_upload_requests++;
+        }
+
         const auto complete_outcome = s3_client.CompleteMultipartUpload(complete_req);
         if (!complete_outcome.IsSuccess()) {
             errno = EIO;
+            const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
+            emit_bench_q3_v1(
+                std::cerr,
+                reason_tag,
+                "failure",
+                "mpu",
+                key_name,
+                meta_offset,
+                finalize_upload,
+                snapshot.counters,
+                snapshot.upload_bytes
+            );
             std::cerr << "[Upload][" << reason_tag << "] CompleteMultipartUpload failed for "
                       << key_name << ": " << complete_outcome.GetError().GetMessage() << std::endl;
             return false;
@@ -2561,6 +2795,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             successful_upload_bytes = state->successful_upload_bytes;
         }
 
+        const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
         unregister_active_mpu_state(mpu_ctx, meta_offset);
         const double logical_mib = static_cast<double>(meta->file_size) / (1024.0 * 1024.0);
         const double physical_mib = static_cast<double>(successful_upload_bytes) / (1024.0 * 1024.0);
@@ -2569,6 +2804,17 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 ? 0.0
                 : (static_cast<double>(successful_upload_bytes) / static_cast<double>(meta->file_size));
 
+        emit_bench_q3_v1(
+            std::cout,
+            reason_tag,
+            "success",
+            "mpu",
+            key_name,
+            meta_offset,
+            finalize_upload,
+            snapshot.counters,
+            snapshot.upload_bytes
+        );
         std::cout << "[Upload][" << reason_tag << "] MPU Stats for " << key_name
                   << ": logical_parts=" << required_parts
                   << ", successful_upload_parts=" << successful_upload_parts
