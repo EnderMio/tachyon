@@ -21,9 +21,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
-WORKLOADS = ("sequential", "random64k", "mixed")
+W3_CFITSIO_TRACE_WORKLOAD = "w3_cfitsio_trace"
+WORKLOADS = ("sequential", "random64k", "mixed", W3_CFITSIO_TRACE_WORKLOAD)
 BACKENDS = ("native_posix", "ramfs_direct", "shm_only", "tachyon")
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
+DEFAULT_W3_TRACE_PATH = pathlib.Path("tests/benchmarks/w3_cfitsio_trace_smoke.txt")
+DEFAULT_W3_GOLDEN_PATH = pathlib.Path("tests/benchmarks/w3_cfitsio_trace_golden.bin")
 BENCH_BLOCK_SIZE_BYTES = 64 * 1024
 MIB_BYTES = 1024 * 1024
 DEFAULT_TACHYON_SHM_NAME = "tachyon_shm_pool"
@@ -44,6 +47,21 @@ STRACE_RESULT_FIELDS = (
     "strace_total_calls",
     "strace_total_errors",
 ) + STRACE_CATEGORY_FIELDS
+TRACE_REPLAY_RESULT_FIELDS = (
+    "trace_replay_status",
+    "trace_path",
+    "golden_path",
+    "trace_ops_total",
+    "trace_ops_replayed",
+    "trace_bytes_replayed",
+    "golden_bytes",
+    "trace_consistency_ok",
+    "golden_verify_ok",
+)
+TRACE_REPLAY_STRING_FIELDS = ("trace_replay_status", "trace_path", "golden_path")
+TRACE_REPLAY_NUMERIC_FIELDS = tuple(
+    field for field in TRACE_REPLAY_RESULT_FIELDS if field not in TRACE_REPLAY_STRING_FIELDS
+)
 BARRIER_OBJECT_RESULT_FIELDS = (
     "object_head_ok",
     "object_range_get_ok",
@@ -179,6 +197,15 @@ class ResultRow:
     strace_seek_calls: Optional[int] = None
     strace_fsync_calls: Optional[int] = None
     strace_close_calls: Optional[int] = None
+    trace_replay_status: Optional[str] = None
+    trace_path: Optional[str] = None
+    golden_path: Optional[str] = None
+    trace_ops_total: Optional[int] = None
+    trace_ops_replayed: Optional[int] = None
+    trace_bytes_replayed: Optional[int] = None
+    golden_bytes: Optional[int] = None
+    trace_consistency_ok: Optional[int] = None
+    golden_verify_ok: Optional[int] = None
     flush_trigger_reason: Optional[str] = None
     object_putobject_calls: Optional[int] = None
     object_multipart_create_calls: Optional[int] = None
@@ -506,6 +533,7 @@ def write_env_summary(
     artifacts: RunArtifacts,
     mode: str,
 ) -> None:
+    trace_path, golden_path = resolve_trace_replay_inputs(repo_root, args, W3_CFITSIO_TRACE_WORKLOAD)
     payload = {
         "run_id": artifacts.run_id,
         "mode": mode,
@@ -518,6 +546,15 @@ def write_env_summary(
         "legacy_output_csv": None if artifacts.legacy_output_csv is None else str(artifacts.legacy_output_csv),
         "result_csv": str(artifacts.result_csv),
         "output_dir": str(artifacts.output_dir),
+        "trace_replay": (
+            None
+            if W3_CFITSIO_TRACE_WORKLOAD not in args.workloads
+            else {
+                "workload": W3_CFITSIO_TRACE_WORKLOAD,
+                "trace_path": None if trace_path is None else str(trace_path),
+                "golden_path": None if golden_path is None else str(golden_path),
+            }
+        ),
         "environment": selected_environment(),
     }
     write_json(path, payload)
@@ -786,6 +823,97 @@ def parse_optional_float(parsed: Dict[str, str], key: str) -> Optional[float]:
     if value in (None, ""):
         return None
     return float(value)
+
+
+def parse_optional_str(parsed: Dict[str, str], key: str) -> Optional[str]:
+    value = parsed.get(key)
+    if value in (None, ""):
+        return None
+    return value
+
+
+def resolve_trace_replay_inputs(
+    repo_root: pathlib.Path,
+    args: argparse.Namespace,
+    workload: str,
+) -> Tuple[Optional[pathlib.Path], Optional[pathlib.Path]]:
+    if workload != W3_CFITSIO_TRACE_WORKLOAD:
+        return None, None
+    trace_path = resolve_path(repo_root, args.trace_path) if args.trace_path else (repo_root / DEFAULT_W3_TRACE_PATH).resolve()
+    golden_path = (
+        resolve_path(repo_root, args.golden_path)
+        if args.golden_path
+        else (repo_root / DEFAULT_W3_GOLDEN_PATH).resolve()
+    )
+    return trace_path, golden_path
+
+
+def default_trace_replay_values() -> Dict[str, Any]:
+    return {field: None for field in TRACE_REPLAY_RESULT_FIELDS}
+
+
+def configured_trace_replay_values(
+    workload: str,
+    trace_path: Optional[pathlib.Path],
+    golden_path: Optional[pathlib.Path],
+    *,
+    trace_replay_status: Optional[str] = None,
+) -> Dict[str, Any]:
+    values = default_trace_replay_values()
+    if workload != W3_CFITSIO_TRACE_WORKLOAD:
+        return values
+    values["trace_path"] = None if trace_path is None else str(trace_path)
+    values["golden_path"] = None if golden_path is None else str(golden_path)
+    if trace_replay_status is not None:
+        values["trace_replay_status"] = trace_replay_status
+    return values
+
+
+def trace_replay_result_values(parsed: Optional[Dict[str, str]], workload: str) -> Dict[str, Any]:
+    values = default_trace_replay_values()
+    if parsed is None:
+        return values
+
+    trace_status = parse_optional_str(parsed, "trace_replay_status")
+    if workload != W3_CFITSIO_TRACE_WORKLOAD and trace_status in (None, "disabled"):
+        return values
+
+    for field in TRACE_REPLAY_STRING_FIELDS:
+        values[field] = parse_optional_str(parsed, field)
+    for field in TRACE_REPLAY_NUMERIC_FIELDS:
+        values[field] = parse_optional_int(parsed, field)
+    return values
+
+
+def merged_trace_replay_values(
+    workload: str,
+    trace_path: Optional[pathlib.Path],
+    golden_path: Optional[pathlib.Path],
+    *,
+    parsed: Optional[Dict[str, str]] = None,
+    trace_replay_status: Optional[str] = None,
+) -> Dict[str, Any]:
+    values = configured_trace_replay_values(
+        workload,
+        trace_path,
+        golden_path,
+        trace_replay_status=trace_replay_status,
+    )
+    for key, value in trace_replay_result_values(parsed, workload).items():
+        if value is not None:
+            values[key] = value
+    return values
+
+
+def finalize_trace_replay_row(row: ResultRow) -> ResultRow:
+    if row.workload != W3_CFITSIO_TRACE_WORKLOAD or row.status != "ok":
+        return row
+    if row.trace_replay_status == "ok" and row.trace_consistency_ok == 1 and row.golden_verify_ok == 1:
+        return row
+    detail = row.trace_replay_status or "trace_replay_contract_failed"
+    row.status = "failed"
+    row.error = f"trace_replay_failed: {detail}"
+    return row
 
 
 def worker_log_result_values(worker_log_summary: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1464,6 +1592,8 @@ def run_single(
     skip_final_fsync: bool,
     capture_strace_summary: bool,
     logs_dir: pathlib.Path,
+    trace_path: Optional[pathlib.Path] = None,
+    golden_path: Optional[pathlib.Path] = None,
     sample: Optional[ProtocolSample] = None,
 ) -> ResultRow:
     timestamp = utc_iso()
@@ -1489,6 +1619,7 @@ def run_single(
     strace_summary: Optional[Dict[str, Any]] = None
     worker_log_summary: Optional[Dict[str, Any]] = None
     parsed: Optional[Dict[str, str]] = None
+    trace_config_values = merged_trace_replay_values(workload, trace_path, golden_path)
 
     try:
         if backend in ("tachyon", "shm_only"):
@@ -1503,6 +1634,7 @@ def run_single(
                     total_bytes=total_bytes,
                     fsync_interval_ops=fsync_interval_ops,
                     **null_result_metric_fields(),
+                    **trace_config_values,
                     status="failed",
                     error=error,
                 )
@@ -1528,6 +1660,10 @@ def run_single(
             cmd.extend(["--fsync-interval-ops", str(fsync_interval_ops)])
         if skip_final_fsync:
             cmd.append("--skip-final-fsync")
+        if workload == W3_CFITSIO_TRACE_WORKLOAD:
+            if trace_path is None or golden_path is None:
+                raise RuntimeError("w3_cfitsio_trace requires resolved trace/golden inputs")
+            cmd.extend(["--trace-path", str(trace_path), "--golden-path", str(golden_path)])
 
         actual_cmd = list(cmd)
         if capture_strace_summary:
@@ -1564,6 +1700,7 @@ def run_single(
                 **null_result_metric_fields(),
                 fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
                 final_fsync_enabled=0 if skip_final_fsync else 1,
+                **merged_trace_replay_values(workload, trace_path, golden_path, parsed=parsed),
                 **worker_log_result_values(worker_log_summary),
                 **strace_result_values(strace_summary),
                 status="failed",
@@ -1580,6 +1717,7 @@ def run_single(
                 **null_result_metric_fields(),
                 fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
                 final_fsync_enabled=0 if skip_final_fsync else 1,
+                **trace_config_values,
                 **worker_log_result_values(worker_log_summary),
                 **strace_result_values(strace_summary),
                 status="failed",
@@ -1638,10 +1776,12 @@ def run_single(
                     parsed,
                     "write_stage_throughput_mib_per_s",
                 ),
+                **merged_trace_replay_values(workload, trace_path, golden_path, parsed=parsed),
                 **strace_result_values(strace_summary),
             )
 
         apply_protocol_sample(row, sample)
+        finalize_trace_replay_row(row)
 
         if row.status == "ok" and backend == "tachyon":
             barrier_metrics = verify_tachyon_object_barrier(repo_root, path)
@@ -1668,8 +1808,10 @@ def run_single(
                 "parsed_result": parsed,
                 "worker_log_summary": worker_log_summary,
                 "strace_summary": strace_summary,
+                **merged_trace_replay_values(workload, trace_path, golden_path, parsed=parsed),
                 **worker_log_result_values(worker_log_summary),
                 **strace_result_values(strace_summary),
+                **{field: getattr(row, field) for field in TRACE_REPLAY_RESULT_FIELDS},
                 **{field: getattr(row, field) for field in BARRIER_OBJECT_RESULT_FIELDS},
             },
         )
@@ -1685,6 +1827,7 @@ def run_single(
             **null_result_metric_fields(),
             fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
             final_fsync_enabled=0 if skip_final_fsync else 1,
+            **trace_config_values,
             **worker_log_result_values(worker_log_summary),
             **strace_result_values(strace_summary),
             status="failed",
@@ -1701,9 +1844,11 @@ def build_dry_run_rows(
     backends: Sequence[str],
     workloads: Sequence[str],
     protocol_samples: Sequence[ProtocolSample],
+    trace_inputs_by_workload: Dict[str, Tuple[Optional[pathlib.Path], Optional[pathlib.Path]]],
 ) -> List[ResultRow]:
     rows: List[ResultRow] = []
     for case in planned_cases(backends, workloads):
+        trace_path, golden_path = trace_inputs_by_workload.get(case["workload"], (None, None))
         for sample in protocol_samples:
             row = ResultRow(
                 timestamp_utc=utc_iso(),
@@ -1731,6 +1876,12 @@ def build_dry_run_rows(
                 fsync_p50_us=None,
                 fsync_p95_us=None,
                 fsync_p99_us=None,
+                **merged_trace_replay_values(
+                    case["workload"],
+                    trace_path,
+                    golden_path,
+                    trace_replay_status="planned" if case["workload"] == W3_CFITSIO_TRACE_WORKLOAD else None,
+                ),
                 status="dry_run",
                 error="planned_only",
             )
@@ -1760,6 +1911,7 @@ def result_columns() -> List[str]:
         "fsync_count",
         "final_fsync_enabled",
         *STRACE_RESULT_FIELDS,
+        *TRACE_REPLAY_RESULT_FIELDS,
         "write_seconds",
         "read_seconds",
         "barrier_seconds",
@@ -1856,6 +2008,15 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_seek_calls is None else str(row.strace_seek_calls),
         "" if row.strace_fsync_calls is None else str(row.strace_fsync_calls),
         "" if row.strace_close_calls is None else str(row.strace_close_calls),
+        "" if row.trace_replay_status is None else row.trace_replay_status,
+        "" if row.trace_path is None else row.trace_path,
+        "" if row.golden_path is None else row.golden_path,
+        "" if row.trace_ops_total is None else str(row.trace_ops_total),
+        "" if row.trace_ops_replayed is None else str(row.trace_ops_replayed),
+        "" if row.trace_bytes_replayed is None else str(row.trace_bytes_replayed),
+        "" if row.golden_bytes is None else str(row.golden_bytes),
+        "" if row.trace_consistency_ok is None else str(row.trace_consistency_ok),
+        "" if row.golden_verify_ok is None else str(row.golden_verify_ok),
         "" if row.write_seconds is None else f"{row.write_seconds:.6f}",
         "" if row.read_seconds is None else f"{row.read_seconds:.6f}",
         "" if row.barrier_seconds is None else f"{row.barrier_seconds:.6f}",
@@ -1916,6 +2077,7 @@ def write_manifest(
     workloads: Sequence[str],
 ) -> None:
     resolved_fsync_interval_ops = effective_fsync_interval_ops(args)
+    trace_path, golden_path = resolve_trace_replay_inputs(repo_root=pathlib.Path(__file__).resolve().parents[2], args=args, workload=W3_CFITSIO_TRACE_WORKLOAD)
     payload = {
         "run_id": artifacts.run_id,
         "mode": mode,
@@ -1937,6 +2099,15 @@ def write_manifest(
         "fsync_interval_bytes": args.fsync_interval_bytes,
         "skip_final_fsync": args.skip_final_fsync,
         "capture_strace_summary": args.capture_strace_summary,
+        "trace_replay": (
+            None
+            if W3_CFITSIO_TRACE_WORKLOAD not in workloads
+            else {
+                "workload": W3_CFITSIO_TRACE_WORKLOAD,
+                "trace_path": None if trace_path is None else str(trace_path),
+                "golden_path": None if golden_path is None else str(golden_path),
+            }
+        ),
         "seed": args.seed,
         "warmup_runs": args.warmup_runs,
         "repeat": args.repeat,
@@ -2042,6 +2213,20 @@ def parse_args() -> argparse.Namespace:
         help="Capture application-side syscall summary via `strace -f -c` and store it as a sidecar log/metric.",
     )
     parser.add_argument(
+        "--trace-path",
+        help=(
+            "Optional W3 trace replay input path. When omitted and `w3_cfitsio_trace` is selected, "
+            "the suite uses the bundled smoke trace."
+        ),
+    )
+    parser.add_argument(
+        "--golden-path",
+        help=(
+            "Optional W3 golden output path. When omitted and `w3_cfitsio_trace` is selected, "
+            "the suite uses the bundled smoke golden file."
+        ),
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=20260226,
@@ -2099,6 +2284,9 @@ def main() -> int:
     mode = "DRY_RUN" if args.dry_run else "EXECUTION"
     selected_backends = list(args.backends)
     selected_workloads = list(args.workloads)
+    trace_inputs_by_workload = {
+        workload: resolve_trace_replay_inputs(repo_root, args, workload) for workload in selected_workloads
+    }
 
     ensure_run_layout(artifacts)
     write_env_summary(artifacts.env_summary_path, args, repo_root, artifacts, mode)
@@ -2116,6 +2304,7 @@ def main() -> int:
                 selected_backends,
                 selected_workloads,
                 protocol_samples,
+                trace_inputs_by_workload,
             )
             plan_log = artifacts.logs_dir / "dry_run_plan.log"
             plan_lines = [
@@ -2133,7 +2322,15 @@ def main() -> int:
             ]
             plan_lines.extend(
                 (
-                    f"planned_case backend={case['backend']} workload={case['workload']} "
+                    (
+                        f"planned_case backend={case['backend']} workload={case['workload']} "
+                        f"trace_path={trace_inputs_by_workload[case['workload']][0] or 'N/A'} "
+                        f"golden_path={trace_inputs_by_workload[case['workload']][1] or 'N/A'} "
+                    )
+                    if case["workload"] == W3_CFITSIO_TRACE_WORKLOAD
+                    else f"planned_case backend={case['backend']} workload={case['workload']} "
+                )
+                + (
                     f"sample_kind={sample.sample_kind} sample_index={sample.sample_index} "
                     f"sample_sequence={sample.sample_sequence} temperature_label={sample.temperature_label}"
                 )
@@ -2166,6 +2363,7 @@ def main() -> int:
             else:
                 for workload in selected_workloads:
                     for backend in selected_backends:
+                        trace_path, golden_path = trace_inputs_by_workload[workload]
                         for sample in protocol_samples:
                             print(
                                 f"[run] backend={backend} workload={workload} total_bytes={args.total_bytes} "
@@ -2183,6 +2381,8 @@ def main() -> int:
                                 skip_final_fsync=args.skip_final_fsync,
                                 capture_strace_summary=args.capture_strace_summary,
                                 logs_dir=artifacts.logs_dir,
+                                trace_path=trace_path,
+                                golden_path=golden_path,
                                 sample=sample,
                             )
                             apply_protocol_sample(row, sample)
