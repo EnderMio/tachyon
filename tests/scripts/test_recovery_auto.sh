@@ -1002,6 +1002,8 @@ if [[ "${RECOVERY_AUTO_EXPECTED_FAULT_SMOKE_STUB:-0}" == "1" ]]; then
   echo "__FAULT_MATCH_OK=${FAULT_MATCH_OK}"
   echo "__RECOVERY_AUTO_EXPECTED_FAULT_SMOKE_STUB=1"
   echo "[Recovery-Auto] PASS"
+  trap - EXIT
+  on_exit 0
   exit 0
 fi
 
@@ -1102,10 +1104,11 @@ fi
 echo "[Recovery-Auto] Dirty orphan files detected: ${dirty_orphans}"
 
 RECOVER_RESULT="running"
-set +e
-run_recover_orphans
-recover_call_rc=$?
-set -e
+if run_recover_orphans; then
+  recover_call_rc=0
+else
+  recover_call_rc=$?
+fi
 recover_output="${RECOVER_OUTPUT}"
 printf '%s
 ' "${recover_output}"
@@ -1114,6 +1117,8 @@ if [[ "${recover_call_rc}" -ne 0 ]]; then
     RECOVER_RESULT="expected_fault"
     echo "[Recovery-Auto] Expected recover-stage fault observed; skipping object verification."
     echo "[Recovery-Auto] PASS"
+    trap - EXIT
+    on_exit 0
     exit 0
   fi
   RECOVER_RESULT="failed"
@@ -1152,6 +1157,8 @@ if ! verify_s3_object_exists; then
   if fault_active_for_stage verify; then
     echo "[Recovery-Auto] Expected verify-stage fault observed; skipping content verification."
     echo "[Recovery-Auto] PASS"
+    trap - EXIT
+    on_exit 0
     exit 0
   fi
   exit 1
@@ -1160,6 +1167,8 @@ if ! verify_recovered_content_matches_expected "${EXPECTED_SOURCE_FILE}" "${RECO
   if fault_active_for_stage verify; then
     echo "[Recovery-Auto] Expected verify-stage fault observed during content verification."
     echo "[Recovery-Auto] PASS"
+    trap - EXIT
+    on_exit 0
     exit 0
   fi
   exit 1
