@@ -2931,7 +2931,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         return true;
     }
 
-    if (!verify_file_crc32_before_upload(shm, sb, meta, reason_tag, key_name)) {
+    if (finalize_upload && !verify_file_crc32_before_upload(shm, sb, meta, reason_tag, key_name)) {
         return false;
     }
 
