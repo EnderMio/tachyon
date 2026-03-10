@@ -1,0 +1,6 @@
+# Minimal W3 CFITSIO trace replay smoke input
+WRITE 0 4096 1
+READ 0 4096 1
+FSYNC
+WRITE 4096 2048 2
+READ 4096 2048 2

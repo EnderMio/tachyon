@@ -6,12 +6,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <cerrno>
+#include <fstream>
 #include <iostream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -24,7 +27,8 @@ constexpr uint64_t kDefaultPrefillIOSizeBytes = 1024 * 1024;
 enum class Workload {
     Sequential,
     Random64K,
-    Mixed
+    Mixed,
+    W3CfitsioTrace
 };
 
 struct BenchOptions {
@@ -39,6 +43,8 @@ struct BenchOptions {
     bool prefill_final_fsync_enabled = true;
     uint64_t prefill_io_size_bytes = 0;
     uint64_t duration_seconds = 0;
+    std::string trace_path;
+    std::string golden_path;
 };
 
 struct LatencyPercentiles {
@@ -79,12 +85,34 @@ struct BenchMetrics {
     uint64_t rand_read_ops = 0;
     uint64_t hot_write_ops = 0;
     uint64_t cold_write_ops = 0;
+    std::string trace_replay_status = "disabled";
+    std::string trace_path;
+    std::string golden_path;
+    uint64_t trace_ops_total = 0;
+    uint64_t trace_ops_replayed = 0;
+    uint64_t trace_bytes_replayed = 0;
+    uint64_t golden_bytes = 0;
+    uint32_t trace_consistency_ok = 0;
+    uint32_t golden_verify_ok = 0;
     LatencyPercentiles write_latency{};
     LatencyPercentiles read_latency{};
     LatencyPercentiles fsync_latency{};
     std::vector<double> write_latencies_us;
     std::vector<double> read_latencies_us;
     std::vector<double> fsync_latencies_us;
+};
+
+struct TraceOp {
+    enum class Type {
+        Write,
+        Read,
+        Fsync,
+    };
+
+    Type type = Type::Fsync;
+    uint64_t offset = 0;
+    uint64_t size_bytes = 0;
+    uint64_t seed = 0;
 };
 
 bool parse_workload(const std::string& name, Workload* out) {
@@ -101,6 +129,10 @@ bool parse_workload(const std::string& name, Workload* out) {
     }
     if (name == "mixed") {
         *out = Workload::Mixed;
+        return true;
+    }
+    if (name == "w3_cfitsio_trace") {
+        *out = Workload::W3CfitsioTrace;
         return true;
     }
     return false;
@@ -126,6 +158,67 @@ bool parse_percent_arg(const char* raw, uint32_t* out) {
         return false;
     }
     *out = static_cast<uint32_t>(value);
+    return true;
+}
+
+std::string trim_copy(const std::string& input) {
+    const size_t start = input.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) {
+        return std::string();
+    }
+    const size_t end = input.find_last_not_of(" \t\r\n");
+    return input.substr(start, end - start + 1);
+}
+
+std::string strip_comment(const std::string& input) {
+    const size_t pos = input.find('#');
+    if (pos == std::string::npos) {
+        return input;
+    }
+    return input.substr(0, pos);
+}
+
+bool parse_trace_op(const std::string& line, TraceOp* out) {
+    if (!out) {
+        return false;
+    }
+
+    std::istringstream iss(line);
+    std::string opcode;
+    if (!(iss >> opcode)) {
+        return false;
+    }
+
+    if (opcode == "FSYNC") {
+        std::string extra;
+        if (iss >> extra) {
+            return false;
+        }
+        out->type = TraceOp::Type::Fsync;
+        out->offset = 0;
+        out->size_bytes = 0;
+        out->seed = 0;
+        return true;
+    }
+
+    uint64_t offset = 0;
+    uint64_t size_bytes = 0;
+    uint64_t seed = 0;
+    std::string extra;
+    if (!(iss >> offset >> size_bytes >> seed) || (iss >> extra)) {
+        return false;
+    }
+    if (size_bytes == 0) {
+        return false;
+    }
+
+    out->type = (opcode == "WRITE") ? TraceOp::Type::Write : TraceOp::Type::Read;
+    if (opcode != "WRITE" && opcode != "READ") {
+        return false;
+    }
+    out->offset = offset;
+    out->size_bytes = size_bytes;
+    out->seed = seed;
     return true;
 }
 
@@ -304,6 +397,89 @@ bool flush_remaining_writes(int fd,
         return true;
     }
     return timed_fsync(fd, metrics);
+}
+
+void set_trace_replay_failure(BenchMetrics* metrics, const std::string& status) {
+    if (!metrics) {
+        return;
+    }
+    metrics->trace_replay_status = status;
+}
+
+void mark_trace_consistency_failure(BenchMetrics* metrics, const std::string& status) {
+    if (!metrics) {
+        return;
+    }
+    metrics->trace_consistency_ok = 0U;
+    set_trace_replay_failure(metrics, status);
+}
+
+bool verify_golden_output(int fd, const BenchOptions& options, BenchMetrics* metrics) {
+    if (!metrics) {
+        return false;
+    }
+    metrics->golden_path = options.golden_path;
+    metrics->golden_verify_ok = 0U;
+
+    if (options.golden_path.empty()) {
+        set_trace_replay_failure(metrics, "golden_path_missing");
+        return true;
+    }
+
+    std::ifstream golden(options.golden_path, std::ios::binary);
+    if (!golden) {
+        set_trace_replay_failure(metrics, "golden_open_error");
+        return true;
+    }
+
+    golden.seekg(0, std::ios::end);
+    const std::streamoff golden_size_off = golden.tellg();
+    if (golden_size_off < 0) {
+        set_trace_replay_failure(metrics, "golden_size_error");
+        return true;
+    }
+    const uint64_t golden_size = static_cast<uint64_t>(golden_size_off);
+    metrics->golden_bytes = golden_size;
+    golden.seekg(0, std::ios::beg);
+
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        set_trace_replay_failure(metrics, "golden_stat_error");
+        return true;
+    }
+    const uint64_t actual_size = static_cast<uint64_t>(st.st_size);
+    if (actual_size != golden_size) {
+        set_trace_replay_failure(metrics, "golden_size_mismatch");
+        return true;
+    }
+    if (!seek_to(fd, 0)) {
+        set_trace_replay_failure(metrics, "golden_seek_error");
+        return true;
+    }
+
+    std::vector<char> actual_buf(64 * 1024, 0);
+    std::vector<char> expected_buf(64 * 1024, 0);
+    uint64_t remaining = golden_size;
+    while (remaining > 0) {
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(remaining, actual_buf.size()));
+        golden.read(expected_buf.data(), static_cast<std::streamsize>(chunk));
+        if (static_cast<size_t>(golden.gcount()) != chunk) {
+            set_trace_replay_failure(metrics, "golden_read_error");
+            return true;
+        }
+        if (!read_full(fd, actual_buf.data(), chunk)) {
+            set_trace_replay_failure(metrics, "golden_read_error");
+            return true;
+        }
+        if (std::memcmp(actual_buf.data(), expected_buf.data(), chunk) != 0) {
+            set_trace_replay_failure(metrics, "golden_mismatch");
+            return true;
+        }
+        remaining -= static_cast<uint64_t>(chunk);
+    }
+
+    metrics->golden_verify_ok = 1U;
+    return true;
 }
 
 uint64_t resolve_prefill_io_size_bytes(size_t logical_block_size,
@@ -639,6 +815,124 @@ bool run_mixed(int fd,
     return true;
 }
 
+bool run_w3_cfitsio_trace(int fd,
+                          uint64_t total_bytes,
+                          const BenchOptions& options,
+                          BenchMetrics* out) {
+    if (!out) {
+        return false;
+    }
+
+    (void)total_bytes;
+
+    out->fsync_interval_ops = options.fsync_interval_ops;
+    out->final_fsync_enabled = options.final_fsync_enabled ? 1U : 0U;
+    out->io_size_bytes = static_cast<uint64_t>(options.io_size_bytes);
+    out->working_set_bytes = 0;
+    out->trace_replay_status = "ok";
+    out->trace_path = options.trace_path;
+    out->golden_path = options.golden_path;
+    out->trace_consistency_ok = 1U;
+    out->golden_verify_ok = 0U;
+
+    if (options.trace_path.empty()) {
+        mark_trace_consistency_failure(out, "trace_path_missing");
+        return true;
+    }
+
+    std::ifstream trace_file(options.trace_path);
+    if (!trace_file) {
+        mark_trace_consistency_failure(out, "trace_open_error");
+        return true;
+    }
+
+    uint64_t transfer = 0;
+    uint64_t checksum = 0;
+    uint64_t writes_since_fsync = 0;
+    uint64_t max_offset = 0;
+
+    const auto t0 = Clock::now();
+    std::string raw_line;
+    while (std::getline(trace_file, raw_line)) {
+        const std::string line = trim_copy(strip_comment(raw_line));
+        if (line.empty()) {
+            continue;
+        }
+
+        out->trace_ops_total += 1;
+        TraceOp op;
+        if (!parse_trace_op(line, &op)) {
+            mark_trace_consistency_failure(out, "trace_parse_error");
+            break;
+        }
+
+        if (op.type == TraceOp::Type::Fsync) {
+            if (!timed_fsync(fd, out)) {
+                mark_trace_consistency_failure(out, "trace_fsync_error");
+                break;
+            }
+            writes_since_fsync = 0;
+            out->trace_ops_replayed += 1;
+            continue;
+        }
+
+        std::vector<char> io_buf(static_cast<size_t>(op.size_bytes), 0);
+        fill_block_pattern_bytes(io_buf.data(), io_buf.size(), op.seed);
+        if (!seek_to(fd, op.offset)) {
+            mark_trace_consistency_failure(out, "trace_seek_error");
+            break;
+        }
+
+        if (op.type == TraceOp::Type::Write) {
+            if (!timed_write_full(fd, io_buf.data(), io_buf.size(), out)) {
+                mark_trace_consistency_failure(out, "trace_write_error");
+                break;
+            }
+            writes_since_fsync += 1;
+            if (!maybe_run_periodic_fsync(fd, &writes_since_fsync, options, out)) {
+                mark_trace_consistency_failure(out, "trace_fsync_error");
+                break;
+            }
+        } else {
+            std::vector<char> read_buf(static_cast<size_t>(op.size_bytes), 0);
+            if (!timed_read_full(fd, read_buf.data(), read_buf.size(), out)) {
+                mark_trace_consistency_failure(out, "trace_read_error");
+                break;
+            }
+            if (read_buf != io_buf) {
+                mark_trace_consistency_failure(out, "trace_data_mismatch");
+                break;
+            }
+            checksum += checksum_bytes(read_buf);
+        }
+
+        transfer += op.size_bytes;
+        out->trace_bytes_replayed += op.size_bytes;
+        max_offset = std::max<uint64_t>(max_offset, op.offset + op.size_bytes);
+        out->trace_ops_replayed += 1;
+    }
+
+    if (out->trace_replay_status == "ok" &&
+        !flush_remaining_writes(fd, writes_since_fsync, out->write_ops, options, out)) {
+        mark_trace_consistency_failure(out, "trace_flush_error");
+    }
+    if (out->trace_replay_status == "ok") {
+        verify_golden_output(fd, options, out);
+    }
+
+    out->working_set_bytes = std::max<uint64_t>(max_offset, out->golden_bytes);
+    out->block_count = out->io_size_bytes == 0
+        ? 0
+        : ((out->working_set_bytes + out->io_size_bytes - 1) / out->io_size_bytes);
+    out->op_count = out->trace_ops_replayed;
+
+    const auto t1 = Clock::now();
+    out->elapsed_seconds = seconds_between(t0, t1);
+    out->transfer_bytes = transfer;
+    out->checksum = checksum;
+    return true;
+}
+
 bool parse_options(int start_index, int argc, char** argv, BenchOptions* options) {
     if (!options) {
         return false;
@@ -727,6 +1021,24 @@ bool parse_options(int start_index, int argc, char** argv, BenchOptions* options
             options->final_fsync_enabled = false;
             continue;
         }
+        if (arg == "--trace-path") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --trace-path requires a file path" << std::endl;
+                return false;
+            }
+            options->trace_path = argv[i + 1];
+            ++i;
+            continue;
+        }
+        if (arg == "--golden-path") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --golden-path requires a file path" << std::endl;
+                return false;
+            }
+            options->golden_path = argv[i + 1];
+            ++i;
+            continue;
+        }
         std::cerr << "Error: unknown option: " << arg << std::endl;
         return false;
     }
@@ -735,12 +1047,13 @@ bool parse_options(int start_index, int argc, char** argv, BenchOptions* options
 
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
-              << " <file_path> <sequential|random64k|mixed> <total_bytes> [seed]"
+              << " <file_path> <sequential|random64k|mixed|w3_cfitsio_trace> <total_bytes> [seed]"
               << " [--fsync-interval-ops N] [--io-size-bytes N]"
               << " [--mixed-read-pct N] [--mixed-seq-read-pct N]"
               << " [--mixed-hot-write-pct N] [--mixed-hot-region-bytes N]"
               << " [--prefill-fsync-interval-ops N] [--prefill-io-size-bytes N]"
               << " [--skip-prefill-final-fsync] [--duration-seconds N] [--skip-final-fsync]"
+              << " [--trace-path PATH] [--golden-path PATH]"
               << std::endl;
 }
 
@@ -804,6 +1117,9 @@ int main(int argc, char** argv) {
             break;
         case Workload::Mixed:
             ok = run_mixed(fd, total_bytes, seed, options, block_buf, &metrics);
+            break;
+        case Workload::W3CfitsioTrace:
+            ok = run_w3_cfitsio_trace(fd, total_bytes, options, &metrics);
             break;
     }
 
@@ -890,7 +1206,21 @@ int main(int argc, char** argv) {
               << " fsync_p50_us=" << metrics.fsync_latency.p50_us
               << " fsync_p95_us=" << metrics.fsync_latency.p95_us
               << " fsync_p99_us=" << metrics.fsync_latency.p99_us
-              << std::endl;
+              ;
+
+    if (workload == Workload::W3CfitsioTrace) {
+        std::cout << " trace_replay_status=" << metrics.trace_replay_status
+                  << " trace_path=" << metrics.trace_path
+                  << " golden_path=" << metrics.golden_path
+                  << " trace_ops_total=" << metrics.trace_ops_total
+                  << " trace_ops_replayed=" << metrics.trace_ops_replayed
+                  << " trace_bytes_replayed=" << metrics.trace_bytes_replayed
+                  << " golden_bytes=" << metrics.golden_bytes
+                  << " trace_consistency_ok=" << metrics.trace_consistency_ok
+                  << " golden_verify_ok=" << metrics.golden_verify_ok;
+    }
+
+    std::cout << std::endl;
 
     return 0;
 }
