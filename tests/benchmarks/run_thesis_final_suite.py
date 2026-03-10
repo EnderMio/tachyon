@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import signal
@@ -22,6 +23,7 @@ WORKLOADS = ("sequential", "random64k", "mixed")
 BACKENDS = ("native_posix", "ramfs_direct", "shm_only", "tachyon")
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
 BENCH_BLOCK_SIZE_BYTES = 64 * 1024
+MIB_BYTES = 1024 * 1024
 DEFAULT_TACHYON_SHM_NAME = "tachyon_shm_pool"
 MAX_TACHYON_SHM_NAME_LEN = 255
 STRACE_CATEGORY_SYSCALLS = {
@@ -38,6 +40,58 @@ STRACE_RESULT_FIELDS = (
     "strace_total_calls",
     "strace_total_errors",
 ) + STRACE_CATEGORY_FIELDS
+WORKER_LOG_RESULT_FIELDS = (
+    "flush_trigger_reason",
+    "object_putobject_calls",
+    "object_multipart_create_calls",
+    "object_upload_part_calls",
+    "object_complete_multipart_calls",
+    "object_abort_multipart_calls",
+    "logical_dirty_bytes",
+    "upload_bytes",
+    "write_amplification",
+    "worker_retry_events",
+    "worker_retry_max",
+)
+WORKER_LOG_NUMERIC_FIELDS = tuple(
+    field for field in WORKER_LOG_RESULT_FIELDS if field != "flush_trigger_reason"
+)
+WORKER_LOG_FLOAT_PATTERN = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
+WORKER_LOG_SYNCING_RE = re.compile(
+    r"^\[Upload\]\[(?P<reason>[A-Z_]+)\] Syncing .+ \((?P<bytes>\d+) bytes\)\.\.\.$"
+)
+WORKER_LOG_PUTOBJECT_SUCCESS_RE = re.compile(
+    r"^\[Upload\]\[(?P<reason>[A-Z_]+)\] Success: .+ \(PutObject\)$"
+)
+WORKER_LOG_PUTOBJECT_FAILURE_RE = re.compile(
+    r"^\[Upload\]\[(?P<reason>[A-Z_]+)\] Attempt \d+ failed: "
+)
+WORKER_LOG_PUTOBJECT_BLOCKED_RE = re.compile(
+    r"^\[Upload\]\[(?P<reason>[A-Z_]+)\] PutObject blocked\b"
+)
+WORKER_LOG_MPU_STATS_RE = re.compile(
+    rf"^\[Upload\]\[(?P<reason>[A-Z_]+)\] MPU Stats for .+: "
+    rf"logical_parts=(?P<logical_parts>\d+), "
+    rf"successful_upload_parts=(?P<successful_upload_parts>\d+), "
+    rf"logical_mib=(?P<logical_mib>{WORKER_LOG_FLOAT_PATTERN}), "
+    rf"physical_mib=(?P<physical_mib>{WORKER_LOG_FLOAT_PATTERN}), "
+    rf"write_amp=(?P<write_amp>{WORKER_LOG_FLOAT_PATTERN})$"
+)
+WORKER_LOG_MPU_SUCCESS_RE = re.compile(
+    r"^\[Upload\]\[(?P<reason>[A-Z_]+)\] Success: .+ \(MPU parts=(?P<parts>\d+)\)$"
+)
+WORKER_LOG_CREATE_MPU_ERROR_RE = re.compile(
+    r"^\[Upload\]\[(?P<reason>[A-Z_]+)\] CreateMultipartUpload (?:failed|blocked)\b"
+)
+WORKER_LOG_UPLOAD_PART_ERROR_RE = re.compile(
+    r"^\[Upload\]\[(?P<reason>[A-Z_]+)\] UploadPart (?:failed|blocked)\b"
+)
+WORKER_LOG_COMPLETE_MPU_ERROR_RE = re.compile(
+    r"^\[Upload\]\[(?P<reason>[A-Z_]+)\] CompleteMultipartUpload (?:failed|blocked)\b"
+)
+WORKER_LOG_ABORT_MPU_ERROR_RE = re.compile(
+    r"^\[Upload\]\[(?P<reason>[A-Z_]+)\] AbortMultipartUpload failed\b"
+)
 
 
 @dataclass
@@ -434,6 +488,196 @@ def parse_optional_float(parsed: Dict[str, str], key: str) -> Optional[float]:
     return float(value)
 
 
+def worker_log_result_values(worker_log_summary: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    values: Dict[str, Any] = {field: None for field in WORKER_LOG_RESULT_FIELDS}
+    if worker_log_summary is None:
+        return values
+    for field in WORKER_LOG_RESULT_FIELDS:
+        values[field] = worker_log_summary.get(field)
+    return values
+
+
+def parse_log_key_values(line: str) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    for token in line.split():
+        if "=" not in token:
+            continue
+        key, value = token.split("=", 1)
+        parsed[key] = value.rstrip(",")
+    return parsed
+
+
+def mib_to_bytes(value: str) -> int:
+    return int(round(float(value) * MIB_BYTES))
+
+
+def parse_worker_log_summary(path: pathlib.Path) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {
+        "status": "missing",
+        "path": str(path),
+    }
+    for field in WORKER_LOG_RESULT_FIELDS:
+        summary[field] = None
+
+    if not path.exists():
+        return summary
+
+    lines = [line.rstrip("\n") for line in path.read_text(errors="replace").splitlines() if line.strip()]
+    if not lines:
+        summary["status"] = "unparsed"
+        return summary
+
+    flush_trigger_reason: Optional[str] = None
+    object_putobject_calls = 0
+    object_multipart_create_calls = 0
+    object_upload_part_calls = 0
+    object_complete_multipart_calls = 0
+    object_abort_multipart_calls = 0
+    logical_dirty_bytes_total = 0
+    upload_bytes_total = 0
+    logical_dirty_bytes_seen = False
+    upload_bytes_seen = False
+    worker_retry_events = 0
+    worker_retry_max: Optional[int] = None
+    pending_putobject_bytes: Dict[str, List[int]] = {}
+    pending_complete_successes = 0
+    observed = False
+
+    for line in lines:
+        sync_match = WORKER_LOG_SYNCING_RE.match(line)
+        if sync_match:
+            observed = True
+            flush_trigger_reason = sync_match.group("reason")
+            pending_putobject_bytes.setdefault(flush_trigger_reason, []).append(int(sync_match.group("bytes")))
+            continue
+
+        putobject_success = WORKER_LOG_PUTOBJECT_SUCCESS_RE.match(line)
+        if putobject_success:
+            observed = True
+            flush_trigger_reason = putobject_success.group("reason")
+            object_putobject_calls += 1
+            pending_sizes = pending_putobject_bytes.get(flush_trigger_reason)
+            if pending_sizes:
+                object_bytes = pending_sizes.pop(0)
+                logical_dirty_bytes_total += object_bytes
+                upload_bytes_total += object_bytes
+                logical_dirty_bytes_seen = True
+                upload_bytes_seen = True
+            continue
+
+        putobject_failure = WORKER_LOG_PUTOBJECT_FAILURE_RE.match(line)
+        if putobject_failure:
+            observed = True
+            flush_trigger_reason = putobject_failure.group("reason")
+            object_putobject_calls += 1
+            continue
+
+        putobject_blocked = WORKER_LOG_PUTOBJECT_BLOCKED_RE.match(line)
+        if putobject_blocked:
+            observed = True
+            flush_trigger_reason = putobject_blocked.group("reason")
+            object_putobject_calls += 1
+            continue
+
+        mpu_stats = WORKER_LOG_MPU_STATS_RE.match(line)
+        if mpu_stats:
+            observed = True
+            flush_trigger_reason = mpu_stats.group("reason")
+            object_multipart_create_calls += 1
+            object_upload_part_calls += int(mpu_stats.group("successful_upload_parts"))
+            logical_dirty_bytes_total += mib_to_bytes(mpu_stats.group("logical_mib"))
+            upload_bytes_total += mib_to_bytes(mpu_stats.group("physical_mib"))
+            logical_dirty_bytes_seen = True
+            upload_bytes_seen = True
+            pending_complete_successes += 1
+            continue
+
+        mpu_success = WORKER_LOG_MPU_SUCCESS_RE.match(line)
+        if mpu_success:
+            observed = True
+            flush_trigger_reason = mpu_success.group("reason")
+            if pending_complete_successes > 0:
+                pending_complete_successes -= 1
+            else:
+                object_multipart_create_calls += 1
+                object_upload_part_calls += int(mpu_success.group("parts"))
+            object_complete_multipart_calls += 1
+            continue
+
+        create_error = WORKER_LOG_CREATE_MPU_ERROR_RE.match(line)
+        if create_error:
+            observed = True
+            flush_trigger_reason = create_error.group("reason")
+            object_multipart_create_calls += 1
+            continue
+
+        upload_part_error = WORKER_LOG_UPLOAD_PART_ERROR_RE.match(line)
+        if upload_part_error:
+            observed = True
+            flush_trigger_reason = upload_part_error.group("reason")
+            object_upload_part_calls += 1
+            continue
+
+        complete_error = WORKER_LOG_COMPLETE_MPU_ERROR_RE.match(line)
+        if complete_error:
+            observed = True
+            flush_trigger_reason = complete_error.group("reason")
+            object_multipart_create_calls += 1
+            object_complete_multipart_calls += 1
+            continue
+
+        abort_error = WORKER_LOG_ABORT_MPU_ERROR_RE.match(line)
+        if abort_error:
+            observed = True
+            flush_trigger_reason = abort_error.group("reason")
+            object_abort_multipart_calls += 1
+            continue
+
+        if "obs_v1" not in line or "component=worker" not in line:
+            continue
+
+        kv = parse_log_key_values(line)
+        if kv.get("component") != "worker":
+            continue
+
+        retry_idx_value = kv.get("retry_idx")
+        retry_max_value = kv.get("retry_max")
+        if retry_idx_value in (None, "") or retry_max_value in (None, ""):
+            continue
+        try:
+            retry_idx = int(retry_idx_value)
+            retry_max_candidate = int(retry_max_value)
+        except ValueError:
+            continue
+
+        observed = True
+        if retry_idx > 0:
+            worker_retry_events += 1
+        if worker_retry_max is None or retry_max_candidate > worker_retry_max:
+            worker_retry_max = retry_max_candidate
+
+    object_complete_multipart_calls += pending_complete_successes
+    summary["status"] = "ok" if observed else "unparsed"
+    if not observed:
+        return summary
+
+    summary["flush_trigger_reason"] = flush_trigger_reason
+    summary["object_putobject_calls"] = object_putobject_calls
+    summary["object_multipart_create_calls"] = object_multipart_create_calls
+    summary["object_upload_part_calls"] = object_upload_part_calls
+    summary["object_complete_multipart_calls"] = object_complete_multipart_calls
+    summary["object_abort_multipart_calls"] = object_abort_multipart_calls
+    if logical_dirty_bytes_seen:
+        summary["logical_dirty_bytes"] = logical_dirty_bytes_total
+    if upload_bytes_seen:
+        summary["upload_bytes"] = upload_bytes_total
+    if logical_dirty_bytes_total > 0 and upload_bytes_seen:
+        summary["write_amplification"] = upload_bytes_total / logical_dirty_bytes_total
+    summary["worker_retry_events"] = worker_retry_events
+    summary["worker_retry_max"] = worker_retry_max
+    return summary
+
+
 def strace_result_values(strace_summary: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     values: Dict[str, Any] = {
         "strace_capture_status": None,
@@ -693,6 +937,7 @@ def run_single(
     )
     worker_shm_name = None if extra_env is None else extra_env.get("TACHYON_SHM_NAME")
     strace_summary: Optional[Dict[str, Any]] = None
+    worker_log_summary: Optional[Dict[str, Any]] = None
 
     try:
         if backend in ("tachyon", "shm_only"):
@@ -753,6 +998,8 @@ def run_single(
         write_case_log(stderr_log, proc.stderr)
         if capture_strace_summary:
             strace_summary = parse_strace_summary(strace_log)
+        if backend in ("tachyon", "shm_only"):
+            worker_log_summary = parse_worker_log_summary(worker_log)
 
         parsed = parse_result_line(proc.stdout)
         write_json(
@@ -765,7 +1012,9 @@ def run_single(
                 "fsync_interval_ops": fsync_interval_ops,
                 "skip_final_fsync": skip_final_fsync,
                 "parsed_result": parsed,
+                "worker_log_summary": worker_log_summary,
                 "strace_summary": strace_summary,
+                **worker_log_result_values(worker_log_summary),
                 **strace_result_values(strace_summary),
             },
         )
