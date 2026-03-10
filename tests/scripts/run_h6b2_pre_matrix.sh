@@ -20,8 +20,23 @@ AUTO_BUILD="${H6B2PRE_AUTO_BUILD:-0}"
 BUILD_JOBS="${H6B2PRE_BUILD_JOBS:-4}"
 LOG_ROOT="${H6B2PRE_LOG_ROOT:-/tmp/tachyon_h6b2_10h}"
 REUSE_EXISTING="${H6B2PRE_REUSE_EXISTING:-0}"
+LANE_SET="${H6B2PRE_LANE_SET:-h6b2_pre_default}"
 
-PREFIX_BASE="/tmp/h6b2pre"
+LOCK_TIMEOUT_MS_WORKER="${H6B2PRE_LOCK_TIMEOUT_MS_WORKER:-750}"
+LOCK_LEASE_MS_WORKER="${H6B2PRE_LOCK_LEASE_MS_WORKER:-1500}"
+LOCK_TIMEOUT_MS_RECOVER="${H6B2PRE_LOCK_TIMEOUT_MS_RECOVER:-750}"
+LOCK_LEASE_MS_RECOVER="${H6B2PRE_LOCK_LEASE_MS_RECOVER:-1500}"
+LOCK_TIMEOUT_MS_SHIM="${H6B2PRE_LOCK_TIMEOUT_MS_SHIM:-375}"
+LOCK_LEASE_MS_SHIM="${H6B2PRE_LOCK_LEASE_MS_SHIM:-750}"
+
+PAGE_SIZE_SENSITIVITY_BYTES="${H6B2PRE_PAGE_SIZE_BYTES:-2097152}"
+BP_HIGH_PAGES="${H6B2PRE_BP_HIGH_PAGES:-3}"
+BP_LOW_PAGES="${H6B2PRE_BP_LOW_PAGES:-2}"
+BP_WAIT_TIMEOUT_MS="${H6B2PRE_BP_WAIT_TIMEOUT_MS:-1200}"
+RETRY_MAX="${H6B2PRE_RETRY_MAX:-4}"
+RETRY_BACKOFF_BASE_MS="${H6B2PRE_RETRY_BACKOFF_BASE_MS:-10}"
+
+PREFIX_BASE="${H6B2PRE_PREFIX_BASE:-/tmp/h6b2pre}"
 GIT_STATUS_PRE_OUT="${PREFIX_BASE}_git_status_pre.out"
 DIFF_NAME_PRE_OUT="${PREFIX_BASE}_diff_name_pre.out"
 PREFLIGHT_OUT="${PREFIX_BASE}_preflight.out"
@@ -36,12 +51,7 @@ SCHEMA_CHECK_OUT="${PREFIX_BASE}_schema_check.out"
 GIT_STATUS_POST_OUT="${PREFIX_BASE}_git_status_post.out"
 DIFF_NAME_POST_OUT="${PREFIX_BASE}_diff_name_post.out"
 
-LANE_IDS=(
-  "baseline"
-  "lock_sensitivity"
-  "backpressure_sensitivity"
-  "retry_sensitivity"
-)
+LANE_IDS=()
 
 LANE_TARGETS=()
 LANE_RUN_IDS=()
@@ -96,6 +106,60 @@ if ! [[ "${TARGET_SEC}" =~ ^[0-9]+$ ]] || (( TARGET_SEC <= 0 )); then
   exit 1
 fi
 
+require_positive_integer() {
+  local key="$1"
+  local raw="$2"
+  if ! [[ "${raw}" =~ ^[0-9]+$ ]] || (( raw <= 0 )); then
+    echo "[H6B2PRE] ERROR: ${key} must be a positive integer." >&2
+    exit 1
+  fi
+}
+
+require_positive_integer "H6B2PRE_LOCK_TIMEOUT_MS_WORKER" "${LOCK_TIMEOUT_MS_WORKER}"
+require_positive_integer "H6B2PRE_LOCK_LEASE_MS_WORKER" "${LOCK_LEASE_MS_WORKER}"
+require_positive_integer "H6B2PRE_LOCK_TIMEOUT_MS_RECOVER" "${LOCK_TIMEOUT_MS_RECOVER}"
+require_positive_integer "H6B2PRE_LOCK_LEASE_MS_RECOVER" "${LOCK_LEASE_MS_RECOVER}"
+require_positive_integer "H6B2PRE_LOCK_TIMEOUT_MS_SHIM" "${LOCK_TIMEOUT_MS_SHIM}"
+require_positive_integer "H6B2PRE_LOCK_LEASE_MS_SHIM" "${LOCK_LEASE_MS_SHIM}"
+require_positive_integer "H6B2PRE_PAGE_SIZE_BYTES" "${PAGE_SIZE_SENSITIVITY_BYTES}"
+require_positive_integer "H6B2PRE_BP_HIGH_PAGES" "${BP_HIGH_PAGES}"
+require_positive_integer "H6B2PRE_BP_LOW_PAGES" "${BP_LOW_PAGES}"
+require_positive_integer "H6B2PRE_BP_WAIT_TIMEOUT_MS" "${BP_WAIT_TIMEOUT_MS}"
+require_positive_integer "H6B2PRE_RETRY_MAX" "${RETRY_MAX}"
+require_positive_integer "H6B2PRE_RETRY_BACKOFF_BASE_MS" "${RETRY_BACKOFF_BASE_MS}"
+
+if (( BP_HIGH_PAGES <= BP_LOW_PAGES )); then
+  echo "[H6B2PRE] ERROR: H6B2PRE_BP_HIGH_PAGES must be greater than H6B2PRE_BP_LOW_PAGES." >&2
+  exit 1
+fi
+
+set_lane_ids() {
+  case "${LANE_SET}" in
+    h6b2_pre_default)
+      LANE_IDS=(
+        "baseline"
+        "lock_sensitivity"
+        "backpressure_sensitivity"
+        "retry_sensitivity"
+      )
+      ;;
+    v2_ch8)
+      LANE_IDS=(
+        "baseline"
+        "page_size_sensitivity"
+        "backpressure_sensitivity"
+        "retry_sensitivity"
+      )
+      ;;
+    *)
+      echo "[H6B2PRE] ERROR: unsupported H6B2PRE_LANE_SET=${LANE_SET}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+set_lane_ids
+
 read_val() {
   local file="$1"
   local key="$2"
@@ -124,16 +188,67 @@ lane_overrides() {
       printf '%s\n' "NONE"
       ;;
     lock_sensitivity)
-      printf '%s\n' "TACHYON_LOCK_TIMEOUT_MS_WORKER=750,TACHYON_LOCK_LEASE_MS_WORKER=1500,TACHYON_LOCK_TIMEOUT_MS_RECOVER=750,TACHYON_LOCK_LEASE_MS_RECOVER=1500,TACHYON_LOCK_TIMEOUT_MS_SHIM=375,TACHYON_LOCK_LEASE_MS_SHIM=750"
+      printf '%s\n' "TACHYON_LOCK_TIMEOUT_MS_WORKER=${LOCK_TIMEOUT_MS_WORKER},TACHYON_LOCK_LEASE_MS_WORKER=${LOCK_LEASE_MS_WORKER},TACHYON_LOCK_TIMEOUT_MS_RECOVER=${LOCK_TIMEOUT_MS_RECOVER},TACHYON_LOCK_LEASE_MS_RECOVER=${LOCK_LEASE_MS_RECOVER},TACHYON_LOCK_TIMEOUT_MS_SHIM=${LOCK_TIMEOUT_MS_SHIM},TACHYON_LOCK_LEASE_MS_SHIM=${LOCK_LEASE_MS_SHIM}"
+      ;;
+    page_size_sensitivity)
+      printf '%s\n' "TACHYON_PAGE_SIZE=${PAGE_SIZE_SENSITIVITY_BYTES}"
       ;;
     backpressure_sensitivity)
-      printf '%s\n' "TACHYON_BP_HIGH_PAGES=3,TACHYON_BP_LOW_PAGES=2,TACHYON_BP_WAIT_TIMEOUT_MS=1200"
+      printf '%s\n' "TACHYON_BP_HIGH_PAGES=${BP_HIGH_PAGES},TACHYON_BP_LOW_PAGES=${BP_LOW_PAGES},TACHYON_BP_WAIT_TIMEOUT_MS=${BP_WAIT_TIMEOUT_MS}"
       ;;
     retry_sensitivity)
-      printf '%s\n' "TACHYON_RECOVER_COMMIT_RETRY_MAX=4,TACHYON_RECOVER_COMMIT_BACKOFF_BASE_MS=10"
+      printf '%s\n' "TACHYON_RECOVER_COMMIT_RETRY_MAX=${RETRY_MAX},TACHYON_RECOVER_COMMIT_BACKOFF_BASE_MS=${RETRY_BACKOFF_BASE_MS}"
       ;;
     *)
       printf '%s\n' "NONE"
+      ;;
+  esac
+}
+
+lane_dimension() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    baseline)
+      printf '%s\n' "baseline"
+      ;;
+    lock_sensitivity)
+      printf '%s\n' "lock"
+      ;;
+    page_size_sensitivity)
+      printf '%s\n' "page_size"
+      ;;
+    backpressure_sensitivity)
+      printf '%s\n' "backpressure"
+      ;;
+    retry_sensitivity)
+      printf '%s\n' "retry"
+      ;;
+    *)
+      printf '%s\n' "unknown"
+      ;;
+  esac
+}
+
+lane_variant() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    baseline)
+      printf '%s\n' "default"
+      ;;
+    lock_sensitivity)
+      printf '%s\n' "worker_timeout_ms=${LOCK_TIMEOUT_MS_WORKER};worker_lease_ms=${LOCK_LEASE_MS_WORKER};recover_timeout_ms=${LOCK_TIMEOUT_MS_RECOVER};recover_lease_ms=${LOCK_LEASE_MS_RECOVER};shim_timeout_ms=${LOCK_TIMEOUT_MS_SHIM};shim_lease_ms=${LOCK_LEASE_MS_SHIM}"
+      ;;
+    page_size_sensitivity)
+      printf '%s\n' "page_size_bytes=${PAGE_SIZE_SENSITIVITY_BYTES}"
+      ;;
+    backpressure_sensitivity)
+      printf '%s\n' "high_pages=${BP_HIGH_PAGES};low_pages=${BP_LOW_PAGES};wait_timeout_ms=${BP_WAIT_TIMEOUT_MS}"
+      ;;
+    retry_sensitivity)
+      printf '%s\n' "retry_max=${RETRY_MAX};backoff_base_ms=${RETRY_BACKOFF_BASE_MS}"
+      ;;
+    *)
+      printf '%s\n' "unknown"
       ;;
   esac
 }
@@ -146,6 +261,9 @@ lane_purpose() {
       ;;
     lock_sensitivity)
       printf '%s\n' "exercise_lock_timeout_and_lease_env_surface"
+      ;;
+    page_size_sensitivity)
+      printf '%s\n' "exercise_page_size_env_surface_for_chapter8"
       ;;
     backpressure_sensitivity)
       printf '%s\n' "exercise_shim_backpressure_env_surface"
@@ -355,6 +473,7 @@ prepare_lane_metadata() {
   local idx lane_id run_id shm_name prefix
   : > "${LANE_INVENTORY_OUT}"
   echo "matrix_run_id=${MATRIX_RUN_ID}" >> "${LANE_INVENTORY_OUT}"
+  echo "lane_set=${LANE_SET}" >> "${LANE_INVENTORY_OUT}"
   echo "default_target_sec=${TARGET_SEC}" >> "${LANE_INVENTORY_OUT}"
   echo "exec_model=single_session_soak" >> "${LANE_INVENTORY_OUT}"
   for idx in "${!LANE_IDS[@]}"; do
@@ -390,6 +509,8 @@ prepare_lane_metadata() {
       echo "run_id=${run_id}"
       echo "shm_name=${shm_name}"
       echo "target_sec=${TARGET_SEC}"
+      echo "dimension=$(lane_dimension "${lane_id}")"
+      echo "variant=$(lane_variant "${lane_id}")"
       echo "env_overrides=$(lane_overrides "${lane_id}")"
       echo "sensitivity_purpose=$(lane_purpose "${lane_id}")"
       echo "support_status=$(lane_support_note "${lane_id}")"
@@ -463,6 +584,9 @@ lane=${lane_id}
 run_id=${LANE_RUN_IDS[$idx]}
 run_dir=${LANE_RUN_DIRS[$idx]}
 target_sec=${LANE_TARGETS[$idx]}
+dimension=$(lane_dimension "${lane_id}")
+variant=$(lane_variant "${lane_id}")
+env_overrides=$(lane_overrides "${lane_id}")
 rc=77
 lock_sample_count=0
 bench_sample_count=0
@@ -502,6 +626,7 @@ EOF_WINDOW
 collect_lane_result() {
   local idx="$1"
   local lane_id decision_file status_file run_dir rc rec lock_count bench_count timeout_count blocker_count support_note validation_mode
+  local lane_dimension_value lane_variant_value lane_env_overrides
   local window_ok final_success nonzero_gate_hit common_lane_ok
   local retry_runtime_ok retry_marker_count retry_runtime_source retry_runtime_retry_max retry_runtime_backoff_base_ms
   local expected_retry_max expected_backoff_base_ms runtime_line
@@ -514,6 +639,9 @@ collect_lane_result() {
   rc="${LANE_RCS[$idx]}"
   support_note="$(lane_support_note "${lane_id}")"
   validation_mode="$(lane_validation_mode "${lane_id}")"
+  lane_dimension_value="$(lane_dimension "${lane_id}")"
+  lane_variant_value="$(lane_variant "${lane_id}")"
+  lane_env_overrides="$(lane_overrides "${lane_id}")"
   retry_runtime_ok="N/A"
   retry_marker_count=0
   retry_runtime_source="N/A"
@@ -633,6 +761,9 @@ lane=${lane_id}
 run_id=${LANE_RUN_IDS[$idx]}
 run_dir=${run_dir}
 target_sec=${LANE_TARGETS[$idx]}
+dimension=${lane_dimension_value}
+variant=${lane_variant_value}
+env_overrides=${lane_env_overrides}
 rc=${rc}
 lock_sample_count=${lock_count}
 bench_sample_count=${bench_count}
@@ -658,18 +789,25 @@ EOF_METRICS
 write_lane_matrix() {
   local idx lane_id
   {
-    printf 'lane\ttarget_sec\trc\tlock_sample_count\tbench_sample_count\ttimeout_or_fail_count\trecommendation\tartifact_prefix\n'
+    printf 'lane\tlane_set\tdimension\tvariant\ttarget_sec\trc\tlock_sample_count\tbench_sample_count\ttimeout_or_fail_count\trecommendation\tsupport_status\tvalidation_mode\tbehavioral_probe_deferred_to\tartifact_prefix\tenv_overrides\n'
     for idx in "${!LANE_IDS[@]}"; do
       lane_id="${LANE_IDS[$idx]}"
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "${lane_id}" \
+        "${LANE_SET}" \
+        "$(lane_dimension "${lane_id}")" \
+        "$(lane_variant "${lane_id}")" \
         "${LANE_TARGETS[$idx]}" \
         "${LANE_RCS[$idx]}" \
         "${LANE_LOCK_COUNTS[$idx]}" \
         "${LANE_BENCH_COUNTS[$idx]}" \
         "${LANE_TIMEOUT_COUNTS[$idx]}" \
         "${LANE_RECOMMENDATIONS[$idx]}" \
-        "${PREFIX_BASE}_lane_${lane_id}"
+        "$(lane_support_note "${lane_id}")" \
+        "$(lane_validation_mode "${lane_id}")" \
+        "$(lane_behavioral_probe_deferred_to "${lane_id}")" \
+        "${PREFIX_BASE}_lane_${lane_id}" \
+        "$(lane_overrides "${lane_id}")"
     done
   } > "${LANE_MATRIX_OUT}"
 }
@@ -703,6 +841,7 @@ write_metrics_aggregate() {
 
   {
     echo "matrix_run_id=${MATRIX_RUN_ID}"
+    echo "lane_set=${LANE_SET}"
     echo "lane_count=${lane_count}"
     echo "pass_count=${pass_count}"
     echo "env_blocked_count=${env_blocked_count}"
@@ -714,6 +853,9 @@ write_metrics_aggregate() {
     echo "blocker_count=${blocker_total}"
     for idx in "${!LANE_IDS[@]}"; do
       echo "lane.${LANE_IDS[$idx]}.run_id=${LANE_RUN_IDS[$idx]}"
+      echo "lane.${LANE_IDS[$idx]}.dimension=$(lane_dimension "${LANE_IDS[$idx]}")"
+      echo "lane.${LANE_IDS[$idx]}.variant=$(lane_variant "${LANE_IDS[$idx]}")"
+      echo "lane.${LANE_IDS[$idx]}.env_overrides=$(lane_overrides "${LANE_IDS[$idx]}")"
       echo "lane.${LANE_IDS[$idx]}.rc=${LANE_RCS[$idx]}"
       echo "lane.${LANE_IDS[$idx]}.recommendation=${LANE_RECOMMENDATIONS[$idx]}"
       echo "lane.${LANE_IDS[$idx]}.lock_sample_count=${LANE_LOCK_COUNTS[$idx]}"
@@ -939,7 +1081,7 @@ write_machine_assert
 record_post_snapshots
 write_schema_check
 
-echo "[H6B2PRE] completed matrix_run_id=${MATRIX_RUN_ID} decision=$(read_val "${DECISION_OUT}" "H6B2PRE_RECOMMENDATION" "UNKNOWN")"
+echo "[H6B2PRE] completed matrix_run_id=${MATRIX_RUN_ID} lane_set=${LANE_SET} decision=$(read_val "${DECISION_OUT}" "H6B2PRE_RECOMMENDATION" "UNKNOWN")"
 echo "[H6B2PRE] artifacts decision=${DECISION_OUT} matrix=${LANE_MATRIX_OUT} schema=${SCHEMA_CHECK_OUT}"
 
 exit 0
