@@ -40,6 +40,14 @@ STRACE_RESULT_FIELDS = (
     "strace_total_calls",
     "strace_total_errors",
 ) + STRACE_CATEGORY_FIELDS
+BARRIER_OBJECT_RESULT_FIELDS = (
+    "object_head_ok",
+    "object_range_get_ok",
+    "object_content_length",
+    "object_verify_mode",
+    "object_verify_error",
+    "barrier_semantics_ok",
+)
 WORKER_LOG_RESULT_FIELDS = (
     "flush_trigger_reason",
     "object_putobject_calls",
@@ -202,6 +210,12 @@ class ResultRow:
     event_read_miss_total: Optional[int] = None
     event_fsync_total: Optional[int] = None
     event_close_total: Optional[int] = None
+    object_head_ok: Optional[int] = None
+    object_range_get_ok: Optional[int] = None
+    object_content_length: Optional[int] = None
+    object_verify_mode: Optional[str] = None
+    object_verify_error: Optional[str] = None
+    barrier_semantics_ok: Optional[int] = None
 
 
 @dataclass
@@ -544,6 +558,21 @@ def parse_optional_int(parsed: Dict[str, str], key: str) -> Optional[int]:
     if value in (None, ""):
         return None
     return int(value)
+
+
+def optional_int(value: Any) -> Optional[int]:
+    if value in (None, ""):
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def parse_optional_float(parsed: Dict[str, str], key: str) -> Optional[float]:
@@ -982,6 +1011,121 @@ def null_result_metric_fields() -> Dict[str, Any]:
     }
 
 
+def default_barrier_object_metrics() -> Dict[str, Optional[Any]]:
+    return {field: None for field in BARRIER_OBJECT_RESULT_FIELDS}
+
+
+def apply_barrier_object_metrics(row: ResultRow, metrics: Dict[str, Optional[Any]]) -> ResultRow:
+    for field in BARRIER_OBJECT_RESULT_FIELDS:
+        setattr(row, field, metrics.get(field))
+    return row
+
+
+def verify_tachyon_object_barrier(repo_root: pathlib.Path, target_path: str) -> Dict[str, Optional[Any]]:
+    metrics = default_barrier_object_metrics()
+    if not target_path.startswith("/"):
+        metrics["object_verify_mode"] = "unsupported"
+        metrics["object_verify_error"] = f"invalid_target_path:{target_path}"
+        return metrics
+
+    env = os.environ.copy()
+    probe_path = pathlib.Path("/tmp") / f"tachyon_object_probe_{os.getpid()}_{time.time_ns()}.bin"
+    env["TACHYON_VERIFY_OBJECT_KEY"] = target_path.lstrip("/")
+    env["TACHYON_VERIFY_TMP"] = str(probe_path)
+    env["TACHYON_VERIFY_RANGE_LAST"] = "4095"
+    script = r'''source tachyon.env >/dev/null 2>&1 || exit 91
+endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
+bucket="${S3_BUCKET:-tachyon-data}"
+object_key="${TACHYON_VERIFY_OBJECT_KEY}"
+probe_tmp="${TACHYON_VERIFY_TMP}"
+range_last="${TACHYON_VERIFY_RANGE_LAST}"
+if [[ "${endpoint}" != http://* && "${endpoint}" != https://* ]]; then
+  endpoint="http://${endpoint}"
+fi
+if command -v aws >/dev/null 2>&1; then
+  content_length="$(AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" aws --endpoint-url "${endpoint}" s3api head-object --bucket "${bucket}" --key "${object_key}" --query ContentLength --output text 2>/dev/null || true)"
+  if [[ "${content_length}" =~ ^[0-9]+$ ]]; then
+    echo "object_head_ok=1"
+    echo "object_content_length=${content_length}"
+  else
+    echo "object_head_ok=0"
+    echo "object_verify_mode=aws"
+    exit 11
+  fi
+  if AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" aws --endpoint-url "${endpoint}" s3api get-object --bucket "${bucket}" --key "${object_key}" --range "bytes=0-${range_last}" "${probe_tmp}" >/dev/null 2>&1; then
+    echo "object_range_get_ok=1"
+  else
+    echo "object_range_get_ok=0"
+    echo "object_verify_mode=aws"
+    exit 12
+  fi
+  echo "object_verify_mode=aws"
+  exit 0
+fi
+if command -v curl >/dev/null 2>&1; then
+  headers="$(curl -fsS -I "${endpoint}/${bucket}/${object_key}" 2>/dev/null | tr -d '\r' || true)"
+  content_length="$(printf '%s\n' "${headers}" | awk -F': *' 'tolower($1)=="content-length" {print $2}' | tail -n1)"
+  if [[ "${content_length}" =~ ^[0-9]+$ ]]; then
+    echo "object_head_ok=1"
+    echo "object_content_length=${content_length}"
+  else
+    echo "object_head_ok=0"
+    echo "object_verify_mode=curl"
+    exit 21
+  fi
+  if curl -fsS -H "Range: bytes=0-${range_last}" "${endpoint}/${bucket}/${object_key}" -o "${probe_tmp}" >/dev/null 2>&1; then
+    echo "object_range_get_ok=1"
+  else
+    echo "object_range_get_ok=0"
+    echo "object_verify_mode=curl"
+    exit 22
+  fi
+  echo "object_verify_mode=curl"
+  exit 0
+fi
+echo "object_verify_mode=unavailable"
+exit 31
+'''
+    proc = subprocess.run(["bash", "-lc", script], cwd=str(repo_root), env=env, capture_output=True, text=True)
+    try:
+        for line in proc.stdout.splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key not in metrics:
+                continue
+            if key in ("object_head_ok", "object_range_get_ok", "object_content_length"):
+                metrics[key] = optional_int(value)
+            else:
+                metrics[key] = value or None
+        if proc.returncode == 31:
+            metrics["object_verify_error"] = "awscli_or_curl_missing"
+            return metrics
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"rc={proc.returncode}"
+            metrics["object_verify_error"] = detail[-400:]
+            return metrics
+        return metrics
+    finally:
+        try:
+            probe_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+def finalize_barrier_semantics(row: ResultRow) -> ResultRow:
+    if row.backend != "tachyon":
+        return row
+    required = (row.object_head_ok, row.object_range_get_ok)
+    if any(value is None for value in required):
+        row.barrier_semantics_ok = None
+        return row
+    row.barrier_semantics_ok = int(row.object_head_ok == 1 and row.object_range_get_ok == 1)
+    return row
+
+
 def effective_fsync_interval_ops(args: argparse.Namespace) -> int:
     if args.fsync_interval_ops > 0 and args.fsync_interval_bytes > 0:
         raise ValueError("--fsync-interval-ops and --fsync-interval-bytes are mutually exclusive")
@@ -1124,6 +1268,7 @@ def run_single(
     worker_shm_name = None if extra_env is None else extra_env.get("TACHYON_SHM_NAME")
     strace_summary: Optional[Dict[str, Any]] = None
     worker_log_summary: Optional[Dict[str, Any]] = None
+    parsed: Optional[Dict[str, str]] = None
 
     try:
         if backend in ("tachyon", "shm_only"):
@@ -1188,6 +1333,103 @@ def run_single(
             worker_log_summary = parse_worker_log_summary(worker_log)
 
         parsed = parse_result_line(proc.stdout)
+        if proc.returncode != 0:
+            error = f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}"
+            row = ResultRow(
+                timestamp_utc=timestamp,
+                backend=backend,
+                workload=workload,
+                total_bytes=total_bytes,
+                fsync_interval_ops=fsync_interval_ops,
+                **null_result_metric_fields(),
+                fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
+                final_fsync_enabled=0 if skip_final_fsync else 1,
+                **worker_log_result_values(worker_log_summary),
+                **strace_result_values(strace_summary),
+                status="failed",
+                error=error,
+            )
+        elif not parsed:
+            error = f"missing RESULT line; stdout={proc.stdout[-400:]}"
+            row = ResultRow(
+                timestamp_utc=timestamp,
+                backend=backend,
+                workload=workload,
+                total_bytes=total_bytes,
+                fsync_interval_ops=fsync_interval_ops,
+                **null_result_metric_fields(),
+                fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
+                final_fsync_enabled=0 if skip_final_fsync else 1,
+                **worker_log_result_values(worker_log_summary),
+                **strace_result_values(strace_summary),
+                status="failed",
+                error=error,
+            )
+        else:
+            row = ResultRow(
+                timestamp_utc=timestamp,
+                backend=backend,
+                workload=workload,
+                total_bytes=total_bytes,
+                fsync_interval_ops=parse_optional_int(parsed, "fsync_interval_ops"),
+                elapsed_seconds=float(parsed["elapsed_seconds"]),
+                transfer_bytes=int(parsed["transfer_bytes"]),
+                throughput_mib_per_s=float(parsed["throughput_mib_per_s"]),
+                checksum=int(parsed["checksum"]),
+                write_ops=parse_optional_int(parsed, "write_ops"),
+                read_ops=parse_optional_int(parsed, "read_ops"),
+                fsync_count=parse_optional_int(parsed, "fsync_count"),
+                write_seconds=(
+                    parse_optional_float(parsed, "write_stage_seconds")
+                    if parse_optional_float(parsed, "write_stage_seconds") is not None
+                    else parse_optional_float(parsed, "write_seconds")
+                ),
+                read_seconds=(
+                    parse_optional_float(parsed, "read_stage_seconds")
+                    if parse_optional_float(parsed, "read_stage_seconds") is not None
+                    else parse_optional_float(parsed, "read_seconds")
+                ),
+                barrier_seconds=parse_optional_float(parsed, "barrier_seconds"),
+                close_seconds=parse_optional_float(parsed, "close_seconds"),
+                write_p50_us=parse_optional_float(parsed, "write_p50_us"),
+                write_p95_us=parse_optional_float(parsed, "write_p95_us"),
+                write_p99_us=parse_optional_float(parsed, "write_p99_us"),
+                read_p50_us=parse_optional_float(parsed, "read_p50_us"),
+                read_p95_us=parse_optional_float(parsed, "read_p95_us"),
+                read_p99_us=parse_optional_float(parsed, "read_p99_us"),
+                fsync_p50_us=parse_optional_float(parsed, "fsync_p50_us"),
+                fsync_p95_us=parse_optional_float(parsed, "fsync_p95_us"),
+                fsync_p99_us=parse_optional_float(parsed, "fsync_p99_us"),
+                status="ok",
+                error="",
+                fsync_interval_bytes=(
+                    parse_optional_int(parsed, "fsync_interval_ops") * BENCH_BLOCK_SIZE_BYTES
+                    if parse_optional_int(parsed, "fsync_interval_ops") is not None
+                    else None
+                ),
+                final_fsync_enabled=parse_optional_int(parsed, "final_fsync_enabled"),
+                logical_write_bytes=parse_optional_int(parsed, "logical_write_bytes"),
+                **worker_log_result_values(worker_log_summary),
+                application_write_throughput_mib_per_s=parse_optional_float(
+                    parsed,
+                    "application_write_throughput_mib_per_s",
+                ),
+                write_stage_throughput_mib_per_s=parse_optional_float(
+                    parsed,
+                    "write_stage_throughput_mib_per_s",
+                ),
+                **strace_result_values(strace_summary),
+            )
+
+        if row.status == "ok" and backend == "tachyon":
+            barrier_metrics = verify_tachyon_object_barrier(repo_root, path)
+            apply_barrier_object_metrics(row, barrier_metrics)
+            finalize_barrier_semantics(row)
+            if row.barrier_semantics_ok == 0:
+                detail = row.object_verify_error or "object barrier verification failed"
+                row.status = "failed"
+                row.error = f"barrier_semantics_failed: {detail}"
+
         write_json(
             metrics_log,
             {
@@ -1202,95 +1444,10 @@ def run_single(
                 "strace_summary": strace_summary,
                 **worker_log_result_values(worker_log_summary),
                 **strace_result_values(strace_summary),
+                **{field: getattr(row, field) for field in BARRIER_OBJECT_RESULT_FIELDS},
             },
         )
-        if proc.returncode != 0:
-            error = f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}"
-            return ResultRow(
-                timestamp_utc=timestamp,
-                backend=backend,
-                workload=workload,
-                total_bytes=total_bytes,
-                fsync_interval_ops=fsync_interval_ops,
-                **null_result_metric_fields(),
-                fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
-                final_fsync_enabled=0 if skip_final_fsync else 1,
-                **worker_log_result_values(worker_log_summary),
-                **strace_result_values(strace_summary),
-                status="failed",
-                error=error,
-            )
-        if not parsed:
-            error = f"missing RESULT line; stdout={proc.stdout[-400:]}"
-            return ResultRow(
-                timestamp_utc=timestamp,
-                backend=backend,
-                workload=workload,
-                total_bytes=total_bytes,
-                fsync_interval_ops=fsync_interval_ops,
-                **null_result_metric_fields(),
-                fsync_interval_bytes=(fsync_interval_ops * BENCH_BLOCK_SIZE_BYTES if fsync_interval_ops > 0 else None),
-                final_fsync_enabled=0 if skip_final_fsync else 1,
-                **worker_log_result_values(worker_log_summary),
-                **strace_result_values(strace_summary),
-                status="failed",
-                error=error,
-            )
-
-        return ResultRow(
-            timestamp_utc=timestamp,
-            backend=backend,
-            workload=workload,
-            total_bytes=total_bytes,
-            fsync_interval_ops=parse_optional_int(parsed, "fsync_interval_ops"),
-            elapsed_seconds=float(parsed["elapsed_seconds"]),
-            transfer_bytes=int(parsed["transfer_bytes"]),
-            throughput_mib_per_s=float(parsed["throughput_mib_per_s"]),
-            checksum=int(parsed["checksum"]),
-            write_ops=parse_optional_int(parsed, "write_ops"),
-            read_ops=parse_optional_int(parsed, "read_ops"),
-            fsync_count=parse_optional_int(parsed, "fsync_count"),
-            write_seconds=(
-                parse_optional_float(parsed, "write_stage_seconds")
-                if parse_optional_float(parsed, "write_stage_seconds") is not None
-                else parse_optional_float(parsed, "write_seconds")
-            ),
-            read_seconds=(
-                parse_optional_float(parsed, "read_stage_seconds")
-                if parse_optional_float(parsed, "read_stage_seconds") is not None
-                else parse_optional_float(parsed, "read_seconds")
-            ),
-            barrier_seconds=parse_optional_float(parsed, "barrier_seconds"),
-            close_seconds=parse_optional_float(parsed, "close_seconds"),
-            write_p50_us=parse_optional_float(parsed, "write_p50_us"),
-            write_p95_us=parse_optional_float(parsed, "write_p95_us"),
-            write_p99_us=parse_optional_float(parsed, "write_p99_us"),
-            read_p50_us=parse_optional_float(parsed, "read_p50_us"),
-            read_p95_us=parse_optional_float(parsed, "read_p95_us"),
-            read_p99_us=parse_optional_float(parsed, "read_p99_us"),
-            fsync_p50_us=parse_optional_float(parsed, "fsync_p50_us"),
-            fsync_p95_us=parse_optional_float(parsed, "fsync_p95_us"),
-            fsync_p99_us=parse_optional_float(parsed, "fsync_p99_us"),
-            status="ok",
-            error="",
-            fsync_interval_bytes=(
-                parse_optional_int(parsed, "fsync_interval_ops") * BENCH_BLOCK_SIZE_BYTES
-                if parse_optional_int(parsed, "fsync_interval_ops") is not None
-                else None
-            ),
-            final_fsync_enabled=parse_optional_int(parsed, "final_fsync_enabled"),
-            logical_write_bytes=parse_optional_int(parsed, "logical_write_bytes"),
-            **worker_log_result_values(worker_log_summary),
-            application_write_throughput_mib_per_s=parse_optional_float(
-                parsed,
-                "application_write_throughput_mib_per_s",
-            ),
-            write_stage_throughput_mib_per_s=parse_optional_float(
-                parsed,
-                "write_stage_throughput_mib_per_s",
-            ),
-            **strace_result_values(strace_summary),
-        )
+        return row
     except Exception as exc:  # pylint: disable=broad-except
         write_case_log(stderr_log, f"{exc}\n")
         return ResultRow(
@@ -1388,6 +1545,7 @@ def result_columns() -> List[str]:
         "fsync_p50_us",
         "fsync_p95_us",
         "fsync_p99_us",
+        *BARRIER_OBJECT_RESULT_FIELDS,
         "status",
         "error",
     ]
@@ -1476,6 +1634,12 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.fsync_p50_us is None else f"{row.fsync_p50_us:.3f}",
         "" if row.fsync_p95_us is None else f"{row.fsync_p95_us:.3f}",
         "" if row.fsync_p99_us is None else f"{row.fsync_p99_us:.3f}",
+        "" if row.object_head_ok is None else str(row.object_head_ok),
+        "" if row.object_range_get_ok is None else str(row.object_range_get_ok),
+        "" if row.object_content_length is None else str(row.object_content_length),
+        "" if row.object_verify_mode is None else row.object_verify_mode,
+        "" if row.object_verify_error is None else row.object_verify_error,
+        "" if row.barrier_semantics_ok is None else str(row.barrier_semantics_ok),
         row.status,
         row.error,
     ]
