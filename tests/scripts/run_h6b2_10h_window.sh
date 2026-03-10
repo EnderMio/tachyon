@@ -47,6 +47,7 @@ STATUS_FILE="${RUN_DIR}/status.env"
 DECISION_FILE="${RUN_DIR}/decision.out"
 WAIT_SAMPLES_FILE="${RUN_DIR}/lock_wait_samples_ms.log"
 BENCH_SAMPLES_FILE="${RUN_DIR}/bench_samples.log"
+TAIL_LATENCY_TIMESERIES_FILE="${RUN_DIR}/tail_latency_timeseries.csv"
 POOL_TIMESERIES_FILE="${RUN_DIR}/pool_timeseries.csv"
 POOL_TIMESERIES_LOG="${RUN_DIR}/pool_timeseries_sampler.log"
 POOL_TIMESERIES_PID_FILE="${RUN_DIR}/pool_timeseries.pid"
@@ -72,6 +73,7 @@ touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
   "${WATCHDOG_STDOUT_LOG}" "${WATCHDOG_STDERR_LOG}" \
   "${FAULT_INJECTION_LOG}" "${FAULT_INJECTION_STATUS_FILE}" \
   "${POOL_TIMESERIES_LOG}"
+printf '%s\n' 'round,sample_epoch,sample_utc,source,write_p95_us,write_p99_us,read_p95_us,read_p99_us,fsync_p95_us,fsync_p99_us' > "${TAIL_LATENCY_TIMESERIES_FILE}"
 echo "$$" > "${PID_FILE}"
 
 HEARTBEAT_INTERVAL_SEC="${H6B2_HEARTBEAT_INTERVAL_SEC:-5}"
@@ -356,6 +358,11 @@ append_pool_timeseries_sample() {
   sample_epoch="$(date +%s)"
   sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   shm_name="$(current_pool_timeseries_shm_name)"
+  if [[ "${shm_name}" == 'UNSET' ]]; then
+    printf '[POOL_TS] sample_epoch=%s skipped=1 reason=shm_name_unset
+' "${sample_epoch}" >> "${POOL_TIMESERIES_LOG}"
+    return 0
+  fi
   sample_output="$(timeout "${POOL_SAMPLE_TIMEOUT_SEC}" bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && if [[ -f '${POOL_TIMESERIES_SHM_NAME_FILE}' ]]; then source '${POOL_TIMESERIES_SHM_NAME_FILE}' >/dev/null 2>&1; fi; ./build/src/tachyon_recover stats" 2>&1)"
   sample_rc=$?
   pool_line="$(printf '%s\n' "${sample_output}" | grep -F '[Stats][PoolGlobal]' | tail -n 1 || true)"
@@ -567,7 +574,11 @@ H6B2_EXEC_MODEL=${EXEC_MODEL}
 H6B2_RUN_PURPOSE=${RUN_PURPOSE}
 H6B2_MODEL_GUARD_OK=0
 H6B2_MODEL_GUARD_REASON=terminal_long_window_requires_single_session_soak
+H6B2_TAIL_LATENCY_TIMESERIES_FILE=${TAIL_LATENCY_TIMESERIES_FILE}
+H6B2_TAIL_LATENCY_TIMESERIES_SAMPLE_COUNT=0
 H6B2_RECOMMENDATION=KEEP_BLOCKED
+tail_latency_timeseries_file=${TAIL_LATENCY_TIMESERIES_FILE}
+tail_latency_timeseries_sample_count=0
 EOF_GUARD
     return 64
   fi
@@ -753,7 +764,7 @@ run_case_with_retries() {
     LAST_CLASS='RUNNING'
     write_status 'RUNNING' "case=${case_name} attempt=${attempt}"
 
-    timeout "${case_timeout}" bash -lc "set -u -o pipefail; set +e; cd '${ROOT_DIR}'; source tachyon.env >/dev/null 2>&1; export TACHYON_LOCK_OBS_ENABLE=1; ${case_cmd}" \
+    timeout "${case_timeout}" bash -lc "set -u -o pipefail; set +e; cd '${ROOT_DIR}'; source tachyon.env >/dev/null 2>&1; export TACHYON_LOCK_OBS_ENABLE=1; export H6B2_POOL_TIMESERIES_SHM_NAME_FILE='${POOL_TIMESERIES_SHM_NAME_FILE}'; ${case_cmd}" \
       >"${log_file}" 2>&1
     rc=$?
 
@@ -944,7 +955,7 @@ collect_round_lock_health() {
 }
 
 collect_benchmark_samples() {
-  local stats_file sample_file sample_count source_tag
+  local stats_file sample_file sample_count source_tag tail_sample_count sample_epoch sample_utc
   local -a round_case_logs
 
   stats_file="${RUN_DIR}/round_${ROUND}_recover_stats.out"
@@ -966,6 +977,12 @@ collect_benchmark_samples() {
       write_mbps = "";
       read_iops = "";
       write_iops = "";
+      write_p95_us = "NA";
+      write_p99_us = "NA";
+      read_p95_us = "NA";
+      read_p99_us = "NA";
+      fsync_p95_us = "NA";
+      fsync_p99_us = "NA";
       for (i = 1; i <= NF; i++) {
         split($i, kv, "=");
         key = kv[1];
@@ -974,24 +991,58 @@ collect_benchmark_samples() {
         else if (key == "bench_write_mbps" || key == "write_mbps") write_mbps = val;
         else if (key == "bench_read_iops" || key == "read_iops") read_iops = val;
         else if (key == "bench_write_iops" || key == "write_iops") write_iops = val;
+        else if (key == "write_p95_us") write_p95_us = val;
+        else if (key == "write_p99_us") write_p99_us = val;
+        else if (key == "read_p95_us") read_p95_us = val;
+        else if (key == "read_p99_us") read_p99_us = val;
+        else if (key == "fsync_p95_us") fsync_p95_us = val;
+        else if (key == "fsync_p99_us") fsync_p99_us = val;
       }
       if (read_mbps != "" && write_mbps != "" && read_iops != "" && write_iops != "") {
-        print read_mbps " " write_mbps " " read_iops " " write_iops;
+        print read_mbps " " write_mbps " " read_iops " " write_iops " " write_p95_us " " write_p99_us " " read_p95_us " " read_p99_us " " fsync_p95_us " " fsync_p99_us;
       }
     }
   ' "${stats_file}" "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
 
   sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
+  tail_sample_count=0
   if [[ "${sample_count}" -eq 0 ]]; then
     source_tag='none'
   fi
   if [[ "${sample_count}" -gt 0 ]]; then
     cat "${sample_file}" >> "${BENCH_SAMPLES_FILE}"
+    tail_sample_count="$(awk '
+      NF >= 10 && $5 ~ /^[0-9]+([.][0-9]+)?$/ && $6 ~ /^[0-9]+([.][0-9]+)?$/ && $7 ~ /^[0-9]+([.][0-9]+)?$/ && $8 ~ /^[0-9]+([.][0-9]+)?$/ && $9 ~ /^[0-9]+([.][0-9]+)?$/ && $10 ~ /^[0-9]+([.][0-9]+)?$/ {
+        count++;
+      }
+      END {
+        print count + 0;
+      }
+    ' "${sample_file}" 2>/dev/null)"
+    if [[ "${tail_sample_count}" -gt 0 ]]; then
+      sample_epoch="$(date +%s)"
+      sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+      awk -v round="${ROUND}" -v sample_epoch="${sample_epoch}" -v sample_utc="${sample_utc}" -v source="${source_tag}" '
+        BEGIN {
+          OFS = ",";
+        }
+        NF >= 10 && $5 ~ /^[0-9]+([.][0-9]+)?$/ && $6 ~ /^[0-9]+([.][0-9]+)?$/ && $7 ~ /^[0-9]+([.][0-9]+)?$/ && $8 ~ /^[0-9]+([.][0-9]+)?$/ && $9 ~ /^[0-9]+([.][0-9]+)?$/ && $10 ~ /^[0-9]+([.][0-9]+)?$/ {
+          print round, sample_epoch, sample_utc, source, $5, $6, $7, $8, $9, $10;
+        }
+      ' "${sample_file}" >> "${TAIL_LATENCY_TIMESERIES_FILE}"
+    fi
   fi
   log "round=${ROUND} bench_samples source=${source_tag} count=${sample_count}"
+  log "round=${ROUND} tail_latency_timeseries source=${source_tag} count=${tail_sample_count}"
 
   LAST_BENCH_SAMPLE_SOURCE="${source_tag}"
   LAST_BENCH_SAMPLE_COUNT="${sample_count}"
+  if [[ "${tail_sample_count}" -gt 0 ]]; then
+    LAST_TAIL_LATENCY_SAMPLE_SOURCE="${source_tag}"
+  else
+    LAST_TAIL_LATENCY_SAMPLE_SOURCE='none'
+  fi
+  LAST_TAIL_LATENCY_SAMPLE_COUNT="${tail_sample_count}"
 }
 
 percentile_from_wait_samples() {
@@ -1088,6 +1139,7 @@ run_single_session_benchmark() {
   local bench_target_file bench_rc result_line
   local throughput_mib elapsed_seconds transfer_bytes
   local read_mbps write_mbps total_iops read_iops write_iops
+  local write_p95_us write_p99_us read_p95_us read_p99_us fsync_p95_us fsync_p99_us
 
   bench_target_file="/tachyon/h6b2_single_bench_${RUN_ID}.dat"
   : > "${bench_log}"
@@ -1109,10 +1161,22 @@ run_single_session_benchmark() {
   throughput_mib="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="throughput_mib_per_s"){print a[2]; exit}}}')"
   elapsed_seconds="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="elapsed_seconds"){print a[2]; exit}}}')"
   transfer_bytes="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="transfer_bytes"){print a[2]; exit}}}')"
+  write_p95_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="write_p95_us"){print a[2]; exit}}}')"
+  write_p99_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="write_p99_us"){print a[2]; exit}}}')"
+  read_p95_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="read_p95_us"){print a[2]; exit}}}')"
+  read_p99_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="read_p99_us"){print a[2]; exit}}}')"
+  fsync_p95_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="fsync_p95_us"){print a[2]; exit}}}')"
+  fsync_p99_us="$(printf '%s\n' "${result_line}" | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="fsync_p99_us"){print a[2]; exit}}}')"
 
   if ! [[ "${throughput_mib}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
      ! [[ "${elapsed_seconds}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
-     ! [[ "${transfer_bytes}" =~ ^[0-9]+$ ]]; then
+     ! [[ "${transfer_bytes}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${write_p95_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+     ! [[ "${write_p99_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+     ! [[ "${read_p95_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+     ! [[ "${read_p99_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+     ! [[ "${fsync_p95_us}" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+     ! [[ "${fsync_p99_us}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     log "round=${ROUND} single_session_bench source=single_session_bench rc=0 status=invalid_result_tokens line='${result_line}'"
     return 1
   fi
@@ -1123,11 +1187,13 @@ run_single_session_benchmark() {
   read_iops="$(awk -v t="${total_iops}" 'BEGIN{printf "%.6f", t / 2.0}')"
   write_iops="${read_iops}"
 
-  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s\n' \
-    "${SINGLE_SESSION_BENCH_WORKLOAD}" "${read_mbps}" "${write_mbps}" "${read_iops}" "${write_iops}" "${throughput_mib}" "${transfer_bytes}" "${elapsed_seconds}" \
+  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s\n' \
+    "${SINGLE_SESSION_BENCH_WORKLOAD}" "${read_mbps}" "${write_mbps}" "${read_iops}" "${write_iops}" \
+    "${write_p95_us}" "${write_p99_us}" "${read_p95_us}" "${read_p99_us}" "${fsync_p95_us}" "${fsync_p99_us}" \
+    "${throughput_mib}" "${transfer_bytes}" "${elapsed_seconds}" \
     >> "${bench_log}"
 
-  log "round=${ROUND} single_session_bench source=single_session_bench count=1 throughput_mib_per_s=${throughput_mib} read_mbps=${read_mbps} write_mbps=${write_mbps} read_iops=${read_iops} write_iops=${write_iops}"
+  log "round=${ROUND} single_session_bench source=single_session_bench count=1 throughput_mib_per_s=${throughput_mib} read_mbps=${read_mbps} write_mbps=${write_mbps} read_iops=${read_iops} write_iops=${write_iops} write_p99_us=${write_p99_us} read_p99_us=${read_p99_us} fsync_p99_us=${fsync_p99_us}"
   return 0
 }
 
@@ -1337,6 +1403,7 @@ finalize_and_exit() {
   local wait_p50 wait_p95 wait_p99 wait_p999 lock_timeout_rate_ppm
   local bench_read_mbps bench_write_mbps bench_read_iops bench_write_iops
   local wait_source bench_source effective_recommendation nonzero_gate_hit nonzero_gate_enforced
+  local tail_latency_count tail_latency_source tail_latency_nonzero_gate_hit
   sync_fault_injection_state
   if (( POOL_TIMESERIES_ACTIVE == 1 )); then
     append_pool_timeseries_sample
@@ -1348,6 +1415,7 @@ finalize_and_exit() {
   duration=$((end_epoch - START_EPOCH))
   wait_count="$(wc -l < "${WAIT_SAMPLES_FILE}" | tr -d ' ')"
   bench_count="$(wc -l < "${BENCH_SAMPLES_FILE}" | tr -d ' ')"
+  tail_latency_count="$(awk -F ',' 'NR > 1 { count++ } END { print count + 0 }' "${TAIL_LATENCY_TIMESERIES_FILE}" 2>/dev/null)"
   wait_p50="$(percentile_from_wait_samples 50 "${WAIT_SAMPLES_FILE}")"
   wait_p95="$(percentile_from_wait_samples 95 "${WAIT_SAMPLES_FILE}")"
   wait_p99="$(percentile_from_wait_samples 99 "${WAIT_SAMPLES_FILE}")"
@@ -1362,9 +1430,14 @@ finalize_and_exit() {
   fi
   wait_source="${LAST_WAIT_SAMPLE_SOURCE:-none}"
   bench_source="${LAST_BENCH_SAMPLE_SOURCE:-none}"
+  tail_latency_source="${LAST_TAIL_LATENCY_SAMPLE_SOURCE:-none}"
   nonzero_gate_enforced=1
   nonzero_gate_hit=0
-  if (( wait_count == 0 || bench_count == 0 )); then
+  tail_latency_nonzero_gate_hit=0
+  if (( tail_latency_count == 0 )); then
+    tail_latency_nonzero_gate_hit=1
+  fi
+  if (( wait_count == 0 || bench_count == 0 || tail_latency_count == 0 )); then
     nonzero_gate_hit=1
   fi
   effective_recommendation="${recommendation}"
@@ -1406,6 +1479,11 @@ H6B2_BENCH_READ_MBPS=${bench_read_mbps}
 H6B2_BENCH_WRITE_MBPS=${bench_write_mbps}
 H6B2_BENCH_READ_IOPS=${bench_read_iops}
 H6B2_BENCH_WRITE_IOPS=${bench_write_iops}
+H6B2_TAIL_LATENCY_TIMESERIES_FILE=${TAIL_LATENCY_TIMESERIES_FILE}
+H6B2_TAIL_LATENCY_TIMESERIES_SAMPLE_COUNT=${tail_latency_count}
+H6B2_TAIL_LATENCY_SOURCE=${tail_latency_source}
+H6B2_TAIL_LATENCY_NONZERO_GATE_ENFORCED=${nonzero_gate_enforced}
+H6B2_TAIL_LATENCY_NONZERO_GATE_HIT=${tail_latency_nonzero_gate_hit}
 H6B2_NONZERO_GATE_ENFORCED=${nonzero_gate_enforced}
 H6B2_NONZERO_GATE_HIT=${nonzero_gate_hit}
 H6B2_WORKER_PID_FILE=${WORKER_PID_FILE}
@@ -1442,6 +1520,11 @@ bench_read_mbps=${bench_read_mbps}
 bench_write_mbps=${bench_write_mbps}
 bench_read_iops=${bench_read_iops}
 bench_write_iops=${bench_write_iops}
+tail_latency_timeseries_file=${TAIL_LATENCY_TIMESERIES_FILE}
+tail_latency_timeseries_sample_count=${tail_latency_count}
+tail_latency_sample_source=${tail_latency_source}
+tail_latency_nonzero_gate_enforced=${nonzero_gate_enforced}
+tail_latency_nonzero_gate_hit=${tail_latency_nonzero_gate_hit}
 pool_timeseries_file=${POOL_TIMESERIES_FILE}
 pool_timeseries_sample_count=${POOL_TIMESERIES_SAMPLE_COUNT}
 pool_timeseries_sample_error_count=${POOL_TIMESERIES_SAMPLE_ERROR_COUNT}
@@ -1461,9 +1544,9 @@ EOF_DECISION
   LAST_EVENT="finalized:${effective_recommendation}"
   write_fault_injection_status
   write_status 'COMPLETED' "${LAST_EVENT}"
-  log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
+  log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} tail_latency_source=${tail_latency_source} tail_latency_count=${tail_latency_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
   log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"
-  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE}"
+  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE}"
 }
 
 abort_handler() {
@@ -1504,7 +1587,11 @@ H6B2_SINK_PREFLIGHT_OK=0
 H6B2_SINK_PREFLIGHT_REASON=${SINK_PREFLIGHT_REASON}
 H6B2_STDOUT_SINK_TARGET=${STDOUT_SINK_TARGET}
 H6B2_STDERR_SINK_TARGET=${STDERR_SINK_TARGET}
+H6B2_TAIL_LATENCY_TIMESERIES_FILE=${TAIL_LATENCY_TIMESERIES_FILE}
+H6B2_TAIL_LATENCY_TIMESERIES_SAMPLE_COUNT=0
 H6B2_RECOMMENDATION=KEEP_BLOCKED
+tail_latency_timeseries_file=${TAIL_LATENCY_TIMESERIES_FILE}
+tail_latency_timeseries_sample_count=0
 EOF_SINK_FAIL
   echo "[H6B2] ERROR: refusing to run because stdout/stderr sink resolves to /dev/null (stdout=${STDOUT_SINK_TARGET} stderr=${STDERR_SINK_TARGET})." >&2
   exit 65
@@ -1561,6 +1648,8 @@ LAST_WAIT_SAMPLE_SOURCE='none'
 LAST_WAIT_SAMPLE_COUNT=0
 LAST_BENCH_SAMPLE_SOURCE='none'
 LAST_BENCH_SAMPLE_COUNT=0
+LAST_TAIL_LATENCY_SAMPLE_SOURCE='none'
+LAST_TAIL_LATENCY_SAMPLE_COUNT=0
 POOL_TIMESERIES_ACTIVE=0
 POOL_TIMESERIES_PID='UNSET'
 POOL_TIMESERIES_SAMPLE_COUNT=0

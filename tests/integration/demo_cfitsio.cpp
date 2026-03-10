@@ -257,6 +257,12 @@ uint64_t clamp_pixels_from_bytes(uint64_t raw_bytes) {
     return bytes / sizeof(int32_t);
 }
 
+uint64_t elapsed_us_since(Clock::time_point started) {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count()
+    );
+}
+
 int32_t base_value(uint64_t pixel_index) {
     const uint64_t mixed = (pixel_index * 1315423911ULL) ^ ((pixel_index + 7ULL) * 2654435761ULL);
     return static_cast<int32_t>((mixed ^ (mixed >> 17U)) & 0x7fffffffU);
@@ -527,6 +533,7 @@ bool flush_if_needed(fitsfile* fptr,
     int status = 0;
     const auto started = Clock::now();
     fits_flush_file(fptr, &status);
+    const uint64_t duration_us = elapsed_us_since(started);
     metrics->flush_seconds += std::chrono::duration<double>(Clock::now() - started).count();
     metrics->flush_count += 1;
     log_event(
@@ -537,7 +544,8 @@ bool flush_if_needed(fitsfile* fptr,
         {
             int_field("status", status),
             u64_field("flush_count", metrics->flush_count),
-            u64_field("data_write_ops", metrics->data_write_ops)
+            u64_field("data_write_ops", metrics->data_write_ops),
+            u64_field("duration_us", duration_us)
         }
     );
     return report_fits_error("fits_flush_file", status);
@@ -562,7 +570,9 @@ bool move_to_hdu(fitsfile* fptr,
 
     int status = 0;
     int hdu_type = 0;
+    const auto started = Clock::now();
     fits_movabs_hdu(fptr, target_hdu, &hdu_type, &status);
+    const uint64_t duration_us = elapsed_us_since(started);
     if (!report_fits_error(stage, status)) {
         return false;
     }
@@ -578,7 +588,8 @@ bool move_to_hdu(fitsfile* fptr,
             int_field("from_hdu", current_hdu),
             int_field("to_hdu", target_hdu),
             int_field("hdu_type", hdu_type),
-            u64_field("hdu_switch_count", metrics->hdu_switch_count)
+            u64_field("hdu_switch_count", metrics->hdu_switch_count),
+            u64_field("duration_us", duration_us)
         }
     );
     return true;
@@ -601,7 +612,9 @@ bool ensure_update_aux_hdu(fitsfile* fptr,
 
     if (num_hdus < kAuxHduNumber) {
         long aux_naxes[1] = {1};
+        const auto create_aux_started = Clock::now();
         fits_create_img(fptr, BYTE_IMG, 1, aux_naxes, &status);
+        const uint64_t create_aux_duration_us = elapsed_us_since(create_aux_started);
         if (!report_fits_error("fits_create_img(update_aux)", status)) {
             return false;
         }
@@ -614,7 +627,8 @@ bool ensure_update_aux_hdu(fitsfile* fptr,
                 string_field("purpose", "update_aux"),
                 int_field("bitpix", BYTE_IMG),
                 int_field("naxis", 1),
-                u64_field("axis0_pixels", 1)
+                u64_field("axis0_pixels", 1),
+                u64_field("duration_us", create_aux_duration_us)
             }
         );
 
@@ -712,7 +726,8 @@ bool verify_data(fitsfile* fptr,
                  const Options& options,
                  const std::vector<UpdateRecord>& updates,
                  uint64_t total_pixels,
-                 Metrics* metrics) {
+                 Metrics* metrics,
+                 EventLogger* logger) {
     if (metrics == nullptr) {
         return false;
     }
@@ -725,10 +740,25 @@ bool verify_data(fitsfile* fptr,
     int anynul = 0;
     for (uint64_t sample : samples) {
         int32_t actual = 0;
+        const auto read_started = Clock::now();
         fits_read_img(fptr, TINT, static_cast<LONGLONG>(sample + 1), 1, nullptr, &actual, &anynul, &status);
+        const uint64_t read_duration_us = elapsed_us_since(read_started);
         if (!report_fits_error("fits_read_img(sample)", status)) {
             return false;
         }
+        log_event(
+            logger,
+            options,
+            "verify",
+            "data_read",
+            {
+                u64_field("offset_pixels", sample),
+                u64_field("offset_bytes", sample * sizeof(int32_t)),
+                u64_field("length_pixels", 1),
+                u64_field("length_bytes", sizeof(int32_t)),
+                u64_field("duration_us", read_duration_us)
+            }
+        );
 
         int32_t expected = base_value(sample);
         if (options.mode == "update") {
@@ -770,7 +800,9 @@ bool create_image_file(const Options& options,
     const auto started = Clock::now();
 
     const std::string create_spec = make_create_spec(options.path);
+    const auto create_started = Clock::now();
     fits_create_file(&fptr, create_spec.c_str(), &status);
+    const uint64_t create_duration_us = elapsed_us_since(create_started);
     log_event(
         logger,
         options,
@@ -779,7 +811,8 @@ bool create_image_file(const Options& options,
         {
             string_field("path", options.path),
             string_field("create_spec", create_spec),
-            int_field("status", status)
+            int_field("status", status),
+            u64_field("duration_us", create_duration_us)
         }
     );
     if (!report_fits_error("fits_create_file", status)) {
@@ -787,7 +820,9 @@ bool create_image_file(const Options& options,
     }
 
     long naxes[1] = {static_cast<long>(total_pixels)};
+    const auto create_img_started = Clock::now();
     fits_create_img(fptr, LONG_IMG, 1, naxes, &status);
+    const uint64_t create_img_duration_us = elapsed_us_since(create_img_started);
     log_event(
         logger,
         options,
@@ -797,7 +832,8 @@ bool create_image_file(const Options& options,
             int_field("bitpix", LONG_IMG),
             int_field("naxis", 1),
             u64_field("axis0_pixels", total_pixels),
-            u64_field("image_bytes", total_pixels * sizeof(int32_t))
+            u64_field("image_bytes", total_pixels * sizeof(int32_t)),
+            u64_field("duration_us", create_img_duration_us)
         }
     );
     if (!report_fits_error("fits_create_img", status)) {
@@ -817,6 +853,7 @@ bool create_image_file(const Options& options,
             buffer[static_cast<size_t>(offset)] = base_value(written_pixels + offset);
         }
 
+        const auto data_write_started = Clock::now();
         fits_write_img(
             fptr,
             TINT,
@@ -825,6 +862,7 @@ bool create_image_file(const Options& options,
             buffer.data(),
             &status
         );
+        const uint64_t data_write_duration_us = elapsed_us_since(data_write_started);
         if (!report_fits_error("fits_write_img(create)", status)) {
             fits_close_file(fptr, &status);
             return false;
@@ -844,7 +882,8 @@ bool create_image_file(const Options& options,
                 u64_field("length_pixels", chunk_pixels),
                 u64_field("offset_bytes", chunk_offset_pixels * sizeof(int32_t)),
                 u64_field("length_bytes", chunk_pixels * sizeof(int32_t)),
-                u64_field("data_write_ops", metrics->data_write_ops)
+                u64_field("data_write_ops", metrics->data_write_ops),
+                u64_field("duration_us", data_write_duration_us)
             }
         );
 
@@ -875,6 +914,7 @@ bool create_image_file(const Options& options,
 
     const auto close_started = Clock::now();
     fits_close_file(fptr, &status);
+    const uint64_t close_duration_us = elapsed_us_since(close_started);
     metrics->close_seconds += std::chrono::duration<double>(Clock::now() - close_started).count();
     log_event(
         logger,
@@ -885,7 +925,8 @@ bool create_image_file(const Options& options,
             int_field("status", status),
             u64_field("data_write_ops", metrics->data_write_ops),
             u64_field("header_update_count", metrics->header_update_count),
-            u64_field("flush_count", metrics->flush_count)
+            u64_field("flush_count", metrics->flush_count),
+            u64_field("duration_us", close_duration_us)
         }
     );
     if (!report_fits_error("fits_close_file(create)", status)) {
@@ -911,7 +952,19 @@ bool run_update_stage(const Options& options,
 
     fitsfile* fptr = nullptr;
     int status = 0;
+    const auto open_started = Clock::now();
     fits_open_file(&fptr, options.path.c_str(), READWRITE, &status);
+    log_event(
+        logger,
+        options,
+        "update",
+        "fits_open_file",
+        {
+            string_field("purpose", "update"),
+            int_field("status", status),
+            u64_field("duration_us", elapsed_us_since(open_started))
+        }
+    );
     if (!report_fits_error("fits_open_file(update)", status)) {
         return false;
     }
@@ -947,6 +1000,7 @@ bool run_update_stage(const Options& options,
             return false;
         }
 
+        const auto data_write_started = Clock::now();
         fits_write_img(
             fptr,
             TINT,
@@ -955,6 +1009,7 @@ bool run_update_stage(const Options& options,
             buffer.data(),
             &status
         );
+        const uint64_t data_write_duration_us = elapsed_us_since(data_write_started);
         if (!report_fits_error("fits_write_img(update)", status)) {
             fits_close_file(fptr, &status);
             return false;
@@ -976,7 +1031,8 @@ bool run_update_stage(const Options& options,
                 u64_field("length_pixels", chunk_pixels),
                 u64_field("offset_bytes", offset_pixels * sizeof(int32_t)),
                 u64_field("length_bytes", chunk_pixels * sizeof(int32_t)),
-                u64_field("data_write_ops", metrics->data_write_ops)
+                u64_field("data_write_ops", metrics->data_write_ops),
+                u64_field("duration_us", data_write_duration_us)
             }
         );
 
@@ -1007,6 +1063,7 @@ bool run_update_stage(const Options& options,
 
     const auto close_started = Clock::now();
     fits_close_file(fptr, &status);
+    const uint64_t close_duration_us = elapsed_us_since(close_started);
     metrics->close_seconds += std::chrono::duration<double>(Clock::now() - close_started).count();
     log_event(
         logger,
@@ -1017,7 +1074,8 @@ bool run_update_stage(const Options& options,
             int_field("status", status),
             u64_field("data_write_ops", metrics->data_write_ops),
             u64_field("header_update_count", metrics->header_update_count),
-            u64_field("flush_count", metrics->flush_count)
+            u64_field("flush_count", metrics->flush_count),
+            u64_field("duration_us", close_duration_us)
         }
     );
     if (!report_fits_error("fits_close_file(update)", status)) {
@@ -1055,7 +1113,19 @@ bool verify_image(const Options& options,
 
     fitsfile* fptr = nullptr;
     int status = 0;
+    const auto open_started = Clock::now();
     fits_open_file(&fptr, options.path.c_str(), READONLY, &status);
+    log_event(
+        logger,
+        options,
+        "verify",
+        "fits_open_file",
+        {
+            string_field("purpose", "verify"),
+            int_field("status", status),
+            u64_field("duration_us", elapsed_us_since(open_started))
+        }
+    );
     if (!report_fits_error("fits_open_file(verify)", status)) {
         log_verify_end(logger, options, *metrics, false, "fits_open_file");
         return false;
@@ -1095,14 +1165,16 @@ bool verify_image(const Options& options,
         return false;
     }
 
-    metrics->data_ok = verify_data(fptr, options, updates, total_pixels, metrics);
+    metrics->data_ok = verify_data(fptr, options, updates, total_pixels, metrics, logger);
     if (!metrics->data_ok) {
         fits_close_file(fptr, &status);
         log_verify_end(logger, options, *metrics, false, "data_verification_failed");
         return false;
     }
 
+    const auto close_started = Clock::now();
     fits_close_file(fptr, &status);
+    const uint64_t close_duration_us = elapsed_us_since(close_started);
     log_event(
         logger,
         options,
@@ -1112,7 +1184,8 @@ bool verify_image(const Options& options,
             int_field("status", status),
             bool_field("reopen_ok", metrics->reopen_ok),
             bool_field("keyword_ok", metrics->keyword_ok),
-            bool_field("data_ok", metrics->data_ok)
+            bool_field("data_ok", metrics->data_ok),
+            u64_field("duration_us", close_duration_us)
         }
     );
     if (!report_fits_error("fits_close_file(verify)", status)) {

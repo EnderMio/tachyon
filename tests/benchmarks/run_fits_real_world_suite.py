@@ -18,8 +18,15 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from run_thesis_final_suite import (
+    DEFAULT_REPEAT,
+    DEFAULT_WARMUP_RUNS,
+    ProtocolSample,
+    apply_protocol_sample,
     build_artifacts,
+    build_aggregate_summary_payload,
+    build_protocol_samples,
     ensure_run_layout,
+    format_aggregate_summary_lines,
     parse_optional_float,
     parse_optional_int,
     parse_result_line,
@@ -140,7 +147,7 @@ class CasePaths:
 
     @property
     def source_path(self) -> str:
-        return self.target_source_path
+        return self.baseline_source_path
 
     @property
     def transformed_path(self) -> str:
@@ -250,6 +257,10 @@ class ResultRow:
     event_read_miss_total: Optional[int] = None
     event_fsync_total: Optional[int] = None
     event_close_total: Optional[int] = None
+    sample_kind: str = "measured"
+    sample_index: Optional[int] = None
+    sample_sequence: Optional[int] = None
+    temperature_label: Optional[str] = None
 
 
 def default_run_id(ts: dt.datetime) -> str:
@@ -392,8 +403,11 @@ def planned_cases(
     return cases
 
 
-def case_log_stem(backend: str, workload: str) -> str:
-    return f"{backend}_{workload}"
+def case_log_stem(backend: str, workload: str, sample: Optional[ProtocolSample] = None) -> str:
+    stem = f"{backend}_{workload}"
+    if sample is None:
+        return stem
+    return f"{stem}__{sample.label}"
 
 
 def case_label(backend: str, workload: str) -> str:
@@ -1009,6 +1023,10 @@ def result_columns() -> List[str]:
         *WORKER_ARTIFACT_FIELD_NAMES,
         "status",
         "error",
+        "sample_kind",
+        "sample_index",
+        "sample_sequence",
+        "temperature_label",
     ]
 
 
@@ -1114,6 +1132,10 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.event_close_total is None else str(row.event_close_total),
         row.status,
         row.error,
+        row.sample_kind,
+        "" if row.sample_index is None else str(row.sample_index),
+        "" if row.sample_sequence is None else str(row.sample_sequence),
+        "" if row.temperature_label is None else row.temperature_label,
     ]
 
 
@@ -1462,6 +1484,7 @@ def write_manifest(
             "cwd": os.getcwd(),
             "output_dir": str(artifacts.output_dir),
             "result_csv": str(artifacts.result_csv),
+            "aggregate_summary_path": str(artifacts.aggregate_summary_path),
             "legacy_output_csv": None if artifacts.legacy_output_csv is None else str(artifacts.legacy_output_csv),
             "manifest_path": str(path),
             "decision_path": str(artifacts.decision_path),
@@ -1474,6 +1497,8 @@ def write_manifest(
             "capture_strace_detail": args.capture_strace_detail,
             "target_root": args.target_root,
             "dry_run": args.dry_run,
+            "warmup_runs": args.warmup_runs,
+            "repeat": args.repeat,
             "width": args.width,
             "height": args.height,
             "flush_interval_rows": args.flush_interval_rows,
@@ -1481,6 +1506,8 @@ def write_manifest(
             "workloads": list(workloads),
             "result_columns": result_columns(),
             "planned_cases": planned_cases(backends, workloads, artifacts.run_id, args.target_root),
+            "planned_samples_per_case": args.warmup_runs + args.repeat,
+            "planned_sample_count": len(planned_cases(backends, workloads, artifacts.run_id, args.target_root)) * (args.warmup_runs + args.repeat),
             "result_parser_contract": {
                 "preferred": "RESULT key=value ...",
                 "fallback": "legacy FITS-Bench stdout parser",
@@ -1499,13 +1526,18 @@ def write_decision(
     failed_cases: int,
     mode: str,
     status: str,
+    warmup_runs: int,
+    repeat: int,
 ) -> None:
     lines = [
         f"FITS_REAL_WORLD_SUITE_RUN_ID={artifacts.run_id}",
         f"FITS_REAL_WORLD_SUITE_OUTPUT_DIR={artifacts.output_dir}",
         f"FITS_REAL_WORLD_SUITE_RESULT_CSV={artifacts.result_csv}",
+        f"FITS_REAL_WORLD_SUITE_AGGREGATE_SUMMARY={artifacts.aggregate_summary_path}",
         f"FITS_REAL_WORLD_SUITE_TOTAL_CASES={total_cases}",
         f"FITS_REAL_WORLD_SUITE_FAILED_CASES={failed_cases}",
+        f"FITS_REAL_WORLD_SUITE_WARMUP_RUNS={warmup_runs}",
+        f"FITS_REAL_WORLD_SUITE_REPEAT={repeat}",
         f"FITS_REAL_WORLD_SUITE_MODE={mode}",
         f"FITS_REAL_WORLD_SUITE_STATUS={status}",
     ]
@@ -1525,10 +1557,12 @@ def run_single(
     capture_strace_detail: bool,
     logs_dir: pathlib.Path,
     target_root: Optional[str],
+    sample: Optional[ProtocolSample] = None,
 ) -> ResultRow:
     timestamp = utc_iso()
     paths = case_paths(backend, workload, run_id, target_root)
-    remove_if_exists(paths.source_path)
+    remove_if_exists(paths.baseline_source_path)
+    remove_if_exists(paths.target_source_path)
     remove_if_exists(paths.transformed_path)
 
     worker_proc: Optional[subprocess.Popen] = None
@@ -1536,7 +1570,7 @@ def run_single(
     worker_rusage: Optional[Dict[str, Any]] = None
     isolation = build_case_isolation(run_id, backend, workload)
     extra_env = None if isolation is None else isolation.env
-    log_stem = case_log_stem(backend, workload)
+    log_stem = case_log_stem(backend, workload, sample)
     worker_log = logs_dir / f"{log_stem}.worker.log"
     stdout_log = logs_dir / f"{log_stem}.stdout.log"
     stderr_log = logs_dir / f"{log_stem}.stderr.log"
@@ -1646,7 +1680,7 @@ def run_single(
                 if row.elapsed_seconds is None:
                     row.elapsed_seconds = elapsed_wall_seconds
                 if row.status == "ok" and backend == "tachyon":
-                    barrier_metrics = verify_tachyon_object_barrier(repo_root, paths.source_path)
+                    barrier_metrics = verify_tachyon_object_barrier(repo_root, paths.transformed_path)
                     apply_barrier_object_metrics(row, barrier_metrics)
                     finalize_barrier_semantics(row)
                     if row.barrier_semantics_ok == 0:
@@ -1686,6 +1720,7 @@ def run_single(
                 strace_summary=strace_summary,
             )
         apply_rusage_to_row(row, app_rusage, worker_rusage)
+        apply_protocol_sample(row, sample)
         worker_artifact_metrics = parse_worker_artifact_metrics(
             worker_log,
             backend,
@@ -1705,6 +1740,10 @@ def run_single(
                     "width": width,
                     "height": height,
                     "flush_interval_rows": flush_interval_rows,
+                    "sample_kind": row.sample_kind,
+                    "sample_index": row.sample_index,
+                    "sample_sequence": row.sample_sequence,
+                    "temperature_label": row.temperature_label,
                     "baseline_source_path": paths.baseline_source_path,
                     "target_source_path": paths.target_source_path,
                     "target_transformed_path": paths.target_transformed_path,
@@ -1746,11 +1785,12 @@ def build_dry_run_rows(
     flush_interval_rows: int,
     run_id: str,
     target_root: Optional[str],
+    protocol_samples: Sequence[ProtocolSample],
 ) -> List[ResultRow]:
     rows: List[ResultRow] = []
     for case in planned_cases(backends, workloads, run_id, target_root):
-        rows.append(
-            ResultRow(
+        for sample in protocol_samples:
+            row = ResultRow(
                 timestamp_utc=utc_iso(),
                 backend=case["backend"],
                 workload=case["workload"],
@@ -1794,7 +1834,8 @@ def build_dry_run_rows(
                 status="dry_run",
                 error="planned_only",
             )
-        )
+            apply_protocol_sample(row, sample)
+            rows.append(row)
     return rows
 
 
@@ -1816,6 +1857,20 @@ def parse_args() -> argparse.Namespace:
         type=parse_workloads,
         default=list(WORKLOADS),
         help="Comma-separated workload list to run. Initial runner only supports pipeline_transform.",
+    )
+    parser.add_argument(
+        "--warmup-runs",
+        type=int,
+        default=DEFAULT_WARMUP_RUNS,
+        help="Warmup iterations per case. Warmup rows are labeled but excluded from aggregate statistics.",
+    )
+    parser.add_argument(
+        "--repeat",
+        "--repeats",
+        dest="repeat",
+        type=int,
+        default=DEFAULT_REPEAT,
+        help="Measured repetitions per case used for aggregate summary statistics.",
     )
     parser.add_argument(
         "--capture-strace-summary",
@@ -1881,6 +1936,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("--height must be > 0")
     if args.flush_interval_rows < 0:
         parser.error("--flush-interval-rows must be >= 0")
+    if args.warmup_runs < 0:
+        parser.error("--warmup-runs must be >= 0")
+    if args.repeat <= 0:
+        parser.error("--repeat must be > 0")
     return args
 
 
@@ -1891,6 +1950,11 @@ def main() -> int:
         args.target_root = str(resolve_path(repo_root, args.target_root))
     if args.capture_strace_summary and args.capture_strace_detail:
         print("Error: --capture-strace-summary and --capture-strace-detail are mutually exclusive", file=sys.stderr)
+        return 1
+    try:
+        protocol_samples = build_protocol_samples(args.warmup_runs, args.repeat)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
 
     started_at_dt = utc_now()
@@ -1905,6 +1969,7 @@ def main() -> int:
     write_env_summary(artifacts.env_summary_path, args, repo_root, artifacts, mode)
 
     rows: List[ResultRow] = []
+    aggregate_summary: Dict[str, Any] = {}
     status = "FAILED"
     exit_code = 1
 
@@ -1918,59 +1983,66 @@ def main() -> int:
                 args.flush_interval_rows,
                 artifacts.run_id,
                 args.target_root,
+                protocol_samples,
             )
             plan_log = artifacts.logs_dir / "dry_run_plan.log"
             plan_lines = [
                 f"run_id={artifacts.run_id}",
                 f"mode={mode}",
                 f"bench_bin={bench_bin}",
+                f"warmup_runs={args.warmup_runs}",
+                f"repeat={args.repeat}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
                 f"width={args.width}",
                 f"height={args.height}",
                 f"flush_interval_rows={args.flush_interval_rows}",
             ]
             for case in planned_cases(selected_backends, selected_workloads, artifacts.run_id, args.target_root):
-                isolation = build_case_isolation(artifacts.run_id, case["backend"], case["workload"])
-                command = bench_command(
-                    repo_root,
-                    bench_bin,
-                    case["backend"],
-                    case["workload"],
-                    CasePaths(
-                        baseline_source_path=case["baseline_source_path"],
-                        target_source_path=case["target_source_path"],
-                        target_transformed_path=case["target_transformed_path"],
-                    ),
-                    args.width,
-                    args.height,
-                    args.flush_interval_rows,
-                )
-                if args.capture_strace_summary:
-                    command = [
-                        "strace",
-                        "-f",
-                        "-c",
-                        "-o",
-                        str(artifacts.logs_dir / f"{case_log_stem(case['backend'], case['workload'])}.strace_summary.log"),
-                        "--",
-                        *command,
-                    ]
-                plan_lines.append(
-                    "planned_case "
-                    f"backend={case['backend']} workload={case['workload']} "
-                    f"label={case['label']} "
-                    f"baseline_source_path={case['baseline_source_path']} "
-                    f"target_source_path={case['target_source_path']} "
-                    f"target_transformed_path={case['target_transformed_path']} "
-                    f"width={args.width} height={args.height} flush_interval_rows={args.flush_interval_rows}"
-                )
-                if isolation is not None:
-                    plan_lines.append(
-                        "planned_isolation "
-                        f"backend={case['backend']} workload={case['workload']} "
-                        f"shm_name={isolation.shm_name} shm_object_path={isolation.shm_object_path}"
+                for sample in protocol_samples:
+                    isolation = build_case_isolation(artifacts.run_id, case["backend"], case["workload"])
+                    log_stem = case_log_stem(case["backend"], case["workload"], sample)
+                    command = bench_command(
+                        repo_root,
+                        bench_bin,
+                        case["backend"],
+                        case["workload"],
+                        CasePaths(
+                            baseline_source_path=case["baseline_source_path"],
+                            target_source_path=case["target_source_path"],
+                            target_transformed_path=case["target_transformed_path"],
+                        ),
+                        args.width,
+                        args.height,
+                        args.flush_interval_rows,
+                        artifacts.logs_dir / f"{log_stem}.events.jsonl",
                     )
-                plan_lines.append(f"planned_command {shell_join(command)}")
+                    if args.capture_strace_summary:
+                        command = [
+                            "strace",
+                            "-f",
+                            "-c",
+                            "-o",
+                            str(artifacts.logs_dir / f"{log_stem}.strace_summary.log"),
+                            "--",
+                            *command,
+                        ]
+                    plan_lines.append(
+                        "planned_case "
+                        f"backend={case['backend']} workload={case['workload']} "
+                        f"label={case['label']} sample_kind={sample.sample_kind} sample_index={sample.sample_index} "
+                        f"sample_sequence={sample.sample_sequence} temperature_label={sample.temperature_label} "
+                        f"baseline_source_path={case['baseline_source_path']} "
+                        f"target_source_path={case['target_source_path']} "
+                        f"target_transformed_path={case['target_transformed_path']} "
+                        f"width={args.width} height={args.height} flush_interval_rows={args.flush_interval_rows}"
+                    )
+                    if isolation is not None:
+                        plan_lines.append(
+                            "planned_isolation "
+                            f"backend={case['backend']} workload={case['workload']} sample={sample.label} "
+                            f"shm_name={isolation.shm_name} shm_object_path={isolation.shm_object_path}"
+                        )
+                    plan_lines.append(f"planned_command {shell_join(command)}")
             write_case_log(plan_log, "\n".join(plan_lines) + "\n")
             print(f"[dry-run] run_id={artifacts.run_id} output_dir={artifacts.output_dir}")
             status = "DRY_RUN_READY"
@@ -1996,38 +2068,41 @@ def main() -> int:
             else:
                 for workload in selected_workloads:
                     for backend in selected_backends:
-                        print(f"[run] backend={backend} workload={workload}")
-                        row = run_single(
-                            repo_root=repo_root,
-                            bench_bin=bench_bin,
-                            run_id=artifacts.run_id,
-                            backend=backend,
-                            workload=workload,
-                            width=args.width,
-                            height=args.height,
-                            flush_interval_rows=args.flush_interval_rows,
-                            capture_strace_summary=args.capture_strace_summary,
-                            capture_strace_detail=args.capture_strace_detail,
-                            logs_dir=artifacts.logs_dir,
-                            target_root=args.target_root,
-                        )
-                        rows.append(row)
-                        if row.status == "ok":
-                            throughput_text = "n/a"
-                            if row.throughput_mib_per_s is not None:
-                                throughput_text = f"{row.throughput_mib_per_s:.3f} MiB/s"
-                            elapsed_text = "n/a"
-                            if row.elapsed_seconds is not None:
-                                elapsed_text = f"{row.elapsed_seconds:.3f}s"
-                            print(
-                                f"[ok] backend={backend} workload={workload} "
-                                f"throughput={throughput_text} elapsed={elapsed_text}"
+                        for sample in protocol_samples:
+                            print(f"[run] backend={backend} workload={workload} sample={sample.label}")
+                            row = run_single(
+                                repo_root=repo_root,
+                                bench_bin=bench_bin,
+                                run_id=artifacts.run_id,
+                                backend=backend,
+                                workload=workload,
+                                width=args.width,
+                                height=args.height,
+                                flush_interval_rows=args.flush_interval_rows,
+                                capture_strace_summary=args.capture_strace_summary,
+                                capture_strace_detail=args.capture_strace_detail,
+                                logs_dir=artifacts.logs_dir,
+                                target_root=args.target_root,
+                                sample=sample,
                             )
-                        else:
-                            print(
-                                f"[failed] backend={backend} workload={workload} error={row.error}",
-                                file=sys.stderr,
-                            )
+                            apply_protocol_sample(row, sample)
+                            rows.append(row)
+                            if row.status == "ok":
+                                throughput_text = "n/a"
+                                if row.throughput_mib_per_s is not None:
+                                    throughput_text = f"{row.throughput_mib_per_s:.3f} MiB/s"
+                                elapsed_text = "n/a"
+                                if row.elapsed_seconds is not None:
+                                    elapsed_text = f"{row.elapsed_seconds:.3f}s"
+                                print(
+                                    f"[ok] backend={backend} workload={workload} sample={sample.label} "
+                                    f"throughput={throughput_text} elapsed={elapsed_text}"
+                                )
+                            else:
+                                print(
+                                    f"[failed] backend={backend} workload={workload} sample={sample.label} error={row.error}",
+                                    file=sys.stderr,
+                                )
                 failed_rows = [row for row in rows if row.status != "ok"]
                 status = "FAILED" if failed_rows else "SUCCESS"
                 exit_code = 2 if failed_rows else 0
@@ -2035,6 +2110,33 @@ def main() -> int:
         ended_at = utc_iso()
         write_csv(artifacts.result_csv, rows)
         maybe_write_legacy_csv(artifacts.legacy_output_csv, rows, artifacts.result_csv)
+        aggregate_summary = build_aggregate_summary_payload(
+            suite_name="fits_real_world_suite",
+            run_id=artifacts.run_id,
+            mode=mode,
+            status=status,
+            warmup_runs=args.warmup_runs,
+            repeat=args.repeat,
+            rows=rows,
+            group_fields=(
+                "backend",
+                "workload",
+                "mode",
+                "width",
+                "height",
+                "flush_interval_rows",
+            ),
+            metric_fields=(
+                "elapsed_seconds",
+                "throughput_mib_per_s",
+                "write_seconds",
+                "read_transform_seconds",
+                "verify_seconds",
+                "flush_seconds",
+                "close_seconds",
+            ),
+        )
+        write_json(artifacts.aggregate_summary_path, aggregate_summary)
         write_manifest(
             artifacts.manifest_path,
             artifacts,
@@ -2056,13 +2158,22 @@ def main() -> int:
             failed_cases=sum(1 for row in rows if row.status == "failed"),
             mode=mode,
             status=status,
+            warmup_runs=args.warmup_runs,
+            repeat=args.repeat,
         )
 
     print(f"Results written to: {artifacts.result_csv}")
+    print(f"Aggregate summary written to: {artifacts.aggregate_summary_path}")
     if artifacts.legacy_output_csv is not None and artifacts.legacy_output_csv != artifacts.result_csv:
         print(f"Legacy CSV copy written to: {artifacts.legacy_output_csv}")
     print(f"Manifest written to: {artifacts.manifest_path}")
     print(f"Decision written to: {artifacts.decision_path}")
+    for line in format_aggregate_summary_lines(
+        aggregate_summary,
+        label_fields=("backend", "workload"),
+        preferred_metrics=("elapsed_seconds", "throughput_mib_per_s"),
+    ):
+        print(line)
     return exit_code
 
 

@@ -1747,6 +1747,7 @@ struct ScatterGatherSegment {
     const char* data = nullptr;
     size_t len = 0;
     bool is_zero_fill = false;
+    std::shared_ptr<std::vector<char>> owned_buffer;
 };
 
 class ScatterGatherPageStreamBuf final : public std::streambuf {
@@ -1982,11 +1983,62 @@ bool collect_pinned_pages_for_range(SharedMemoryManager& shm,
     return true;
 }
 
-bool build_upload_part_segments(SharedMemoryManager& shm,
+bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
+                                    const std::string& bucket_name,
+                                    const Aws::String& key_name,
+                                    uint64_t range_start,
+                                    size_t range_len,
+                                    char* dst,
+                                    std::string* err_msg) {
+    if (range_len == 0) {
+        return true;
+    }
+    if (!dst) {
+        if (err_msg) *err_msg = "null destination buffer for GetObject range";
+        return false;
+    }
+    if (!verify_network_call_outside_allocator_lock("MPU_PART", "GetObject")) {
+        if (err_msg) *err_msg = "GetObject blocked by allocator_lock guard";
+        return false;
+    }
+
+    Aws::S3::Model::GetObjectRequest request;
+    request.SetBucket(bucket_name.c_str());
+    request.SetKey(key_name);
+
+    std::stringstream range_ss;
+    range_ss << "bytes=" << range_start << "-" << (range_start + range_len - 1);
+    request.SetRange(range_ss.str().c_str());
+
+    const auto outcome = s3_client.GetObject(request);
+    if (!outcome.IsSuccess()) {
+        if (err_msg) *err_msg = "GetObject failed: " + outcome.GetError().GetMessage();
+        return false;
+    }
+
+    auto& stream = outcome.GetResult().GetBody();
+    stream.read(dst, static_cast<std::streamsize>(range_len));
+    const size_t bytes_read = static_cast<size_t>(stream.gcount());
+    if (bytes_read != range_len) {
+        if (err_msg) {
+            std::ostringstream oss;
+            oss << "short GetObject read: expected=" << range_len << " actual=" << bytes_read;
+            *err_msg = oss.str();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
+                                SharedMemoryManager& shm,
                                 const SuperBlock* sb,
+                                const std::string& bucket_name,
+                                const Aws::String& key_name,
                                 FileMeta* meta,
                                 uint64_t range_start,
                                 uint64_t part_size,
+                                const std::vector<DirtyPageCommitInfo>& dirty_pages_for_commit,
                                 std::vector<PinnedPageSnapshot>& out_pinned_pages,
                                 std::vector<ScatterGatherSegment>& out_segments,
                                 std::string* err_msg) {
@@ -2017,9 +2069,104 @@ bool build_upload_part_segments(SharedMemoryManager& shm,
             return a.file_offset < b.file_offset;
         });
 
-    out_segments.reserve(out_pinned_pages.size() * 2 + 1);
     const uint64_t page_size = static_cast<uint64_t>(TachyonConfig::Get().page_size);
+    const uint64_t expected_pages_in_part = (part_size + page_size - 1) / page_size;
+    std::unordered_set<uint32_t> dirty_page_offsets;
+    dirty_page_offsets.reserve(dirty_pages_for_commit.size());
+    for (const DirtyPageCommitInfo& info : dirty_pages_for_commit) {
+        dirty_page_offsets.insert(info.page_offset);
+    }
+
     uint64_t cursor = range_start;
+    bool has_gap = out_pinned_pages.empty();
+
+    for (const auto& snap : out_pinned_pages) {
+        if (!dirty_page_offsets.empty() && dirty_page_offsets.find(snap.page_offset) == dirty_page_offsets.end()) {
+            continue;
+        }
+        const uint64_t page_data_end = snap.file_offset + std::min<uint64_t>(snap.data_len, page_size);
+        const uint64_t copy_start = std::max<uint64_t>(range_start, snap.file_offset);
+        const uint64_t copy_end = std::min<uint64_t>(range_end, page_data_end);
+        if (copy_end <= copy_start) {
+            continue;
+        }
+        if (copy_start > cursor) {
+            has_gap = true;
+            break;
+        }
+        cursor = copy_end;
+    }
+    if (cursor < range_end) {
+        has_gap = true;
+    }
+
+    const bool use_remote_baseline =
+        has_gap || dirty_page_offsets.size() < expected_pages_in_part;
+
+    if (!use_remote_baseline) {
+        out_segments.reserve(out_pinned_pages.size());
+        for (const auto& snap : out_pinned_pages) {
+            const uint64_t page_data_end = snap.file_offset + std::min<uint64_t>(snap.data_len, page_size);
+            const uint64_t copy_start = std::max<uint64_t>(range_start, snap.file_offset);
+            const uint64_t copy_end = std::min<uint64_t>(range_end, page_data_end);
+            if (copy_end <= copy_start) {
+                continue;
+            }
+
+            const size_t src_offset = static_cast<size_t>(copy_start - snap.file_offset);
+            const size_t copy_len = static_cast<size_t>(copy_end - copy_start);
+            const char* src_ptr = static_cast<const char*>(shm.get_ptr(snap.data_offset));
+            out_segments.push_back(ScatterGatherSegment{
+                .data = src_ptr + src_offset,
+                .len = copy_len,
+                .is_zero_fill = false,
+                .owned_buffer = nullptr
+            });
+        }
+        return true;
+    }
+
+    auto merged_buffer = std::make_shared<std::vector<char>>(static_cast<size_t>(part_size), static_cast<char>(0));
+    const uint64_t baseline_len =
+        (meta && meta->file_size > range_start)
+            ? std::min<uint64_t>(part_size, meta->file_size - range_start)
+            : 0;
+    if (baseline_len > 0 && !fetch_object_range_into_buffer(
+            s3_client,
+            bucket_name,
+            key_name,
+            range_start,
+            static_cast<size_t>(baseline_len),
+            merged_buffer->data(),
+            err_msg)) {
+        if (!has_gap) {
+            out_segments.reserve(out_pinned_pages.size());
+            for (const auto& snap : out_pinned_pages) {
+                const uint64_t page_data_end = snap.file_offset + std::min<uint64_t>(snap.data_len, page_size);
+                const uint64_t copy_start = std::max<uint64_t>(range_start, snap.file_offset);
+                const uint64_t copy_end = std::min<uint64_t>(range_end, page_data_end);
+                if (copy_end <= copy_start) {
+                    continue;
+                }
+                const size_t src_offset = static_cast<size_t>(copy_start - snap.file_offset);
+                const size_t copy_len = static_cast<size_t>(copy_end - copy_start);
+                const char* src_ptr = static_cast<const char*>(shm.get_ptr(snap.data_offset));
+                out_segments.push_back(ScatterGatherSegment{
+                    .data = src_ptr + src_offset,
+                    .len = copy_len,
+                    .is_zero_fill = false,
+                    .owned_buffer = nullptr
+                });
+            }
+            if (err_msg) {
+                err_msg->clear();
+            }
+            return true;
+        }
+        release_pinned_pages(shm, sb, out_pinned_pages);
+        out_pinned_pages.clear();
+        return false;
+    }
 
     for (const auto& snap : out_pinned_pages) {
         const uint64_t page_data_end = snap.file_offset + std::min<uint64_t>(snap.data_len, page_size);
@@ -2029,35 +2176,21 @@ bool build_upload_part_segments(SharedMemoryManager& shm,
             continue;
         }
 
-        if (copy_start > cursor) {
-            out_segments.push_back(ScatterGatherSegment{
-                .data = nullptr,
-                .len = static_cast<size_t>(copy_start - cursor),
-                .is_zero_fill = true
-            });
-            cursor = copy_start;
-        }
-
         const size_t src_offset = static_cast<size_t>(copy_start - snap.file_offset);
+        const size_t dst_offset = static_cast<size_t>(copy_start - range_start);
         const size_t copy_len = static_cast<size_t>(copy_end - copy_start);
         const char* src_ptr = static_cast<const char*>(shm.get_ptr(snap.data_offset));
-
-        out_segments.push_back(ScatterGatherSegment{
-            .data = src_ptr + src_offset,
-            .len = copy_len,
-            .is_zero_fill = false
-        });
-        cursor = copy_end;
+        std::memcpy(merged_buffer->data() + dst_offset, src_ptr + src_offset, copy_len);
     }
 
-    if (cursor < range_end) {
-        out_segments.push_back(ScatterGatherSegment{
-            .data = nullptr,
-            .len = static_cast<size_t>(range_end - cursor),
-            .is_zero_fill = true
-        });
-    }
-
+    release_pinned_pages(shm, sb, out_pinned_pages);
+    out_pinned_pages.clear();
+    out_segments.push_back(ScatterGatherSegment{
+        .data = merged_buffer->data(),
+        .len = static_cast<size_t>(part_size),
+        .is_zero_fill = false,
+        .owned_buffer = merged_buffer
+    });
     return true;
 }
 
@@ -2244,10 +2377,11 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
                               FileMeta* meta,
                               uint64_t part_size,
                               bool allow_sub_min_tail_part,
+                              bool include_clean_parts,
                               std::vector<DirtyPartPlan>& out_plans,
                               std::string* err_msg) {
     out_plans.clear();
-    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET || meta->file_size == 0) {
+    if (!meta || meta->file_size == 0) {
         return true;
     }
     if (part_size == 0) {
@@ -2256,6 +2390,32 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
     }
 
     std::unordered_map<uint32_t, size_t> plan_index_by_part;
+    if (include_clean_parts) {
+        const uint32_t required_parts = compute_part_count_for_file(meta->file_size, part_size, err_msg);
+        if (required_parts == 0 && meta->file_size > 0) {
+            return false;
+        }
+        for (uint32_t part_number = 1; part_number <= required_parts; ++part_number) {
+            const uint64_t part_offset = static_cast<uint64_t>(part_number - 1) * part_size;
+            const uint64_t remain = meta->file_size - part_offset;
+            const uint64_t this_part_size = std::min<uint64_t>(part_size, remain);
+            if (this_part_size < kS3MultipartMinPartSize && !allow_sub_min_tail_part) {
+                continue;
+            }
+            plan_index_by_part.emplace(part_number, out_plans.size());
+            out_plans.push_back(DirtyPartPlan{
+                .part_number = part_number,
+                .part_offset = part_offset,
+                .part_size = this_part_size,
+                .logical_dirty_bytes = 0,
+                .dirty_pages = {}
+            });
+        }
+    }
+    if (meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return true;
+    }
+
     const size_t page_size = TachyonConfig::Get().page_size;
 
     SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
@@ -2457,7 +2617,7 @@ void finish_mpu_part_task(const std::shared_ptr<MPUState>& state,
                           const Aws::String& etag,
                           uint64_t uploaded_part_size,
                           const std::string& error_message,
-                          bool fatal_error) {
+                          bool /*fatal_error*/) {
     if (!state) {
         return;
     }
@@ -2481,9 +2641,11 @@ void finish_mpu_part_task(const std::shared_ptr<MPUState>& state,
                 state->uploaded_part_sizes[idx] = uploaded_part_size;
                 state->successful_upload_parts++;
                 state->successful_upload_bytes += uploaded_part_size;
-            } else if (fatal_error && !state->failed) {
+            } else if (!state->failed) {
                 state->failed = true;
-                state->error_message = error_message;
+                state->error_message = error_message.empty()
+                    ? "MPU part task failed"
+                    : error_message;
             } else if (!error_message.empty() && state->error_message.empty()) {
                 state->error_message = error_message;
             }
@@ -2545,11 +2707,15 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
     std::vector<ScatterGatherSegment> segments;
     std::string payload_err;
     if (!build_upload_part_segments(
+            s3_client,
             shm,
             sb,
+            bucket_name,
+            state->key,
             meta,
             task.part_offset,
             task.part_size,
+            task.dirty_pages_for_commit,
             pinned_pages,
             segments,
             &payload_err)) {
@@ -2907,6 +3073,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 meta,
                 state->part_size,
                 finalize_upload,
+                finalize_upload,
                 plans,
                 &scan_err)) {
             std::cerr << "[Upload][" << reason_tag << "] Failed to scan dirty MPU parts for "
@@ -2918,15 +3085,51 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         if (plans.empty()) {
             return true;
         }
+        if (finalize_upload) {
+            std::cerr << "[Upload][" << reason_tag << "] Finalize plan count=" << plans.size() << std::endl;
+            for (const auto& plan : plans) {
+                {
+                    std::lock_guard<std::mutex> guard(state->mutex);
+                    if (state->failed) {
+                        return false;
+                    }
+                    if (plan.part_number == 0 || plan.part_number > state->inflight_parts.size()) {
+                        state->failed = true;
+                        state->error_message = "invalid part number while scheduling finalize MPU plans";
+                        return false;
+                    }
+                    const size_t idx = static_cast<size_t>(plan.part_number - 1);
+                    state->inflight_parts[idx] = true;
+                    state->pending_parts++;
+                    state->bench_q3.logical_dirty_bytes += plan.logical_dirty_bytes;
+                }
+
+                PageFlushTask task;
+                task.kind = FlushTaskKind::MPU_UPLOAD_PART;
+                task.page_offset = plan.part_number;
+                task.meta_offset = meta_offset;
+                task.mpu_state = state;
+                task.part_number = plan.part_number;
+                task.part_offset = plan.part_offset;
+                task.part_size = plan.part_size;
+                task.dirty_pages_for_commit = plan.dirty_pages;
+                handle_mpu_upload_part(s3_client, shm, sb, bucket_name, task);
+
+                std::lock_guard<std::mutex> guard(state->mutex);
+                if (state->failed) {
+                    return false;
+                }
+            }
+            return true;
+        }
         enqueue_dirty_part_tasks(mpu_part_pool, meta_offset, state, plans);
         return true;
     };
 
-    if (!schedule_dirty_once()) {
-        return false;
-    }
-
     if (!finalize_upload) {
+        if (!schedule_dirty_once()) {
+            return false;
+        }
         const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
         emit_bench_q3_v1(
             std::cout,
@@ -3140,56 +3343,54 @@ uint32_t ensure_page_for_index(SharedMemoryManager& shm,
     SuperBlock* sb = static_cast<SuperBlock*>(shm.get_base());
     WorkerAllocatorLockGuard guard(sb->allocator_lock);
 
-    uint32_t current = meta->first_page_offset;
+    const uint64_t target_offset = static_cast<uint64_t>(target_idx) * page_size;
     uint32_t prev = TachyonConfig::NULL_OFFSET;
-    uint32_t idx = 0;
+    uint32_t current = meta->first_page_offset;
 
-    while (current != TachyonConfig::NULL_OFFSET && idx < target_idx) {
+    while (current != TachyonConfig::NULL_OFFSET) {
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
-        prev = current;
-        current = page->next_offset;
-        idx++;
-    }
-
-    if (current != TachyonConfig::NULL_OFFSET && idx == target_idx) {
-        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
-        page->file_offset = static_cast<uint64_t>(target_idx) * page_size;
-        return current;
-    }
-
-    while (idx <= target_idx) {
-        const uint32_t new_page_offset = allocator.allocate_under_lock();
-        if (new_page_offset == TachyonConfig::NULL_OFFSET) {
-            return TachyonConfig::NULL_OFFSET;
-        }
-
-        Page* new_page = reinterpret_cast<Page*>(shm.get_ptr(new_page_offset));
-        new_page->next_offset = TachyonConfig::NULL_OFFSET;
-        new_page->data_len = 0;
-        new_page->write_epoch.store(0, std::memory_order_relaxed);
-        new_page->committed_epoch.store(0, std::memory_order_relaxed);
-        new_page->pin_count.store(0, std::memory_order_relaxed);
-        new_page->file_offset = static_cast<uint64_t>(idx) * page_size;
-
-        if (meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
-            meta->first_page_offset = new_page_offset;
-        } else if (prev != TachyonConfig::NULL_OFFSET) {
-            Page* prev_page = reinterpret_cast<Page*>(shm.get_ptr(prev));
-            prev_page->next_offset = new_page_offset;
-        }
-
-        meta->last_page_offset = new_page_offset;
-        prev = new_page_offset;
-        current = new_page_offset;
-
-        if (idx == target_idx) {
+        if (page->file_offset >= target_offset) {
             break;
         }
-        idx++;
+        prev = current;
+        current = page->next_offset;
     }
 
-    return current;
+    if (current != TachyonConfig::NULL_OFFSET) {
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page->file_offset == target_offset) {
+            return current;
+        }
+    }
+
+    const uint32_t new_page_offset = allocator.allocate_under_lock();
+    if (new_page_offset == TachyonConfig::NULL_OFFSET) {
+        return TachyonConfig::NULL_OFFSET;
+    }
+
+    Page* new_page = reinterpret_cast<Page*>(shm.get_ptr(new_page_offset));
+    new_page->next_offset = current;
+    new_page->data_len = 0;
+    new_page->write_epoch.store(0, std::memory_order_relaxed);
+    new_page->committed_epoch.store(0, std::memory_order_relaxed);
+    new_page->pin_count.store(0, std::memory_order_relaxed);
+    new_page->file_offset = target_offset;
+
+    if (prev == TachyonConfig::NULL_OFFSET) {
+        meta->first_page_offset = new_page_offset;
+    } else {
+        Page* prev_page = reinterpret_cast<Page*>(shm.get_ptr(prev));
+        prev_page->next_offset = new_page_offset;
+    }
+
+    if (current == TachyonConfig::NULL_OFFSET ||
+        meta->last_page_offset == TachyonConfig::NULL_OFFSET) {
+        meta->last_page_offset = new_page_offset;
+    }
+
+    return new_page_offset;
 }
+
 
 void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
                                 PageAllocator& allocator,

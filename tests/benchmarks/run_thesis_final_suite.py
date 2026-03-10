@@ -6,17 +6,19 @@ import csv
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
 import shlex
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 WORKLOADS = ("sequential", "random64k", "mixed")
@@ -26,6 +28,8 @@ BENCH_BLOCK_SIZE_BYTES = 64 * 1024
 MIB_BYTES = 1024 * 1024
 DEFAULT_TACHYON_SHM_NAME = "tachyon_shm_pool"
 MAX_TACHYON_SHM_NAME_LEN = 255
+DEFAULT_WARMUP_RUNS = 0
+DEFAULT_REPEAT = 1
 STRACE_CATEGORY_SYSCALLS = {
     "strace_open_calls": ("open", "openat", "openat2"),
     "strace_read_calls": ("read", "pread", "pread64", "preadv", "preadv2"),
@@ -216,6 +220,10 @@ class ResultRow:
     object_verify_mode: Optional[str] = None
     object_verify_error: Optional[str] = None
     barrier_semantics_ok: Optional[int] = None
+    sample_kind: str = "measured"
+    sample_index: Optional[int] = None
+    sample_sequence: Optional[int] = None
+    temperature_label: Optional[str] = None
 
 
 @dataclass
@@ -223,11 +231,24 @@ class RunArtifacts:
     run_id: str
     output_dir: pathlib.Path
     result_csv: pathlib.Path
+    aggregate_summary_path: pathlib.Path
     manifest_path: pathlib.Path
     decision_path: pathlib.Path
     env_summary_path: pathlib.Path
     logs_dir: pathlib.Path
     legacy_output_csv: Optional[pathlib.Path]
+
+
+@dataclass(frozen=True)
+class ProtocolSample:
+    sample_kind: str
+    sample_index: int
+    sample_sequence: int
+    temperature_label: str
+
+    @property
+    def label(self) -> str:
+        return f"{self.sample_kind}{self.sample_index:02d}_{self.temperature_label}"
 
 
 def utc_now() -> dt.datetime:
@@ -266,6 +287,7 @@ def build_artifacts(repo_root: pathlib.Path, args: argparse.Namespace, run_id: s
         run_id=run_id,
         output_dir=output_dir,
         result_csv=result_csv,
+        aggregate_summary_path=output_dir / "aggregate_summary.json",
         manifest_path=output_dir / "manifest.json",
         decision_path=output_dir / "decision.out",
         env_summary_path=output_dir / "env_summary.json",
@@ -277,6 +299,184 @@ def build_artifacts(repo_root: pathlib.Path, args: argparse.Namespace, run_id: s
 def ensure_run_layout(artifacts: RunArtifacts) -> None:
     artifacts.output_dir.mkdir(parents=True, exist_ok=True)
     artifacts.logs_dir.mkdir(parents=True, exist_ok=True)
+
+
+def build_protocol_samples(warmup_runs: int, repeat: int) -> List[ProtocolSample]:
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+    if repeat <= 0:
+        raise ValueError("repeat must be > 0")
+
+    samples: List[ProtocolSample] = []
+    total_runs = warmup_runs + repeat
+    for zero_based_sequence in range(total_runs):
+        sample_sequence = zero_based_sequence + 1
+        if zero_based_sequence < warmup_runs:
+            sample_kind = "warmup"
+            sample_index = zero_based_sequence + 1
+        else:
+            sample_kind = "measured"
+            sample_index = zero_based_sequence - warmup_runs + 1
+        samples.append(
+            ProtocolSample(
+                sample_kind=sample_kind,
+                sample_index=sample_index,
+                sample_sequence=sample_sequence,
+                temperature_label="cold" if zero_based_sequence == 0 else "hot",
+            )
+        )
+    return samples
+
+
+def apply_protocol_sample(row: Any, sample: Optional[ProtocolSample]) -> None:
+    if sample is None:
+        return
+    row.sample_kind = sample.sample_kind
+    row.sample_index = sample.sample_index
+    row.sample_sequence = sample.sample_sequence
+    row.temperature_label = sample.temperature_label
+
+
+def percentile_value(samples: Sequence[float], percentile: float) -> float:
+    if not samples:
+        raise ValueError("percentile_value requires at least one sample")
+    if len(samples) == 1:
+        return float(samples[0])
+    sorted_samples = sorted(float(sample) for sample in samples)
+    bounded_percentile = min(100.0, max(0.0, percentile))
+    rank = (bounded_percentile / 100.0) * float(len(sorted_samples) - 1)
+    lower_index = int(math.floor(rank))
+    upper_index = int(math.ceil(rank))
+    lower_value = sorted_samples[lower_index]
+    upper_value = sorted_samples[upper_index]
+    if lower_index == upper_index:
+        return lower_value
+    blend = rank - float(lower_index)
+    return lower_value + (upper_value - lower_value) * blend
+
+
+def summarize_numeric_samples(samples: Sequence[float]) -> Optional[Dict[str, Any]]:
+    if not samples:
+        return None
+    values = [float(sample) for sample in samples]
+    p25 = percentile_value(values, 25.0)
+    p75 = percentile_value(values, 75.0)
+    return {
+        "count": len(values),
+        "min": min(values),
+        "max": max(values),
+        "median": statistics.median(values),
+        "mean": statistics.fmean(values),
+        "p95": percentile_value(values, 95.0),
+        "p99": percentile_value(values, 99.0),
+        "stddev": 0.0 if len(values) < 2 else statistics.stdev(values),
+        "iqr": p75 - p25,
+    }
+
+
+def build_aggregate_summary_payload(
+    *,
+    suite_name: str,
+    run_id: str,
+    mode: str,
+    status: str,
+    warmup_runs: int,
+    repeat: int,
+    rows: Sequence[Any],
+    group_fields: Sequence[str],
+    metric_fields: Sequence[str],
+) -> Dict[str, Any]:
+    grouped_rows: Dict[Tuple[Any, ...], List[Any]] = {}
+    for row in rows:
+        key = tuple(getattr(row, field, None) for field in group_fields)
+        grouped_rows.setdefault(key, []).append(row)
+
+    groups: List[Dict[str, Any]] = []
+    for key, group in sorted(
+        grouped_rows.items(),
+        key=lambda item: tuple("" if value is None else str(value) for value in item[0]),
+    ):
+        first_row = group[0]
+        warmup_group = [row for row in group if getattr(row, "sample_kind", "measured") == "warmup"]
+        measured_group = [row for row in group if getattr(row, "sample_kind", "measured") != "warmup"]
+        measured_ok_group = [row for row in measured_group if getattr(row, "status", None) == "ok"]
+        metrics: Dict[str, Any] = {}
+        for field in metric_fields:
+            values = []
+            for row in measured_ok_group:
+                value = getattr(row, field, None)
+                if isinstance(value, bool) or value is None:
+                    continue
+                if isinstance(value, (int, float)):
+                    values.append(float(value))
+            field_summary = summarize_numeric_samples(values)
+            if field_summary is not None:
+                metrics[field] = field_summary
+
+        groups.append(
+            {
+                **{field: getattr(first_row, field, None) for field in group_fields},
+                "warmup_rows": len(warmup_group),
+                "measured_rows": len(measured_group),
+                "measured_ok_rows": len(measured_ok_group),
+                "measured_failed_rows": sum(1 for row in measured_group if getattr(row, "status", None) != "ok"),
+                "cold_rows": sum(1 for row in group if getattr(row, "temperature_label", None) == "cold"),
+                "hot_rows": sum(1 for row in group if getattr(row, "temperature_label", None) == "hot"),
+                "metrics": metrics,
+            }
+        )
+
+    return {
+        "suite": suite_name,
+        "run_id": run_id,
+        "mode": mode,
+        "status": status,
+        "protocol": {
+            "warmup_runs": warmup_runs,
+            "repeat": repeat,
+            "summary_scope": "measured_ok_rows",
+            "temperature_labels": {
+                "cold": "sample_sequence == 1",
+                "hot": "sample_sequence > 1",
+            },
+        },
+        "group_count": len(groups),
+        "groups": groups,
+    }
+
+
+def format_aggregate_summary_lines(
+    payload: Dict[str, Any],
+    *,
+    label_fields: Sequence[str],
+    preferred_metrics: Sequence[str],
+) -> List[str]:
+    lines: List[str] = []
+    for group in payload.get("groups", []):
+        label = " ".join(
+            f"{field}={group[field]}" for field in label_fields if group.get(field) not in (None, "")
+        )
+        summary_parts = [
+            f"warmup={group.get('warmup_rows', 0)}",
+            f"measured={group.get('measured_rows', 0)}",
+            f"measured_ok={group.get('measured_ok_rows', 0)}",
+            f"cold={group.get('cold_rows', 0)}",
+            f"hot={group.get('hot_rows', 0)}",
+        ]
+        metrics = group.get("metrics", {})
+        for metric_name in preferred_metrics:
+            metric_summary = metrics.get(metric_name)
+            if not metric_summary:
+                continue
+            summary_parts.append(
+                (
+                    f"{metric_name}[n={metric_summary['count']} median={metric_summary['median']:.6f} "
+                    f"mean={metric_summary['mean']:.6f} p95={metric_summary['p95']:.6f} "
+                    f"p99={metric_summary['p99']:.6f} stddev={metric_summary['stddev']:.6f}]"
+                )
+            )
+        lines.append(f"[summary] {label} {' '.join(summary_parts)}".rstrip())
+    return lines
 
 
 def selected_environment() -> Dict[str, Any]:
@@ -1224,8 +1424,11 @@ def backend_env(
     return env
 
 
-def case_log_stem(backend: str, workload: str) -> str:
-    return f"{backend}_{workload}"
+def case_log_stem(backend: str, workload: str, sample: Optional[ProtocolSample] = None) -> str:
+    stem = f"{backend}_{workload}"
+    if sample is None:
+        return stem
+    return f"{stem}__{sample.label}"
 
 
 def write_case_log(log_path: pathlib.Path, content: str) -> None:
@@ -1245,13 +1448,14 @@ def run_single(
     skip_final_fsync: bool,
     capture_strace_summary: bool,
     logs_dir: pathlib.Path,
+    sample: Optional[ProtocolSample] = None,
 ) -> ResultRow:
     timestamp = utc_iso()
     path = workload_path(backend, workload)
     remove_if_exists(path)
 
     worker_proc: Optional[subprocess.Popen] = None
-    log_stem = case_log_stem(backend, workload)
+    log_stem = case_log_stem(backend, workload, sample)
     worker_log = logs_dir / f"{log_stem}.worker.log"
     stdout_log = logs_dir / f"{log_stem}.stdout.log"
     stderr_log = logs_dir / f"{log_stem}.stderr.log"
@@ -1421,6 +1625,8 @@ def run_single(
                 **strace_result_values(strace_summary),
             )
 
+        apply_protocol_sample(row, sample)
+
         if row.status == "ok" and backend == "tachyon":
             barrier_metrics = verify_tachyon_object_barrier(repo_root, path)
             apply_barrier_object_metrics(row, barrier_metrics)
@@ -1439,6 +1645,10 @@ def run_single(
                 "total_bytes": total_bytes,
                 "fsync_interval_ops": fsync_interval_ops,
                 "skip_final_fsync": skip_final_fsync,
+                "sample_kind": row.sample_kind,
+                "sample_index": row.sample_index,
+                "sample_sequence": row.sample_sequence,
+                "temperature_label": row.temperature_label,
                 "parsed_result": parsed,
                 "worker_log_summary": worker_log_summary,
                 "strace_summary": strace_summary,
@@ -1474,11 +1684,12 @@ def build_dry_run_rows(
     fsync_interval_ops: int,
     backends: Sequence[str],
     workloads: Sequence[str],
+    protocol_samples: Sequence[ProtocolSample],
 ) -> List[ResultRow]:
     rows: List[ResultRow] = []
     for case in planned_cases(backends, workloads):
-        rows.append(
-            ResultRow(
+        for sample in protocol_samples:
+            row = ResultRow(
                 timestamp_utc=utc_iso(),
                 backend=case["backend"],
                 workload=case["workload"],
@@ -1507,7 +1718,8 @@ def build_dry_run_rows(
                 status="dry_run",
                 error="planned_only",
             )
-        )
+            apply_protocol_sample(row, sample)
+            rows.append(row)
     return rows
 
 
@@ -1548,6 +1760,10 @@ def result_columns() -> List[str]:
         *BARRIER_OBJECT_RESULT_FIELDS,
         "status",
         "error",
+        "sample_kind",
+        "sample_index",
+        "sample_sequence",
+        "temperature_label",
     ]
 
 
@@ -1642,6 +1858,10 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.barrier_semantics_ok is None else str(row.barrier_semantics_ok),
         row.status,
         row.error,
+        row.sample_kind,
+        "" if row.sample_index is None else str(row.sample_index),
+        "" if row.sample_sequence is None else str(row.sample_sequence),
+        "" if row.temperature_label is None else row.temperature_label,
     ]
 
 
@@ -1687,6 +1907,7 @@ def write_manifest(
         "cwd": os.getcwd(),
         "output_dir": str(artifacts.output_dir),
         "result_csv": str(artifacts.result_csv),
+        "aggregate_summary_path": str(artifacts.aggregate_summary_path),
         "legacy_output_csv": None if artifacts.legacy_output_csv is None else str(artifacts.legacy_output_csv),
         "manifest_path": str(path),
         "env_summary_path": str(artifacts.env_summary_path),
@@ -1698,12 +1919,16 @@ def write_manifest(
         "skip_final_fsync": args.skip_final_fsync,
         "capture_strace_summary": args.capture_strace_summary,
         "seed": args.seed,
+        "warmup_runs": args.warmup_runs,
+        "repeat": args.repeat,
         "bench_bin": str(bench_bin),
         "bench_bin_exists": bench_bin.exists(),
         "backends": list(backends),
         "workloads": list(workloads),
         "result_columns": result_columns(),
         "planned_cases": planned_cases(backends, workloads),
+        "planned_samples_per_case": args.warmup_runs + args.repeat,
+        "planned_sample_count": len(planned_cases(backends, workloads)) * (args.warmup_runs + args.repeat),
         "total_cases": len(rows),
         "failed_cases": sum(1 for row in rows if row.status == "failed"),
         "exit_code": exit_code,
@@ -1718,13 +1943,18 @@ def write_decision(
     failed_cases: int,
     mode: str,
     status: str,
+    warmup_runs: int,
+    repeat: int,
 ) -> None:
     lines = [
         f"THESIS_SUITE_RUN_ID={artifacts.run_id}",
         f"THESIS_SUITE_OUTPUT_DIR={artifacts.output_dir}",
         f"THESIS_SUITE_RESULT_CSV={artifacts.result_csv}",
+        f"THESIS_SUITE_AGGREGATE_SUMMARY={artifacts.aggregate_summary_path}",
         f"THESIS_SUITE_TOTAL_CASES={total_cases}",
         f"THESIS_SUITE_FAILED_CASES={failed_cases}",
+        f"THESIS_SUITE_WARMUP_RUNS={warmup_runs}",
+        f"THESIS_SUITE_REPEAT={repeat}",
         f"THESIS_SUITE_MODE={mode}",
         f"THESIS_SUITE_STATUS={status}",
     ]
@@ -1774,6 +2004,20 @@ def parse_args() -> argparse.Namespace:
         help="Skip the benchmark's final fsync so the run ends on close-only semantics.",
     )
     parser.add_argument(
+        "--warmup-runs",
+        type=int,
+        default=DEFAULT_WARMUP_RUNS,
+        help="Warmup iterations per case. Warmup rows are labeled but excluded from aggregate statistics.",
+    )
+    parser.add_argument(
+        "--repeat",
+        "--repeats",
+        dest="repeat",
+        type=int,
+        default=DEFAULT_REPEAT,
+        help="Measured repetitions per case used for aggregate summary statistics.",
+    )
+    parser.add_argument(
         "--capture-strace-summary",
         action="store_true",
         help="Capture application-side syscall summary via `strace -f -c` and store it as a sidecar log/metric.",
@@ -1817,8 +2061,15 @@ def main() -> int:
     if args.total_bytes <= 0:
         print("Error: --total-bytes must be > 0", file=sys.stderr)
         return 1
+    if args.warmup_runs < 0:
+        print("Error: --warmup-runs must be >= 0", file=sys.stderr)
+        return 1
+    if args.repeat <= 0:
+        print("Error: --repeat must be > 0", file=sys.stderr)
+        return 1
     try:
         resolved_fsync_interval_ops = effective_fsync_interval_ops(args)
+        protocol_samples = build_protocol_samples(args.warmup_runs, args.repeat)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -1834,6 +2085,7 @@ def main() -> int:
     write_env_summary(artifacts.env_summary_path, args, repo_root, artifacts, mode)
 
     rows: List[ResultRow] = []
+    aggregate_summary: Dict[str, Any] = {}
     status = "FAILED"
     exit_code = 1
 
@@ -1844,12 +2096,15 @@ def main() -> int:
                 resolved_fsync_interval_ops,
                 selected_backends,
                 selected_workloads,
+                protocol_samples,
             )
             plan_log = artifacts.logs_dir / "dry_run_plan.log"
             plan_lines = [
                 f"run_id={artifacts.run_id}",
                 f"mode={mode}",
                 f"bench_bin={bench_bin}",
+                f"warmup_runs={args.warmup_runs}",
+                f"repeat={args.repeat}",
                 f"total_bytes={args.total_bytes}",
                 f"fsync_interval_ops={resolved_fsync_interval_ops}",
                 f"fsync_interval_bytes={args.fsync_interval_bytes}",
@@ -1858,8 +2113,13 @@ def main() -> int:
                 f"seed={args.seed}",
             ]
             plan_lines.extend(
-                f"planned_case backend={case['backend']} workload={case['workload']}"
+                (
+                    f"planned_case backend={case['backend']} workload={case['workload']} "
+                    f"sample_kind={sample.sample_kind} sample_index={sample.sample_index} "
+                    f"sample_sequence={sample.sample_sequence} temperature_label={sample.temperature_label}"
+                )
                 for case in planned_cases(selected_backends, selected_workloads)
+                for sample in protocol_samples
             )
             write_case_log(plan_log, "\n".join(plan_lines) + "\n")
             print(f"[dry-run] run_id={artifacts.run_id} output_dir={artifacts.output_dir}")
@@ -1887,31 +2147,37 @@ def main() -> int:
             else:
                 for workload in selected_workloads:
                     for backend in selected_backends:
-                        print(f"[run] backend={backend} workload={workload} total_bytes={args.total_bytes}")
-                        row = run_single(
-                            repo_root=repo_root,
-                            bench_bin=bench_bin,
-                            run_id=artifacts.run_id,
-                            backend=backend,
-                            workload=workload,
-                            total_bytes=args.total_bytes,
-                            seed=args.seed,
-                            fsync_interval_ops=resolved_fsync_interval_ops,
-                            skip_final_fsync=args.skip_final_fsync,
-                            capture_strace_summary=args.capture_strace_summary,
-                            logs_dir=artifacts.logs_dir,
-                        )
-                        rows.append(row)
-                        if row.status == "ok":
+                        for sample in protocol_samples:
                             print(
-                                f"[ok] backend={backend} workload={workload} "
-                                f"throughput={row.throughput_mib_per_s:.3f} MiB/s elapsed={row.elapsed_seconds:.3f}s"
+                                f"[run] backend={backend} workload={workload} total_bytes={args.total_bytes} "
+                                f"sample={sample.label}"
                             )
-                        else:
-                            print(
-                                f"[failed] backend={backend} workload={workload} error={row.error}",
-                                file=sys.stderr,
+                            row = run_single(
+                                repo_root=repo_root,
+                                bench_bin=bench_bin,
+                                run_id=artifacts.run_id,
+                                backend=backend,
+                                workload=workload,
+                                total_bytes=args.total_bytes,
+                                seed=args.seed,
+                                fsync_interval_ops=resolved_fsync_interval_ops,
+                                skip_final_fsync=args.skip_final_fsync,
+                                capture_strace_summary=args.capture_strace_summary,
+                                logs_dir=artifacts.logs_dir,
+                                sample=sample,
                             )
+                            apply_protocol_sample(row, sample)
+                            rows.append(row)
+                            if row.status == "ok":
+                                print(
+                                    f"[ok] backend={backend} workload={workload} sample={sample.label} "
+                                    f"throughput={row.throughput_mib_per_s:.3f} MiB/s elapsed={row.elapsed_seconds:.3f}s"
+                                )
+                            else:
+                                print(
+                                    f"[failed] backend={backend} workload={workload} sample={sample.label} error={row.error}",
+                                    file=sys.stderr,
+                                )
 
                 failed_rows = [row for row in rows if row.status != "ok"]
                 status = "FAILED" if failed_rows else "SUCCESS"
@@ -1920,6 +2186,32 @@ def main() -> int:
         ended_at = utc_iso()
         write_csv(artifacts.result_csv, rows)
         maybe_write_legacy_csv(artifacts.legacy_output_csv, rows, artifacts.result_csv)
+        aggregate_summary = build_aggregate_summary_payload(
+            suite_name="thesis_final_suite",
+            run_id=artifacts.run_id,
+            mode=mode,
+            status=status,
+            warmup_runs=args.warmup_runs,
+            repeat=args.repeat,
+            rows=rows,
+            group_fields=(
+                "backend",
+                "workload",
+                "total_bytes",
+                "fsync_interval_ops",
+                "fsync_interval_bytes",
+                "final_fsync_enabled",
+            ),
+            metric_fields=(
+                "elapsed_seconds",
+                "throughput_mib_per_s",
+                "write_seconds",
+                "read_seconds",
+                "barrier_seconds",
+                "close_seconds",
+            ),
+        )
+        write_json(artifacts.aggregate_summary_path, aggregate_summary)
         write_manifest(
             artifacts.manifest_path,
             artifacts,
@@ -1941,13 +2233,22 @@ def main() -> int:
             failed_cases=sum(1 for row in rows if row.status == "failed"),
             mode=mode,
             status=status,
+            warmup_runs=args.warmup_runs,
+            repeat=args.repeat,
         )
 
     print(f"Results written to: {artifacts.result_csv}")
+    print(f"Aggregate summary written to: {artifacts.aggregate_summary_path}")
     if artifacts.legacy_output_csv is not None and artifacts.legacy_output_csv != artifacts.result_csv:
         print(f"Legacy CSV copy written to: {artifacts.legacy_output_csv}")
     print(f"Manifest written to: {artifacts.manifest_path}")
     print(f"Decision written to: {artifacts.decision_path}")
+    for line in format_aggregate_summary_lines(
+        aggregate_summary,
+        label_fields=("backend", "workload"),
+        preferred_metrics=("elapsed_seconds", "throughput_mib_per_s"),
+    ):
+        print(line)
     return exit_code
 
 

@@ -30,9 +30,22 @@ SHM_OBJECT_PATH="/dev/shm/${SHM_OBJECT_NAME}"
 LOG_ROOT="/tmp/tachyon_read_miss_rollback"
 LOG_DIR="${LOG_ROOT}/${RUN_ID}"
 mkdir -p "${LOG_DIR}"
+
+publish_h6b2_pool_timeseries_shm_name() {
+  local sidecar_path="${H6B2_POOL_TIMESERIES_SHM_NAME_FILE:-}"
+  if [[ -z "${sidecar_path}" ]]; then
+    return 0
+  fi
+  cat > "${sidecar_path}.tmp" <<EOF_H6B2_POOL_SHM
+TACHYON_SHM_NAME=${TACHYON_SHM_NAME}
+EOF_H6B2_POOL_SHM
+  mv "${sidecar_path}.tmp" "${sidecar_path}"
+}
+
 echo "__RUN_ID=${RUN_ID}"
 echo "__LOG_DIR=${LOG_DIR}"
 echo "__SHM_NAME=${TACHYON_SHM_NAME}"
+publish_h6b2_pool_timeseries_shm_name
 
 require_env() {
   local name="$1"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import json
 import os
 import pathlib
 import re
@@ -104,6 +105,39 @@ BARRIER_OBJECT_RESULT_FIELDS = (
     "object_verify_mode",
     "object_verify_error",
     "barrier_semantics_ok",
+)
+CFITSIO_EVENT_ARTIFACT_FIELD_NAMES = (
+    "write_latency_samples",
+    "read_latency_samples",
+    "fsync_latency_samples",
+    "close_latency_samples",
+    "hdu_switch_latency_samples",
+    "update_seek_distance_samples",
+    "flush_interval_samples",
+    "write_p50_us",
+    "write_p95_us",
+    "write_p99_us",
+    "read_p50_us",
+    "read_p95_us",
+    "read_p99_us",
+    "fsync_p50_us",
+    "fsync_p95_us",
+    "fsync_p99_us",
+    "close_p50_us",
+    "close_p95_us",
+    "close_p99_us",
+    "hdu_switch_p50_us",
+    "hdu_switch_p95_us",
+    "hdu_switch_p99_us",
+    "write_size_p50_bytes",
+    "write_size_p95_bytes",
+    "write_size_p99_bytes",
+    "update_seek_distance_p50_bytes",
+    "update_seek_distance_p95_bytes",
+    "update_seek_distance_p99_bytes",
+    "flush_interval_ops_p50",
+    "flush_interval_ops_p95",
+    "flush_interval_ops_p99",
 )
 
 WORKER_UPLOAD_REASON_RE = re.compile(r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\]")
@@ -256,6 +290,37 @@ class ResultRow:
     object_verify_mode: Optional[str] = None
     object_verify_error: Optional[str] = None
     barrier_semantics_ok: Optional[int] = None
+    write_latency_samples: Optional[int] = None
+    read_latency_samples: Optional[int] = None
+    fsync_latency_samples: Optional[int] = None
+    close_latency_samples: Optional[int] = None
+    hdu_switch_latency_samples: Optional[int] = None
+    update_seek_distance_samples: Optional[int] = None
+    flush_interval_samples: Optional[int] = None
+    write_p50_us: Optional[float] = None
+    write_p95_us: Optional[float] = None
+    write_p99_us: Optional[float] = None
+    read_p50_us: Optional[float] = None
+    read_p95_us: Optional[float] = None
+    read_p99_us: Optional[float] = None
+    fsync_p50_us: Optional[float] = None
+    fsync_p95_us: Optional[float] = None
+    fsync_p99_us: Optional[float] = None
+    close_p50_us: Optional[float] = None
+    close_p95_us: Optional[float] = None
+    close_p99_us: Optional[float] = None
+    hdu_switch_p50_us: Optional[float] = None
+    hdu_switch_p95_us: Optional[float] = None
+    hdu_switch_p99_us: Optional[float] = None
+    write_size_p50_bytes: Optional[float] = None
+    write_size_p95_bytes: Optional[float] = None
+    write_size_p99_bytes: Optional[float] = None
+    update_seek_distance_p50_bytes: Optional[float] = None
+    update_seek_distance_p95_bytes: Optional[float] = None
+    update_seek_distance_p99_bytes: Optional[float] = None
+    flush_interval_ops_p50: Optional[float] = None
+    flush_interval_ops_p95: Optional[float] = None
+    flush_interval_ops_p99: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -549,6 +614,83 @@ def backend_env(run_id: str, case: CaseConfig) -> Optional[Dict[str, str]]:
 
 def case_log_stem(case: CaseConfig) -> str:
     return f"{case.backend}_{case.case_id}"
+
+
+RETRYABLE_SHM_ONLY_UPDATE_APP_ERROR_MARKERS = (
+    "exit_code=-7",
+    "exit_code=-9",
+)
+RETRYABLE_SHM_ONLY_UPDATE_WORKER_ERROR_MARKER = "worker exited early with code -"
+RETRYABLE_SHM_ONLY_UPDATE_LOG_MARKERS = (
+    "READ_MISS unsupported without persistence",
+    "Event READ_MISS pushed to RingBuffer",
+)
+MAX_SHM_ONLY_UPDATE_ATTEMPTS = 3
+
+
+def file_contains_markers(path: pathlib.Path, markers: Sequence[str]) -> bool:
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(marker in content for marker in markers)
+
+
+def required_worker_shm_bytes() -> int:
+    raw_value = os.environ.get("TACHYON_POOL_SIZE")
+    if raw_value is None:
+        return 1024 * 1024 * 1024
+    try:
+        parsed = int(raw_value)
+    except ValueError:
+        return 1024 * 1024 * 1024
+    return parsed if parsed > 0 else 1024 * 1024 * 1024
+
+
+def available_dev_shm_bytes() -> Optional[int]:
+    try:
+        stats = os.statvfs("/dev/shm")
+    except OSError:
+        return None
+    return int(stats.f_bavail * stats.f_frsize)
+
+
+def archive_case_attempt_logs(logs_dir: pathlib.Path, case: CaseConfig, attempt: int) -> None:
+    stem = case_log_stem(case)
+    for suffix in (
+        "worker.log",
+        "stdout.log",
+        "stderr.log",
+        "command.txt",
+        "metrics.json",
+        "strace_summary.log",
+        "strace_detail.log",
+        "events.jsonl",
+    ):
+        src = logs_dir / f"{stem}.{suffix}"
+        if not src.exists():
+            continue
+        dst = logs_dir / f"{stem}.attempt{attempt}.{suffix}"
+        shutil.copy2(src, dst)
+
+
+def should_retry_shm_only_update_case(logs_dir: pathlib.Path, case: CaseConfig, row: ResultRow) -> bool:
+    if row.status == "ok" or case.backend != "shm_only" or case.workload != "update":
+        return False
+    error = row.error or ""
+    if RETRYABLE_SHM_ONLY_UPDATE_WORKER_ERROR_MARKER in error:
+        return True
+    if not any(marker in error for marker in RETRYABLE_SHM_ONLY_UPDATE_APP_ERROR_MARKERS):
+        return False
+    stem = case_log_stem(case)
+    worker_log = logs_dir / f"{stem}.worker.log"
+    stdout_log = logs_dir / f"{stem}.stdout.log"
+    stderr_log = logs_dir / f"{stem}.stderr.log"
+    return (
+        file_contains_markers(worker_log, RETRYABLE_SHM_ONLY_UPDATE_LOG_MARKERS)
+        or file_contains_markers(stdout_log, RETRYABLE_SHM_ONLY_UPDATE_LOG_MARKERS)
+        or file_contains_markers(stderr_log, RETRYABLE_SHM_ONLY_UPDATE_LOG_MARKERS)
+    )
 
 
 def int_or_default(value: Optional[int], default: int) -> int:
@@ -876,6 +1018,194 @@ def finalize_barrier_semantics(row: ResultRow) -> ResultRow:
     return row
 
 
+def numeric_percentile(values: Sequence[float], q: float) -> Optional[float]:
+    if not values:
+        return None
+    sorted_values = sorted(float(value) for value in values)
+    if q <= 0.0:
+        return sorted_values[0]
+    if q >= 1.0:
+        return sorted_values[-1]
+    position = (len(sorted_values) - 1) * q
+    low = int(position)
+    high = min(low + 1, len(sorted_values) - 1)
+    if low == high:
+        return sorted_values[low]
+    fraction = position - low
+    return sorted_values[low] * (1.0 - fraction) + sorted_values[high] * fraction
+
+
+def maybe_float_value(value: Any) -> Optional[float]:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def default_cfitsio_event_artifact_metrics() -> Dict[str, Optional[Any]]:
+    return {
+        "write_latency_samples": 0,
+        "read_latency_samples": 0,
+        "fsync_latency_samples": 0,
+        "close_latency_samples": 0,
+        "hdu_switch_latency_samples": 0,
+        "update_seek_distance_samples": 0,
+        "flush_interval_samples": 0,
+        "write_p50_us": None,
+        "write_p95_us": None,
+        "write_p99_us": None,
+        "read_p50_us": None,
+        "read_p95_us": None,
+        "read_p99_us": None,
+        "fsync_p50_us": None,
+        "fsync_p95_us": None,
+        "fsync_p99_us": None,
+        "close_p50_us": None,
+        "close_p95_us": None,
+        "close_p99_us": None,
+        "hdu_switch_p50_us": None,
+        "hdu_switch_p95_us": None,
+        "hdu_switch_p99_us": None,
+        "write_size_p50_bytes": None,
+        "write_size_p95_bytes": None,
+        "write_size_p99_bytes": None,
+        "update_seek_distance_p50_bytes": None,
+        "update_seek_distance_p95_bytes": None,
+        "update_seek_distance_p99_bytes": None,
+        "flush_interval_ops_p50": None,
+        "flush_interval_ops_p95": None,
+        "flush_interval_ops_p99": None,
+    }
+
+
+def apply_cfitsio_event_artifact_metrics(row: ResultRow, metrics: Dict[str, Optional[Any]]) -> ResultRow:
+    for field in CFITSIO_EVENT_ARTIFACT_FIELD_NAMES:
+        setattr(row, field, metrics.get(field))
+    return row
+
+
+def cfitsio_event_artifact_row_values(row: ResultRow) -> List[Any]:
+    values: List[Any] = []
+    for field in CFITSIO_EVENT_ARTIFACT_FIELD_NAMES:
+        value = getattr(row, field)
+        if value is None:
+            values.append("")
+        elif field.endswith("_samples"):
+            values.append(str(value))
+        else:
+            values.append(f"{float(value):.3f}")
+    return values
+
+
+def parse_cfitsio_event_artifact_metrics(
+    log_path: pathlib.Path,
+    workload: str,
+) -> Dict[str, Optional[Any]]:
+    metrics = default_cfitsio_event_artifact_metrics()
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return metrics
+
+    events: List[Dict[str, Any]] = []
+    for line in lines:
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            events.append(parsed)
+
+    target_phase = "create" if workload == "create" else "update"
+    write_latencies: List[float] = []
+    read_latencies: List[float] = []
+    fsync_latencies: List[float] = []
+    close_latencies: List[float] = []
+    hdu_switch_latencies: List[float] = []
+    write_sizes: List[float] = []
+    update_offsets: List[float] = []
+    flush_intervals: List[float] = []
+    last_flush_data_ops = 0.0
+
+    for event in events:
+        event_name = event.get("event")
+        phase = event.get("phase")
+        if event_name == "data_write" and phase == target_phase:
+            latency = maybe_float_value(event.get("duration_us"))
+            if latency is not None:
+                write_latencies.append(latency)
+            length_bytes = maybe_float_value(event.get("length_bytes"))
+            if length_bytes is not None:
+                write_sizes.append(length_bytes)
+            if workload == "update":
+                offset_bytes = maybe_float_value(event.get("offset_bytes"))
+                if offset_bytes is not None:
+                    update_offsets.append(offset_bytes)
+        elif event_name == "data_read" and phase == "verify":
+            latency = maybe_float_value(event.get("duration_us"))
+            if latency is not None:
+                read_latencies.append(latency)
+        elif event_name == "fits_flush_file" and phase == target_phase:
+            latency = maybe_float_value(event.get("duration_us"))
+            if latency is not None:
+                fsync_latencies.append(latency)
+            data_write_ops = maybe_float_value(event.get("data_write_ops"))
+            if data_write_ops is not None and data_write_ops >= last_flush_data_ops:
+                delta = data_write_ops - last_flush_data_ops
+                if delta > 0:
+                    flush_intervals.append(delta)
+                last_flush_data_ops = data_write_ops
+        elif event_name == "fits_close_file" and phase == target_phase:
+            latency = maybe_float_value(event.get("duration_us"))
+            if latency is not None:
+                close_latencies.append(latency)
+        elif event_name == "hdu_switch" and phase == target_phase:
+            latency = maybe_float_value(event.get("duration_us"))
+            if latency is not None:
+                hdu_switch_latencies.append(latency)
+
+    update_seek_distances = [
+        abs(current - previous)
+        for previous, current in zip(update_offsets, update_offsets[1:])
+    ]
+
+    metrics["write_latency_samples"] = len(write_latencies)
+    metrics["read_latency_samples"] = len(read_latencies)
+    metrics["fsync_latency_samples"] = len(fsync_latencies)
+    metrics["close_latency_samples"] = len(close_latencies)
+    metrics["hdu_switch_latency_samples"] = len(hdu_switch_latencies)
+    metrics["update_seek_distance_samples"] = len(update_seek_distances)
+    metrics["flush_interval_samples"] = len(flush_intervals)
+
+    metrics["write_p50_us"] = numeric_percentile(write_latencies, 0.50)
+    metrics["write_p95_us"] = numeric_percentile(write_latencies, 0.95)
+    metrics["write_p99_us"] = numeric_percentile(write_latencies, 0.99)
+    metrics["read_p50_us"] = numeric_percentile(read_latencies, 0.50)
+    metrics["read_p95_us"] = numeric_percentile(read_latencies, 0.95)
+    metrics["read_p99_us"] = numeric_percentile(read_latencies, 0.99)
+    metrics["fsync_p50_us"] = numeric_percentile(fsync_latencies, 0.50)
+    metrics["fsync_p95_us"] = numeric_percentile(fsync_latencies, 0.95)
+    metrics["fsync_p99_us"] = numeric_percentile(fsync_latencies, 0.99)
+    metrics["close_p50_us"] = numeric_percentile(close_latencies, 0.50)
+    metrics["close_p95_us"] = numeric_percentile(close_latencies, 0.95)
+    metrics["close_p99_us"] = numeric_percentile(close_latencies, 0.99)
+    metrics["hdu_switch_p50_us"] = numeric_percentile(hdu_switch_latencies, 0.50)
+    metrics["hdu_switch_p95_us"] = numeric_percentile(hdu_switch_latencies, 0.95)
+    metrics["hdu_switch_p99_us"] = numeric_percentile(hdu_switch_latencies, 0.99)
+    metrics["write_size_p50_bytes"] = numeric_percentile(write_sizes, 0.50)
+    metrics["write_size_p95_bytes"] = numeric_percentile(write_sizes, 0.95)
+    metrics["write_size_p99_bytes"] = numeric_percentile(write_sizes, 0.99)
+    metrics["update_seek_distance_p50_bytes"] = numeric_percentile(update_seek_distances, 0.50)
+    metrics["update_seek_distance_p95_bytes"] = numeric_percentile(update_seek_distances, 0.95)
+    metrics["update_seek_distance_p99_bytes"] = numeric_percentile(update_seek_distances, 0.99)
+    metrics["flush_interval_ops_p50"] = numeric_percentile(flush_intervals, 0.50)
+    metrics["flush_interval_ops_p95"] = numeric_percentile(flush_intervals, 0.95)
+    metrics["flush_interval_ops_p99"] = numeric_percentile(flush_intervals, 0.99)
+    return metrics
+
+
 def apply_worker_artifact_metrics(row: ResultRow, metrics: Dict[str, Optional[Any]]) -> ResultRow:
     for field in WORKER_ARTIFACT_FIELD_NAMES:
         setattr(row, field, metrics.get(field))
@@ -1178,6 +1508,7 @@ def result_columns() -> List[str]:
         "flush_count",
         "hdu_switch_count",
         "verify_sample_count",
+        *CFITSIO_EVENT_ARTIFACT_FIELD_NAMES,
         "reopen_ok",
         "keyword_ok",
         "data_ok",
@@ -1231,6 +1562,7 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.flush_count is None else str(row.flush_count),
         "" if row.hdu_switch_count is None else str(row.hdu_switch_count),
         "" if row.verify_sample_count is None else str(row.verify_sample_count),
+        *cfitsio_event_artifact_row_values(row),
         "" if row.reopen_ok is None else str(row.reopen_ok),
         "" if row.keyword_ok is None else str(row.keyword_ok),
         "" if row.data_ok is None else str(row.data_ok),
@@ -1490,6 +1822,19 @@ def run_single(
             if isolation is None or extra_env is None:
                 raise RuntimeError(f"missing worker isolation for backend {case.backend}")
             cleanup_worker_isolation(isolation)
+            available_shm_bytes = available_dev_shm_bytes()
+            required_shm_bytes = required_worker_shm_bytes()
+            if available_shm_bytes is not None and available_shm_bytes < required_shm_bytes:
+                row = failed_row(
+                    timestamp,
+                    case.backend,
+                    case.workload,
+                    target_path,
+                    args,
+                    f"/dev/shm insufficient: available={available_shm_bytes} required={required_shm_bytes}",
+                    case=case,
+                )
+                return apply_process_rusage(row, app_rusage, worker_rusage)
             worker_proc = start_isolated_worker(repo_root, worker_log, isolation)
             if worker_proc.poll() is not None:
                 row = failed_row(
@@ -1606,12 +1951,16 @@ def run_single(
             worker_rusage = stop_worker_with_rusage(worker_proc)
             if row is not None:
                 apply_process_rusage(row, app_rusage, worker_rusage)
+        if isolation is not None:
+            cleanup_worker_isolation(isolation)
+        event_artifact_metrics = parse_cfitsio_event_artifact_metrics(event_log, case.workload)
         worker_artifact_metrics = parse_worker_artifact_metrics(
             worker_log,
             case.backend,
             logical_dirty_bytes_hint=(None if row is None else row.logical_write_bytes),
         )
         if row is not None:
+            apply_cfitsio_event_artifact_metrics(row, event_artifact_metrics)
             apply_worker_artifact_metrics(row, worker_artifact_metrics)
             finalize_barrier_semantics(row)
         write_json(
@@ -1642,6 +1991,7 @@ def run_single(
                 "elapsed_wall_seconds": elapsed_wall_seconds,
                 "parsed_result": parsed,
                 "hdu_switch_count": None if parsed is None else parse_optional_int(parsed, "hdu_switch_count"),
+                **{field: (None if row is None else getattr(row, field)) for field in CFITSIO_EVENT_ARTIFACT_FIELD_NAMES},
                 **worker_artifact_metrics,
                 **({field: (None if row is None else getattr(row, field)) for field in BARRIER_OBJECT_RESULT_FIELDS}),
                 **strace_summary_fields(strace_summary),
@@ -2010,6 +2360,23 @@ def main() -> int:
                         args=args,
                         logs_dir=artifacts.logs_dir,
                     )
+                    attempt = 1
+                    while attempt < MAX_SHM_ONLY_UPDATE_ATTEMPTS and should_retry_shm_only_update_case(artifacts.logs_dir, case, row):
+                        archive_case_attempt_logs(artifacts.logs_dir, case, attempt)
+                        print(
+                            f"[retry] case_id={case.case_id} backend={case.backend} workload={case.workload} "
+                            f"attempt={attempt + 1}/{MAX_SHM_ONLY_UPDATE_ATTEMPTS} reason={row.error}",
+                            file=sys.stderr,
+                        )
+                        attempt += 1
+                        row = run_single(
+                            repo_root=repo_root,
+                            bench_bin=bench_bin,
+                            run_id=artifacts.run_id,
+                            case=case,
+                            args=args,
+                            logs_dir=artifacts.logs_dir,
+                        )
                     rows.append(row)
                     if row.status == "ok":
                         elapsed_seconds = 0.0 if row.elapsed_seconds is None else row.elapsed_seconds
@@ -2054,6 +2421,8 @@ def main() -> int:
             failed_cases=sum(1 for row in rows if row.status == "failed"),
             mode=mode,
             status=status,
+            warmup_runs=0,
+            repeat=1,
         )
 
     print(f"Results written to: {artifacts.result_csv}")

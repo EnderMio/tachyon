@@ -25,6 +25,19 @@ export TACHYON_SHM_NAME
 SHM_OBJECT_NAME="${TACHYON_SHM_NAME#/}"
 SHM_OBJECT_PATH="/dev/shm/${SHM_OBJECT_NAME}"
 
+publish_h6b2_pool_timeseries_shm_name() {
+  local sidecar_path="${H6B2_POOL_TIMESERIES_SHM_NAME_FILE:-}"
+  if [[ -z "${sidecar_path}" ]]; then
+    return 0
+  fi
+  cat > "${sidecar_path}.tmp" <<EOF_H6B2_POOL_SHM
+TACHYON_SHM_NAME=${TACHYON_SHM_NAME}
+EOF_H6B2_POOL_SHM
+  mv "${sidecar_path}.tmp" "${sidecar_path}"
+}
+
+publish_h6b2_pool_timeseries_shm_name
+
 TARGET_OK_FILE="/tachyon/crc_ok_${RUN_ID}.dat"
 TARGET_BAD_FILE="/tachyon/crc_bad_${RUN_ID}.dat"
 PAYLOAD_OK="crc-ok-${RUN_ID}"

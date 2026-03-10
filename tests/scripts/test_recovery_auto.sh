@@ -82,9 +82,22 @@ if [[ "${RECOVERY_AUTO_KILL_PHASE}" == "barrier" ]]; then
   export TACHYON_LOCK_OBS_ENABLE=1
 fi
 
+
+publish_h6b2_pool_timeseries_shm_name() {
+  local sidecar_path="${H6B2_POOL_TIMESERIES_SHM_NAME_FILE:-}"
+  if [[ -z "${sidecar_path}" ]]; then
+    return 0
+  fi
+  cat > "${sidecar_path}.tmp" <<EOF_H6B2_POOL_SHM
+TACHYON_SHM_NAME=${TACHYON_SHM_NAME}
+EOF_H6B2_POOL_SHM
+  mv "${sidecar_path}.tmp" "${sidecar_path}"
+}
+
 echo "__RUN_ID=${RUN_ID}"
 echo "__LOG_DIR=${LOG_DIR}"
 echo "__SHM_NAME=${TACHYON_SHM_NAME}"
+publish_h6b2_pool_timeseries_shm_name
 echo "__TARGET_FILE=${TARGET_FILE}"
 echo "__CLEANUP_S3=${RECOVERY_AUTO_CLEANUP_S3}"
 echo "__LOCAL_ARTIFACT_CLEANUP_DEFAULT_ON=1"

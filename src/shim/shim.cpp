@@ -771,76 +771,83 @@ uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Pa
     auto& config = TachyonConfig::Get();
     size_t page_size = config.page_size;
 
-    size_t target_page_idx = handle->cursor / page_size;
+    const uint64_t target_page_offset = (handle->cursor / page_size) * page_size;
     *out_offset_in_page = handle->cursor % page_size;
 
     int retry_count = 0;
     while (true) {
         bool allocation_failed = false;
-        uint32_t current_page_offset = TachyonConfig::NULL_OFFSET;
+        uint32_t selected_page_offset = TachyonConfig::NULL_OFFSET;
         Page* page_ptr = nullptr;
 
         {
             ShimAllocatorLockGuard guard(ctx.sb->allocator_lock);
 
-            current_page_offset = handle->meta->first_page_offset;
             uint32_t prev_page_offset = TachyonConfig::NULL_OFFSET;
-            size_t current_idx = 0;
-
-            // 1. 遍历链表找到目标页
-            while (current_page_offset != TachyonConfig::NULL_OFFSET && current_idx < target_page_idx) {
-                Page* page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+            uint32_t current_page_offset = handle->meta->first_page_offset;
+            while (current_page_offset != TachyonConfig::NULL_OFFSET) {
+                Page* current_page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+                if (current_page->file_offset >= target_page_offset) {
+                    break;
+                }
                 prev_page_offset = current_page_offset;
-                current_page_offset = page->next_offset;
-                current_idx++;
+                current_page_offset = current_page->next_offset;
             }
 
-            // 2. 如果中间有空洞，或者到了末尾需要追加
-            while (current_idx < target_page_idx || current_page_offset == TachyonConfig::NULL_OFFSET) {
+            if (current_page_offset != TachyonConfig::NULL_OFFSET) {
+                Page* current_page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+                if (current_page->file_offset == target_page_offset) {
+                    selected_page_offset = current_page_offset;
+                    page_ptr = current_page;
+                }
+            }
+
+            if (!page_ptr) {
                 if (!allocate_if_missing) {
-                    return TachyonConfig::NULL_OFFSET; // 读操作不分配
+                    return TachyonConfig::NULL_OFFSET;
                 }
 
                 const uint32_t new_page_offset = ctx.allocator->allocate_under_lock();
                 if (new_page_offset == TachyonConfig::NULL_OFFSET) {
                     allocation_failed = true;
-                    break;
+                } else {
+                    Page* new_page = static_cast<Page*>(ctx.get_ptr(new_page_offset));
+                    new_page->file_offset = target_page_offset;
+                    new_page->next_offset = current_page_offset;
+
+                    if (prev_page_offset == TachyonConfig::NULL_OFFSET) {
+                        handle->meta->first_page_offset = new_page_offset;
+                    } else {
+                        Page* prev_page = static_cast<Page*>(ctx.get_ptr(prev_page_offset));
+                        prev_page->next_offset = new_page_offset;
+                    }
+
+                    if (current_page_offset == TachyonConfig::NULL_OFFSET ||
+                        handle->meta->last_page_offset == TachyonConfig::NULL_OFFSET) {
+                        handle->meta->last_page_offset = new_page_offset;
+                    }
+
+                    selected_page_offset = new_page_offset;
+                    page_ptr = new_page;
                 }
-
-                // 链接到链表
-                if (handle->meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
-                    handle->meta->first_page_offset = new_page_offset;
-                } else if (prev_page_offset != TachyonConfig::NULL_OFFSET) {
-                    Page* prev = static_cast<Page*>(ctx.get_ptr(prev_page_offset));
-                    prev->next_offset = new_page_offset;
-                }
-
-                // 更新 meta 的 last_page
-                handle->meta->last_page_offset = new_page_offset;
-
-                prev_page_offset = new_page_offset;
-                current_page_offset = new_page_offset; // 继续循环直到达到 target
-                current_idx++;
             }
 
-            if (!allocation_failed && current_page_offset != TachyonConfig::NULL_OFFSET) {
-                page_ptr = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+            if (!allocation_failed && selected_page_offset != TachyonConfig::NULL_OFFSET) {
                 pin_page_for_io(page_ptr);
             }
         }
 
-        if (!allocation_failed && current_page_offset != TachyonConfig::NULL_OFFSET) {
+        if (!allocation_failed && selected_page_offset != TachyonConfig::NULL_OFFSET) {
             if (out_page) {
                 *out_page = page_ptr;
             }
-            return current_page_offset;
+            return selected_page_offset;
         }
 
         if (!allocate_if_missing) {
             return TachyonConfig::NULL_OFFSET;
         }
 
-        // 分配失败 (OOM)，说明 Worker 还没来得及回收
         if (retry_count % 200 == 0) {
             fprintf(stderr, "[Tachyon-Shim] Memory Pool Full! Blocking application to wait for reclaim...\n");
         }
@@ -952,35 +959,49 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
             crc_metadata_invalidated = true;
         }
 
-        // 维护页的逻辑偏移，供 Worker 的范围上传/回收逻辑精确定位。
-        page->file_offset = (handle->cursor / page_size) * page_size;
+        const uint64_t page_file_offset = (handle->cursor / page_size) * page_size;
+        page->file_offset = page_file_offset;
 
-        // 获取数据区指针
+        const uint64_t visible_file_size = handle->meta->file_size;
+        const uint64_t existing_page_bytes =
+            is_unknown_remote_file_size(visible_file_size) || page_file_offset >= visible_file_size
+                ? 0
+                : std::min<uint64_t>(page_size, visible_file_size - page_file_offset);
+
+        PageState page_state = page->state.load(std::memory_order_acquire);
+        const bool overwrites_existing_page =
+            offset_in_page == 0 && static_cast<uint64_t>(to_write) >= existing_page_bytes;
+        const bool needs_read_modify_write =
+            existing_page_bytes > 0 && !overwrites_existing_page;
+
+        if (page_state == PageState::FETCHING ||
+            (page_state == PageState::ALLOCATED && needs_read_modify_write)) {
+            if (!trigger_read_miss_and_wait(handle, page, page_addr_offset, meta_offset)) {
+                unpin_page_for_io(page);
+                if (bytes_written > 0) {
+                    return bytes_written;
+                }
+                return -1;
+            }
+            page_state = page->state.load(std::memory_order_acquire);
+        }
+
         char* data_ptr = static_cast<char*>(ctx.get_ptr(page->data_offset));
-        
-        // 执行写入 (Memcpy)
+        if (page_state == PageState::ALLOCATED) {
+            std::memset(data_ptr, 0, page_size);
+            page->data_len = 0;
+        }
+
         std::memcpy(data_ptr + offset_in_page, src, to_write);
-
-        // 每次写入都推进版本号，Worker 通过版本比较判定脏页。
         page->write_epoch.fetch_add(1, std::memory_order_acq_rel);
+        page->data_len = std::max(page->data_len, static_cast<uint32_t>(offset_in_page + to_write));
 
-        // 更新状态
-        page->data_len = std::max(page->data_len, (uint32_t)(offset_in_page + to_write));
-
-        // 获取当前状态
-        PageState old_state = page->state.load(std::memory_order_relaxed);
-        
-        // 如果状态不是 READY，说明这是第一次写入（或者刚从 ALLOCATED 变过来）
-        // 我们需要将其标记为 READY，并通知 Worker
-        if (old_state != PageState::READY) {
-            // 尝试原子地将状态改为 READY
-            // 使用 compare_exchange_strong 确保只有一个线程（在多线程写同一个页时）能触发事件推送
-            // 虽然 shim 是单线程模型（针对单个 FILE*），但为了严谨性还是用 CAS
-            if (page->state.compare_exchange_strong(old_state, PageState::READY, std::memory_order_acquire)) {
-                // 推送事件到 Ring Buffer
+        page_state = page->state.load(std::memory_order_acquire);
+        if (page_state != PageState::READY) {
+            if (page->state.compare_exchange_strong(page_state, PageState::READY, std::memory_order_acquire)) {
                 int retries = 0;
                 while (!ctx.sb->ring_buffer.push(EventType::WRITE_PAGE, page_addr_offset, meta_offset)) {
-                    if (++retries % 100 == 0) std::this_thread::yield(); 
+                    if (++retries % 100 == 0) std::this_thread::yield();
                 }
             }
         }
