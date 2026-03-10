@@ -79,12 +79,12 @@ compute_target_bytes() {
 }
 
 write_index_header() {
-  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state' > "${INDEX_FILE}"
+  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync' > "${INDEX_FILE}"
 }
 
 append_index_row() {
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" "${17}" "${18}" "${19}" "${20}" "${21}" "${22}" "${23}" "${24}" "${25}" "${26}" "${27}" \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" "${17}" "${18}" "${19}" "${20}" "${21}" "${22}" "${23}" "${24}" "${25}" "${26}" "${27}" "${28}" "${29}" "${30}" "${31}" "${32}" "${33}" \
     >> "${INDEX_FILE}"
 }
 
@@ -107,13 +107,19 @@ run_profile() {
   local pool_min_free_pages pool_max_dirty_pages pool_max_pinned_pages pool_gate_throttled_count
   local tail_latency_sample_count tail_latency_drift_summary mechanism_last_gate_state
 
-  log "profile=${profile_label} target_bytes=${target_bytes} io_size_bytes=${IO_SIZE_BYTES} read_pct=${read_pct} run_id=${run_id}"
+  log "profile=${profile_label} target_bytes=${target_bytes} io_size_bytes=${IO_SIZE_BYTES} read_pct=${read_pct} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} run_id=${run_id}"
   H6B2_LOG_ROOT="${RUNS_ROOT}" \
     H6B2_RUN_ID="${run_id}" \
+    H6B2_TARGET_SEC="${TARGET_SEC}" \
     H6B2_EXEC_MODEL="${EXEC_MODEL}" \
     H6B2_SINGLE_SESSION_BENCH_WORKLOAD="${BENCH_WORKLOAD}" \
     H6B2_SINGLE_SESSION_BENCH_TOTAL_BYTES="${target_bytes}" \
     H6B2_SINGLE_SESSION_BENCH_IO_SIZE_BYTES="${IO_SIZE_BYTES}" \
+    H6B2_SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES="${PREFILL_IO_SIZE_BYTES}" \
+    H6B2_SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS="${PREFILL_FSYNC_INTERVAL_OPS}" \
+    H6B2_SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC="${SKIP_PREFILL_FINAL_FSYNC}" \
+    H6B2_SINGLE_SESSION_BENCH_DURATION_SEC="${BENCH_DURATION_SEC}" \
+    H6B2_SINGLE_SESSION_BENCH_TIMEOUT="${BENCH_TIMEOUT_SEC}" \
     H6B2_SINGLE_SESSION_BENCH_MIXED_READ_PCT="${read_pct}" \
     H6B2_SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT="${MIXED_SEQ_READ_PCT}" \
     H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT="${MIXED_HOT_WRITE_PCT}" \
@@ -192,7 +198,13 @@ run_profile() {
     "${pool_gate_throttled_count}" \
     "${tail_latency_sample_count}" \
     "${tail_latency_drift_summary}" \
-    "${mechanism_last_gate_state}"
+    "${mechanism_last_gate_state}" \
+    "${TARGET_SEC}" \
+    "${BENCH_DURATION_SEC}" \
+    "${BENCH_TIMEOUT_SEC}" \
+    "${PREFILL_IO_SIZE_BYTES}" \
+    "${PREFILL_FSYNC_INTERVAL_OPS}" \
+    "${SKIP_PREFILL_FINAL_FSYNC}"
 
   return "${run_rc}"
 }
@@ -220,12 +232,18 @@ if (( GT_SHM_TARGET_BYTES <= TACHYON_POOL_SIZE )); then
 fi
 
 EXEC_MODEL="${H6B2_EXEC_MODEL:-single_session_soak}"
+TARGET_SEC="${W5_KE7_TARGET_SEC:-${H6B2_TARGET_SEC:-12}}"
+BENCH_DURATION_SEC="${W5_KE7_BENCH_DURATION_SEC:-${TARGET_SEC}}"
 BENCH_WORKLOAD="${H6B2_SINGLE_SESSION_BENCH_WORKLOAD:-mixed}"
 MIXED_READ_PCTS_RAW="${W5_KE7_MIXED_READ_PCTS:-30 50}"
 IO_SIZE_BYTES="${W5_KE7_IO_SIZE_BYTES:-65536}"
 MIXED_SEQ_READ_PCT="${W5_KE7_MIXED_SEQ_READ_PCT:-50}"
 MIXED_HOT_WRITE_PCT="${W5_KE7_MIXED_HOT_WRITE_PCT:-80}"
 MIXED_HOT_REGION_BYTES="${W5_KE7_MIXED_HOT_REGION_BYTES:-1048576}"
+PREFILL_IO_SIZE_BYTES="${W5_KE7_PREFILL_IO_SIZE_BYTES:-1048576}"
+PREFILL_BARRIER_BYTES="${W5_KE7_PREFILL_BARRIER_BYTES:-536870912}"
+PREFILL_FSYNC_INTERVAL_OPS="${W5_KE7_PREFILL_FSYNC_INTERVAL_OPS:-}"
+SKIP_PREFILL_FINAL_FSYNC="${W5_KE7_SKIP_PREFILL_FINAL_FSYNC:-0}"
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 MATRIX_RUN_ID="${W5_KE7_RUN_ID:-w5_ke7_${RUN_TS}_$$_${RANDOM}}"
 LOG_ROOT_BASE="${W5_KE7_LOG_ROOT:-/tmp/tachyon_w5_ke7_matrix}"
@@ -233,7 +251,28 @@ MATRIX_ROOT="${LOG_ROOT_BASE}/${MATRIX_RUN_ID}"
 RUNS_ROOT="${MATRIX_ROOT}/runs"
 INDEX_FILE="${W5_KE7_INDEX_FILE:-${MATRIX_ROOT}/matrix_summary.tsv}"
 
+ensure_positive_uint 'W5_KE7_TARGET_SEC' "${TARGET_SEC}"
+ensure_positive_uint 'W5_KE7_BENCH_DURATION_SEC' "${BENCH_DURATION_SEC}"
+MIN_BENCH_TIMEOUT_SEC=$((BENCH_DURATION_SEC + 60))
+if (( MIN_BENCH_TIMEOUT_SEC < 120 )); then
+  MIN_BENCH_TIMEOUT_SEC=120
+fi
+BENCH_TIMEOUT_SEC="${W5_KE7_BENCH_TIMEOUT_SEC:-${MIN_BENCH_TIMEOUT_SEC}}"
+ensure_positive_uint 'W5_KE7_BENCH_TIMEOUT_SEC' "${BENCH_TIMEOUT_SEC}"
 ensure_positive_uint 'W5_KE7_IO_SIZE_BYTES' "${IO_SIZE_BYTES}"
+ensure_positive_uint 'W5_KE7_PREFILL_IO_SIZE_BYTES' "${PREFILL_IO_SIZE_BYTES}"
+ensure_positive_uint 'W5_KE7_PREFILL_BARRIER_BYTES' "${PREFILL_BARRIER_BYTES}"
+if [[ -z "${PREFILL_FSYNC_INTERVAL_OPS}" ]]; then
+  PREFILL_FSYNC_INTERVAL_OPS=$(((PREFILL_BARRIER_BYTES + IO_SIZE_BYTES - 1) / IO_SIZE_BYTES))
+fi
+if ! is_uint "${PREFILL_FSYNC_INTERVAL_OPS}" || (( PREFILL_FSYNC_INTERVAL_OPS <= 0 )); then
+  echo "[W5KE7] ERROR: W5_KE7_PREFILL_FSYNC_INTERVAL_OPS must be a positive integer after resolution (got '${PREFILL_FSYNC_INTERVAL_OPS}')." >&2
+  exit 2
+fi
+if [[ "${SKIP_PREFILL_FINAL_FSYNC}" != '0' && "${SKIP_PREFILL_FINAL_FSYNC}" != '1' ]]; then
+  echo "[W5KE7] ERROR: W5_KE7_SKIP_PREFILL_FINAL_FSYNC must be 0 or 1 (got '${SKIP_PREFILL_FINAL_FSYNC}')." >&2
+  exit 2
+fi
 ensure_positive_uint 'W5_KE7_MIXED_HOT_REGION_BYTES' "${MIXED_HOT_REGION_BYTES}"
 ensure_ratio_pct 'W5_KE7_MIXED_SEQ_READ_PCT' "${MIXED_SEQ_READ_PCT}"
 ensure_ratio_pct 'W5_KE7_MIXED_HOT_WRITE_PCT' "${MIXED_HOT_WRITE_PCT}"
@@ -247,7 +286,7 @@ fi
 mkdir -p "${RUNS_ROOT}" "$(dirname "${INDEX_FILE}")"
 write_index_header
 
-log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
+log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
 
 OVERALL_RC=0
 for read_pct in "${READ_PCTS[@]}"; do

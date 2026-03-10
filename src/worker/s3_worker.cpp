@@ -820,6 +820,7 @@ struct MPUState {
     uint64_t part_size = 0;
     uint32_t expected_parts = 0;
     uint32_t pending_parts = 0;
+    std::atomic<bool> base_object_ready{false};
     bool failed = false;
     std::string error_message;
     std::vector<Aws::String> etags_by_part;
@@ -2053,7 +2054,6 @@ bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
                                 FileMeta* meta,
                                 uint64_t range_start,
                                 uint64_t part_size,
-                                const std::vector<DirtyPageCommitInfo>& dirty_pages_for_commit,
                                 std::vector<PinnedPageSnapshot>& out_pinned_pages,
                                 std::vector<ScatterGatherSegment>& out_segments,
                                 std::string* err_msg) {
@@ -2085,20 +2085,11 @@ bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
         });
 
     const uint64_t page_size = static_cast<uint64_t>(TachyonConfig::Get().page_size);
-    const uint64_t expected_pages_in_part = (part_size + page_size - 1) / page_size;
-    std::unordered_set<uint32_t> dirty_page_offsets;
-    dirty_page_offsets.reserve(dirty_pages_for_commit.size());
-    for (const DirtyPageCommitInfo& info : dirty_pages_for_commit) {
-        dirty_page_offsets.insert(info.page_offset);
-    }
 
     uint64_t cursor = range_start;
     bool has_gap = out_pinned_pages.empty();
 
     for (const auto& snap : out_pinned_pages) {
-        if (!dirty_page_offsets.empty() && dirty_page_offsets.find(snap.page_offset) == dirty_page_offsets.end()) {
-            continue;
-        }
         const uint64_t page_data_end = snap.file_offset + std::min<uint64_t>(snap.data_len, page_size);
         const uint64_t copy_start = std::max<uint64_t>(range_start, snap.file_offset);
         const uint64_t copy_end = std::min<uint64_t>(range_end, page_data_end);
@@ -2115,8 +2106,7 @@ bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
         has_gap = true;
     }
 
-    const bool use_remote_baseline =
-        has_gap || dirty_page_offsets.size() < expected_pages_in_part;
+    const bool use_remote_baseline = has_gap;
 
     if (!use_remote_baseline) {
         out_segments.reserve(out_pinned_pages.size());
@@ -2301,6 +2291,16 @@ std::shared_ptr<MPUState> find_active_mpu_state(MPURuntimeContext& mpu_ctx, uint
     return it->second;
 }
 
+bool has_materialized_base_object(const FileMeta* meta) {
+    uint32_t crc32 = 0;
+    uint64_t file_size = 0;
+    return meta && load_file_crc32_metadata(meta, &crc32, &file_size) && file_size > 0;
+}
+
+bool active_mpu_requires_resident_baseline(const std::shared_ptr<MPUState>& state) {
+    return state && !state->base_object_ready.load(std::memory_order_acquire);
+}
+
 bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
                              const std::string& bucket_name,
                              uint32_t meta_offset,
@@ -2319,6 +2319,9 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
     if (auto existing = find_active_mpu_state(mpu_ctx, meta_offset)) {
         std::lock_guard<std::mutex> guard(existing->mutex);
         existing->file_size = std::max<uint64_t>(existing->file_size, meta->file_size);
+        if (has_materialized_base_object(meta)) {
+            existing->base_object_ready.store(true, std::memory_order_release);
+        }
         existing->bench_q3.retry_max = std::max(existing->bench_q3.retry_max, bench_q3_retry_max());
         if (!ensure_part_trackers_unlocked(
                 *existing,
@@ -2363,6 +2366,7 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
     state->upload_id = create_outcome.GetResult().GetUploadId();
     state->file_size = meta->file_size;
     state->part_size = part_size;
+    state->base_object_ready.store(has_materialized_base_object(meta), std::memory_order_release);
     state->bench_q3.retry_max = bench_q3_retry_max();
     if (bench_q3_counters) {
         state->bench_q3 = *bench_q3_counters;
@@ -2730,7 +2734,6 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
             meta,
             task.part_offset,
             task.part_size,
-            task.dirty_pages_for_commit,
             pinned_pages,
             segments,
             &payload_err)) {
@@ -3651,8 +3654,12 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
                                      BackgroundFlushPool* flush_pool,
                                      BackgroundFlushPool* prefetch_pool,
                                      BackgroundFlushPool* mpu_part_pool,
+                                     MPURuntimeContext& mpu_ctx,
                                      uint32_t target_reclaim_pages,
-                                     size_t page_size) {
+                                     size_t page_size,
+                                     bool allow_hot_pages = false) {
+    (void)prefetch_pool;
+    (void)mpu_part_pool;
     if (target_reclaim_pages == 0) {
         return 0;
     }
@@ -3668,9 +3675,10 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
         }
 
         const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
-        if ((flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) ||
-            (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset)) ||
-            (mpu_part_pool && mpu_part_pool->has_pending_or_inflight(meta_offset))) {
+        if (flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) {
+            continue;
+        }
+        if (active_mpu_requires_resident_baseline(find_active_mpu_state(mpu_ctx, meta_offset))) {
             continue;
         }
 
@@ -3703,7 +3711,7 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
             const bool can_evict = (state == PageState::READY) &&
                                    !page_has_unflushed_writes(page) &&
                                    (pin_count == 0) &&
-                                   is_low_value_page_for_eviction(meta, page_idx);
+                                   (allow_hot_pages || is_low_value_page_for_eviction(meta, page_idx));
 
             if (can_evict) {
                 if (prev == TachyonConfig::NULL_OFFSET) {
@@ -3849,6 +3857,124 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
     return flushed_files;
 }
 
+uint32_t target_free_pages_for_adaptive_eviction(const SuperBlock* sb, uint32_t total_pages) {
+    uint32_t target_free_pages = std::max<uint32_t>(
+        1,
+        static_cast<uint32_t>(static_cast<double>(total_pages) * kEvictionTargetFreeRatio)
+    );
+
+    const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
+    if (snapshot.gate_state != BackpressureGateState::DISABLED) {
+        const uint32_t min_free_pages_for_open =
+            (snapshot.low_watermark_pages == 0)
+                ? total_pages
+                : ((snapshot.low_watermark_pages >= total_pages)
+                       ? 1
+                       : (total_pages - snapshot.low_watermark_pages + 1));
+        target_free_pages = std::max(target_free_pages, min_free_pages_for_open);
+    }
+
+    return std::min(target_free_pages, total_pages);
+}
+
+uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
+                                             SharedMemoryManager& shm,
+                                             SuperBlock* sb,
+                                             PageAllocator& allocator,
+                                             const std::string& bucket_name,
+                                             BackgroundFlushPool* flush_pool,
+                                             BackgroundFlushPool* prefetch_pool,
+                                             BackgroundFlushPool* mpu_part_pool,
+                                             MPURuntimeContext& mpu_ctx,
+                                             uint32_t target_free_pages) {
+    if (!sb || !mpu_part_pool || target_free_pages == 0) {
+        return 0;
+    }
+
+    auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+    uint32_t finalized_files = 0;
+
+    for (uint32_t i = 0; i < sb->max_files && allocator.get_free_count() < target_free_pages; ++i) {
+        FileMeta* meta = &metas[i];
+        if (!meta->is_valid || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            continue;
+        }
+
+        const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
+        if (!active_mpu_requires_resident_baseline(find_active_mpu_state(mpu_ctx, meta_offset))) {
+            continue;
+        }
+
+        if (flush_pool) {
+            flush_pool->wait_for_file(meta_offset);
+        }
+        if (prefetch_pool) {
+            prefetch_pool->wait_for_file(meta_offset);
+        }
+        if (mpu_part_pool) {
+            mpu_part_pool->wait_for_file(meta_offset);
+        }
+
+        if (!active_mpu_requires_resident_baseline(find_active_mpu_state(mpu_ctx, meta_offset))) {
+            continue;
+        }
+        if (file_has_dirty_pages(shm, sb, meta) || file_has_pinned_pages(shm, sb, meta)) {
+            continue;
+        }
+
+        std::cout << "[SPEAR][Evict] Emergency finalize for active MPU file: "
+                  << meta->filename << std::endl;
+
+        const bool success = upload_file_to_s3(
+            s3_client,
+            shm,
+            sb,
+            bucket_name,
+            meta,
+            mpu_part_pool,
+            mpu_ctx,
+            "EMERGENCY_FINALIZE",
+            true
+        );
+        if (!success) {
+            std::cerr << "[SPEAR][Evict] Emergency finalize failed for "
+                      << meta->filename << std::endl;
+            continue;
+        }
+
+        finalized_files++;
+
+        const uint32_t free_after_finalize = allocator.get_free_count();
+        uint32_t reclaim_after_finalize =
+            (free_after_finalize < target_free_pages) ? (target_free_pages - free_after_finalize) : 0;
+        if (reclaim_after_finalize > 0) {
+            reclaim_after_finalize = std::min<uint32_t>(reclaim_after_finalize, kEvictionBatchPages);
+            const uint32_t reclaimed_after_finalize = evict_low_value_clean_pages(
+                shm,
+                sb,
+                allocator,
+                flush_pool,
+                prefetch_pool,
+                mpu_part_pool,
+                mpu_ctx,
+                reclaim_after_finalize,
+                TachyonConfig::Get().page_size,
+                true
+            );
+            if (reclaimed_after_finalize > 0) {
+                std::cout << "[SPEAR][Evict] Reclaimed " << reclaimed_after_finalize
+                          << " pages after emergency finalize. Free pool: "
+                          << allocator.get_free_count()
+                          << "/" << allocator.get_total_count() << std::endl;
+            }
+        }
+
+        maybe_notify_backpressure_gate_open(sb, "adaptive_emergency_finalize");
+    }
+
+    return finalized_files;
+}
+
 void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                                  SharedMemoryManager& shm,
                                  SuperBlock* sb,
@@ -3869,10 +3995,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         return;
     }
 
-    const uint32_t target_free_pages = std::max<uint32_t>(
-        1,
-        static_cast<uint32_t>(static_cast<double>(total_pages) * kEvictionTargetFreeRatio)
-    );
+    const uint32_t target_free_pages = target_free_pages_for_adaptive_eviction(sb, total_pages);
     uint32_t need_reclaim = (free_pages < target_free_pages) ? (target_free_pages - free_pages) : 0;
     if (need_reclaim == 0) {
         return;
@@ -3886,6 +4009,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         flush_pool,
         prefetch_pool,
         mpu_part_pool,
+        mpu_ctx,
         need_reclaim,
         TachyonConfig::Get().page_size
     );
@@ -3911,8 +4035,48 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         mpu_part_pool,
         mpu_ctx
     );
-    if (flushed_files == 0) {
-        std::cout << "[SPEAR][Evict] Low-memory pressure persists; no dirty file could be flushed now." << std::endl;
+
+    uint32_t finalized_files = 0;
+    if (allocator.get_free_count() < target_free_pages) {
+        finalized_files = emergency_finalize_active_mpu_files(
+            s3_client,
+            shm,
+            sb,
+            allocator,
+            bucket_name,
+            flush_pool,
+            prefetch_pool,
+            mpu_part_pool,
+            mpu_ctx,
+            target_free_pages
+        );
+        if (allocator.get_free_count() >= target_free_pages) {
+            return;
+        }
+    }
+
+    if (flushed_files == 0 && finalized_files == 0) {
+        const uint32_t emergency_reclaimed_clean = evict_low_value_clean_pages(
+            shm,
+            sb,
+            allocator,
+            flush_pool,
+            prefetch_pool,
+            mpu_part_pool,
+            mpu_ctx,
+            need_reclaim,
+            TachyonConfig::Get().page_size,
+            true
+        );
+        if (emergency_reclaimed_clean > 0) {
+            std::cout << "[SPEAR][Evict] Emergency reclaimed " << emergency_reclaimed_clean
+                      << " clean pages. Free pool: " << allocator.get_free_count()
+                      << "/" << total_pages << std::endl;
+            maybe_notify_backpressure_gate_open(sb, "adaptive_emergency_clean");
+            return;
+        }
+        std::cout << "[SPEAR][Evict] Low-memory pressure persists; no dirty file could be flushed now."
+                  << std::endl;
         return;
     }
 
@@ -3931,6 +4095,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         flush_pool,
         prefetch_pool,
         mpu_part_pool,
+        mpu_ctx,
         reclaim_after_flush,
         TachyonConfig::Get().page_size
     );

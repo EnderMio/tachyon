@@ -262,10 +262,22 @@ uint32_t get_page_for_cursor(TachyonHandle* handle,
                              bool allocate_if_missing,
                              Page** out_page,
                              size_t* out_offset_in_page);
+uint32_t try_get_page_for_cursor(TachyonHandle* handle,
+                                 bool allocate_if_missing,
+                                 Page** out_page,
+                                 size_t* out_offset_in_page,
+                                 bool* out_allocation_failed);
 bool trigger_read_miss_and_wait(TachyonHandle* handle,
                                 Page* page,
                                 uint32_t page_offset,
                                 uint32_t meta_offset);
+
+void wait_for_page_reclaim_retry(int retry_count) {
+    if (retry_count % 200 == 0) {
+        fprintf(stderr, "[Tachyon-Shim] Memory Pool Full! Blocking application to wait for reclaim...\n");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
 
 bool resolve_readonly_meta_presence(TachyonShimContext& ctx, FileMeta* meta) {
     if (!meta) {
@@ -284,35 +296,47 @@ bool resolve_readonly_meta_presence(TachyonShimContext& ctx, FileMeta* meta) {
     }
 
     PerFileRWLockTable lock_table(ctx.shm->get_base());
-    PerFileReadGuard read_guard;
-    if (!acquire_per_file_read_guard(&lock_table, &probe_handle, meta_offset, &read_guard)) {
-        return false;
-    }
+    int allocation_retry_count = 0;
+    while (true) {
+        PerFileReadGuard read_guard;
+        if (!acquire_per_file_read_guard(&lock_table, &probe_handle, meta_offset, &read_guard)) {
+            return false;
+        }
 
-    if (!is_unknown_remote_file_size(meta->file_size)) {
-        return true;
-    }
+        if (!is_unknown_remote_file_size(meta->file_size)) {
+            return true;
+        }
 
-    Page* page = nullptr;
-    size_t offset_in_page = 0;
-    const uint32_t page_addr = get_page_for_cursor(&probe_handle, true, &page, &offset_in_page);
-    if (page_addr == TachyonConfig::NULL_OFFSET || !page) {
-        errno = ENOMEM;
-        return false;
-    }
+        Page* page = nullptr;
+        size_t offset_in_page = 0;
+        bool allocation_failed = false;
+        const uint32_t page_addr = try_get_page_for_cursor(
+            &probe_handle,
+            true,
+            &page,
+            &offset_in_page,
+            &allocation_failed);
+        if (page_addr != TachyonConfig::NULL_OFFSET && page) {
+            read_guard.release();
+            const bool ok = trigger_read_miss_and_wait(&probe_handle, page, page_addr, meta_offset);
+            unpin_page_for_io(page);
+            if (ok) {
+                return true;
+            }
+            if (errno == EAGAIN) {
+                errno = ENOENT;
+            }
+            return false;
+        }
 
-    // Do not hold per-file read lock while waiting for remote read-miss completion.
-    read_guard.release();
-    const bool ok = trigger_read_miss_and_wait(&probe_handle, page, page_addr, meta_offset);
-    unpin_page_for_io(page);
-    if (ok) {
-        return true;
+        read_guard.release();
+        if (!allocation_failed) {
+            errno = ENOMEM;
+            return false;
+        }
+        wait_for_page_reclaim_retry(allocation_retry_count);
+        allocation_retry_count += 1;
     }
-
-    if (errno == EAGAIN) {
-        errno = ENOENT;
-    }
-    return false;
 }
 
 void rollback_readonly_registration(TachyonShimContext& ctx, FileMeta* meta) {
@@ -766,93 +790,117 @@ inline void unpin_page_for_io(Page* page) {
 // 辅助：获取 Cursor 所在页的各种信息
 // 返回: 当前页的 File Offset
 // 注意：返回的 Page 已经被 pin，调用方必须在使用完成后 unpin。
-uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Page** out_page, size_t* out_offset_in_page) {
+uint32_t try_get_page_for_cursor(TachyonHandle* handle,
+                                 bool allocate_if_missing,
+                                 Page** out_page,
+                                 size_t* out_offset_in_page,
+                                 bool* out_allocation_failed) {
     auto& ctx = TachyonShimContext::Get();
     auto& config = TachyonConfig::Get();
     size_t page_size = config.page_size;
 
+    if (out_page) {
+        *out_page = nullptr;
+    }
+    if (out_allocation_failed) {
+        *out_allocation_failed = false;
+    }
+
     const uint64_t target_page_offset = (handle->cursor / page_size) * page_size;
     *out_offset_in_page = handle->cursor % page_size;
 
-    int retry_count = 0;
-    while (true) {
-        bool allocation_failed = false;
-        uint32_t selected_page_offset = TachyonConfig::NULL_OFFSET;
-        Page* page_ptr = nullptr;
+    bool allocation_failed = false;
+    uint32_t selected_page_offset = TachyonConfig::NULL_OFFSET;
+    Page* page_ptr = nullptr;
 
-        {
-            ShimAllocatorLockGuard guard(ctx.sb->allocator_lock);
+    {
+        ShimAllocatorLockGuard guard(ctx.sb->allocator_lock);
 
-            uint32_t prev_page_offset = TachyonConfig::NULL_OFFSET;
-            uint32_t current_page_offset = handle->meta->first_page_offset;
-            while (current_page_offset != TachyonConfig::NULL_OFFSET) {
-                Page* current_page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
-                if (current_page->file_offset >= target_page_offset) {
-                    break;
-                }
-                prev_page_offset = current_page_offset;
-                current_page_offset = current_page->next_offset;
+        uint32_t prev_page_offset = TachyonConfig::NULL_OFFSET;
+        uint32_t current_page_offset = handle->meta->first_page_offset;
+        while (current_page_offset != TachyonConfig::NULL_OFFSET) {
+            Page* current_page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+            if (current_page->file_offset >= target_page_offset) {
+                break;
+            }
+            prev_page_offset = current_page_offset;
+            current_page_offset = current_page->next_offset;
+        }
+
+        if (current_page_offset != TachyonConfig::NULL_OFFSET) {
+            Page* current_page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
+            if (current_page->file_offset == target_page_offset) {
+                selected_page_offset = current_page_offset;
+                page_ptr = current_page;
+            }
+        }
+
+        if (!page_ptr) {
+            if (!allocate_if_missing) {
+                return TachyonConfig::NULL_OFFSET;
             }
 
-            if (current_page_offset != TachyonConfig::NULL_OFFSET) {
-                Page* current_page = static_cast<Page*>(ctx.get_ptr(current_page_offset));
-                if (current_page->file_offset == target_page_offset) {
-                    selected_page_offset = current_page_offset;
-                    page_ptr = current_page;
-                }
-            }
+            const uint32_t new_page_offset = ctx.allocator->allocate_under_lock();
+            if (new_page_offset == TachyonConfig::NULL_OFFSET) {
+                allocation_failed = true;
+            } else {
+                Page* new_page = static_cast<Page*>(ctx.get_ptr(new_page_offset));
+                new_page->file_offset = target_page_offset;
+                new_page->next_offset = current_page_offset;
 
-            if (!page_ptr) {
-                if (!allocate_if_missing) {
-                    return TachyonConfig::NULL_OFFSET;
-                }
-
-                const uint32_t new_page_offset = ctx.allocator->allocate_under_lock();
-                if (new_page_offset == TachyonConfig::NULL_OFFSET) {
-                    allocation_failed = true;
+                if (prev_page_offset == TachyonConfig::NULL_OFFSET) {
+                    handle->meta->first_page_offset = new_page_offset;
                 } else {
-                    Page* new_page = static_cast<Page*>(ctx.get_ptr(new_page_offset));
-                    new_page->file_offset = target_page_offset;
-                    new_page->next_offset = current_page_offset;
-
-                    if (prev_page_offset == TachyonConfig::NULL_OFFSET) {
-                        handle->meta->first_page_offset = new_page_offset;
-                    } else {
-                        Page* prev_page = static_cast<Page*>(ctx.get_ptr(prev_page_offset));
-                        prev_page->next_offset = new_page_offset;
-                    }
-
-                    if (current_page_offset == TachyonConfig::NULL_OFFSET ||
-                        handle->meta->last_page_offset == TachyonConfig::NULL_OFFSET) {
-                        handle->meta->last_page_offset = new_page_offset;
-                    }
-
-                    selected_page_offset = new_page_offset;
-                    page_ptr = new_page;
+                    Page* prev_page = static_cast<Page*>(ctx.get_ptr(prev_page_offset));
+                    prev_page->next_offset = new_page_offset;
                 }
-            }
 
-            if (!allocation_failed && selected_page_offset != TachyonConfig::NULL_OFFSET) {
-                pin_page_for_io(page_ptr);
+                if (current_page_offset == TachyonConfig::NULL_OFFSET ||
+                    handle->meta->last_page_offset == TachyonConfig::NULL_OFFSET) {
+                    handle->meta->last_page_offset = new_page_offset;
+                }
+
+                selected_page_offset = new_page_offset;
+                page_ptr = new_page;
             }
         }
 
         if (!allocation_failed && selected_page_offset != TachyonConfig::NULL_OFFSET) {
-            if (out_page) {
-                *out_page = page_ptr;
-            }
-            return selected_page_offset;
+            pin_page_for_io(page_ptr);
         }
+    }
 
-        if (!allocate_if_missing) {
-            return TachyonConfig::NULL_OFFSET;
+    if (out_allocation_failed) {
+        *out_allocation_failed = allocation_failed;
+    }
+    if (!allocation_failed && selected_page_offset != TachyonConfig::NULL_OFFSET) {
+        if (out_page) {
+            *out_page = page_ptr;
         }
+        return selected_page_offset;
+    }
 
-        if (retry_count % 200 == 0) {
-            fprintf(stderr, "[Tachyon-Shim] Memory Pool Full! Blocking application to wait for reclaim...\n");
+    if (allocate_if_missing && allocation_failed) {
+        errno = ENOMEM;
+    }
+    return TachyonConfig::NULL_OFFSET;
+}
+
+uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Page** out_page, size_t* out_offset_in_page) {
+    int retry_count = 0;
+    while (true) {
+        bool allocation_failed = false;
+        const uint32_t page_offset = try_get_page_for_cursor(
+            handle,
+            allocate_if_missing,
+            out_page,
+            out_offset_in_page,
+            &allocation_failed);
+        if (page_offset != TachyonConfig::NULL_OFFSET || !allocate_if_missing || !allocation_failed) {
+            return page_offset;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        retry_count++;
+        wait_for_page_reclaim_retry(retry_count);
+        retry_count += 1;
     }
 }
 
@@ -931,16 +979,36 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
             return -1;
         }
 
-        PerFileWriteGuard write_guard;
-        if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
-            return -1;
-        }
-
         Page* page = nullptr;
         size_t offset_in_page = 0;
-        
+        uint32_t page_addr_offset = TachyonConfig::NULL_OFFSET;
+        int allocation_retry_count = 0;
+        PerFileWriteGuard write_guard;
+        while (true) {
+            if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
+                return -1;
+            }
+
+            bool allocation_failed = false;
+            page_addr_offset = try_get_page_for_cursor(
+                handle,
+                true,
+                &page,
+                &offset_in_page,
+                &allocation_failed);
+            if (page_addr_offset != TachyonConfig::NULL_OFFSET) {
+                break;
+            }
+
+            write_guard.release();
+            if (!allocation_failed) {
+                break;
+            }
+            wait_for_page_reclaim_retry(allocation_retry_count);
+            allocation_retry_count += 1;
+        }
+
         // 获取或创建页
-        uint32_t page_addr_offset = get_page_for_cursor(handle, true, &page, &offset_in_page);
         if (page_addr_offset == TachyonConfig::NULL_OFFSET) {
             break; // 可能是 OOM
         }
@@ -1090,11 +1158,34 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
 
         Page* page = nullptr;
         size_t offset_in_page = 0;
+        uint32_t page_addr = TachyonConfig::NULL_OFFSET;
+        int allocation_retry_count = 0;
+        while (true) {
+            bool allocation_failed = false;
+            page_addr = try_get_page_for_cursor(
+                handle,
+                true,
+                &page,
+                &offset_in_page,
+                &allocation_failed);
+            if (page_addr != TachyonConfig::NULL_OFFSET) {
+                break;
+            }
 
-        // [关键] 必须 allocate=true，因为我们要用这个 Page 结构体来承载 S3 数据
-        // 即使是读空洞，我们也需要一个 Page 描述符来记录 "这里是空的"
-        uint32_t page_addr = get_page_for_cursor(handle, true, &page, &offset_in_page);
-        
+            read_guard.release();
+            if (!allocation_failed) {
+                break;
+            }
+            wait_for_page_reclaim_retry(allocation_retry_count);
+            allocation_retry_count += 1;
+            if (!acquire_per_file_read_guard(&lock_table, handle, meta_offset, &read_guard)) {
+                if (bytes_read > 0) {
+                    return bytes_read;
+                }
+                return -1;
+            }
+        }
+
         // OOM 检查
         if (page_addr == TachyonConfig::NULL_OFFSET) {
             fprintf(stderr, "[Shim] OOM in fread, stopping read.\n");

@@ -19,6 +19,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr size_t kDefaultBlockSize = 64 * 1024;
+constexpr uint64_t kDefaultPrefillIOSizeBytes = 1024 * 1024;
 
 enum class Workload {
     Sequential,
@@ -35,6 +36,9 @@ struct BenchOptions {
     uint32_t mixed_hot_write_pct = 50;
     uint64_t mixed_hot_region_bytes = 1024 * 1024;
     uint64_t prefill_fsync_interval_ops = 16384;
+    bool prefill_final_fsync_enabled = true;
+    uint64_t prefill_io_size_bytes = 0;
+    uint64_t duration_seconds = 0;
 };
 
 struct LatencyPercentiles {
@@ -67,6 +71,14 @@ struct BenchMetrics {
     uint64_t mixed_hot_region_bytes = 0;
     uint64_t mixed_hot_block_count = 0;
     uint64_t prefill_fsync_interval_ops = 0;
+    uint32_t prefill_final_fsync_enabled = 1;
+    uint64_t prefill_io_size_bytes = 0;
+    uint64_t duration_limit_seconds = 0;
+    double prefill_seconds = 0.0;
+    uint64_t seq_read_ops = 0;
+    uint64_t rand_read_ops = 0;
+    uint64_t hot_write_ops = 0;
+    uint64_t cold_write_ops = 0;
     LatencyPercentiles write_latency{};
     LatencyPercentiles read_latency{};
     LatencyPercentiles fsync_latency{};
@@ -117,14 +129,18 @@ bool parse_percent_arg(const char* raw, uint32_t* out) {
     return true;
 }
 
-void fill_block_pattern(std::vector<char>& block, uint64_t seed_tag) {
+void fill_block_pattern_bytes(char* data, size_t bytes, uint64_t seed_tag) {
     uint64_t x = seed_tag * 0x9E3779B185EBCA87ULL + 0xD1B54A32D192ED03ULL;
-    for (size_t i = 0; i < block.size(); ++i) {
+    for (size_t i = 0; i < bytes; ++i) {
         x ^= (x >> 12);
         x ^= (x << 25);
         x ^= (x >> 27);
-        block[i] = static_cast<char>(x & 0xFF);
+        data[i] = static_cast<char>(x & 0xFF);
     }
+}
+
+void fill_block_pattern(std::vector<char>& block, uint64_t seed_tag) {
+    fill_block_pattern_bytes(block.data(), block.size(), seed_tag);
 }
 
 bool write_full(int fd, const char* data, size_t bytes) {
@@ -290,23 +306,53 @@ bool flush_remaining_writes(int fd,
     return timed_fsync(fd, metrics);
 }
 
+uint64_t resolve_prefill_io_size_bytes(size_t logical_block_size,
+                                      uint64_t requested_prefill_io_size_bytes,
+                                      uint64_t block_count) {
+    const uint64_t requested_bytes = requested_prefill_io_size_bytes == 0
+        ? std::max<uint64_t>(static_cast<uint64_t>(logical_block_size), kDefaultPrefillIOSizeBytes)
+        : requested_prefill_io_size_bytes;
+    const uint64_t blocks_per_write = std::max<uint64_t>(1, requested_bytes / static_cast<uint64_t>(logical_block_size));
+    const uint64_t clamped_blocks_per_write = std::min<uint64_t>(blocks_per_write, block_count);
+    return std::max<uint64_t>(1, clamped_blocks_per_write) * static_cast<uint64_t>(logical_block_size);
+}
+
 bool prefill_blocks(int fd,
                    uint64_t block_count,
-                   std::vector<char>& block_buf,
-                   uint64_t prefill_fsync_interval_ops) {
-    uint64_t writes_since_fsync = 0;
-    for (uint64_t block = 0; block < block_count; ++block) {
-        fill_block_pattern(block_buf, block);
-        if (!write_full(fd, block_buf.data(), block_buf.size())) {
+                   size_t logical_block_size,
+                   uint64_t prefill_io_size_bytes,
+                   uint64_t prefill_fsync_interval_ops,
+                   bool prefill_final_fsync_enabled) {
+    const uint64_t resolved_prefill_io_size_bytes =
+        resolve_prefill_io_size_bytes(logical_block_size, prefill_io_size_bytes, block_count);
+    const uint64_t blocks_per_write =
+        std::max<uint64_t>(1, resolved_prefill_io_size_bytes / static_cast<uint64_t>(logical_block_size));
+    std::vector<char> prefill_buf(static_cast<size_t>(resolved_prefill_io_size_bytes), 0);
+    uint64_t blocks_since_fsync = 0;
+
+    for (uint64_t block = 0; block < block_count;) {
+        const uint64_t blocks_this_write = std::min<uint64_t>(blocks_per_write, block_count - block);
+        const size_t bytes_this_write = static_cast<size_t>(blocks_this_write * static_cast<uint64_t>(logical_block_size));
+        for (uint64_t i = 0; i < blocks_this_write; ++i) {
+            fill_block_pattern_bytes(prefill_buf.data() + (i * logical_block_size), logical_block_size, block + i);
+        }
+        if (!write_full(fd, prefill_buf.data(), bytes_this_write)) {
             return false;
         }
-        writes_since_fsync += 1;
-        if (prefill_fsync_interval_ops > 0 && writes_since_fsync >= prefill_fsync_interval_ops) {
+        block += blocks_this_write;
+        blocks_since_fsync += blocks_this_write;
+        if (prefill_fsync_interval_ops > 0 && blocks_since_fsync >= prefill_fsync_interval_ops) {
             if (::fsync(fd) != 0) {
                 return false;
             }
-            writes_since_fsync = 0;
+            blocks_since_fsync = 0;
         }
+    }
+    if (!prefill_final_fsync_enabled) {
+        return true;
+    }
+    if (prefill_fsync_interval_ops > 0 && blocks_since_fsync == 0) {
+        return true;
     }
     return ::fsync(fd) == 0;
 }
@@ -366,6 +412,9 @@ bool run_sequential(int fd,
         read_total += static_cast<uint64_t>(chunk);
     }
 
+    std::cerr << "PHASE phase=flush_done barrier_seconds=" << out->barrier_seconds
+              << " fsync_count=" << out->fsync_count
+              << std::endl;
     const auto t1 = Clock::now();
     out->elapsed_seconds = seconds_between(t0, t1);
     out->transfer_bytes = written + read_total;
@@ -392,7 +441,10 @@ bool run_random64k(int fd,
     out->block_count = block_count;
     out->op_count = op_count;
 
-    if (!prefill_blocks(fd, block_count, block_buf, options.prefill_fsync_interval_ops)) {
+    out->prefill_fsync_interval_ops = options.prefill_fsync_interval_ops;
+    out->prefill_final_fsync_enabled = options.prefill_final_fsync_enabled ? 1U : 0U;
+    out->prefill_io_size_bytes = resolve_prefill_io_size_bytes(block_buf.size(), options.prefill_io_size_bytes, block_count);
+    if (!prefill_blocks(fd, block_count, block_buf.size(), options.prefill_io_size_bytes, options.prefill_fsync_interval_ops, options.prefill_final_fsync_enabled)) {
         return false;
     }
 
@@ -454,7 +506,7 @@ bool run_mixed(int fd,
     out->final_fsync_enabled = options.final_fsync_enabled ? 1U : 0U;
     out->io_size_bytes = static_cast<uint64_t>(block_buf.size());
     const uint64_t block_count = std::max<uint64_t>(1, (total_bytes + block_buf.size() - 1) / block_buf.size());
-    const uint64_t op_count = std::max<uint64_t>(1, total_bytes / block_buf.size());
+    const uint64_t configured_op_count = std::max<uint64_t>(1, total_bytes / block_buf.size());
     const uint64_t configured_hot_region_bytes = options.mixed_hot_region_bytes == 0
         ? static_cast<uint64_t>(block_buf.size())
         : options.mixed_hot_region_bytes;
@@ -463,16 +515,29 @@ bool run_mixed(int fd,
 
     out->working_set_bytes = block_count * static_cast<uint64_t>(block_buf.size());
     out->block_count = block_count;
-    out->op_count = op_count;
+    out->op_count = 0;
     out->mixed_read_pct = options.mixed_read_pct;
     out->mixed_seq_read_pct = options.mixed_seq_read_pct;
     out->mixed_hot_write_pct = options.mixed_hot_write_pct;
     out->mixed_hot_region_bytes = hot_region_bytes;
     out->mixed_hot_block_count = hot_block_count;
+    out->prefill_fsync_interval_ops = options.prefill_fsync_interval_ops;
+    out->duration_limit_seconds = options.duration_seconds;
 
-    if (!prefill_blocks(fd, block_count, block_buf, options.prefill_fsync_interval_ops)) {
+    const auto prefill_start = Clock::now();
+    out->prefill_fsync_interval_ops = options.prefill_fsync_interval_ops;
+    out->prefill_final_fsync_enabled = options.prefill_final_fsync_enabled ? 1U : 0U;
+    out->prefill_io_size_bytes = resolve_prefill_io_size_bytes(block_buf.size(), options.prefill_io_size_bytes, block_count);
+    if (!prefill_blocks(fd, block_count, block_buf.size(), options.prefill_io_size_bytes, options.prefill_fsync_interval_ops, options.prefill_final_fsync_enabled)) {
         return false;
     }
+    out->prefill_seconds = seconds_between(prefill_start, Clock::now());
+    std::cerr << "PHASE phase=prefill_done prefill_seconds=" << out->prefill_seconds
+              << " working_set_bytes=" << out->working_set_bytes
+              << " prefill_fsync_interval_ops=" << out->prefill_fsync_interval_ops
+              << " prefill_final_fsync_enabled=" << out->prefill_final_fsync_enabled
+              << " prefill_io_size_bytes=" << out->prefill_io_size_bytes
+              << std::endl;
 
     std::mt19937_64 rng(seed);
     std::uniform_int_distribution<uint64_t> global_block_dist(0, block_count - 1);
@@ -487,21 +552,35 @@ bool run_mixed(int fd,
     uint64_t checksum = 0;
     uint64_t seq_read_cursor = 0;
     uint64_t writes_since_fsync = 0;
+    uint64_t completed_ops = 0;
 
     const auto t0 = Clock::now();
-    for (uint64_t op = 0; op < op_count; ++op) {
+    while (true) {
+        if (options.duration_seconds > 0) {
+            if (completed_ops > 0 &&
+                seconds_between(t0, Clock::now()) >= static_cast<double>(options.duration_seconds)) {
+                break;
+            }
+        } else if (completed_ops >= configured_op_count) {
+            break;
+        }
+
         const bool is_read = draw_percent(options.mixed_read_pct);
         uint64_t block_idx = 0;
 
+        bool used_seq_read = false;
+        bool used_hot_write = false;
         if (is_read) {
             if (draw_percent(options.mixed_seq_read_pct)) {
                 block_idx = seq_read_cursor;
                 seq_read_cursor = (seq_read_cursor + 1) % block_count;
+                used_seq_read = true;
             } else {
                 block_idx = global_block_dist(rng);
             }
         } else if (draw_percent(options.mixed_hot_write_pct)) {
             block_idx = hot_block_dist(rng);
+            used_hot_write = true;
         } else {
             block_idx = global_block_dist(rng);
         }
@@ -515,9 +594,19 @@ bool run_mixed(int fd,
             if (!timed_read_full(fd, block_buf.data(), block_buf.size(), out)) {
                 return false;
             }
+            if (used_seq_read) {
+                out->seq_read_ops += 1;
+            } else {
+                out->rand_read_ops += 1;
+            }
             checksum += checksum_bytes(block_buf);
         } else {
-            fill_block_pattern(block_buf, (seed << 24) ^ op ^ (block_idx * 1315423911ULL));
+            if (used_hot_write) {
+                out->hot_write_ops += 1;
+            } else {
+                out->cold_write_ops += 1;
+            }
+            fill_block_pattern(block_buf, (seed << 24) ^ completed_ops ^ (block_idx * 1315423911ULL));
             if (!timed_write_full(fd, block_buf.data(), block_buf.size(), out)) {
                 return false;
             }
@@ -528,7 +617,16 @@ bool run_mixed(int fd,
         }
 
         transfer += static_cast<uint64_t>(block_buf.size());
+        completed_ops += 1;
     }
+
+    out->op_count = completed_ops;
+    std::cerr << "PHASE phase=steady_state_done duration_limit_seconds=" << out->duration_limit_seconds
+              << " completed_op_count=" << out->op_count
+              << " write_ops=" << out->write_ops
+              << " read_ops=" << out->read_ops
+              << " barrier_seconds=" << out->barrier_seconds
+              << std::endl;
 
     if (!flush_remaining_writes(fd, writes_since_fsync, out->write_ops, options, out)) {
         return false;
@@ -605,6 +703,26 @@ bool parse_options(int start_index, int argc, char** argv, BenchOptions* options
             ++i;
             continue;
         }
+        if (arg == "--prefill-io-size-bytes") {
+            if (i + 1 >= argc || !parse_uint64_arg(argv[i + 1], &options->prefill_io_size_bytes)) {
+                std::cerr << "Error: --prefill-io-size-bytes requires an unsigned integer value" << std::endl;
+                return false;
+            }
+            ++i;
+            continue;
+        }
+        if (arg == "--skip-prefill-final-fsync") {
+            options->prefill_final_fsync_enabled = false;
+            continue;
+        }
+        if (arg == "--duration-seconds") {
+            if (i + 1 >= argc || !parse_uint64_arg(argv[i + 1], &options->duration_seconds)) {
+                std::cerr << "Error: --duration-seconds requires an unsigned integer value" << std::endl;
+                return false;
+            }
+            ++i;
+            continue;
+        }
         if (arg == "--skip-final-fsync") {
             options->final_fsync_enabled = false;
             continue;
@@ -621,7 +739,8 @@ void print_usage(const char* prog) {
               << " [--fsync-interval-ops N] [--io-size-bytes N]"
               << " [--mixed-read-pct N] [--mixed-seq-read-pct N]"
               << " [--mixed-hot-write-pct N] [--mixed-hot-region-bytes N]"
-              << " [--prefill-fsync-interval-ops N] [--skip-final-fsync]"
+              << " [--prefill-fsync-interval-ops N] [--prefill-io-size-bytes N]"
+              << " [--skip-prefill-final-fsync] [--duration-seconds N] [--skip-final-fsync]"
               << std::endl;
 }
 
@@ -750,7 +869,18 @@ int main(int argc, char** argv) {
               << " mixed_hot_write_pct=" << metrics.mixed_hot_write_pct
               << " mixed_hot_region_bytes=" << metrics.mixed_hot_region_bytes
               << " mixed_hot_block_count=" << metrics.mixed_hot_block_count
-              << " prefill_fsync_interval_ops=" << options.prefill_fsync_interval_ops
+              << " prefill_fsync_interval_ops=" << metrics.prefill_fsync_interval_ops
+              << " prefill_final_fsync_enabled=" << metrics.prefill_final_fsync_enabled
+              << " prefill_io_size_bytes=" << metrics.prefill_io_size_bytes
+              << " duration_limit_seconds=" << metrics.duration_limit_seconds
+              << " steady_state_seconds=" << (metrics.elapsed_seconds - metrics.close_seconds)
+              << " prefill_seconds=" << metrics.prefill_seconds
+              << " completed_op_count=" << metrics.op_count
+              << " seq_read_ops=" << metrics.seq_read_ops
+              << " rand_read_ops=" << metrics.rand_read_ops
+              << " hot_write_ops=" << metrics.hot_write_ops
+              << " cold_write_ops=" << metrics.cold_write_ops
+              << " termination_reason=" << (metrics.duration_limit_seconds > 0 ? "duration_limit" : "operation_budget")
               << " write_p50_us=" << metrics.write_latency.p50_us
               << " write_p95_us=" << metrics.write_latency.p95_us
               << " write_p99_us=" << metrics.write_latency.p99_us
