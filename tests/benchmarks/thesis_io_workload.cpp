@@ -18,7 +18,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr size_t kBlockSize = 64 * 1024;
+constexpr size_t kDefaultBlockSize = 64 * 1024;
 
 enum class Workload {
     Sequential,
@@ -29,6 +29,11 @@ enum class Workload {
 struct BenchOptions {
     uint64_t fsync_interval_ops = 0;
     bool final_fsync_enabled = true;
+    size_t io_size_bytes = kDefaultBlockSize;
+    uint32_t mixed_read_pct = 25;
+    uint32_t mixed_seq_read_pct = 0;
+    uint32_t mixed_hot_write_pct = 50;
+    uint64_t mixed_hot_region_bytes = 1024 * 1024;
 };
 
 struct LatencyPercentiles {
@@ -51,6 +56,15 @@ struct BenchMetrics {
     uint64_t fsync_count = 0;
     uint64_t fsync_interval_ops = 0;
     uint32_t final_fsync_enabled = 1;
+    uint64_t io_size_bytes = 0;
+    uint64_t working_set_bytes = 0;
+    uint64_t block_count = 0;
+    uint64_t op_count = 0;
+    uint32_t mixed_read_pct = 0;
+    uint32_t mixed_seq_read_pct = 0;
+    uint32_t mixed_hot_write_pct = 0;
+    uint64_t mixed_hot_region_bytes = 0;
+    uint64_t mixed_hot_block_count = 0;
     LatencyPercentiles write_latency{};
     LatencyPercentiles read_latency{};
     LatencyPercentiles fsync_latency{};
@@ -76,6 +90,29 @@ bool parse_workload(const std::string& name, Workload* out) {
         return true;
     }
     return false;
+}
+
+bool parse_uint64_arg(const char* raw, uint64_t* out) {
+    if (!raw || !out || raw[0] == '\0') {
+        return false;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long value = std::strtoull(raw, &end, 10);
+    if (errno != 0 || !end || *end != '\0') {
+        return false;
+    }
+    *out = static_cast<uint64_t>(value);
+    return true;
+}
+
+bool parse_percent_arg(const char* raw, uint32_t* out) {
+    uint64_t value = 0;
+    if (!parse_uint64_arg(raw, &value) || value > 100) {
+        return false;
+    }
+    *out = static_cast<uint32_t>(value);
+    return true;
 }
 
 void fill_block_pattern(std::vector<char>& block, uint64_t seed_tag) {
@@ -272,6 +309,10 @@ bool run_sequential(int fd,
 
     out->fsync_interval_ops = options.fsync_interval_ops;
     out->final_fsync_enabled = options.final_fsync_enabled ? 1U : 0U;
+    out->io_size_bytes = static_cast<uint64_t>(block_buf.size());
+    out->working_set_bytes = total_bytes;
+    out->block_count = (total_bytes + block_buf.size() - 1) / block_buf.size();
+    out->op_count = out->block_count;
     const auto t0 = Clock::now();
 
     uint64_t written = 0;
@@ -280,7 +321,7 @@ bool run_sequential(int fd,
         const size_t chunk = static_cast<size_t>(
             std::min<uint64_t>(total_bytes - written, static_cast<uint64_t>(block_buf.size()))
         );
-        fill_block_pattern(block_buf, written / kBlockSize);
+        fill_block_pattern(block_buf, written / block_buf.size());
         if (!timed_write_full(fd, block_buf.data(), chunk, out)) {
             return false;
         }
@@ -331,8 +372,12 @@ bool run_random64k(int fd,
 
     out->fsync_interval_ops = options.fsync_interval_ops;
     out->final_fsync_enabled = options.final_fsync_enabled ? 1U : 0U;
-    const uint64_t block_count = std::max<uint64_t>(1, (total_bytes + kBlockSize - 1) / kBlockSize);
-    const uint64_t op_count = std::max<uint64_t>(1, total_bytes / kBlockSize);
+    out->io_size_bytes = static_cast<uint64_t>(block_buf.size());
+    const uint64_t block_count = std::max<uint64_t>(1, (total_bytes + block_buf.size() - 1) / block_buf.size());
+    const uint64_t op_count = std::max<uint64_t>(1, total_bytes / block_buf.size());
+    out->working_set_bytes = block_count * static_cast<uint64_t>(block_buf.size());
+    out->block_count = block_count;
+    out->op_count = op_count;
 
     if (!prefill_blocks(fd, block_count, block_buf)) {
         return false;
@@ -348,7 +393,7 @@ bool run_random64k(int fd,
     const auto t0 = Clock::now();
     for (uint64_t op = 0; op < op_count; ++op) {
         const uint64_t block_idx = dist(rng);
-        const uint64_t offset = block_idx * kBlockSize;
+        const uint64_t offset = block_idx * static_cast<uint64_t>(block_buf.size());
         if (!seek_to(fd, offset)) {
             return false;
         }
@@ -394,39 +439,66 @@ bool run_mixed(int fd,
 
     out->fsync_interval_ops = options.fsync_interval_ops;
     out->final_fsync_enabled = options.final_fsync_enabled ? 1U : 0U;
-    const uint64_t block_count = std::max<uint64_t>(1, (total_bytes + kBlockSize - 1) / kBlockSize);
-    const uint64_t op_count = std::max<uint64_t>(1, total_bytes / kBlockSize);
+    out->io_size_bytes = static_cast<uint64_t>(block_buf.size());
+    const uint64_t block_count = std::max<uint64_t>(1, (total_bytes + block_buf.size() - 1) / block_buf.size());
+    const uint64_t op_count = std::max<uint64_t>(1, total_bytes / block_buf.size());
+    const uint64_t configured_hot_region_bytes = options.mixed_hot_region_bytes == 0
+        ? static_cast<uint64_t>(block_buf.size())
+        : options.mixed_hot_region_bytes;
+    const uint64_t hot_region_bytes = std::min<uint64_t>(block_count * static_cast<uint64_t>(block_buf.size()), configured_hot_region_bytes);
+    const uint64_t hot_block_count = std::max<uint64_t>(1, (hot_region_bytes + block_buf.size() - 1) / block_buf.size());
+
+    out->working_set_bytes = block_count * static_cast<uint64_t>(block_buf.size());
+    out->block_count = block_count;
+    out->op_count = op_count;
+    out->mixed_read_pct = options.mixed_read_pct;
+    out->mixed_seq_read_pct = options.mixed_seq_read_pct;
+    out->mixed_hot_write_pct = options.mixed_hot_write_pct;
+    out->mixed_hot_region_bytes = hot_region_bytes;
+    out->mixed_hot_block_count = hot_block_count;
 
     if (!prefill_blocks(fd, block_count, block_buf)) {
         return false;
     }
 
     std::mt19937_64 rng(seed);
-    std::uniform_int_distribution<uint64_t> dist(0, block_count - 1);
+    std::uniform_int_distribution<uint64_t> global_block_dist(0, block_count - 1);
+    std::uniform_int_distribution<uint64_t> hot_block_dist(0, hot_block_count - 1);
+    std::uniform_int_distribution<uint32_t> percent_dist(0, 99);
+
+    auto draw_percent = [&](uint32_t pct) -> bool {
+        return pct >= 100U || (pct > 0U && percent_dist(rng) < pct);
+    };
 
     uint64_t transfer = 0;
     uint64_t checksum = 0;
-    uint64_t seq_cursor = 0;
+    uint64_t seq_read_cursor = 0;
     uint64_t writes_since_fsync = 0;
 
     const auto t0 = Clock::now();
     for (uint64_t op = 0; op < op_count; ++op) {
+        const bool is_read = draw_percent(options.mixed_read_pct);
         uint64_t block_idx = 0;
-        const uint64_t mode = op & 3ULL;
 
-        if (mode <= 1) {
-            block_idx = seq_cursor;
-            seq_cursor = (seq_cursor + 1) % block_count;
+        if (is_read) {
+            if (draw_percent(options.mixed_seq_read_pct)) {
+                block_idx = seq_read_cursor;
+                seq_read_cursor = (seq_read_cursor + 1) % block_count;
+            } else {
+                block_idx = global_block_dist(rng);
+            }
+        } else if (draw_percent(options.mixed_hot_write_pct)) {
+            block_idx = hot_block_dist(rng);
         } else {
-            block_idx = dist(rng);
+            block_idx = global_block_dist(rng);
         }
 
-        const uint64_t offset = block_idx * kBlockSize;
+        const uint64_t offset = block_idx * static_cast<uint64_t>(block_buf.size());
         if (!seek_to(fd, offset)) {
             return false;
         }
 
-        if (mode == 2) {
+        if (is_read) {
             if (!timed_read_full(fd, block_buf.data(), block_buf.size(), out)) {
                 return false;
             }
@@ -463,11 +535,53 @@ bool parse_options(int start_index, int argc, char** argv, BenchOptions* options
     for (int i = start_index; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--fsync-interval-ops") {
-            if (i + 1 >= argc) {
-                std::cerr << "Error: --fsync-interval-ops requires a value" << std::endl;
+            if (i + 1 >= argc || !parse_uint64_arg(argv[i + 1], &options->fsync_interval_ops)) {
+                std::cerr << "Error: --fsync-interval-ops requires an unsigned integer value" << std::endl;
                 return false;
             }
-            options->fsync_interval_ops = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+            ++i;
+            continue;
+        }
+        if (arg == "--io-size-bytes") {
+            uint64_t io_size_bytes = 0;
+            if (i + 1 >= argc || !parse_uint64_arg(argv[i + 1], &io_size_bytes) || io_size_bytes == 0) {
+                std::cerr << "Error: --io-size-bytes requires a positive integer value" << std::endl;
+                return false;
+            }
+            options->io_size_bytes = static_cast<size_t>(io_size_bytes);
+            ++i;
+            continue;
+        }
+        if (arg == "--mixed-read-pct") {
+            if (i + 1 >= argc || !parse_percent_arg(argv[i + 1], &options->mixed_read_pct)) {
+                std::cerr << "Error: --mixed-read-pct requires a value in [0,100]" << std::endl;
+                return false;
+            }
+            ++i;
+            continue;
+        }
+        if (arg == "--mixed-seq-read-pct") {
+            if (i + 1 >= argc || !parse_percent_arg(argv[i + 1], &options->mixed_seq_read_pct)) {
+                std::cerr << "Error: --mixed-seq-read-pct requires a value in [0,100]" << std::endl;
+                return false;
+            }
+            ++i;
+            continue;
+        }
+        if (arg == "--mixed-hot-write-pct") {
+            if (i + 1 >= argc || !parse_percent_arg(argv[i + 1], &options->mixed_hot_write_pct)) {
+                std::cerr << "Error: --mixed-hot-write-pct requires a value in [0,100]" << std::endl;
+                return false;
+            }
+            ++i;
+            continue;
+        }
+        if (arg == "--mixed-hot-region-bytes") {
+            if (i + 1 >= argc || !parse_uint64_arg(argv[i + 1], &options->mixed_hot_region_bytes)) {
+                std::cerr << "Error: --mixed-hot-region-bytes requires an unsigned integer value" << std::endl;
+                return false;
+            }
+            ++i;
             continue;
         }
         if (arg == "--skip-final-fsync") {
@@ -483,7 +597,10 @@ bool parse_options(int start_index, int argc, char** argv, BenchOptions* options
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
               << " <file_path> <sequential|random64k|mixed> <total_bytes> [seed]"
-              << " [--fsync-interval-ops N] [--skip-final-fsync]"
+              << " [--fsync-interval-ops N] [--io-size-bytes N]"
+              << " [--mixed-read-pct N] [--mixed-seq-read-pct N]"
+              << " [--mixed-hot-write-pct N] [--mixed-hot-region-bytes N]"
+              << " [--skip-final-fsync]"
               << std::endl;
 }
 
@@ -528,7 +645,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::vector<char> block_buf(kBlockSize, 0);
+    if (options.io_size_bytes == 0) {
+        std::cerr << "Error: io_size_bytes must be > 0" << std::endl;
+        return 1;
+    }
+
+    std::vector<char> block_buf(options.io_size_bytes, 0);
     BenchMetrics metrics{};
     bool ok = false;
     metrics.final_fsync_enabled = options.final_fsync_enabled ? 1U : 0U;
@@ -598,6 +720,15 @@ int main(int argc, char** argv) {
               << " fsync_count=" << metrics.fsync_count
               << " fsync_interval_ops=" << metrics.fsync_interval_ops
               << " final_fsync_enabled=" << metrics.final_fsync_enabled
+              << " io_size_bytes=" << metrics.io_size_bytes
+              << " working_set_bytes=" << metrics.working_set_bytes
+              << " block_count=" << metrics.block_count
+              << " op_count=" << metrics.op_count
+              << " mixed_read_pct=" << metrics.mixed_read_pct
+              << " mixed_seq_read_pct=" << metrics.mixed_seq_read_pct
+              << " mixed_hot_write_pct=" << metrics.mixed_hot_write_pct
+              << " mixed_hot_region_bytes=" << metrics.mixed_hot_region_bytes
+              << " mixed_hot_block_count=" << metrics.mixed_hot_block_count
               << " write_p50_us=" << metrics.write_latency.p50_us
               << " write_p95_us=" << metrics.write_latency.p95_us
               << " write_p99_us=" << metrics.write_latency.p99_us
