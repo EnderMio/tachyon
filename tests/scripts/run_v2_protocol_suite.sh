@@ -22,6 +22,7 @@ Options:
   --run-id <id>              Stable protocol run identifier.
   --output-root <path>       Root directory for unified protocol outputs.
   --warmup-runs <n>          Warmup count shared by thesis/real-world; W4 is wrapped externally.
+  --warmup <n>               Alias for --warmup-runs.
   --repeat <n>               Measured repeat count shared by thesis/real-world; W4 is wrapped externally.
   --dry-run                  Use each suite's dry-run mode.
   --suites <csv>             Subset of suites: thesis,w4,real_world.
@@ -250,7 +251,7 @@ while [[ $# -gt 0 ]]; do
       OUTPUT_ROOT="$2"
       shift 2
       ;;
-    --warmup-runs)
+    --warmup-runs|--warmup)
       [[ $# -ge 2 ]] || fail "missing value for --warmup-runs"
       WARMUP_RUNS="$2"
       shift 2
@@ -329,11 +330,20 @@ printf '%s\n' 'suite	label	sample_kind	sample_index	sample_sequence	temperature_
 IFS=',' read -r -a REQUESTED_SUITES <<< "${SUITES}"
 SELECTED_SUITES=()
 for raw_suite in "${REQUESTED_SUITES[@]}"; do
+  suite_seen=0
   suite="${raw_suite//[[:space:]]/}"
   [[ -n "${suite}" ]] || continue
   case "${suite}" in
     thesis|w4|real_world)
-      SELECTED_SUITES+=("${suite}")
+      for selected_suite in "${SELECTED_SUITES[@]}"; do
+        if [[ "${selected_suite}" == "${suite}" ]]; then
+          suite_seen=1
+          break
+        fi
+      done
+      if (( suite_seen == 0 )); then
+        SELECTED_SUITES+=("${suite}")
+      fi
       ;;
     *)
       fail "unsupported suite '${suite}'"
@@ -344,6 +354,8 @@ done
 if (( ${#SELECTED_SUITES[@]} == 0 )); then
   fail 'at least one suite must be selected'
 fi
+
+SELECTED_SUITES_CSV="$(IFS=,; printf '%s' "${SELECTED_SUITES[*]}")"
 
 for suite in "${SELECTED_SUITES[@]}"; do
   case "${suite}" in
@@ -468,7 +480,7 @@ python3 - \
   "${ENDED_AT_UTC}" \
   "${OVERALL_EXIT_CODE}" \
   "${W4_MATRIX_PROFILE}" \
-  "${SUITES}" <<'PY'
+  "${SELECTED_SUITES_CSV}" <<'PY'
 import csv
 import json
 import pathlib
@@ -498,6 +510,7 @@ ended_at = sys.argv[12]
 overall_exit_code = int(sys.argv[13])
 w4_matrix_profile = sys.argv[14]
 requested_suites = [token.strip() for token in sys.argv[15].split(',') if token.strip()]
+dry_run = mode == 'DRY_RUN'
 
 rows = []
 with invocations_path.open(newline='') as fp:
@@ -605,8 +618,21 @@ for suite in requested_suites:
             'actual_invocation_count': len(invocations),
             'native_protocol_support': native_protocol,
             'protocol_adapter': 'runner_native_protocol' if native_protocol else 'wrapper_sample_loop',
+            'protocol_contract': {
+                'run_id': protocol_run_id,
+                'output_root': output_root,
+                'run_root': str(run_root),
+                'dry_run': dry_run,
+                'warmup_runs': warmup_runs,
+                'repeat': repeat,
+            },
             'warmup_runs': warmup_runs if native_protocol else 0,
             'repeat': repeat if native_protocol else 1,
+            'effective_suite_contract': {
+                'warmup_runs': warmup_runs if native_protocol else 0,
+                'repeat': repeat if native_protocol else 1,
+                'dry_run': dry_run,
+            },
             'w4_matrix_profile': w4_matrix_profile if suite == 'w4' else None,
             'credibility_checks': {
                 'all_exit_codes_zero': suite_exit_codes_ok,
