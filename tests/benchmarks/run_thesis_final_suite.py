@@ -65,6 +65,20 @@ WORKER_LOG_RESULT_FIELDS = (
     "backpressure_high_pages",
     "backpressure_low_pages",
     "backpressure_notify_open_total",
+    "mpu_queue_depth_samples",
+    "mpu_queue_depth_sum",
+    "mpu_queue_depth_nonzero_samples",
+    "mpu_queue_depth_ge_2_samples",
+    "mpu_queue_depth_ge_4_samples",
+    "mpu_queue_depth_peak",
+    "backpressure_enter_throttled_total",
+    "backpressure_exit_throttled_total",
+    "backpressure_wait_wakeup_total",
+    "backpressure_wait_timeout_total",
+    "event_write_total",
+    "event_read_miss_total",
+    "event_fsync_total",
+    "event_close_total",
 )
 WORKER_LOG_NUMERIC_FIELDS = tuple(
     field for field in WORKER_LOG_RESULT_FIELDS if field not in ("flush_trigger_reason", "backpressure_gate_state")
@@ -174,6 +188,20 @@ class ResultRow:
     backpressure_high_pages: Optional[int] = None
     backpressure_low_pages: Optional[int] = None
     backpressure_notify_open_total: Optional[int] = None
+    mpu_queue_depth_samples: Optional[int] = None
+    mpu_queue_depth_sum: Optional[int] = None
+    mpu_queue_depth_nonzero_samples: Optional[int] = None
+    mpu_queue_depth_ge_2_samples: Optional[int] = None
+    mpu_queue_depth_ge_4_samples: Optional[int] = None
+    mpu_queue_depth_peak: Optional[int] = None
+    backpressure_enter_throttled_total: Optional[int] = None
+    backpressure_exit_throttled_total: Optional[int] = None
+    backpressure_wait_wakeup_total: Optional[int] = None
+    backpressure_wait_timeout_total: Optional[int] = None
+    event_write_total: Optional[int] = None
+    event_read_miss_total: Optional[int] = None
+    event_fsync_total: Optional[int] = None
+    event_close_total: Optional[int] = None
 
 
 @dataclass
@@ -590,6 +618,20 @@ def parse_worker_log_summary(path: pathlib.Path) -> Dict[str, Any]:
         summary["backpressure_high_pages"] = 0
         summary["backpressure_low_pages"] = 0
         summary["backpressure_notify_open_total"] = 0
+        summary["mpu_queue_depth_samples"] = 0
+        summary["mpu_queue_depth_sum"] = 0
+        summary["mpu_queue_depth_nonzero_samples"] = 0
+        summary["mpu_queue_depth_ge_2_samples"] = 0
+        summary["mpu_queue_depth_ge_4_samples"] = 0
+        summary["mpu_queue_depth_peak"] = 0
+        summary["backpressure_enter_throttled_total"] = 0
+        summary["backpressure_exit_throttled_total"] = 0
+        summary["backpressure_wait_wakeup_total"] = 0
+        summary["backpressure_wait_timeout_total"] = 0
+        summary["event_write_total"] = 0
+        summary["event_read_miss_total"] = 0
+        summary["event_fsync_total"] = 0
+        summary["event_close_total"] = 0
 
         for line in bench_q3_lines:
             kv = parse_log_key_values(line)
@@ -623,6 +665,20 @@ def parse_worker_log_summary(path: pathlib.Path) -> Dict[str, Any]:
                 "mpu_queue_pending_peak",
                 "mpu_queue_inflight_peak",
                 "backpressure_notify_open_total",
+                "mpu_queue_depth_samples",
+                "mpu_queue_depth_sum",
+                "mpu_queue_depth_nonzero_samples",
+                "mpu_queue_depth_ge_2_samples",
+                "mpu_queue_depth_ge_4_samples",
+                "mpu_queue_depth_peak",
+                "backpressure_enter_throttled_total",
+                "backpressure_exit_throttled_total",
+                "backpressure_wait_wakeup_total",
+                "backpressure_wait_timeout_total",
+                "event_write_total",
+                "event_read_miss_total",
+                "event_fsync_total",
+                "event_close_total",
             ):
                 raw = kv.get(field)
                 if raw not in (None, ""):
@@ -1372,6 +1428,20 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.backpressure_high_pages is None else str(row.backpressure_high_pages),
         "" if row.backpressure_low_pages is None else str(row.backpressure_low_pages),
         "" if row.backpressure_notify_open_total is None else str(row.backpressure_notify_open_total),
+        "" if row.mpu_queue_depth_samples is None else str(row.mpu_queue_depth_samples),
+        "" if row.mpu_queue_depth_sum is None else str(row.mpu_queue_depth_sum),
+        "" if row.mpu_queue_depth_nonzero_samples is None else str(row.mpu_queue_depth_nonzero_samples),
+        "" if row.mpu_queue_depth_ge_2_samples is None else str(row.mpu_queue_depth_ge_2_samples),
+        "" if row.mpu_queue_depth_ge_4_samples is None else str(row.mpu_queue_depth_ge_4_samples),
+        "" if row.mpu_queue_depth_peak is None else str(row.mpu_queue_depth_peak),
+        "" if row.backpressure_enter_throttled_total is None else str(row.backpressure_enter_throttled_total),
+        "" if row.backpressure_exit_throttled_total is None else str(row.backpressure_exit_throttled_total),
+        "" if row.backpressure_wait_wakeup_total is None else str(row.backpressure_wait_wakeup_total),
+        "" if row.backpressure_wait_timeout_total is None else str(row.backpressure_wait_timeout_total),
+        "" if row.event_write_total is None else str(row.event_write_total),
+        "" if row.event_read_miss_total is None else str(row.event_read_miss_total),
+        "" if row.event_fsync_total is None else str(row.event_fsync_total),
+        "" if row.event_close_total is None else str(row.event_close_total),
         "" if row.throughput_mib_per_s is None else f"{row.throughput_mib_per_s:.6f}",
         ""
         if row.application_write_throughput_mib_per_s is None

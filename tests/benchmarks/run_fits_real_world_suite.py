@@ -84,6 +84,20 @@ WORKER_ARTIFACT_FIELD_NAMES = (
     "backpressure_high_pages",
     "backpressure_low_pages",
     "backpressure_notify_open_total",
+    "mpu_queue_depth_samples",
+    "mpu_queue_depth_sum",
+    "mpu_queue_depth_nonzero_samples",
+    "mpu_queue_depth_ge_2_samples",
+    "mpu_queue_depth_ge_4_samples",
+    "mpu_queue_depth_peak",
+    "backpressure_enter_throttled_total",
+    "backpressure_exit_throttled_total",
+    "backpressure_wait_wakeup_total",
+    "backpressure_wait_timeout_total",
+    "event_write_total",
+    "event_read_miss_total",
+    "event_fsync_total",
+    "event_close_total",
 )
 WORKER_UPLOAD_REASON_RE = re.compile(r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\]")
 WORKER_SYNCING_BYTES_RE = re.compile(
@@ -208,6 +222,20 @@ class ResultRow:
     backpressure_high_pages: Optional[int] = None
     backpressure_low_pages: Optional[int] = None
     backpressure_notify_open_total: Optional[int] = None
+    mpu_queue_depth_samples: Optional[int] = None
+    mpu_queue_depth_sum: Optional[int] = None
+    mpu_queue_depth_nonzero_samples: Optional[int] = None
+    mpu_queue_depth_ge_2_samples: Optional[int] = None
+    mpu_queue_depth_ge_4_samples: Optional[int] = None
+    mpu_queue_depth_peak: Optional[int] = None
+    backpressure_enter_throttled_total: Optional[int] = None
+    backpressure_exit_throttled_total: Optional[int] = None
+    backpressure_wait_wakeup_total: Optional[int] = None
+    backpressure_wait_timeout_total: Optional[int] = None
+    event_write_total: Optional[int] = None
+    event_read_miss_total: Optional[int] = None
+    event_fsync_total: Optional[int] = None
+    event_close_total: Optional[int] = None
 
 
 def default_run_id(ts: dt.datetime) -> str:
@@ -579,6 +607,20 @@ def default_worker_artifact_metrics(backend: str) -> Dict[str, Optional[Any]]:
         "backpressure_high_pages": 0,
         "backpressure_low_pages": 0,
         "backpressure_notify_open_total": 0,
+        "mpu_queue_depth_samples": 0,
+        "mpu_queue_depth_sum": 0,
+        "mpu_queue_depth_nonzero_samples": 0,
+        "mpu_queue_depth_ge_2_samples": 0,
+        "mpu_queue_depth_ge_4_samples": 0,
+        "mpu_queue_depth_peak": 0,
+        "backpressure_enter_throttled_total": 0,
+        "backpressure_exit_throttled_total": 0,
+        "backpressure_wait_wakeup_total": 0,
+        "backpressure_wait_timeout_total": 0,
+        "event_write_total": 0,
+        "event_read_miss_total": 0,
+        "event_fsync_total": 0,
+        "event_close_total": 0,
     }
 
 
@@ -642,6 +684,20 @@ def parse_worker_artifact_metrics(
                 "mpu_queue_pending_peak",
                 "mpu_queue_inflight_peak",
                 "backpressure_notify_open_total",
+                "mpu_queue_depth_samples",
+                "mpu_queue_depth_sum",
+                "mpu_queue_depth_nonzero_samples",
+                "mpu_queue_depth_ge_2_samples",
+                "mpu_queue_depth_ge_4_samples",
+                "mpu_queue_depth_peak",
+                "backpressure_enter_throttled_total",
+                "backpressure_exit_throttled_total",
+                "backpressure_wait_wakeup_total",
+                "backpressure_wait_timeout_total",
+                "event_write_total",
+                "event_read_miss_total",
+                "event_fsync_total",
+                "event_close_total",
             ):
                 parsed_value = maybe_int(parsed.get(field))
                 if parsed_value is not None:
@@ -894,6 +950,20 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.backpressure_high_pages is None else str(row.backpressure_high_pages),
         "" if row.backpressure_low_pages is None else str(row.backpressure_low_pages),
         "" if row.backpressure_notify_open_total is None else str(row.backpressure_notify_open_total),
+        "" if row.mpu_queue_depth_samples is None else str(row.mpu_queue_depth_samples),
+        "" if row.mpu_queue_depth_sum is None else str(row.mpu_queue_depth_sum),
+        "" if row.mpu_queue_depth_nonzero_samples is None else str(row.mpu_queue_depth_nonzero_samples),
+        "" if row.mpu_queue_depth_ge_2_samples is None else str(row.mpu_queue_depth_ge_2_samples),
+        "" if row.mpu_queue_depth_ge_4_samples is None else str(row.mpu_queue_depth_ge_4_samples),
+        "" if row.mpu_queue_depth_peak is None else str(row.mpu_queue_depth_peak),
+        "" if row.backpressure_enter_throttled_total is None else str(row.backpressure_enter_throttled_total),
+        "" if row.backpressure_exit_throttled_total is None else str(row.backpressure_exit_throttled_total),
+        "" if row.backpressure_wait_wakeup_total is None else str(row.backpressure_wait_wakeup_total),
+        "" if row.backpressure_wait_timeout_total is None else str(row.backpressure_wait_timeout_total),
+        "" if row.event_write_total is None else str(row.event_write_total),
+        "" if row.event_read_miss_total is None else str(row.event_read_miss_total),
+        "" if row.event_fsync_total is None else str(row.event_fsync_total),
+        "" if row.event_close_total is None else str(row.event_close_total),
         row.status,
         row.error,
     ]
