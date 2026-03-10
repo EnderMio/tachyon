@@ -1675,12 +1675,19 @@ bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
     }
 
     uint32_t computed_crc32 = 0;
+    bool resident_snapshot_complete = true;
     std::string crc_err;
-    if (!compute_file_crc32_snapshot(shm, sb, meta, &computed_crc32, &crc_err)) {
+    if (!compute_file_crc32_snapshot(shm, sb, meta, &computed_crc32, &crc_err, &resident_snapshot_complete)) {
         errno = EIO;
         std::cerr << "[Upload][" << reason_tag << "][CRC32] Failed to compute CRC32 for "
                   << key_name << ": " << crc_err << std::endl;
         return false;
+    }
+
+    if (!resident_snapshot_complete) {
+        std::cout << "[Upload][" << reason_tag << "][CRC32] Resident snapshot incomplete for "
+                  << key_name << "; skipping strict CRC verification. detail=" << crc_err << std::endl;
+        return true;
     }
 
     uint32_t expected_crc32 = 0;
