@@ -99,6 +99,14 @@ WORKER_ARTIFACT_FIELD_NAMES = (
     "event_fsync_total",
     "event_close_total",
 )
+BARRIER_OBJECT_RESULT_FIELDS = (
+    "object_head_ok",
+    "object_range_get_ok",
+    "object_content_length",
+    "object_verify_mode",
+    "object_verify_error",
+    "barrier_semantics_ok",
+)
 WORKER_UPLOAD_REASON_RE = re.compile(r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\]")
 WORKER_SYNCING_BYTES_RE = re.compile(
     r"\[Upload\]\[(?P<reason>[A-Z0-9_]+)\] Syncing .* \((?P<bytes>\d+) bytes\)\.\.\."
@@ -198,6 +206,12 @@ class ResultRow:
     strace_close_calls: Optional[int]
     status: str
     error: str
+    object_head_ok: Optional[int] = None
+    object_range_get_ok: Optional[int] = None
+    object_content_length: Optional[int] = None
+    object_verify_mode: Optional[str] = None
+    object_verify_error: Optional[str] = None
+    barrier_semantics_ok: Optional[int] = None
     flush_trigger_reason: Optional[str] = None
     object_putobject_calls: Optional[int] = None
     object_multipart_create_calls: Optional[int] = None
@@ -624,6 +638,133 @@ def default_worker_artifact_metrics(backend: str) -> Dict[str, Optional[Any]]:
     }
 
 
+def default_barrier_object_metrics() -> Dict[str, Optional[Any]]:
+    return {field: None for field in BARRIER_OBJECT_RESULT_FIELDS}
+
+
+def apply_barrier_object_metrics(row: ResultRow, metrics: Dict[str, Optional[Any]]) -> ResultRow:
+    for field in BARRIER_OBJECT_RESULT_FIELDS:
+        setattr(row, field, metrics.get(field))
+    return row
+
+
+def verify_tachyon_object_barrier(repo_root: pathlib.Path, target_path: str) -> Dict[str, Optional[Any]]:
+    metrics = default_barrier_object_metrics()
+    if not target_path.startswith("/"):
+        metrics["object_verify_mode"] = "unsupported"
+        metrics["object_verify_error"] = f"invalid_target_path:{target_path}"
+        return metrics
+
+    env = os.environ.copy()
+    probe_path = pathlib.Path("/tmp") / f"tachyon_object_probe_{os.getpid()}_{time.time_ns()}.bin"
+    env["TACHYON_VERIFY_OBJECT_KEY"] = target_path.lstrip("/")
+    env["TACHYON_VERIFY_TMP"] = str(probe_path)
+    env["TACHYON_VERIFY_RANGE_LAST"] = "4095"
+    script = r'''source tachyon.env >/dev/null 2>&1 || exit 91
+endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
+bucket="${S3_BUCKET:-tachyon-data}"
+object_key="${TACHYON_VERIFY_OBJECT_KEY}"
+probe_tmp="${TACHYON_VERIFY_TMP}"
+range_last="${TACHYON_VERIFY_RANGE_LAST}"
+if [[ "${endpoint}" != http://* && "${endpoint}" != https://* ]]; then
+  endpoint="http://${endpoint}"
+fi
+if command -v aws >/dev/null 2>&1; then
+  content_length="$(AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" aws --endpoint-url "${endpoint}" s3api head-object --bucket "${bucket}" --key "${object_key}" --query ContentLength --output text 2>/dev/null || true)"
+  if [[ "${content_length}" =~ ^[0-9]+$ ]]; then
+    echo "object_head_ok=1"
+    echo "object_content_length=${content_length}"
+  else
+    echo "object_head_ok=0"
+    echo "object_verify_mode=aws"
+    exit 11
+  fi
+  if AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}" aws --endpoint-url "${endpoint}" s3api get-object --bucket "${bucket}" --key "${object_key}" --range "bytes=0-${range_last}" "${probe_tmp}" >/dev/null 2>&1; then
+    echo "object_range_get_ok=1"
+  else
+    echo "object_range_get_ok=0"
+    echo "object_verify_mode=aws"
+    exit 12
+  fi
+  echo "object_verify_mode=aws"
+  exit 0
+fi
+if command -v curl >/dev/null 2>&1; then
+  headers="$(curl -fsS -I "${endpoint}/${bucket}/${object_key}" 2>/dev/null | tr -d '\r' || true)"
+  content_length="$(printf '%s\n' "${headers}" | awk -F': *' 'tolower($1)=="content-length" {print $2}' | tail -n1)"
+  if [[ "${content_length}" =~ ^[0-9]+$ ]]; then
+    echo "object_head_ok=1"
+    echo "object_content_length=${content_length}"
+  else
+    echo "object_head_ok=0"
+    echo "object_verify_mode=curl"
+    exit 21
+  fi
+  if curl -fsS -H "Range: bytes=0-${range_last}" "${endpoint}/${bucket}/${object_key}" -o "${probe_tmp}" >/dev/null 2>&1; then
+    echo "object_range_get_ok=1"
+  else
+    echo "object_range_get_ok=0"
+    echo "object_verify_mode=curl"
+    exit 22
+  fi
+  echo "object_verify_mode=curl"
+  exit 0
+fi
+echo "object_verify_mode=unavailable"
+exit 31
+'''
+    proc = subprocess.run(["bash", "-lc", script], cwd=str(repo_root), env=env, capture_output=True, text=True)
+    try:
+        for line in proc.stdout.splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key not in metrics:
+                continue
+            if key in ("object_head_ok", "object_range_get_ok", "object_content_length"):
+                metrics[key] = maybe_int(value)
+            else:
+                metrics[key] = value or None
+        if proc.returncode == 31:
+            metrics["object_verify_error"] = "awscli_or_curl_missing"
+            return metrics
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"rc={proc.returncode}"
+            metrics["object_verify_error"] = detail[-400:]
+            return metrics
+        return metrics
+    finally:
+        try:
+            probe_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+def finalize_barrier_semantics(row: ResultRow) -> ResultRow:
+    if row.backend != "tachyon":
+        return row
+    required = (
+        row.object_head_ok,
+        row.object_range_get_ok,
+        row.source_reopen_ok,
+        row.transformed_reopen_ok,
+        row.data_ok,
+    )
+    if any(value is None for value in required):
+        row.barrier_semantics_ok = None
+        return row
+    row.barrier_semantics_ok = int(
+        row.object_head_ok == 1
+        and row.object_range_get_ok == 1
+        and row.source_reopen_ok == 1
+        and row.transformed_reopen_ok == 1
+        and row.data_ok == 1
+    )
+    return row
+
+
 def apply_worker_artifact_metrics(row: ResultRow, metrics: Dict[str, Optional[Any]]) -> ResultRow:
     for field in WORKER_ARTIFACT_FIELD_NAMES:
         setattr(row, field, metrics.get(field))
@@ -844,6 +985,7 @@ def result_columns() -> List[str]:
         "source_reopen_ok",
         "transformed_reopen_ok",
         "data_ok",
+        *BARRIER_OBJECT_RESULT_FIELDS,
         "relative_speedup",
         "app_user_cpu_seconds",
         "app_system_cpu_seconds",
@@ -900,6 +1042,12 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.source_reopen_ok is None else str(row.source_reopen_ok),
         "" if row.transformed_reopen_ok is None else str(row.transformed_reopen_ok),
         "" if row.data_ok is None else str(row.data_ok),
+        "" if row.object_head_ok is None else str(row.object_head_ok),
+        "" if row.object_range_get_ok is None else str(row.object_range_get_ok),
+        "" if row.object_content_length is None else str(row.object_content_length),
+        "" if row.object_verify_mode is None else row.object_verify_mode,
+        "" if row.object_verify_error is None else row.object_verify_error,
+        "" if row.barrier_semantics_ok is None else str(row.barrier_semantics_ok),
         "" if row.relative_speedup is None else f"{row.relative_speedup:.6f}",
         "" if row.app_user_cpu_seconds is None else f"{row.app_user_cpu_seconds:.6f}",
         "" if row.app_system_cpu_seconds is None else f"{row.app_system_cpu_seconds:.6f}",
@@ -1497,6 +1645,14 @@ def run_single(
                 )
                 if row.elapsed_seconds is None:
                     row.elapsed_seconds = elapsed_wall_seconds
+                if row.status == "ok" and backend == "tachyon":
+                    barrier_metrics = verify_tachyon_object_barrier(repo_root, paths.source_path)
+                    apply_barrier_object_metrics(row, barrier_metrics)
+                    finalize_barrier_semantics(row)
+                    if row.barrier_semantics_ok == 0:
+                        detail = row.object_verify_error or "object barrier verification failed"
+                        row.status = "failed"
+                        row.error = f"barrier_semantics_failed: {detail}"
     except Exception as exc:  # pylint: disable=broad-except
         write_case_log(stderr_log, f"{exc}\n")
         if row is None:
@@ -1536,6 +1692,7 @@ def run_single(
             logical_dirty_bytes_hint=row.logical_write_bytes,
         )
         apply_worker_artifact_metrics(row, worker_artifact_metrics)
+        finalize_barrier_semantics(row)
         try:
             write_json(
                 metrics_log,
@@ -1563,6 +1720,7 @@ def run_single(
                     "app_rusage": app_rusage,
                     "worker_rusage": worker_rusage,
                     **worker_artifact_metrics,
+                    **{field: getattr(row, field) for field in BARRIER_OBJECT_RESULT_FIELDS},
                     "strace_capture_status": row.strace_capture_status,
                     "strace_total_calls": row.strace_total_calls,
                     "strace_total_errors": row.strace_total_errors,
