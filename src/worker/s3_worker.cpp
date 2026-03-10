@@ -3905,14 +3905,9 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
             continue;
         }
 
-        if (flush_pool) {
-            flush_pool->wait_for_file(meta_offset);
-        }
-        if (prefetch_pool) {
-            prefetch_pool->wait_for_file(meta_offset);
-        }
-        if (mpu_part_pool) {
-            mpu_part_pool->wait_for_file(meta_offset);
+        if ((flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) ||
+            (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset))) {
+            continue;
         }
 
         if (!active_mpu_requires_resident_baseline(find_active_mpu_state(mpu_ctx, meta_offset))) {
