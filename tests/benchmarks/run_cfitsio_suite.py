@@ -657,6 +657,35 @@ def parse_worker_artifact_metrics(
     except OSError:
         return metrics
 
+    bench_q3_lines = [line for line in lines if "bench_q3_v1" in line]
+    if bench_q3_lines:
+        reasons: List[str] = []
+        for line in bench_q3_lines:
+            parsed: Dict[str, str] = {}
+            for token in line.split():
+                if "=" not in token:
+                    continue
+                key, value = token.split("=", 1)
+                parsed[key] = value.rstrip(",")
+            reason = parsed.get("reason_tag")
+            if reason and reason not in reasons:
+                reasons.append(reason)
+            metrics["object_putobject_calls"] = int(metrics["object_putobject_calls"] or 0) + int(parsed.get("put_object_requests", "0"))
+            metrics["object_multipart_create_calls"] = int(metrics["object_multipart_create_calls"] or 0) + int(parsed.get("create_multipart_upload_requests", "0"))
+            metrics["object_upload_part_calls"] = int(metrics["object_upload_part_calls"] or 0) + int(parsed.get("upload_part_requests", "0"))
+            metrics["object_complete_multipart_calls"] = int(metrics["object_complete_multipart_calls"] or 0) + int(parsed.get("complete_multipart_upload_requests", "0"))
+            metrics["object_abort_multipart_calls"] = int(metrics["object_abort_multipart_calls"] or 0) + int(parsed.get("abort_multipart_upload_requests", "0"))
+            metrics["logical_dirty_bytes"] = int(metrics["logical_dirty_bytes"] or 0) + int(parsed.get("logical_dirty_bytes", "0"))
+            metrics["upload_bytes"] = int(metrics["upload_bytes"] or 0) + int(parsed.get("upload_bytes", "0"))
+            metrics["worker_retry_events"] = int(metrics["worker_retry_events"] or 0) + int(parsed.get("retries_triggered", "0"))
+            metrics["worker_retry_max"] = max(int(metrics["worker_retry_max"] or 0), int(parsed.get("retry_max", "0")))
+
+        logical_dirty_bytes = int(metrics["logical_dirty_bytes"] or 0)
+        upload_bytes = int(metrics["upload_bytes"] or 0)
+        metrics["flush_trigger_reason"] = ",".join(reasons) if reasons else None
+        metrics["write_amplification"] = 0.0 if logical_dirty_bytes <= 0 else upload_bytes / logical_dirty_bytes
+        return metrics
+
     last_reason: Optional[str] = None
     putobject_calls = 0
     create_failures = 0
@@ -703,73 +732,59 @@ def parse_worker_artifact_metrics(
             saw_successful_mpu_completion = True
             continue
 
-        if WORKER_MPU_SUCCESS_RE.search(line) is not None:
-            saw_mpu_activity = True
-            saw_successful_mpu_completion = True
-            continue
-
         if WORKER_PUTOBJECT_SUCCESS_RE.search(line) is not None:
             putobject_calls += 1
             continue
-
         if WORKER_PUTOBJECT_FAILURE_RE.search(line) is not None:
             putobject_calls += 1
             continue
-
-        if "CreateMultipartUpload failed" in line or "CreateMultipartUpload blocked" in line:
+        if "CreateMultipartUpload" in line and ("failed" in line or "blocked" in line):
             create_failures += 1
+            saw_mpu_activity = True
             continue
-
-        if "UploadPart failed" in line or "UploadPart blocked" in line:
+        if "UploadPart" in line and ("failed" in line or "blocked" in line):
             upload_part_failures += 1
             saw_mpu_activity = True
             continue
-
-        if "CompleteMultipartUpload failed" in line or "CompleteMultipartUpload blocked" in line:
+        mpu_success_match = WORKER_MPU_SUCCESS_RE.search(line)
+        if mpu_success_match is not None:
+            saw_mpu_activity = True
+            saw_successful_mpu_completion = True
+            continue
+        if "CompleteMultipartUpload" in line and ("failed" in line or "blocked" in line):
             complete_failures += 1
             saw_mpu_activity = True
             continue
-
-        if "AbortMultipartUpload failed" in line:
+        if "AbortMultipartUpload" in line and "failed" in line:
             abort_failures += 1
+            saw_mpu_activity = True
             continue
 
-        if any(
-            token in line
-            for token in (
-                "MPU wait failed",
-                "Missing ETag for part",
-                "Invalid non-final part size for part",
-                "Failed to scan dirty MPU parts",
-                "Failed to acquire per-file lock for finalize dirty-check",
-                "Finalization rounds exceeded",
-            )
-        ):
-            saw_mpu_activity = True
+    if last_reason is not None:
+        metrics["flush_trigger_reason"] = last_reason
 
-    if logical_dirty_bytes is None and putobject_calls > 0:
-        logical_dirty_bytes = logical_dirty_bytes_hint
-    if upload_bytes is None and putobject_calls > 0:
-        upload_bytes = logical_dirty_bytes
-    if write_amplification is None:
-        if logical_dirty_bytes not in (None, 0) and upload_bytes is not None:
-            write_amplification = float(upload_bytes) / float(logical_dirty_bytes)
-        elif logical_dirty_bytes == 0 and upload_bytes == 0:
-            write_amplification = 0.0
+    if putobject_calls > 0:
+        metrics["object_putobject_calls"] = putobject_calls
 
-    metrics.update(
-        {
-            "flush_trigger_reason": last_reason,
-            "object_putobject_calls": putobject_calls,
-            "object_multipart_create_calls": create_failures + (1 if saw_mpu_activity else 0),
-            "object_upload_part_calls": upload_part_failures + successful_upload_parts,
-            "object_complete_multipart_calls": complete_failures + (1 if saw_successful_mpu_completion else 0),
-            "object_abort_multipart_calls": abort_failures,
-            "logical_dirty_bytes": logical_dirty_bytes,
-            "upload_bytes": upload_bytes,
-            "write_amplification": write_amplification,
-        }
-    )
+    if saw_mpu_activity:
+        metrics["object_multipart_create_calls"] = max(1 if (successful_upload_parts > 0 or complete_failures > 0) else 0, create_failures)
+        metrics["object_upload_part_calls"] = successful_upload_parts + upload_part_failures
+        metrics["object_complete_multipart_calls"] = (1 if saw_successful_mpu_completion else 0) + complete_failures
+        metrics["object_abort_multipart_calls"] = abort_failures
+
+    if logical_dirty_bytes is not None:
+        metrics["logical_dirty_bytes"] = logical_dirty_bytes
+    elif logical_dirty_bytes_hint is not None:
+        metrics["logical_dirty_bytes"] = logical_dirty_bytes_hint
+
+    if upload_bytes is not None:
+        metrics["upload_bytes"] = upload_bytes
+
+    if write_amplification is not None:
+        metrics["write_amplification"] = write_amplification
+    elif metrics.get("logical_dirty_bytes") not in (None, 0) and metrics.get("upload_bytes") is not None:
+        metrics["write_amplification"] = float(int(metrics["upload_bytes"] or 0)) / float(int(metrics["logical_dirty_bytes"] or 1))
+
     return metrics
 
 
