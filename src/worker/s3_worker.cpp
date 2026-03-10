@@ -2016,7 +2016,6 @@ bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
     range_ss << "bytes=" << range_start << "-" << (range_start + range_len - 1);
     request.SetRange(range_ss.str().c_str());
 
-    g_bench_q3_range_get_requests.fetch_add(1, std::memory_order_acq_rel);
     const auto outcome = s3_client.GetObject(request);
     if (!outcome.IsSuccess()) {
         if (err_msg) *err_msg = "GetObject failed: " + outcome.GetError().GetMessage();
@@ -2026,7 +2025,6 @@ bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
     auto& stream = outcome.GetResult().GetBody();
     stream.read(dst, static_cast<std::streamsize>(range_len));
     const size_t bytes_read = static_cast<size_t>(stream.gcount());
-    g_bench_q3_range_get_bytes.fetch_add(static_cast<uint64_t>(bytes_read), std::memory_order_acq_rel);
     if (bytes_read != range_len) {
         if (err_msg) {
             std::ostringstream oss;
@@ -2035,6 +2033,8 @@ bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
         }
         return false;
     }
+    g_bench_q3_range_get_bytes.fetch_add(static_cast<uint64_t>(bytes_read), std::memory_order_acq_rel);
+    g_bench_q3_range_get_requests.fetch_add(1, std::memory_order_acq_rel);
     return true;
 }
 
@@ -4204,16 +4204,19 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
     request.SetRange(range_ss.str().c_str());
 
     // 3. 执行下载
-    g_bench_q3_range_get_requests.fetch_add(1, std::memory_order_acq_rel);
     auto outcome = s3_client.GetObject(request);
     
     if (outcome.IsSuccess()) {
         auto& stream = outcome.GetResult().GetBody();
         char* data_ptr = static_cast<char*>(shm.get_ptr(page->data_offset));
+        const size_t expected_bytes = static_cast<size_t>(end_byte - start_byte + 1);
         
-        stream.read(data_ptr, config.page_size);
+        stream.read(data_ptr, static_cast<std::streamsize>(expected_bytes));
         size_t bytes_read = stream.gcount();
-        g_bench_q3_range_get_bytes.fetch_add(static_cast<uint64_t>(bytes_read), std::memory_order_acq_rel);
+        if (bytes_read == expected_bytes) {
+            g_bench_q3_range_get_bytes.fetch_add(static_cast<uint64_t>(bytes_read), std::memory_order_acq_rel);
+            g_bench_q3_range_get_requests.fetch_add(1, std::memory_order_acq_rel);
+        }
         page->data_len = bytes_read;
         const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
         page->committed_epoch.store(current_epoch, std::memory_order_release);

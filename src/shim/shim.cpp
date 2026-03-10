@@ -917,10 +917,6 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
     }
 
     PerFileRWLockTable lock_table(ctx.shm->get_base());
-    PerFileWriteGuard write_guard;
-    if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
-        return -1;
-    }
 
     size_t bytes_written = 0;
     const char* src = buf;
@@ -929,7 +925,14 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
     bool crc_metadata_invalidated = false;
 
     while (remaining > 0) {
+        // Do not hold the per-file write lock while waiting for backpressure relief;
+        // worker-side reclaim paths (for example EMERGENCY_FLUSH / FSYNC) need the same lock.
         if (!wait_for_backpressure_gate_open(ctx)) {
+            return -1;
+        }
+
+        PerFileWriteGuard write_guard;
+        if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
             return -1;
         }
 
@@ -976,11 +979,22 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
 
         if (page_state == PageState::FETCHING ||
             (page_state == PageState::ALLOCATED && needs_read_modify_write)) {
+            // Do not hold the per-file write lock while waiting for remote read-miss completion.
+            write_guard.release();
             if (!trigger_read_miss_and_wait(handle, page, page_addr_offset, meta_offset)) {
                 unpin_page_for_io(page);
                 if (bytes_written > 0) {
                     return bytes_written;
                 }
+                return -1;
+            }
+            if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
+                unpin_page_for_io(page);
+                return -1;
+            }
+            if (ctx.sb->session_id.load(std::memory_order_relaxed) != handle->session_id) {
+                unpin_page_for_io(page);
+                errno = EIO;
                 return -1;
             }
             page_state = page->state.load(std::memory_order_acquire);

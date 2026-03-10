@@ -1184,17 +1184,85 @@ compute_tail_latency_drift_summary() {
   ' "${csv_file}"
 }
 
+mechanism_sample_has_terminal() {
+  local sample_file="$1"
+  grep -Eq '(^|[[:space:]])result=(success|failure)([[:space:]]|$)' "${sample_file}"
+}
+
+select_mechanism_sample_line() {
+  local sample_file="$1"
+  local terminal_line
+
+  terminal_line="$(grep -E '(^|[[:space:]])result=(success|failure)([[:space:]]|$)' "${sample_file}" 2>/dev/null | tail -n 1 || true)"
+  if [[ -n "${terminal_line}" ]]; then
+    printf '%s\n' "${terminal_line}"
+    return 0
+  fi
+
+  awk '
+    function kv(key, fallback,    idx, parts) {
+      for (idx = 1; idx <= NF; ++idx) {
+        split($idx, parts, "=")
+        if (parts[1] == key) {
+          return parts[2]
+        }
+      }
+      return fallback
+    }
+
+    BEGIN {
+      sample_count = 0
+      metric_count = split("event_read_miss_total range_get_requests range_get_bytes mpu_queue_depth_samples mpu_queue_depth_sum mpu_queue_depth_peak", metrics, " ")
+      for (metric_idx = 1; metric_idx <= metric_count; ++metric_idx) {
+        max_value[metrics[metric_idx]] = 0
+      }
+      last_gate_state = "NA"
+    }
+
+    {
+      sample_count++
+      for (metric_idx = 1; metric_idx <= metric_count; ++metric_idx) {
+        metric_name = metrics[metric_idx]
+        metric_value = kv(metric_name, "0")
+        if (metric_value ~ /^[0-9]+$/ && (sample_count == 1 || metric_value + 0 > max_value[metric_name] + 0)) {
+          max_value[metric_name] = metric_value + 0
+        }
+      }
+
+      gate_state = kv("backpressure_gate_state", "")
+      if (gate_state != "") {
+        last_gate_state = gate_state
+      }
+    }
+
+    END {
+      if (sample_count == 0) {
+        exit 1
+      }
+
+      printf "bench_q3_v1 result=aggregated"
+      for (metric_idx = 1; metric_idx <= metric_count; ++metric_idx) {
+        metric_name = metrics[metric_idx]
+        printf " %s=%s", metric_name, max_value[metric_name]
+      }
+      printf " backpressure_gate_state=%s\n", last_gate_state
+    }
+  ' "${sample_file}"
+}
+
 collect_mechanism_samples() {
   local sample_file source_tag result_source mechanism_line result_line
   local sample_count sample_epoch sample_utc worker_log total_lines start_line
   local event_read_miss_total range_get_requests range_get_bytes range_get_avg_bytes
   local mpu_queue_depth_samples mpu_queue_depth_sum mpu_queue_depth_peak backpressure_gate_state
   local read_ops write_ops transfer_bytes avg_io_bytes total_ops
+  local worker_log_wait_round
   local -a round_case_logs
 
   sample_file="${RUN_DIR}/round_${ROUND}_mechanism_samples.out"
   source_tag='none'
   result_source='none'
+  mechanism_line=''
   : > "${sample_file}"
 
   shopt -s nullglob
@@ -1214,28 +1282,48 @@ collect_mechanism_samples() {
   sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
   if [[ "${sample_count}" -gt 0 ]]; then
     source_tag='round_case_logs'
+    mechanism_line="$(select_mechanism_sample_line "${sample_file}" 2>/dev/null || true)"
   fi
 
   if [[ "${sample_count}" -eq 0 ]] && [[ "${EXEC_MODEL}" == 'single_session_soak' ]]; then
     worker_log="${RUN_DIR}/single_session_worker.log"
     if [[ -f "${worker_log}" ]]; then
-      total_lines="$(wc -l < "${worker_log}" | tr -d ' ')"
-      if [[ -z "${total_lines}" ]]; then
-        total_lines=0
-      fi
       start_line=$((MECHANISM_WORKER_LOG_LAST_LINE + 1))
-      if (( total_lines >= start_line )); then
-        sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null           | grep 'bench_q3_v1' >> "${sample_file}" || true
-      fi
-      MECHANISM_WORKER_LOG_LAST_LINE="${total_lines}"
-      sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
-      if [[ "${sample_count}" -gt 0 ]]; then
+      for worker_log_wait_round in 0 1 2 3 4 5 6 7 8 9; do
+        total_lines="$(wc -l < "${worker_log}" | tr -d ' ')"
+        if [[ -z "${total_lines}" ]]; then
+          total_lines=0
+        fi
+
+        : > "${sample_file}"
+        if (( total_lines >= start_line )); then
+          sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null | grep 'bench_q3_v1' >> "${sample_file}" || true
+        fi
+
+        sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
+        if [[ "${sample_count}" -eq 0 ]]; then
+          MECHANISM_WORKER_LOG_LAST_LINE="${total_lines}"
+          break
+        fi
+
         source_tag='single_session_worker_log'
-      fi
+        mechanism_line="$(select_mechanism_sample_line "${sample_file}" 2>/dev/null || true)"
+        if mechanism_sample_has_terminal "${sample_file}"; then
+          MECHANISM_WORKER_LOG_LAST_LINE="${total_lines}"
+          break
+        fi
+
+        if (( worker_log_wait_round >= 9 )); then
+          break
+        fi
+        sleep 0.2
+      done
     fi
   fi
 
-  mechanism_line="$(tail -n 1 "${sample_file}" 2>/dev/null || true)"
+  if [[ -z "${mechanism_line}" ]] && [[ "${sample_count}" -gt 0 ]]; then
+    mechanism_line="$(select_mechanism_sample_line "${sample_file}" 2>/dev/null || true)"
+  fi
 
   event_read_miss_total=0
   range_get_requests=0
