@@ -588,6 +588,30 @@ def selected_environment() -> Dict[str, Any]:
     return summary
 
 
+def repo_git_commit(repo_root: pathlib.Path) -> Optional[str]:
+    try:
+        completed = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_root), check=True, capture_output=True, text=True)
+    except Exception:
+        return None
+    return completed.stdout.strip() or None
+
+
+def build_config_hash_payload(args: argparse.Namespace, mode: str, environment: Dict[str, Any], trace_replay: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    excluded = {"output", "output_dir", "run_id"}
+    arg_payload = {key: value for key, value in vars(args).items() if key not in excluded}
+    return {
+        "mode": mode,
+        "args": arg_payload,
+        "environment": environment,
+        "trace_replay": trace_replay,
+    }
+
+
+def stable_config_hash(payload: Dict[str, Any]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def write_json(path: pathlib.Path, payload: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
@@ -601,28 +625,34 @@ def write_env_summary(
     mode: str,
 ) -> None:
     trace_path, golden_path = resolve_trace_replay_inputs(repo_root, args, W3_CFITSIO_TRACE_WORKLOAD)
+    trace_replay = (
+        None
+        if W3_CFITSIO_TRACE_WORKLOAD not in args.workloads
+        else {
+            "workload": W3_CFITSIO_TRACE_WORKLOAD,
+            "trace_path": None if trace_path is None else str(trace_path),
+            "golden_path": None if golden_path is None else str(golden_path),
+        }
+    )
+    environment = selected_environment()
+    config_hash_payload = build_config_hash_payload(args, mode, environment, trace_replay)
     payload = {
         "run_id": artifacts.run_id,
         "mode": mode,
         "argv": sys.argv,
         "cwd": os.getcwd(),
         "repo_root": str(repo_root),
+        "git_commit": repo_git_commit(repo_root),
+        "config_hash": stable_config_hash(config_hash_payload),
+        "config_hash_payload_version": 1,
         "python_executable": sys.executable,
         "python_version": sys.version,
         "bench_entry": str(resolve_path(repo_root, args.bench_bin)),
         "legacy_output_csv": None if artifacts.legacy_output_csv is None else str(artifacts.legacy_output_csv),
         "result_csv": str(artifacts.result_csv),
         "output_dir": str(artifacts.output_dir),
-        "trace_replay": (
-            None
-            if W3_CFITSIO_TRACE_WORKLOAD not in args.workloads
-            else {
-                "workload": W3_CFITSIO_TRACE_WORKLOAD,
-                "trace_path": None if trace_path is None else str(trace_path),
-                "golden_path": None if golden_path is None else str(golden_path),
-            }
-        ),
-        "environment": selected_environment(),
+        "trace_replay": trace_replay,
+        "environment": environment,
     }
     write_json(path, payload)
 
