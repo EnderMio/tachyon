@@ -266,7 +266,7 @@ import time
 from urllib.parse import urlsplit
 
 
-OBJECT_STORAGE_SUITES = {"thesis", "real_world"}
+OBJECT_STORAGE_SUITES = {"thesis", "w4", "real_world", "w5"}
 PROBE_ATTEMPTS = 4
 CONNECT_TIMEOUT_SECONDS = 1.0
 INTER_ATTEMPT_DELAY_SECONDS = 0.1
