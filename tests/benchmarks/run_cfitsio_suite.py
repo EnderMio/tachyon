@@ -2027,6 +2027,8 @@ def run_single(
                 **process_rusage_fields("worker", worker_rusage),
             },
         )
+        if args.cleanup_targets:
+            remove_if_exists(target_path)
 
 
 def build_dry_run_rows(
@@ -2136,6 +2138,7 @@ def write_manifest(
             "reopen_wait_ms": args.reopen_wait_ms,
             "capture_strace_summary": args.capture_strace_summary,
             "capture_strace_detail": args.capture_strace_detail,
+            "cleanup_targets": args.cleanup_targets,
             "target_root": args.target_root,
             "result_columns": result_columns(),
             "planned_cases": planned_cases(cases),
@@ -2257,6 +2260,11 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--cleanup-targets",
+        action="store_true",
+        help="Delete each case target FITS file after the case finishes.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Create the run artifact contract without executing the benchmark binary or tachyon_worker.",
@@ -2338,6 +2346,7 @@ def main() -> int:
                 f"seed={args.seed}",
                 f"reopen_wait_ms={args.reopen_wait_ms}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
+                f"cleanup_targets={int(args.cleanup_targets)}",
             ]
             plan_lines.extend(
                 "planned_case "
