@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
 from run_thesis_final_suite import (
+    build_aggregate_summary_payload,
     build_artifacts,
     ensure_run_layout,
     maybe_write_legacy_csv,
@@ -59,6 +60,16 @@ STRACE_CATEGORY_FIELD_NAMES = tuple(
 NETWORK_EVIDENCE_FIELD_NAMES = (
     "worker_network_request_calls",
     "worker_network_upload_bytes",
+)
+STRACE_DERIVED_FIELD_NAMES = (
+    "strace_capture_source",
+    "strace_capture_scope",
+    "strace_data_calls",
+    "strace_metadata_calls",
+    "strace_classified_calls",
+    "strace_other_calls",
+    "strace_logical_operation_count",
+    "strace_syscalls_per_million_logical_ops",
 )
 WORKER_ARTIFACT_FIELD_NAMES = (
     "flush_trigger_reason",
@@ -167,6 +178,60 @@ WORKER_MPU_SUCCESS_RE = re.compile(
 WORKER_RETRY_OBS_RE = re.compile(
     r"obs_v1 component=worker .* retry_idx=(?P<retry_idx>-?\d+) retry_max=(?P<retry_max>-?\d+)"
 )
+STRACE_DETAIL_LINE_RE = re.compile(
+    r"^\s*(?:\[pid\s+\d+\]\s+|\d+\s+)?(?:\d+(?:\.\d+)?\s+)?(?P<syscall>[A-Za-z_][A-Za-z0-9_]*)\("
+)
+STRACE_DETAIL_ERROR_RE = re.compile(r"=\s*-1(?:\s|$)")
+STRACE_DETAIL_CATEGORY_SYSCALLS = {
+    "open": ("open", "openat", "openat2"),
+    "read": ("read", "pread64", "preadv", "preadv2"),
+    "write": ("write", "pwrite64", "pwritev", "pwritev2"),
+    "seek": ("lseek",),
+    "fsync": ("fsync", "fdatasync"),
+    "close": ("close",),
+    "network": (
+        "socket",
+        "connect",
+        "accept",
+        "accept4",
+        "sendto",
+        "recvfrom",
+        "sendmsg",
+        "recvmsg",
+        "sendmmsg",
+        "recvmmsg",
+        "shutdown",
+    ),
+}
+STRACE_DETAIL_SYSCALL_TO_CATEGORY = {
+    syscall_name: category
+    for category, syscall_names in STRACE_DETAIL_CATEGORY_SYSCALLS.items()
+    for syscall_name in syscall_names
+}
+AGGREGATE_GROUP_FIELDS = (
+    "profile",
+    "backend",
+    "workload",
+    "mode",
+    "case_id",
+)
+AGGREGATE_METRIC_FIELDS = (
+    "elapsed_seconds",
+    "write_stage_seconds",
+    "verify_read_seconds",
+    "flush_seconds",
+    "close_seconds",
+    "app_system_cpu_seconds",
+    "worker_system_cpu_seconds",
+    "worker_network_request_calls",
+    "worker_network_upload_bytes",
+    "strace_total_calls",
+    "strace_classified_calls",
+    "strace_data_calls",
+    "strace_metadata_calls",
+    "strace_other_calls",
+    "strace_syscalls_per_million_logical_ops",
+)
 
 
 @dataclass(frozen=True)
@@ -240,6 +305,14 @@ class ResultRow:
     strace_network_calls: Optional[int]
     status: str
     error: str
+    strace_capture_source: Optional[str] = None
+    strace_capture_scope: Optional[str] = None
+    strace_data_calls: Optional[int] = None
+    strace_metadata_calls: Optional[int] = None
+    strace_classified_calls: Optional[int] = None
+    strace_other_calls: Optional[int] = None
+    strace_logical_operation_count: Optional[int] = None
+    strace_syscalls_per_million_logical_ops: Optional[float] = None
     app_user_cpu_seconds: Optional[float] = None
     app_system_cpu_seconds: Optional[float] = None
     app_maxrss_kib: Optional[int] = None
@@ -841,19 +914,252 @@ def strace_category_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Optio
     }
 
 
+def optional_int_sum(values: Sequence[Optional[int]]) -> Optional[int]:
+    parsed_values = [value for value in values if value is not None]
+    if not parsed_values:
+        return None
+    return sum(parsed_values)
+
+
+def enrich_strace_summary(
+    summary: Optional[Dict[str, Any]],
+    *,
+    capture_source: str,
+    capture_scope: str,
+) -> Optional[Dict[str, Any]]:
+    if summary is None:
+        return None
+    enriched = dict(summary)
+    enriched["capture_source"] = capture_source
+    enriched["capture_scope"] = capture_scope
+    return enriched
+
+
+def parse_strace_detail_summary(path: pathlib.Path) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {
+        "status": "missing",
+        "path": str(path),
+        "total_calls": None,
+        "total_errors": None,
+        "capture_source": "detail",
+        "capture_scope": "q1_traced_syscalls",
+    }
+    for field in STRACE_CATEGORY_FIELD_NAMES:
+        summary[field] = None
+
+    if not path.exists():
+        return summary
+
+    lines = [line.rstrip("\n") for line in path.read_text(errors="replace").splitlines() if line.strip()]
+    if not lines:
+        summary["status"] = "ok"
+        summary["total_calls"] = 0
+        summary["total_errors"] = 0
+        for field in STRACE_CATEGORY_FIELD_NAMES:
+            summary[field] = 0
+        return summary
+
+    syscall_counts: Dict[str, int] = {}
+    total_errors = 0
+    parsed_calls = 0
+    for line in lines:
+        match = STRACE_DETAIL_LINE_RE.match(line)
+        if match is None:
+            continue
+        syscall_name = match.group("syscall")
+        parsed_calls += 1
+        syscall_counts[syscall_name] = syscall_counts.get(syscall_name, 0) + 1
+        if STRACE_DETAIL_ERROR_RE.search(line):
+            total_errors += 1
+
+    summary["status"] = "ok" if parsed_calls > 0 else "unparsed"
+    if parsed_calls <= 0:
+        return summary
+
+    summary["total_calls"] = parsed_calls
+    summary["total_errors"] = total_errors
+    category_totals = {field: 0 for field in STRACE_CATEGORY_FIELD_NAMES}
+    for syscall_name, count in syscall_counts.items():
+        category = STRACE_DETAIL_SYSCALL_TO_CATEGORY.get(syscall_name)
+        if category is None:
+            continue
+        category_totals[f"strace_{category}_calls"] += count
+    summary.update(category_totals)
+    return summary
+
+
+def derive_logical_operation_count(row: ResultRow) -> Optional[int]:
+    if row.data_write_ops is not None and row.data_write_ops > 0:
+        return row.data_write_ops
+    if row.workload == "update":
+        return row.update_count if row.update_count > 0 else None
+    if row.workload == "create" and row.block_bytes > 0 and row.image_bytes > 0:
+        return (row.image_bytes + row.block_bytes - 1) // row.block_bytes
+    return None
+
+
+def finalize_strace_evidence_row(row: ResultRow) -> ResultRow:
+    if row.strace_data_calls is None:
+        row.strace_data_calls = optional_int_sum([row.strace_read_calls, row.strace_write_calls])
+    if row.strace_metadata_calls is None:
+        row.strace_metadata_calls = optional_int_sum(
+            [row.strace_open_calls, row.strace_seek_calls, row.strace_fsync_calls, row.strace_close_calls]
+        )
+    if row.strace_classified_calls is None:
+        row.strace_classified_calls = optional_int_sum(
+            [
+                row.strace_open_calls,
+                row.strace_read_calls,
+                row.strace_write_calls,
+                row.strace_seek_calls,
+                row.strace_fsync_calls,
+                row.strace_close_calls,
+                row.strace_network_calls,
+            ]
+        )
+    if row.strace_other_calls is None and row.strace_total_calls is not None and row.strace_classified_calls is not None:
+        row.strace_other_calls = max(0, row.strace_total_calls - row.strace_classified_calls)
+    row.strace_logical_operation_count = derive_logical_operation_count(row)
+    if row.strace_total_calls is not None and row.strace_logical_operation_count not in (None, 0):
+        row.strace_syscalls_per_million_logical_ops = (
+            float(row.strace_total_calls) * 1_000_000.0 / float(row.strace_logical_operation_count)
+        )
+    else:
+        row.strace_syscalls_per_million_logical_ops = None
+    return row
+
+
+def strace_breakdown_summary(row: ResultRow) -> Optional[str]:
+    parts: List[str] = []
+    for field_name, label in (
+        ("strace_open_calls", "open"),
+        ("strace_read_calls", "read"),
+        ("strace_write_calls", "write"),
+        ("strace_seek_calls", "seek"),
+        ("strace_fsync_calls", "fsync"),
+        ("strace_close_calls", "close"),
+        ("strace_network_calls", "network"),
+        ("strace_other_calls", "other"),
+    ):
+        value = getattr(row, field_name)
+        if value is None:
+            continue
+        parts.append(f"{label}={value}")
+    return None if not parts else " ".join(parts)
+
+
+def q1_evidence_row_summary(row: ResultRow) -> Dict[str, Any]:
+    return {
+        "case_id": row.case_id,
+        "profile": row.profile,
+        "backend": row.backend,
+        "workload": row.workload,
+        "mode": row.mode,
+        "status": row.status,
+        "strace_capture_status": row.strace_capture_status,
+        "strace_capture_source": row.strace_capture_source,
+        "strace_capture_scope": row.strace_capture_scope,
+        "strace_total_calls": row.strace_total_calls,
+        "strace_total_errors": row.strace_total_errors,
+        "strace_classified_calls": row.strace_classified_calls,
+        "strace_data_calls": row.strace_data_calls,
+        "strace_metadata_calls": row.strace_metadata_calls,
+        "strace_network_calls": row.strace_network_calls,
+        "strace_other_calls": row.strace_other_calls,
+        "strace_logical_operation_count": row.strace_logical_operation_count,
+        "strace_syscalls_per_million_logical_ops": row.strace_syscalls_per_million_logical_ops,
+        "strace_breakdown": strace_breakdown_summary(row),
+        "elapsed_seconds": row.elapsed_seconds,
+        "write_stage_seconds": row.write_stage_seconds,
+        "verify_read_seconds": row.verify_read_seconds,
+        "flush_seconds": row.flush_seconds,
+        "close_seconds": row.close_seconds,
+        "app_system_cpu_seconds": row.app_system_cpu_seconds,
+        "worker_system_cpu_seconds": row.worker_system_cpu_seconds,
+        "worker_network_request_calls": row.worker_network_request_calls,
+        "worker_network_upload_bytes": row.worker_network_upload_bytes,
+    }
+
+
+def build_q1_evidence_summary(rows: Sequence[ResultRow]) -> Dict[str, Any]:
+    return {
+        "case_count": len(rows),
+        "ok_case_count": sum(1 for row in rows if row.status == "ok"),
+        "failed_case_count": sum(1 for row in rows if row.status == "failed"),
+        "rows": [q1_evidence_row_summary(row) for row in rows],
+    }
+
+
+def build_aggregate_summary(
+    artifacts: Any,
+    mode: str,
+    status: str,
+    rows: Sequence[ResultRow],
+) -> Dict[str, Any]:
+    payload = build_aggregate_summary_payload(
+        suite_name="cfitsio_suite",
+        run_id=artifacts.run_id,
+        mode=mode,
+        status=status,
+        warmup_runs=0,
+        repeat=1,
+        rows=rows,
+        group_fields=AGGREGATE_GROUP_FIELDS,
+        metric_fields=AGGREGATE_METRIC_FIELDS,
+    )
+    payload["q1_evidence_summary"] = build_q1_evidence_summary(rows)
+    payload["summary_notes"] = {
+        "strace_logical_operation_count": (
+            "Uses measured data_write_ops when available; falls back to configured update_count for update mode "
+            "and ceil(image_bytes/block_bytes) for create mode."
+        ),
+        "strace_capture_scope": {
+            "summary": "all_syscalls",
+            "detail": "q1_traced_syscalls",
+        },
+    }
+    return payload
+
+
 def strace_summary_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Optional[Any]]:
     if summary is None:
         return {
             "strace_capture_status": None,
+            "strace_capture_source": None,
+            "strace_capture_scope": None,
             "strace_total_calls": None,
             "strace_total_errors": None,
+            "strace_data_calls": None,
+            "strace_metadata_calls": None,
+            "strace_classified_calls": None,
+            "strace_other_calls": None,
             **strace_category_fields(None),
         }
+    category_fields = strace_category_fields(summary)
+    total_calls = optional_int(summary.get("total_calls"))
+    data_calls = optional_int_sum([category_fields.get("strace_read_calls"), category_fields.get("strace_write_calls")])
+    metadata_calls = optional_int_sum(
+        [
+            category_fields.get("strace_open_calls"),
+            category_fields.get("strace_seek_calls"),
+            category_fields.get("strace_fsync_calls"),
+            category_fields.get("strace_close_calls"),
+        ]
+    )
+    classified_calls = optional_int_sum(list(category_fields.values()))
     return {
         "strace_capture_status": summary.get("status"),
-        "strace_total_calls": optional_int(summary.get("total_calls")),
+        "strace_capture_source": summary.get("capture_source"),
+        "strace_capture_scope": summary.get("capture_scope"),
+        "strace_total_calls": total_calls,
         "strace_total_errors": optional_int(summary.get("total_errors")),
-        **strace_category_fields(summary),
+        "strace_data_calls": data_calls,
+        "strace_metadata_calls": metadata_calls,
+        "strace_classified_calls": classified_calls,
+        "strace_other_calls": (
+            None if total_calls is None or classified_calls is None else max(0, total_calls - classified_calls)
+        ),
+        **category_fields,
     }
 
 
@@ -1535,9 +1841,17 @@ def result_columns() -> List[str]:
         "data_ok",
         *BARRIER_OBJECT_RESULT_FIELDS,
         "strace_capture_status",
+        "strace_capture_source",
+        "strace_capture_scope",
         "strace_total_calls",
         "strace_total_errors",
         *STRACE_CATEGORY_FIELD_NAMES,
+        "strace_data_calls",
+        "strace_metadata_calls",
+        "strace_classified_calls",
+        "strace_other_calls",
+        "strace_logical_operation_count",
+        "strace_syscalls_per_million_logical_ops",
         *NETWORK_EVIDENCE_FIELD_NAMES,
         *WORKER_ARTIFACT_FIELD_NAMES,
         "status",
@@ -1595,6 +1909,8 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.object_verify_error is None else row.object_verify_error,
         "" if row.barrier_semantics_ok is None else str(row.barrier_semantics_ok),
         "" if row.strace_capture_status is None else row.strace_capture_status,
+        "" if row.strace_capture_source is None else row.strace_capture_source,
+        "" if row.strace_capture_scope is None else row.strace_capture_scope,
         "" if row.strace_total_calls is None else str(row.strace_total_calls),
         "" if row.strace_total_errors is None else str(row.strace_total_errors),
         "" if row.strace_open_calls is None else str(row.strace_open_calls),
@@ -1604,6 +1920,14 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_fsync_calls is None else str(row.strace_fsync_calls),
         "" if row.strace_close_calls is None else str(row.strace_close_calls),
         "" if row.strace_network_calls is None else str(row.strace_network_calls),
+        "" if row.strace_data_calls is None else str(row.strace_data_calls),
+        "" if row.strace_metadata_calls is None else str(row.strace_metadata_calls),
+        "" if row.strace_classified_calls is None else str(row.strace_classified_calls),
+        "" if row.strace_other_calls is None else str(row.strace_other_calls),
+        "" if row.strace_logical_operation_count is None else str(row.strace_logical_operation_count),
+        ""
+        if row.strace_syscalls_per_million_logical_ops is None
+        else f"{row.strace_syscalls_per_million_logical_ops:.6f}",
         "" if row.worker_network_request_calls is None else str(row.worker_network_request_calls),
         "" if row.worker_network_upload_bytes is None else str(row.worker_network_upload_bytes),
         "" if row.flush_trigger_reason is None else row.flush_trigger_reason,
@@ -1685,7 +2009,7 @@ def failed_row(
     elapsed_seconds: Optional[float] = None,
     strace_summary: Optional[Dict[str, Any]] = None,
 ) -> ResultRow:
-    return ResultRow(
+    row = ResultRow(
         timestamp_utc=timestamp,
         case_id="<setup>" if case is None else case.case_id,
         profile=args.matrix_profile if case is None else case.profile,
@@ -1725,6 +2049,7 @@ def failed_row(
         status="failed",
         error=error,
     )
+    return finalize_strace_evidence_row(row)
 
 
 def result_row_from_parsed(
@@ -1734,7 +2059,7 @@ def result_row_from_parsed(
     parsed: Dict[str, str],
     strace_summary: Optional[Dict[str, Any]],
 ) -> ResultRow:
-    return ResultRow(
+    row = ResultRow(
         timestamp_utc=timestamp,
         case_id=case.case_id,
         profile=case.profile,
@@ -1781,6 +2106,7 @@ def result_row_from_parsed(
         status="ok",
         error="",
     )
+    return finalize_strace_evidence_row(row)
 
 
 def run_single(
@@ -1909,7 +2235,13 @@ def run_single(
         )
         elapsed_wall_seconds = time.monotonic() - started
         if args.capture_strace_summary:
-            strace_summary = parse_strace_summary(strace_log)
+            strace_summary = enrich_strace_summary(
+                parse_strace_summary(strace_log),
+                capture_source="summary",
+                capture_scope="all_syscalls",
+            )
+        elif args.capture_strace_detail:
+            strace_summary = parse_strace_detail_summary(strace_detail_log)
 
         parsed = parse_result_line(proc.stdout)
 
@@ -1988,6 +2320,7 @@ def run_single(
             apply_cfitsio_event_artifact_metrics(row, event_artifact_metrics)
             apply_worker_artifact_metrics(row, worker_artifact_metrics)
             finalize_network_evidence_row(row)
+            finalize_strace_evidence_row(row)
             finalize_barrier_semantics(row)
         write_json(
             metrics_log,
@@ -2021,6 +2354,7 @@ def run_single(
                 **worker_artifact_metrics,
                 **({field: (None if row is None else getattr(row, field)) for field in BARRIER_OBJECT_RESULT_FIELDS}),
                 **strace_summary_fields(strace_summary),
+                **{field: (None if row is None else getattr(row, field)) for field in STRACE_DERIVED_FIELD_NAMES},
                 "strace_summary": strace_summary,
                 **{field: (None if row is None else getattr(row, field)) for field in NETWORK_EVIDENCE_FIELD_NAMES},
                 **process_rusage_fields("app", app_rusage),
@@ -2036,7 +2370,7 @@ def build_dry_run_rows(
     args: argparse.Namespace,
 ) -> List[ResultRow]:
     return [
-        ResultRow(
+        finalize_strace_evidence_row(ResultRow(
             timestamp_utc=utc_iso(),
             case_id=case.case_id,
             profile=case.profile,
@@ -2073,7 +2407,7 @@ def build_dry_run_rows(
             **strace_summary_fields(None),
             status="dry_run",
             error="",
-        )
+        ))
         for case in cases
     ]
 
@@ -2104,6 +2438,7 @@ def write_manifest(
 ) -> None:
     actual_backends = list(dict.fromkeys(case.backend for case in cases))
     actual_workloads = list(dict.fromkeys(case.workload for case in cases))
+    q1_evidence_summary = build_q1_evidence_summary(rows)
     write_json(
         path,
         {
@@ -2116,6 +2451,7 @@ def write_manifest(
             "cwd": os.getcwd(),
             "output_dir": str(artifacts.output_dir),
             "result_csv": str(artifacts.result_csv),
+            "aggregate_summary_path": str(artifacts.aggregate_summary_path),
             "legacy_output_csv": None if artifacts.legacy_output_csv is None else str(artifacts.legacy_output_csv),
             "manifest_path": str(path),
             "env_summary_path": str(artifacts.env_summary_path),
@@ -2144,6 +2480,7 @@ def write_manifest(
             "planned_cases": planned_cases(cases),
             "total_cases": len(rows),
             "failed_cases": sum(1 for row in rows if row.status == "failed"),
+            "q1_evidence_summary": q1_evidence_summary,
             "exit_code": exit_code,
         },
     )
@@ -2435,6 +2772,15 @@ def main() -> int:
         ended_at = utc_iso()
         write_csv(artifacts.result_csv, rows)
         maybe_write_legacy_csv(artifacts.legacy_output_csv, rows, artifacts.result_csv)
+        write_json(
+            artifacts.aggregate_summary_path,
+            build_aggregate_summary(
+                artifacts=artifacts,
+                mode=mode,
+                status=status,
+                rows=rows,
+            ),
+        )
         write_manifest(
             artifacts.manifest_path,
             artifacts,
@@ -2462,6 +2808,7 @@ def main() -> int:
         )
 
     print(f"Results written to: {artifacts.result_csv}")
+    print(f"Aggregate summary written to: {artifacts.aggregate_summary_path}")
     print(f"Manifest written to: {artifacts.manifest_path}")
     print(f"Decision written to: {artifacts.decision_path}")
     return exit_code
