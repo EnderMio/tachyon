@@ -5,6 +5,13 @@ set +e
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${ROOT_DIR}"
 
+if [[ -f "${ROOT_DIR}/tachyon.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "${ROOT_DIR}/tachyon.env" >/dev/null 2>&1 || fail "failed to source tachyon.env"
+  set +a
+fi
+
 log() {
   printf '%s %s\n' '[V2PROTOCOL]' "$*" >&2
 }
