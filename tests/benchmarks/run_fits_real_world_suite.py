@@ -211,6 +211,7 @@ class ResultRow:
     strace_seek_calls: Optional[int]
     strace_fsync_calls: Optional[int]
     strace_close_calls: Optional[int]
+    strace_network_calls: Optional[int]
     status: str
     error: str
     object_head_ok: Optional[int] = None
@@ -257,6 +258,8 @@ class ResultRow:
     event_read_miss_total: Optional[int] = None
     event_fsync_total: Optional[int] = None
     event_close_total: Optional[int] = None
+    worker_network_request_calls: Optional[int] = None
+    worker_network_upload_bytes: Optional[int] = None
     sample_kind: str = "measured"
     sample_index: Optional[int] = None
     sample_sequence: Optional[int] = None
@@ -541,6 +544,19 @@ def apply_rusage_to_row(
     row.worker_involuntary_ctx_switches = None if worker_rusage is None else worker_rusage.get("involuntary_ctx_switches")
 
 
+def finalize_network_evidence_row(row: ResultRow) -> None:
+    request_fields = (
+        row.object_putobject_calls,
+        row.object_multipart_create_calls,
+        row.object_upload_part_calls,
+        row.object_complete_multipart_calls,
+        row.object_abort_multipart_calls,
+    )
+    if any(value is not None for value in request_fields):
+        row.worker_network_request_calls = sum(int(value or 0) for value in request_fields)
+    row.worker_network_upload_bytes = row.upload_bytes
+
+
 def maybe_int(value: Any) -> Optional[int]:
     if value in (None, ""):
         return None
@@ -604,6 +620,7 @@ def strace_row_fields(strace_summary: Optional[Dict[str, Any]]) -> Dict[str, Opt
         "strace_seek_calls": strace_category_calls(strace_summary, "seek"),
         "strace_fsync_calls": strace_category_calls(strace_summary, "fsync"),
         "strace_close_calls": strace_category_calls(strace_summary, "close"),
+        "strace_network_calls": strace_category_calls(strace_summary, "network"),
     }
 
 
@@ -1020,6 +1037,9 @@ def result_columns() -> List[str]:
         "strace_seek_calls",
         "strace_fsync_calls",
         "strace_close_calls",
+        "strace_network_calls",
+        "worker_network_request_calls",
+        "worker_network_upload_bytes",
         *WORKER_ARTIFACT_FIELD_NAMES,
         "status",
         "error",
@@ -1086,6 +1106,9 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_seek_calls is None else str(row.strace_seek_calls),
         "" if row.strace_fsync_calls is None else str(row.strace_fsync_calls),
         "" if row.strace_close_calls is None else str(row.strace_close_calls),
+        "" if row.strace_network_calls is None else str(row.strace_network_calls),
+        "" if row.worker_network_request_calls is None else str(row.worker_network_request_calls),
+        "" if row.worker_network_upload_bytes is None else str(row.worker_network_upload_bytes),
         "" if row.flush_trigger_reason is None else row.flush_trigger_reason,
         "" if row.object_putobject_calls is None else str(row.object_putobject_calls),
         ""
@@ -1727,6 +1750,7 @@ def run_single(
             logical_dirty_bytes_hint=row.logical_write_bytes,
         )
         apply_worker_artifact_metrics(row, worker_artifact_metrics)
+        finalize_network_evidence_row(row)
         finalize_barrier_semantics(row)
         try:
             write_json(
