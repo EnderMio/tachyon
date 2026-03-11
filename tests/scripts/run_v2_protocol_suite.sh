@@ -20,7 +20,7 @@ Usage: bash tests/scripts/run_v2_protocol_suite.sh [options]
 
 Options:
   --run-id <id>              Stable protocol run identifier.
-  --output-root <path>       Root directory for unified protocol outputs.
+  --output-root <path>       Root directory for unified protocol outputs; tmpfs/RAM disks are rejected.
   --warmup-runs <n>          Warmup count shared by thesis/real-world; W4 is wrapped externally.
   --warmup <n>               Alias for --warmup-runs.
   --repeat <n>               Measured repeat count shared by thesis/real-world; W4 is wrapped externally.
@@ -91,6 +91,144 @@ raw = pathlib.Path(sys.argv[2]).expanduser()
 path = raw if raw.is_absolute() else root / raw
 print(path.resolve())
 PY
+}
+
+ensure_output_root_not_memory_backed() {
+  local path="$1"
+  local reason=''
+  local rc=0
+
+  reason="$(python3 - "${path}" <<'PY'
+import os
+import pathlib
+import plistlib
+import shutil
+import subprocess
+import sys
+
+
+def decode_mount_field(value: str) -> str:
+    return (
+        value.replace('\\040', ' ')
+        .replace('\\011', '\t')
+        .replace('\\012', '\n')
+        .replace('\\134', '\\')
+    )
+
+
+def nearest_existing(path: pathlib.Path) -> pathlib.Path:
+    candidate = path
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            break
+        candidate = parent
+    return candidate
+
+
+def linux_reason(candidate: pathlib.Path):
+    target = os.path.realpath(str(candidate))
+    best_mount = None
+    best_fstype = None
+    with open('/proc/self/mountinfo', encoding='utf-8') as fp:
+        for line in fp:
+            left, right = line.rstrip('\n').split(' - ', 1)
+            fields = left.split()
+            mount_point = decode_mount_field(fields[4])
+            fstype = right.split()[0]
+            normalized_mount = mount_point.rstrip('/') or '/'
+            if target == mount_point or target.startswith(normalized_mount + '/'):
+                if best_mount is None or len(mount_point) > len(best_mount):
+                    best_mount = mount_point
+                    best_fstype = fstype
+    if best_fstype in {'tmpfs', 'ramfs'}:
+        return f'{best_fstype} mount {best_mount}'
+    return None
+
+
+def darwin_reason(candidate: pathlib.Path):
+    df_result = subprocess.run(
+        ['df', '-P', str(candidate)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if df_result.returncode != 0:
+        raise RuntimeError(df_result.stderr.strip() or 'df -P failed')
+
+    lines = [line for line in df_result.stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        raise RuntimeError('unexpected df -P output')
+
+    source = lines[1].split()[0]
+    source_lower = source.lower()
+    if source_lower == 'tmpfs' or source_lower.startswith('ram://'):
+        return f'{source} for {candidate}'
+
+    hdiutil = shutil.which('hdiutil')
+    if not source.startswith('/dev/disk') or not hdiutil:
+        return None
+
+    info_result = subprocess.run([hdiutil, 'info', '-plist'], capture_output=True, check=False)
+    if info_result.returncode != 0 or not info_result.stdout:
+        return None
+
+    payload = plistlib.loads(info_result.stdout)
+    for image in payload.get('images', []):
+        image_path = image.get('image-path') or image.get('image-path-name') or image.get('image-alias') or ''
+        if isinstance(image_path, bytes):
+            image_path = image_path.decode('utf-8', errors='replace')
+        if not str(image_path).startswith('ram://'):
+            continue
+        for entity in image.get('system-entities', []):
+            if entity.get('dev-entry') == source:
+                return f'ram:// device {source}'
+    return None
+
+
+candidate = nearest_existing(pathlib.Path(sys.argv[1]).expanduser())
+
+try:
+    if sys.platform.startswith('linux'):
+        reason = linux_reason(candidate)
+    elif sys.platform == 'darwin':
+        reason = darwin_reason(candidate)
+    else:
+        reason = None
+except Exception as exc:
+    print(f'ERROR:{exc}')
+    sys.exit(2)
+
+if reason is not None:
+    print(reason)
+    sys.exit(1)
+PY
+)" || rc=$?
+
+  case "${rc}" in
+    0)
+      ;;
+    1)
+      fail "--output-root must not be on tmpfs or a memory-backed disk (path=${path}; ${reason})"
+      ;;
+    *)
+      fail "failed to inspect --output-root mount (path=${path}; ${reason:-unknown error})"
+      ;;
+  esac
+}
+
+runner_supports_flag() {
+  local runner="$1"
+  local flag="$2"
+  python3 "${runner}" --help 2>/dev/null | grep -Fq -- "${flag}"
+}
+
+require_runner_flag() {
+  local runner="$1"
+  local flag="$2"
+  if ! runner_supports_flag "${runner}" "${flag}"; then
+    fail "runner does not support required flag ${flag}: ${runner}"
+  fi
 }
 
 utc_now() {
@@ -303,7 +441,13 @@ if [[ -z "${RUN_ID}" ]]; then
   RUN_ID="$(default_run_id)"
 fi
 
+THESIS_RUNNER='tests/benchmarks/run_thesis_final_suite.py'
+W4_RUNNER='tests/benchmarks/run_cfitsio_suite.py'
+REAL_WORLD_RUNNER='tests/benchmarks/run_fits_real_world_suite.py'
+CLEANUP_TARGETS_FLAG='--cleanup-targets'
+
 OUTPUT_ROOT="$(resolve_path "${OUTPUT_ROOT}")"
+ensure_output_root_not_memory_backed "${OUTPUT_ROOT}"
 RUN_ROOT="${OUTPUT_ROOT}/${RUN_ID}"
 PROTOCOL_LOGS_DIR="${RUN_ROOT}/logs"
 SUITE_RUNS_DIR="${RUN_ROOT}/suite_runs"
@@ -360,16 +504,18 @@ SELECTED_SUITES_CSV="$(IFS=,; printf '%s' "${SELECTED_SUITES[*]}")"
 for suite in "${SELECTED_SUITES[@]}"; do
   case "${suite}" in
     thesis)
+      require_runner_flag "${THESIS_RUNNER}" "${CLEANUP_TARGETS_FLAG}"
       thesis_output_dir="${SUITE_RUNS_DIR}/thesis"
       mkdir -p "${thesis_output_dir}"
       thesis_cmd=(
         python3
-        tests/benchmarks/run_thesis_final_suite.py
+        "${THESIS_RUNNER}"
         --run-id "${RUN_ID}"
         --output-dir "${thesis_output_dir}"
         --output "${thesis_output_dir}/legacy_results.csv"
         --warmup-runs "${WARMUP_RUNS}"
         --repeat "${REPEAT}"
+        "${CLEANUP_TARGETS_FLAG}"
       )
       if (( DRY_RUN == 1 )); then
         thesis_cmd+=(--dry-run)
@@ -391,6 +537,7 @@ for suite in "${SELECTED_SUITES[@]}"; do
         "${thesis_cmd[@]}"
       ;;
     w4)
+      require_runner_flag "${W4_RUNNER}" "${CLEANUP_TARGETS_FLAG}"
       total_w4_samples=$((WARMUP_RUNS + REPEAT))
       sample_seq=1
       while (( sample_seq <= total_w4_samples )); do
@@ -401,11 +548,12 @@ for suite in "${SELECTED_SUITES[@]}"; do
         mkdir -p "${w4_output_dir}" "${w4_target_root}"
         w4_cmd=(
           python3
-          tests/benchmarks/run_cfitsio_suite.py
+          "${W4_RUNNER}"
           --run-id "${RUN_ID}"
           --output-dir "${w4_output_dir}"
           --matrix-profile "${W4_MATRIX_PROFILE}"
           --target-root "${w4_target_root}"
+          "${CLEANUP_TARGETS_FLAG}"
         )
         if (( DRY_RUN == 1 )); then
           w4_cmd+=(--dry-run)
@@ -429,17 +577,19 @@ for suite in "${SELECTED_SUITES[@]}"; do
       done
       ;;
     real_world)
+      require_runner_flag "${REAL_WORLD_RUNNER}" "${CLEANUP_TARGETS_FLAG}"
       real_world_output_dir="${SUITE_RUNS_DIR}/real_world"
       real_world_target_root="${TARGETS_DIR}/real_world"
       mkdir -p "${real_world_output_dir}" "${real_world_target_root}"
       real_world_cmd=(
         python3
-        tests/benchmarks/run_fits_real_world_suite.py
+        "${REAL_WORLD_RUNNER}"
         --run-id "${RUN_ID}"
         --output-dir "${real_world_output_dir}"
         --target-root "${real_world_target_root}"
         --warmup-runs "${WARMUP_RUNS}"
         --repeat "${REPEAT}"
+        "${CLEANUP_TARGETS_FLAG}"
       )
       if (( DRY_RUN == 1 )); then
         real_world_cmd+=(--dry-run)
