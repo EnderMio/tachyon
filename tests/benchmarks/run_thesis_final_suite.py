@@ -1779,8 +1779,19 @@ def parse_workloads(raw: str) -> List[str]:
     return selected
 
 
+def parse_optional_workloads_for_strace(raw: str) -> List[str]:
+    raw = raw.strip()
+    if not raw:
+        return []
+    return parse_workloads(raw)
+
+
 def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dict[str, str]]:
     return [{"backend": backend, "workload": workload} for workload in workloads for backend in backends]
+
+
+def should_capture_strace_for_workload(args: argparse.Namespace, workload: str) -> bool:
+    return bool(args.capture_strace_summary or workload in args.capture_strace_workloads)
 
 
 def backend_env(
@@ -2397,6 +2408,7 @@ def write_manifest(
         "fsync_interval_bytes": args.fsync_interval_bytes,
         "skip_final_fsync": args.skip_final_fsync,
         "capture_strace_summary": args.capture_strace_summary,
+        "capture_strace_workloads": list(args.capture_strace_workloads),
         "trace_replay": (
             None
             if W3_CFITSIO_TRACE_WORKLOAD not in workloads
@@ -2511,6 +2523,15 @@ def parse_args() -> argparse.Namespace:
         help="Capture application-side syscall summary via `strace -f -c` and store it as a sidecar log/metric.",
     )
     parser.add_argument(
+        "--capture-strace-workloads",
+        type=parse_optional_workloads_for_strace,
+        default=[],
+        help=(
+            "Comma-separated workload subset that should capture syscall summary via strace. "
+            "This augments --capture-strace-summary without changing default full-suite behavior."
+        ),
+    )
+    parser.add_argument(
         "--cleanup-targets",
         action="store_true",
         help="Delete each case target file after the case completes to avoid accumulating files in /tmp or /dev/shm.",
@@ -2621,6 +2642,7 @@ def main() -> int:
                 f"fsync_interval_bytes={args.fsync_interval_bytes}",
                 f"skip_final_fsync={int(args.skip_final_fsync)}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
+                f"capture_strace_workloads={','.join(args.capture_strace_workloads) if args.capture_strace_workloads else 'NONE'}",
                 f"seed={args.seed}",
             ]
             plan_lines.extend(
@@ -2682,7 +2704,7 @@ def main() -> int:
                                 seed=args.seed,
                                 fsync_interval_ops=resolved_fsync_interval_ops,
                                 skip_final_fsync=args.skip_final_fsync,
-                                capture_strace_summary=args.capture_strace_summary,
+                                capture_strace_summary=should_capture_strace_for_workload(args, workload),
                                 cleanup_targets=args.cleanup_targets,
                                 logs_dir=artifacts.logs_dir,
                                 trace_path=trace_path,
@@ -2729,6 +2751,15 @@ def main() -> int:
                 "elapsed_seconds",
                 "throughput_mib_per_s",
                 *RUSAGE_RESULT_FIELDS,
+                "strace_total_calls",
+                "strace_total_calls_per_million_ops",
+                "strace_open_calls",
+                "strace_read_calls",
+                "strace_write_calls",
+                "strace_seek_calls",
+                "strace_fsync_calls",
+                "strace_close_calls",
+                "strace_network_calls",
                 "write_seconds",
                 "read_seconds",
                 "barrier_seconds",
