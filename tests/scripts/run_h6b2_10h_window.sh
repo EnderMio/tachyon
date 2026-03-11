@@ -1803,7 +1803,8 @@ run_single_session_benchmark() {
   local bench_log="$2"
   local bench_target_file bench_rc result_line
   local throughput_mib elapsed_seconds transfer_bytes logical_write_bytes read_bytes
-  local write_ops read_ops read_mbps write_mbps read_iops write_iops
+  local write_ops read_ops seq_read_ops rand_read_ops hot_write_ops cold_write_ops
+  local read_mbps write_mbps read_iops write_iops
   local write_p95_us write_p99_us read_p95_us read_p99_us fsync_p95_us fsync_p99_us
   local -a bench_cmd
 
@@ -1865,6 +1866,10 @@ run_single_session_benchmark() {
   logical_write_bytes="$(normalize_uint_token "$(extract_result_token "${result_line}" 'logical_write_bytes')")"
   write_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'write_ops')")"
   read_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'read_ops')")"
+  seq_read_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'seq_read_ops')")"
+  rand_read_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'rand_read_ops')")"
+  hot_write_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'hot_write_ops')")"
+  cold_write_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'cold_write_ops')")"
   write_p95_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'write_p95_us')")"
   write_p99_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'write_p99_us')")"
   read_p95_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'read_p95_us')")"
@@ -1878,6 +1883,10 @@ run_single_session_benchmark() {
      ! [[ "${logical_write_bytes}" =~ ^[0-9]+$ ]] || \
      ! [[ "${write_ops}" =~ ^[0-9]+$ ]] || \
      ! [[ "${read_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${seq_read_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${rand_read_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${hot_write_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${cold_write_ops}" =~ ^[0-9]+$ ]] || \
      ! is_plain_float_token "${write_p95_us}" || \
      ! is_plain_float_token "${write_p99_us}" || \
      ! is_plain_float_token "${read_p95_us}" || \
@@ -1894,10 +1903,10 @@ run_single_session_benchmark() {
   read_iops="$(awk -v ops="${read_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
   write_iops="$(awk -v ops="${write_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
 
-  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s\n' \
+  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s seq_read_ops=%s rand_read_ops=%s hot_write_ops=%s cold_write_ops=%s\n' \
     "${SINGLE_SESSION_BENCH_WORKLOAD}" "${read_mbps}" "${write_mbps}" "${read_iops}" "${write_iops}" \
     "${write_p95_us}" "${write_p99_us}" "${read_p95_us}" "${read_p99_us}" "${fsync_p95_us}" "${fsync_p99_us}" \
-    "${throughput_mib}" "${transfer_bytes}" "${elapsed_seconds}" \
+    "${throughput_mib}" "${transfer_bytes}" "${elapsed_seconds}" "${seq_read_ops}" "${rand_read_ops}" "${hot_write_ops}" "${cold_write_ops}" \
     >> "${bench_log}"
 
   log "round=${ROUND} single_session_bench source=single_session_bench count=1 throughput_mib_per_s=${throughput_mib} read_mbps=${read_mbps} write_mbps=${write_mbps} read_iops=${read_iops} write_iops=${write_iops} write_p99_us=${write_p99_us} read_p99_us=${read_p99_us} fsync_p99_us=${fsync_p99_us}"
