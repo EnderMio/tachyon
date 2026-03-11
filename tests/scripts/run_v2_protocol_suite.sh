@@ -631,7 +631,7 @@ run_invocation() {
 RUN_ID=''
 OUTPUT_ROOT='tests/benchmarks/runs/v2_protocol'
 WARMUP_RUNS=0
-REPEAT=1
+REPEAT=5
 DRY_RUN=0
 SUITES='thesis,w4,real_world,w5'
 W4_MATRIX_PROFILE='single'
