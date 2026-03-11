@@ -33,6 +33,7 @@ Output layout:
   <output-root>/<run-id>/
     protocol_summary.json
     protocol_summary.txt
+    protocol_network_baseline.json
     decision.out
     logs/
     suite_runs/
@@ -237,6 +238,264 @@ utc_now() {
 
 default_run_id() {
   date -u +v2-protocol-%Y%m%dT%H%M%SZ
+}
+
+run_network_baseline_probe() {
+  local phase="$1"
+  local output_json="$2"
+  local stdout_log="$3"
+  local stderr_log="$4"
+  local rc
+
+  log "network_baseline phase=${phase} artifact=${output_json}"
+  python3 - \
+    "${phase}" \
+    "${output_json}" \
+    "${stdout_log}" \
+    "${stderr_log}" \
+    "${RUN_ID}" \
+    "${MODE}" \
+    "${SELECTED_SUITES_CSV}" > "${stdout_log}" 2> "${stderr_log}" <<'PY'
+import json
+import os
+import pathlib
+import socket
+import statistics
+import sys
+import time
+from urllib.parse import urlsplit
+
+
+OBJECT_STORAGE_SUITES = {"thesis", "real_world"}
+PROBE_ATTEMPTS = 4
+CONNECT_TIMEOUT_SECONDS = 1.0
+INTER_ATTEMPT_DELAY_SECONDS = 0.1
+
+
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def round_maybe(value):
+    if value is None:
+        return None
+    return round(float(value), 3)
+
+
+def write_json(path_text: str, payload) -> None:
+    path = pathlib.Path(path_text)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+def normalize_endpoint(raw: str):
+    candidate = raw.strip()
+    if not candidate:
+        return None, None, None, None
+
+    normalized = candidate if "://" in candidate else f"http://{candidate}"
+    parsed = urlsplit(normalized)
+    host = parsed.hostname
+    if parsed.port is not None:
+        port = parsed.port
+    elif parsed.scheme == "https":
+        port = 443
+    else:
+        port = 80
+    return candidate, normalized, host, port
+
+
+phase = sys.argv[1]
+output_json = sys.argv[2]
+stdout_log = sys.argv[3]
+stderr_log = sys.argv[4]
+run_id = sys.argv[5]
+mode = sys.argv[6]
+requested_suites = [token for token in sys.argv[7].split(",") if token]
+applicable_suites = [suite for suite in requested_suites if suite in OBJECT_STORAGE_SUITES]
+
+endpoint_raw = os.environ.get("S3_ENDPOINT", "")
+endpoint_input, normalized_endpoint, host, port = normalize_endpoint(endpoint_raw)
+
+payload = {
+    "artifact_version": 1,
+    "phase": phase,
+    "run_id": run_id,
+    "mode": mode,
+    "requested_suites": requested_suites,
+    "applicable": bool(applicable_suites),
+    "applicable_suites": applicable_suites,
+    "probe_kind": "tcp_connect",
+    "probe_config": {
+        "attempts": PROBE_ATTEMPTS,
+        "connect_timeout_seconds": CONNECT_TIMEOUT_SECONDS,
+        "inter_attempt_delay_seconds": INTER_ATTEMPT_DELAY_SECONDS,
+    },
+    "target": {
+        "source": "S3_ENDPOINT",
+        "endpoint": endpoint_input,
+        "normalized_endpoint": normalized_endpoint,
+        "host": host,
+        "port": port,
+    },
+    "logs": {
+        "stdout": stdout_log,
+        "stderr": stderr_log,
+    },
+    "dns_resolution": {
+        "supported": False,
+        "resolved_addresses": [],
+        "error": None,
+    },
+    "metrics": {
+        "attempt_count": 0,
+        "success_count": 0,
+        "failure_count": 0,
+        "loss_supported": False,
+        "loss_pct": None,
+        "rtt_supported": False,
+        "rtt_min_ms": None,
+        "rtt_avg_ms": None,
+        "rtt_max_ms": None,
+        "rtt_stddev_ms": None,
+    },
+    "attempts": [],
+    "status": "unsupported",
+    "unsupported_reason": None,
+    "started_at_utc": utc_now(),
+    "ended_at_utc": None,
+}
+
+print(
+    f"[network_baseline] phase={phase} requested_suites={','.join(requested_suites) or 'none'} "
+    f"applicable_suites={','.join(applicable_suites) or 'none'}"
+)
+
+try:
+    if not applicable_suites:
+        payload["status"] = "not_applicable"
+        payload["unsupported_reason"] = "suites_without_object_storage"
+    elif not endpoint_raw.strip():
+        payload["status"] = "unsupported"
+        payload["unsupported_reason"] = "missing_s3_endpoint"
+        print(f"[network_baseline] phase={phase} status=unsupported reason=missing_s3_endpoint")
+    elif not host:
+        payload["status"] = "unsupported"
+        payload["unsupported_reason"] = "missing_target_host"
+        print(f"[network_baseline] phase={phase} status=unsupported reason=missing_target_host")
+    else:
+        try:
+            resolved = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            payload["status"] = "unsupported"
+            payload["unsupported_reason"] = "dns_resolution_failed"
+            payload["dns_resolution"]["error"] = f"{type(exc).__name__}: {exc}"
+            print(
+                f"[network_baseline] phase={phase} status=unsupported reason=dns_resolution_failed "
+                f"detail={type(exc).__name__}:{exc}",
+                file=sys.stderr,
+            )
+        else:
+            addresses = sorted({entry[4][0] for entry in resolved if entry[4]})
+            payload["dns_resolution"].update(
+                {
+                    "supported": True,
+                    "resolved_addresses": addresses,
+                }
+            )
+
+            rtts = []
+            attempt_results = []
+            success_count = 0
+            failure_count = 0
+
+            for attempt_index in range(1, PROBE_ATTEMPTS + 1):
+                started = time.perf_counter()
+                try:
+                    with socket.create_connection((host, port), timeout=CONNECT_TIMEOUT_SECONDS) as sock:
+                        peer = sock.getpeername()
+                    elapsed_ms = round_maybe((time.perf_counter() - started) * 1000.0)
+                    success_count += 1
+                    rtts.append(elapsed_ms)
+                    peer_host = peer[0] if isinstance(peer, tuple) and peer else str(peer)
+                    attempt_results.append(
+                        {
+                            "sequence": attempt_index,
+                            "status": "ok",
+                            "rtt_ms": elapsed_ms,
+                            "peer": peer_host,
+                            "error": None,
+                        }
+                    )
+                    print(
+                        f"[network_baseline] phase={phase} attempt={attempt_index}/{PROBE_ATTEMPTS} "
+                        f"status=ok host={host} port={port} rtt_ms={elapsed_ms:.3f}"
+                    )
+                except OSError as exc:
+                    failure_count += 1
+                    attempt_results.append(
+                        {
+                            "sequence": attempt_index,
+                            "status": "error",
+                            "rtt_ms": None,
+                            "peer": None,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                    print(
+                        f"[network_baseline] phase={phase} attempt={attempt_index}/{PROBE_ATTEMPTS} "
+                        f"status=error host={host} port={port} error={type(exc).__name__}:{exc}",
+                        file=sys.stderr,
+                    )
+
+                if attempt_index < PROBE_ATTEMPTS:
+                    time.sleep(INTER_ATTEMPT_DELAY_SECONDS)
+
+            metrics = {
+                "attempt_count": PROBE_ATTEMPTS,
+                "success_count": success_count,
+                "failure_count": failure_count,
+                "loss_supported": True,
+                "loss_pct": round_maybe((failure_count / PROBE_ATTEMPTS) * 100.0),
+                "rtt_supported": success_count > 0,
+                "rtt_min_ms": round_maybe(min(rtts)) if rtts else None,
+                "rtt_avg_ms": round_maybe(sum(rtts) / len(rtts)) if rtts else None,
+                "rtt_max_ms": round_maybe(max(rtts)) if rtts else None,
+                "rtt_stddev_ms": round_maybe(statistics.pstdev(rtts)) if len(rtts) > 1 else 0.0 if rtts else None,
+            }
+            payload["metrics"] = metrics
+            payload["attempts"] = attempt_results
+
+            if success_count == PROBE_ATTEMPTS:
+                payload["status"] = "measured"
+            elif success_count > 0:
+                payload["status"] = "degraded"
+            else:
+                payload["status"] = "partial"
+                payload["unsupported_reason"] = "rtt_unsupported_no_successful_connects"
+
+            print(
+                f"[network_baseline] phase={phase} status={payload['status']} host={host} port={port} "
+                f"loss_pct={metrics['loss_pct']} rtt_avg_ms={metrics['rtt_avg_ms']}"
+            )
+except Exception as exc:
+    payload["status"] = "unsupported"
+    payload["unsupported_reason"] = "unexpected_probe_error"
+    payload["error"] = f"{type(exc).__name__}: {exc}"
+    print(
+        f"[network_baseline] phase={phase} status=unsupported reason=unexpected_probe_error "
+        f"detail={type(exc).__name__}:{exc}",
+        file=sys.stderr,
+    )
+finally:
+    payload["ended_at_utc"] = utc_now()
+    write_json(output_json, payload)
+PY
+  rc=$?
+
+  if (( rc != 0 )); then
+    fail "failed to capture network baseline phase=${phase} (rc=${rc})"
+  fi
 }
 
 build_sample_metadata() {
@@ -457,6 +716,9 @@ INVOCATIONS_TSV="${RUN_ROOT}/protocol_invocations.tsv"
 SUMMARY_JSON="${RUN_ROOT}/protocol_summary.json"
 SUMMARY_TXT="${RUN_ROOT}/protocol_summary.txt"
 DECISION_OUT="${RUN_ROOT}/decision.out"
+NETWORK_BASELINE_PRE_JSON="${RUN_ROOT}/network_baseline_pre.json"
+NETWORK_BASELINE_POST_JSON="${RUN_ROOT}/network_baseline_post.json"
+NETWORK_BASELINE_JSON="${RUN_ROOT}/protocol_network_baseline.json"
 STARTED_AT_UTC="$(utc_now)"
 MODE='EXECUTION'
 OVERALL_EXIT_CODE=0
@@ -501,6 +763,12 @@ if (( ${#SELECTED_SUITES[@]} == 0 )); then
 fi
 
 SELECTED_SUITES_CSV="$(IFS=,; printf '%s' "${SELECTED_SUITES[*]}")"
+
+run_network_baseline_probe \
+  'pre' \
+  "${NETWORK_BASELINE_PRE_JSON}" \
+  "${PROTOCOL_LOGS_DIR}/network_baseline_pre.stdout.log" \
+  "${PROTOCOL_LOGS_DIR}/network_baseline_pre.stderr.log"
 
 for suite in "${SELECTED_SUITES[@]}"; do
   case "${suite}" in
@@ -643,6 +911,12 @@ for suite in "${SELECTED_SUITES[@]}"; do
   esac
 done
 
+run_network_baseline_probe \
+  'post' \
+  "${NETWORK_BASELINE_POST_JSON}" \
+  "${PROTOCOL_LOGS_DIR}/network_baseline_post.stdout.log" \
+  "${PROTOCOL_LOGS_DIR}/network_baseline_post.stderr.log"
+
 ENDED_AT_UTC="$(utc_now)"
 
 python3 - \
@@ -650,6 +924,9 @@ python3 - \
   "${SUMMARY_JSON}" \
   "${SUMMARY_TXT}" \
   "${DECISION_OUT}" \
+  "${NETWORK_BASELINE_PRE_JSON}" \
+  "${NETWORK_BASELINE_POST_JSON}" \
+  "${NETWORK_BASELINE_JSON}" \
   "${RUN_ID}" \
   "${OUTPUT_ROOT}" \
   "${RUN_ROOT}" \
@@ -675,22 +952,174 @@ def load_json(path_text: str):
     return json.loads(path.read_text())
 
 
+def round_maybe(value):
+    if value is None:
+        return None
+    return round(float(value), 3)
+
+
+def format_metric(value):
+    if value is None:
+        return 'unsupported'
+    return f'{float(value):.3f}'
+
+
+def env_metric(value):
+    if value is None:
+        return 'UNSUPPORTED'
+    return f'{float(value):.3f}'
+
+
+def normalize_probe_payload(probe, phase: str):
+    if probe is not None:
+        return probe
+
+    return {
+        'artifact_version': 1,
+        'phase': phase,
+        'status': 'unsupported',
+        'unsupported_reason': 'missing_phase_artifact',
+        'requested_suites': requested_suites,
+        'applicable': False,
+        'applicable_suites': [],
+        'probe_kind': 'tcp_connect',
+        'probe_config': {},
+        'target': {
+            'source': 'S3_ENDPOINT',
+            'endpoint': None,
+            'normalized_endpoint': None,
+            'host': None,
+            'port': None,
+        },
+        'logs': {
+            'stdout': None,
+            'stderr': None,
+        },
+        'dns_resolution': {
+            'supported': False,
+            'resolved_addresses': [],
+            'error': None,
+        },
+        'metrics': {
+            'attempt_count': 0,
+            'success_count': 0,
+            'failure_count': 0,
+            'loss_supported': False,
+            'loss_pct': None,
+            'rtt_supported': False,
+            'rtt_min_ms': None,
+            'rtt_avg_ms': None,
+            'rtt_max_ms': None,
+            'rtt_stddev_ms': None,
+        },
+        'attempts': [],
+        'started_at_utc': None,
+        'ended_at_utc': None,
+    }
+
+
+def build_network_baseline(pre_probe, post_probe):
+    pre_payload = normalize_probe_payload(pre_probe, 'pre')
+    post_payload = normalize_probe_payload(post_probe, 'post')
+    applicable_suites = sorted(
+        set(pre_payload.get('applicable_suites', []))
+        | set(post_payload.get('applicable_suites', []))
+    )
+
+    target = {}
+    for candidate in (pre_payload.get('target') or {}, post_payload.get('target') or {}):
+        if any(candidate.get(key) is not None for key in ('endpoint', 'normalized_endpoint', 'host', 'port')):
+            target = candidate
+            break
+
+    pre_metrics = pre_payload.get('metrics', {})
+    post_metrics = post_payload.get('metrics', {})
+
+    return {
+        'artifact_version': 1,
+        'requested_suites': requested_suites,
+        'applicable': bool(applicable_suites),
+        'applicable_suites': applicable_suites,
+        'probe_kind': pre_payload.get('probe_kind') or post_payload.get('probe_kind') or 'tcp_connect',
+        'probe_target': {
+            'source': target.get('source'),
+            'endpoint': target.get('endpoint'),
+            'normalized_endpoint': target.get('normalized_endpoint'),
+            'host': target.get('host'),
+            'port': target.get('port'),
+        },
+        'pre': pre_payload,
+        'post': post_payload,
+        'delta': {
+            'loss_pct_delta': (
+                round_maybe(post_metrics.get('loss_pct') - pre_metrics.get('loss_pct'))
+                if pre_metrics.get('loss_pct') is not None and post_metrics.get('loss_pct') is not None
+                else None
+            ),
+            'rtt_avg_ms_delta': (
+                round_maybe(post_metrics.get('rtt_avg_ms') - pre_metrics.get('rtt_avg_ms'))
+                if pre_metrics.get('rtt_avg_ms') is not None and post_metrics.get('rtt_avg_ms') is not None
+                else None
+            ),
+        },
+        'metrics_support': {
+            'pre_loss_supported': bool(pre_metrics.get('loss_supported')),
+            'pre_rtt_supported': bool(pre_metrics.get('rtt_supported')),
+            'post_loss_supported': bool(post_metrics.get('loss_supported')),
+            'post_rtt_supported': bool(post_metrics.get('rtt_supported')),
+        },
+    }
+
+
+def format_probe_phase_summary(probe):
+    metrics = probe.get('metrics', {})
+    reason = probe.get('unsupported_reason') or 'none'
+    return (
+        f"{probe.get('phase')}={probe.get('status')} "
+        f"loss_pct={format_metric(metrics.get('loss_pct'))} "
+        f"rtt_avg_ms={format_metric(metrics.get('rtt_avg_ms'))} "
+        f"reason={reason}"
+    )
+
+
 invocations_path = pathlib.Path(sys.argv[1])
 summary_json_path = pathlib.Path(sys.argv[2])
 summary_txt_path = pathlib.Path(sys.argv[3])
 decision_out_path = pathlib.Path(sys.argv[4])
-protocol_run_id = sys.argv[5]
-output_root = sys.argv[6]
-run_root = pathlib.Path(sys.argv[7])
-mode = sys.argv[8]
-warmup_runs = int(sys.argv[9])
-repeat = int(sys.argv[10])
-started_at = sys.argv[11]
-ended_at = sys.argv[12]
-overall_exit_code = int(sys.argv[13])
-w4_matrix_profile = sys.argv[14]
-requested_suites = [token.strip() for token in sys.argv[15].split(',') if token.strip()]
+network_baseline_pre_json_path = pathlib.Path(sys.argv[5])
+network_baseline_post_json_path = pathlib.Path(sys.argv[6])
+network_baseline_json_path = pathlib.Path(sys.argv[7])
+protocol_run_id = sys.argv[8]
+output_root = sys.argv[9]
+run_root = pathlib.Path(sys.argv[10])
+mode = sys.argv[11]
+warmup_runs = int(sys.argv[12])
+repeat = int(sys.argv[13])
+started_at = sys.argv[14]
+ended_at = sys.argv[15]
+overall_exit_code = int(sys.argv[16])
+w4_matrix_profile = sys.argv[17]
+requested_suites = [token.strip() for token in sys.argv[18].split(',') if token.strip()]
 dry_run = mode == 'DRY_RUN'
+
+network_baseline = build_network_baseline(
+    load_json(str(network_baseline_pre_json_path)),
+    load_json(str(network_baseline_post_json_path)),
+)
+network_baseline_json_path.write_text(json.dumps(network_baseline, indent=2, sort_keys=True) + '\n')
+
+repeat_credibility_hint = {
+    'name': 'repeat_recommendation',
+    'blocking': False,
+    'actual_repeat': repeat,
+    'recommended_min_repeat': 5,
+    'status': 'recommended_floor_met' if repeat >= 5 else 'recommended_floor_unmet',
+    'message': (
+        'repeat>=5 recommendation satisfied'
+        if repeat >= 5
+        else 'repeat>=5 recommended for higher confidence; informational only'
+    ),
+}
 
 rows = []
 with invocations_path.open(newline='') as fp:
@@ -843,6 +1272,13 @@ if credibility_ok and all_exit_codes_zero:
     status = 'DRY_RUN_READY' if mode == 'DRY_RUN' else 'SUCCESS'
 
 payload = {
+    'artifacts': {
+        'decision_out': str(decision_out_path),
+        'invocations_tsv': str(invocations_path),
+        'protocol_network_baseline_json': str(network_baseline_json_path),
+        'summary_json': str(summary_json_path),
+        'summary_txt': str(summary_txt_path),
+    },
     'protocol': {
         'name': 'v2_protocol_suite',
         'run_id': protocol_run_id,
@@ -867,6 +1303,8 @@ payload = {
         'w4_expected_sample_count_match': w4_sample_count_ok,
         'credibility_ok': credibility_ok,
     },
+    'credibility_hints': [repeat_credibility_hint],
+    'network_baseline': network_baseline,
     'suite_rollups': suite_rollups,
 }
 
@@ -882,6 +1320,21 @@ lines = [
         f"modes_match={int(all_modes_match)} "
         f"output_dirs_match={int(all_output_dirs_match)} "
         f"w4_sample_count_match={int(w4_sample_count_ok)}"
+    ),
+    (
+        '[network_baseline] '
+        f"applicable={int(network_baseline['applicable'])} "
+        f"target={(network_baseline['probe_target'].get('host') or 'UNSET')}:{network_baseline['probe_target'].get('port') or 'UNSET'} "
+        f"artifact={network_baseline_json_path} "
+        f"{format_probe_phase_summary(network_baseline['pre'])} "
+        f"{format_probe_phase_summary(network_baseline['post'])}"
+    ),
+    (
+        '[hint] '
+        f"name={repeat_credibility_hint['name']} "
+        f"status={repeat_credibility_hint['status']} "
+        f"blocking={int(repeat_credibility_hint['blocking'])} "
+        f"actual_repeat={repeat} recommended_min_repeat={repeat_credibility_hint['recommended_min_repeat']}"
     ),
 ]
 
@@ -918,10 +1371,24 @@ decision_lines = [
     f'V2_PROTOCOL_RUN_ROOT={run_root}',
     f'V2_PROTOCOL_SUMMARY_JSON={summary_json_path}',
     f'V2_PROTOCOL_SUMMARY_TXT={summary_txt_path}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_JSON={network_baseline_json_path}',
     f'V2_PROTOCOL_WARMUP_RUNS={warmup_runs}',
     f'V2_PROTOCOL_REPEAT={repeat}',
+    f'V2_PROTOCOL_REPEAT_CREDIBILITY_HINT={repeat_credibility_hint["status"]}',
     f'V2_PROTOCOL_REQUESTED_SUITES={",".join(requested_suites)}',
     f'V2_PROTOCOL_W4_MATRIX_PROFILE={w4_matrix_profile}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_APPLICABLE={int(network_baseline["applicable"])}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_APPLICABLE_SUITES={",".join(network_baseline["applicable_suites"]) or "NONE"}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_TARGET_HOST={network_baseline["probe_target"].get("host") or "UNSET"}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_TARGET_PORT={network_baseline["probe_target"].get("port") or "UNSET"}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_PRE_STATUS={network_baseline["pre"].get("status")}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_PRE_LOSS_PCT={env_metric(network_baseline["pre"].get("metrics", {}).get("loss_pct"))}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_PRE_RTT_AVG_MS={env_metric(network_baseline["pre"].get("metrics", {}).get("rtt_avg_ms"))}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_PRE_REASON={network_baseline["pre"].get("unsupported_reason") or "NONE"}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_POST_STATUS={network_baseline["post"].get("status")}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_POST_LOSS_PCT={env_metric(network_baseline["post"].get("metrics", {}).get("loss_pct"))}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_POST_RTT_AVG_MS={env_metric(network_baseline["post"].get("metrics", {}).get("rtt_avg_ms"))}',
+    f'V2_PROTOCOL_NETWORK_BASELINE_POST_REASON={network_baseline["post"].get("unsupported_reason") or "NONE"}',
     f'V2_PROTOCOL_ALL_EXIT_CODES_ZERO={int(all_exit_codes_zero)}',
     f'V2_PROTOCOL_ALL_REQUIRED_ARTIFACTS_PRESENT={int(all_artifacts_present)}',
     f'V2_PROTOCOL_ALL_MANIFEST_RUN_IDS_MATCH={int(all_run_ids_match)}',
