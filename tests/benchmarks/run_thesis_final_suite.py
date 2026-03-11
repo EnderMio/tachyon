@@ -1762,6 +1762,7 @@ def run_single(
     fsync_interval_ops: int,
     skip_final_fsync: bool,
     capture_strace_summary: bool,
+    cleanup_targets: bool,
     logs_dir: pathlib.Path,
     trace_path: Optional[pathlib.Path] = None,
     golden_path: Optional[pathlib.Path] = None,
@@ -2023,6 +2024,8 @@ def run_single(
     finally:
         if worker_proc is not None:
             stop_worker(worker_proc)
+        if cleanup_targets:
+            remove_if_exists(path)
 
 
 def build_dry_run_rows(
@@ -2419,6 +2422,11 @@ def parse_args() -> argparse.Namespace:
         help="Capture application-side syscall summary via `strace -f -c` and store it as a sidecar log/metric.",
     )
     parser.add_argument(
+        "--cleanup-targets",
+        action="store_true",
+        help="Delete each case target file after the case completes to avoid accumulating files in /tmp or /dev/shm.",
+    )
+    parser.add_argument(
         "--trace-path",
         help=(
             "Optional W3 trace replay input path. When omitted and `w3_cfitsio_trace` is selected, "
@@ -2586,6 +2594,7 @@ def main() -> int:
                                 fsync_interval_ops=resolved_fsync_interval_ops,
                                 skip_final_fsync=args.skip_final_fsync,
                                 capture_strace_summary=args.capture_strace_summary,
+                                cleanup_targets=args.cleanup_targets,
                                 logs_dir=artifacts.logs_dir,
                                 trace_path=trace_path,
                                 golden_path=golden_path,
