@@ -25,7 +25,7 @@ Options:
   --warmup <n>               Alias for --warmup-runs.
   --repeat <n>               Measured repeat count shared by thesis/real-world; W4 is wrapped externally.
   --dry-run                  Use each suite's dry-run mode.
-  --suites <csv>             Subset of suites: thesis,w4,real_world.
+  --suites <csv>             Subset of suites: thesis,w4,real_world,w5.
   --w4-matrix-profile <id>   W4 matrix profile: single,w4_create_v2,w4_update_v2,w4_smoke.
   --help                     Show this message.
 
@@ -374,7 +374,7 @@ OUTPUT_ROOT='tests/benchmarks/runs/v2_protocol'
 WARMUP_RUNS=0
 REPEAT=1
 DRY_RUN=0
-SUITES='thesis,w4,real_world'
+SUITES='thesis,w4,real_world,w5'
 W4_MATRIX_PROFILE='single'
 
 while [[ $# -gt 0 ]]; do
@@ -444,6 +444,7 @@ fi
 THESIS_RUNNER='tests/benchmarks/run_thesis_final_suite.py'
 W4_RUNNER='tests/benchmarks/run_cfitsio_suite.py'
 REAL_WORLD_RUNNER='tests/benchmarks/run_fits_real_world_suite.py'
+W5_RUNNER='tests/scripts/run_w5_ke7_matrix.sh'
 CLEANUP_TARGETS_FLAG='--cleanup-targets'
 
 OUTPUT_ROOT="$(resolve_path "${OUTPUT_ROOT}")"
@@ -478,7 +479,7 @@ for raw_suite in "${REQUESTED_SUITES[@]}"; do
   suite="${raw_suite//[[:space:]]/}"
   [[ -n "${suite}" ]] || continue
   case "${suite}" in
-    thesis|w4|real_world)
+    thesis|w4|real_world|w5)
       for selected_suite in "${SELECTED_SUITES[@]}"; do
         if [[ "${selected_suite}" == "${suite}" ]]; then
           suite_seen=1
@@ -610,6 +611,35 @@ for suite in "${SELECTED_SUITES[@]}"; do
         "${real_world_output_dir}/results.csv" \
         "${real_world_cmd[@]}"
       ;;
+    w5)
+      w5_output_dir="${SUITE_RUNS_DIR}/w5"
+      mkdir -p "${w5_output_dir}"
+      w5_cmd=(
+        env
+        "W5_KE7_RUN_ID=${RUN_ID}"
+        "W5_KE7_MATRIX_ROOT=${w5_output_dir}"
+        "W5_KE7_INDEX_FILE=${w5_output_dir}/matrix_summary.tsv"
+      )
+      if (( DRY_RUN == 1 )); then
+        w5_cmd+=("W5_KE7_DRY_RUN=1")
+      fi
+      w5_cmd+=(bash "${W5_RUNNER}")
+      run_invocation \
+        'w5' \
+        'matrix' \
+        'suite' \
+        '0' \
+        '0' \
+        'steady' \
+        'wrapper_matrix_runner' \
+        "${w5_output_dir}" \
+        "${w5_output_dir}/matrix_summary.json" \
+        "${w5_output_dir}/manifest.json" \
+        "${w5_output_dir}/decision.out" \
+        "${w5_output_dir}/status.env" \
+        "${w5_output_dir}/matrix_summary.tsv" \
+        "${w5_cmd[@]}"
+      ;;
   esac
 done
 
@@ -690,7 +720,7 @@ for suite in requested_suites:
     suite_output_dirs_ok = True
 
     expected_invocation_count = 1
-    expected_aggregate = suite in {'thesis', 'real_world'}
+    expected_aggregate = suite in {'thesis', 'real_world', 'w5'}
     if suite == 'w4':
         expected_invocation_count = warmup_runs + repeat
         w4_sample_count_ok = len(invocations) == expected_invocation_count
@@ -761,13 +791,14 @@ for suite in requested_suites:
     all_exit_codes_zero = all_exit_codes_zero and suite_exit_codes_ok
 
     native_protocol = suite in {'thesis', 'real_world'}
+    protocol_adapter = 'runner_native_protocol' if native_protocol else ('wrapper_matrix_runner' if suite == 'w5' else 'wrapper_sample_loop')
     suite_rollups.append(
         {
             'suite': suite,
             'expected_invocation_count': expected_invocation_count,
             'actual_invocation_count': len(invocations),
             'native_protocol_support': native_protocol,
-            'protocol_adapter': 'runner_native_protocol' if native_protocol else 'wrapper_sample_loop',
+            'protocol_adapter': protocol_adapter,
             'protocol_contract': {
                 'run_id': protocol_run_id,
                 'output_root': output_root,
