@@ -1416,7 +1416,7 @@ compute_tail_latency_drift_summary() {
 }
 
 build_mechanism_consistency_summary() {
-  local -a issues
+  local -a issues=()
 
   if [[ "${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SAMPLES}" =~ ^[0-9]+$ && "${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_NONZERO_SAMPLES}" =~ ^[0-9]+$ ]] && (( MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_NONZERO_SAMPLES > MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SAMPLES )); then
     issues+=("queue_depth_nonzero_gt_samples")
