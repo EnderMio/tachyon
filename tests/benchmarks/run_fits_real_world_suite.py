@@ -426,6 +426,12 @@ def remove_if_exists(path: str) -> None:
         pass
 
 
+def cleanup_case_targets(paths: CasePaths) -> None:
+    remove_if_exists(paths.baseline_source_path)
+    remove_if_exists(paths.target_source_path)
+    remove_if_exists(paths.target_transformed_path)
+
+
 def normalize_maxrss_kib(value: int) -> int:
     if sys.platform == "darwin":
         return int(value / 1024)
@@ -1518,6 +1524,7 @@ def write_manifest(
             "bench_entry": "tests/benchmarks/fits_real_world_bench.cpp",
             "capture_strace_summary": args.capture_strace_summary,
             "capture_strace_detail": args.capture_strace_detail,
+            "cleanup_targets": args.cleanup_targets,
             "target_root": args.target_root,
             "dry_run": args.dry_run,
             "warmup_runs": args.warmup_runs,
@@ -1580,6 +1587,7 @@ def run_single(
     capture_strace_detail: bool,
     logs_dir: pathlib.Path,
     target_root: Optional[str],
+    cleanup_targets: bool = False,
     sample: Optional[ProtocolSample] = None,
 ) -> ResultRow:
     timestamp = utc_iso()
@@ -1798,6 +1806,8 @@ def run_single(
             )
         except Exception as exc:  # pylint: disable=broad-except
             write_case_log(stderr_log, f"failed to write metrics.json: {exc}\n")
+        if cleanup_targets:
+            cleanup_case_targets(paths)
     return row
 
 
@@ -1949,6 +1959,14 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--cleanup-targets",
+        action="store_true",
+        help=(
+            "Delete baseline/source/transformed FITS targets after each case finishes "
+            "to avoid accumulating large protocol artifacts."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Create the run artifact contract without executing the benchmark binary or tachyon_worker.",
@@ -2017,6 +2035,7 @@ def main() -> int:
                 f"warmup_runs={args.warmup_runs}",
                 f"repeat={args.repeat}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
+                f"cleanup_targets={int(args.cleanup_targets)}",
                 f"width={args.width}",
                 f"height={args.height}",
                 f"flush_interval_rows={args.flush_interval_rows}",
@@ -2107,6 +2126,7 @@ def main() -> int:
                                 capture_strace_detail=args.capture_strace_detail,
                                 logs_dir=artifacts.logs_dir,
                                 target_root=args.target_root,
+                                cleanup_targets=args.cleanup_targets,
                                 sample=sample,
                             )
                             apply_protocol_sample(row, sample)
