@@ -24,7 +24,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 W3_CFITSIO_TRACE_WORKLOAD = "w3_cfitsio_trace"
 WORKLOADS = ("sequential", "random64k", "mixed", W3_CFITSIO_TRACE_WORKLOAD)
-BACKENDS = ("native_posix", "ramfs_direct", "shm_only", "tachyon")
+SUPPORTED_BACKENDS = ("native_posix", "ramfs_direct", "shm_only", "tachyon")
+DEFAULT_BACKENDS = ("native_posix", "shm_only", "tachyon")
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
 DEFAULT_W3_TRACE_PATH = pathlib.Path("tests/benchmarks/w3_cfitsio_trace_smoke.txt")
 DEFAULT_W3_GOLDEN_PATH = pathlib.Path("tests/benchmarks/w3_cfitsio_trace_golden.bin")
@@ -1707,9 +1708,9 @@ def parse_backends(raw: str) -> List[str]:
         backend = token.strip()
         if not backend:
             continue
-        if backend not in BACKENDS:
+        if backend not in SUPPORTED_BACKENDS:
             raise argparse.ArgumentTypeError(
-                f"Unsupported backend '{backend}'. Expected one of: {', '.join(BACKENDS)}"
+                f"Unsupported backend '{backend}'. Expected one of: {', '.join(SUPPORTED_BACKENDS)}"
             )
         if backend not in seen:
             selected.append(backend)
@@ -2408,7 +2409,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--backends",
         type=parse_backends,
-        default=list(BACKENDS),
+        default=list(DEFAULT_BACKENDS),
         help="Comma-separated backend list to run. Defaults to all thesis backends.",
     )
     parser.add_argument(
