@@ -52,9 +52,13 @@ RUSAGE_FIELD_NAMES = (
     "involuntary_ctx_switches",
 )
 
-STRACE_CATEGORY_NAMES = ("open", "read", "write", "seek", "fsync", "close")
+STRACE_CATEGORY_NAMES = ("open", "read", "write", "seek", "fsync", "close", "network")
 STRACE_CATEGORY_FIELD_NAMES = tuple(
     f"strace_{category}_calls" for category in STRACE_CATEGORY_NAMES
+)
+NETWORK_EVIDENCE_FIELD_NAMES = (
+    "worker_network_request_calls",
+    "worker_network_upload_bytes",
 )
 WORKER_ARTIFACT_FIELD_NAMES = (
     "flush_trigger_reason",
@@ -233,6 +237,7 @@ class ResultRow:
     strace_seek_calls: Optional[int]
     strace_fsync_calls: Optional[int]
     strace_close_calls: Optional[int]
+    strace_network_calls: Optional[int]
     status: str
     error: str
     app_user_cpu_seconds: Optional[float] = None
@@ -245,6 +250,8 @@ class ResultRow:
     worker_maxrss_kib: Optional[int] = None
     worker_voluntary_ctx_switches: Optional[int] = None
     worker_involuntary_ctx_switches: Optional[int] = None
+    worker_network_request_calls: Optional[int] = None
+    worker_network_upload_bytes: Optional[int] = None
     flush_trigger_reason: Optional[str] = None
     object_putobject_calls: Optional[int] = None
     object_multipart_create_calls: Optional[int] = None
@@ -1408,6 +1415,20 @@ def apply_process_rusage(
     return row
 
 
+def finalize_network_evidence_row(row: ResultRow) -> ResultRow:
+    request_fields = (
+        row.object_putobject_calls,
+        row.object_multipart_create_calls,
+        row.object_upload_part_calls,
+        row.object_complete_multipart_calls,
+        row.object_abort_multipart_calls,
+    )
+    if any(value is not None for value in request_fields):
+        row.worker_network_request_calls = sum(int(value or 0) for value in request_fields)
+    row.worker_network_upload_bytes = row.upload_bytes
+    return row
+
+
 def wait_process_with_rusage(proc: subprocess.Popen) -> tuple[int, Optional[ProcessRusage]]:
     if hasattr(os, "wait4"):
         while True:
@@ -1517,6 +1538,7 @@ def result_columns() -> List[str]:
         "strace_total_calls",
         "strace_total_errors",
         *STRACE_CATEGORY_FIELD_NAMES,
+        *NETWORK_EVIDENCE_FIELD_NAMES,
         *WORKER_ARTIFACT_FIELD_NAMES,
         "status",
         "error",
@@ -1581,6 +1603,9 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_seek_calls is None else str(row.strace_seek_calls),
         "" if row.strace_fsync_calls is None else str(row.strace_fsync_calls),
         "" if row.strace_close_calls is None else str(row.strace_close_calls),
+        "" if row.strace_network_calls is None else str(row.strace_network_calls),
+        "" if row.worker_network_request_calls is None else str(row.worker_network_request_calls),
+        "" if row.worker_network_upload_bytes is None else str(row.worker_network_upload_bytes),
         "" if row.flush_trigger_reason is None else row.flush_trigger_reason,
         "" if row.object_putobject_calls is None else str(row.object_putobject_calls),
         ""
@@ -1962,6 +1987,7 @@ def run_single(
         if row is not None:
             apply_cfitsio_event_artifact_metrics(row, event_artifact_metrics)
             apply_worker_artifact_metrics(row, worker_artifact_metrics)
+            finalize_network_evidence_row(row)
             finalize_barrier_semantics(row)
         write_json(
             metrics_log,
@@ -1996,6 +2022,7 @@ def run_single(
                 **({field: (None if row is None else getattr(row, field)) for field in BARRIER_OBJECT_RESULT_FIELDS}),
                 **strace_summary_fields(strace_summary),
                 "strace_summary": strace_summary,
+                **{field: (None if row is None else getattr(row, field)) for field in NETWORK_EVIDENCE_FIELD_NAMES},
                 **process_rusage_fields("app", app_rusage),
                 **process_rusage_fields("worker", worker_rusage),
             },
