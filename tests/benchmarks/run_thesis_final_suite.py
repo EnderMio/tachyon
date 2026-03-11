@@ -41,6 +41,11 @@ STRACE_CATEGORY_SYSCALLS = {
     "strace_seek_calls": ("lseek", "_llseek"),
     "strace_fsync_calls": ("fsync", "fdatasync"),
     "strace_close_calls": ("close", "close_range"),
+    "strace_network_calls": (
+        "socket", "socketpair", "connect", "accept", "accept4",
+        "bind", "listen", "sendto", "sendmsg", "sendmmsg",
+        "recvfrom", "recvmsg", "recvmmsg", "shutdown",
+    ),
 }
 STRACE_CATEGORY_FIELDS = tuple(STRACE_CATEGORY_SYSCALLS.keys())
 STRACE_RESULT_FIELDS = (
@@ -64,6 +69,10 @@ RUSAGE_RESULT_FIELDS = (
     "app_system_cpu_seconds",
     "worker_user_cpu_seconds",
     "worker_system_cpu_seconds",
+)
+NETWORK_EVIDENCE_RESULT_FIELDS = (
+    "worker_network_request_calls",
+    "worker_network_upload_bytes",
 )
 TRACE_REPLAY_STRING_FIELDS = ("trace_replay_status", "trace_path", "golden_path")
 TRACE_REPLAY_NUMERIC_FIELDS = tuple(
@@ -208,6 +217,8 @@ class ResultRow:
     app_system_cpu_seconds: Optional[float] = None
     worker_user_cpu_seconds: Optional[float] = None
     worker_system_cpu_seconds: Optional[float] = None
+    worker_network_request_calls: Optional[int] = None
+    worker_network_upload_bytes: Optional[int] = None
     trace_replay_status: Optional[str] = None
     trace_path: Optional[str] = None
     golden_path: Optional[str] = None
@@ -824,6 +835,20 @@ def apply_process_rusage(
         setattr(row, key, value)
     for key, value in process_rusage_fields("worker", worker_rusage).items():
         setattr(row, key, value)
+    return row
+
+
+def finalize_network_evidence_row(row: ResultRow) -> ResultRow:
+    request_fields = (
+        row.object_putobject_calls,
+        row.object_multipart_create_calls,
+        row.object_upload_part_calls,
+        row.object_complete_multipart_calls,
+        row.object_abort_multipart_calls,
+    )
+    if any(value is not None for value in request_fields):
+        row.worker_network_request_calls = sum(int(value or 0) for value in request_fields)
+    row.worker_network_upload_bytes = row.upload_bytes
     return row
 
 
@@ -1910,6 +1935,7 @@ def run_single(
             worker_rusage = stop_worker_with_rusage(worker_proc)
             worker_proc = None
         apply_process_rusage(row, app_rusage, worker_rusage)
+        finalize_network_evidence_row(row)
 
         if row.status == "ok" and backend == "tachyon":
             barrier_metrics = verify_tachyon_object_barrier(repo_root, path)
@@ -1941,6 +1967,7 @@ def run_single(
                 **strace_result_values(strace_summary),
                 **process_rusage_fields("app", app_rusage),
                 **process_rusage_fields("worker", worker_rusage),
+                **{field: getattr(row, field) for field in NETWORK_EVIDENCE_RESULT_FIELDS},
                 **{field: getattr(row, field) for field in TRACE_REPLAY_RESULT_FIELDS},
                 **{field: getattr(row, field) for field in BARRIER_OBJECT_RESULT_FIELDS},
             },
@@ -2042,6 +2069,7 @@ def result_columns() -> List[str]:
         "final_fsync_enabled",
         *STRACE_RESULT_FIELDS,
         *RUSAGE_RESULT_FIELDS,
+        *NETWORK_EVIDENCE_RESULT_FIELDS,
         *TRACE_REPLAY_RESULT_FIELDS,
         "write_seconds",
         "read_seconds",
@@ -2143,6 +2171,8 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.app_system_cpu_seconds is None else f"{row.app_system_cpu_seconds:.6f}",
         "" if row.worker_user_cpu_seconds is None else f"{row.worker_user_cpu_seconds:.6f}",
         "" if row.worker_system_cpu_seconds is None else f"{row.worker_system_cpu_seconds:.6f}",
+        "" if row.worker_network_request_calls is None else str(row.worker_network_request_calls),
+        "" if row.worker_network_upload_bytes is None else str(row.worker_network_upload_bytes),
         "" if row.trace_replay_status is None else row.trace_replay_status,
         "" if row.trace_path is None else row.trace_path,
         "" if row.golden_path is None else row.golden_path,
