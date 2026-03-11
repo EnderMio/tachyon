@@ -43,9 +43,18 @@ STRACE_CATEGORY_SYSCALLS = {
     "strace_close_calls": ("close", "close_range"),
     "strace_network_calls": (
         "socket", "socketpair", "connect", "accept", "accept4",
-        "bind", "listen", "sendto", "sendmsg", "sendmmsg",
-        "recvfrom", "recvmsg", "recvmmsg", "shutdown",
+        "bind", "listen", "send", "sendto", "sendmsg", "sendmmsg",
+        "recv", "recvfrom", "recvmsg", "recvmmsg",
+        "poll", "ppoll", "select", "pselect6", "epoll_wait", "epoll_pwait", "epoll_pwait2",
+        "shutdown", "getsockopt", "setsockopt", "getsockname", "getpeername",
     ),
+    "strace_network_socket_calls": ("socket", "socketpair"),
+    "strace_network_connect_calls": ("connect",),
+    "strace_network_accept_calls": ("accept", "accept4"),
+    "strace_network_send_calls": ("send", "sendto", "sendmsg", "sendmmsg"),
+    "strace_network_recv_calls": ("recv", "recvfrom", "recvmsg", "recvmmsg"),
+    "strace_network_poll_calls": ("poll", "ppoll", "select", "pselect6", "epoll_wait", "epoll_pwait", "epoll_pwait2"),
+    "strace_network_control_calls": ("bind", "listen", "shutdown", "getsockopt", "setsockopt", "getsockname", "getpeername"),
 }
 STRACE_CATEGORY_FIELDS = tuple(STRACE_CATEGORY_SYSCALLS.keys())
 STRACE_RESULT_FIELDS = (
@@ -73,6 +82,16 @@ RUSAGE_RESULT_FIELDS = (
 NETWORK_EVIDENCE_RESULT_FIELDS = (
     "worker_network_request_calls",
     "worker_network_upload_bytes",
+    "worker_network_upload_request_calls",
+    "worker_network_download_request_calls",
+    "worker_network_download_bytes",
+)
+WORKER_NETWORK_UPLOAD_REQUEST_FIELDS = (
+    "object_putobject_calls",
+    "object_multipart_create_calls",
+    "object_upload_part_calls",
+    "object_complete_multipart_calls",
+    "object_abort_multipart_calls",
 )
 TRACE_REPLAY_STRING_FIELDS = ("trace_replay_status", "trace_path", "golden_path")
 TRACE_REPLAY_NUMERIC_FIELDS = tuple(
@@ -213,12 +232,23 @@ class ResultRow:
     strace_seek_calls: Optional[int] = None
     strace_fsync_calls: Optional[int] = None
     strace_close_calls: Optional[int] = None
+    strace_network_calls: Optional[int] = None
+    strace_network_socket_calls: Optional[int] = None
+    strace_network_connect_calls: Optional[int] = None
+    strace_network_accept_calls: Optional[int] = None
+    strace_network_send_calls: Optional[int] = None
+    strace_network_recv_calls: Optional[int] = None
+    strace_network_poll_calls: Optional[int] = None
+    strace_network_control_calls: Optional[int] = None
     app_user_cpu_seconds: Optional[float] = None
     app_system_cpu_seconds: Optional[float] = None
     worker_user_cpu_seconds: Optional[float] = None
     worker_system_cpu_seconds: Optional[float] = None
     worker_network_request_calls: Optional[int] = None
     worker_network_upload_bytes: Optional[int] = None
+    worker_network_upload_request_calls: Optional[int] = None
+    worker_network_download_request_calls: Optional[int] = None
+    worker_network_download_bytes: Optional[int] = None
     trace_replay_status: Optional[str] = None
     trace_path: Optional[str] = None
     golden_path: Optional[str] = None
@@ -839,16 +869,16 @@ def apply_process_rusage(
 
 
 def finalize_network_evidence_row(row: ResultRow) -> ResultRow:
-    request_fields = (
-        row.object_putobject_calls,
-        row.object_multipart_create_calls,
-        row.object_upload_part_calls,
-        row.object_complete_multipart_calls,
-        row.object_abort_multipart_calls,
-    )
-    if any(value is not None for value in request_fields):
-        row.worker_network_request_calls = sum(int(value or 0) for value in request_fields)
+    upload_request_fields = tuple(getattr(row, field) for field in WORKER_NETWORK_UPLOAD_REQUEST_FIELDS)
+    download_request_calls = row.range_get_requests
+    if any(value is not None for value in (*upload_request_fields, download_request_calls)):
+        row.worker_network_upload_request_calls = sum(int(value or 0) for value in upload_request_fields)
+        row.worker_network_download_request_calls = int(download_request_calls or 0)
+        row.worker_network_request_calls = (
+            row.worker_network_upload_request_calls + row.worker_network_download_request_calls
+        )
     row.worker_network_upload_bytes = row.upload_bytes
+    row.worker_network_download_bytes = row.range_get_bytes
     return row
 
 
@@ -1410,7 +1440,7 @@ def parse_strace_summary(path: pathlib.Path) -> Dict[str, Any]:
     if not path.exists():
         return summary
 
-    lines = [line.rstrip("\n") for line in path.read_text().splitlines() if line.strip()]
+    lines = [line.rstrip("\n") for line in path.read_text(errors="replace").splitlines() if line.strip()]
     total_calls: Optional[int] = None
     total_errors: Optional[int] = None
     syscall_counts: Dict[str, int] = {}
@@ -2167,12 +2197,23 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_seek_calls is None else str(row.strace_seek_calls),
         "" if row.strace_fsync_calls is None else str(row.strace_fsync_calls),
         "" if row.strace_close_calls is None else str(row.strace_close_calls),
+        "" if row.strace_network_calls is None else str(row.strace_network_calls),
+        "" if row.strace_network_socket_calls is None else str(row.strace_network_socket_calls),
+        "" if row.strace_network_connect_calls is None else str(row.strace_network_connect_calls),
+        "" if row.strace_network_accept_calls is None else str(row.strace_network_accept_calls),
+        "" if row.strace_network_send_calls is None else str(row.strace_network_send_calls),
+        "" if row.strace_network_recv_calls is None else str(row.strace_network_recv_calls),
+        "" if row.strace_network_poll_calls is None else str(row.strace_network_poll_calls),
+        "" if row.strace_network_control_calls is None else str(row.strace_network_control_calls),
         "" if row.app_user_cpu_seconds is None else f"{row.app_user_cpu_seconds:.6f}",
         "" if row.app_system_cpu_seconds is None else f"{row.app_system_cpu_seconds:.6f}",
         "" if row.worker_user_cpu_seconds is None else f"{row.worker_user_cpu_seconds:.6f}",
         "" if row.worker_system_cpu_seconds is None else f"{row.worker_system_cpu_seconds:.6f}",
         "" if row.worker_network_request_calls is None else str(row.worker_network_request_calls),
         "" if row.worker_network_upload_bytes is None else str(row.worker_network_upload_bytes),
+        "" if row.worker_network_upload_request_calls is None else str(row.worker_network_upload_request_calls),
+        "" if row.worker_network_download_request_calls is None else str(row.worker_network_download_request_calls),
+        "" if row.worker_network_download_bytes is None else str(row.worker_network_download_bytes),
         "" if row.trace_replay_status is None else row.trace_replay_status,
         "" if row.trace_path is None else row.trace_path,
         "" if row.golden_path is None else row.golden_path,
