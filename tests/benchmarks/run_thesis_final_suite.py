@@ -209,6 +209,7 @@ class ResultRow:
     checksum: Optional[int]
     write_ops: Optional[int]
     read_ops: Optional[int]
+    op_count: Optional[int]
     fsync_count: Optional[int]
     write_seconds: Optional[float]
     read_seconds: Optional[float]
@@ -231,6 +232,7 @@ class ResultRow:
     application_write_throughput_mib_per_s: Optional[float] = None
     write_stage_throughput_mib_per_s: Optional[float] = None
     strace_total_calls: Optional[int] = None
+    strace_total_calls_per_million_ops: Optional[float] = None
     strace_total_errors: Optional[int] = None
     strace_capture_status: Optional[str] = None
     strace_open_calls: Optional[int] = None
@@ -896,6 +898,14 @@ def apply_process_rusage(
         setattr(row, key, value)
     for key, value in process_rusage_fields("worker", worker_rusage).items():
         setattr(row, key, value)
+    return row
+
+
+def apply_derived_syscall_density(row: ResultRow) -> ResultRow:
+    if row.strace_total_calls is None or row.op_count is None or row.op_count <= 0:
+        row.strace_total_calls_per_million_ops = None
+        return row
+    row.strace_total_calls_per_million_ops = float(row.strace_total_calls) * 1_000_000.0 / float(row.op_count)
     return row
 
 
@@ -1946,6 +1956,7 @@ def run_single(
                 checksum=int(parsed["checksum"]),
                 write_ops=parse_optional_int(parsed, "write_ops"),
                 read_ops=parse_optional_int(parsed, "read_ops"),
+                op_count=parse_optional_int(parsed, "op_count"),
                 fsync_count=parse_optional_int(parsed, "fsync_count"),
                 write_seconds=(
                     parse_optional_float(parsed, "write_stage_seconds")
@@ -1997,6 +2008,7 @@ def run_single(
             worker_rusage = stop_worker_with_rusage(worker_proc)
             worker_proc = None
         apply_process_rusage(row, app_rusage, worker_rusage)
+        apply_derived_syscall_density(row)
         finalize_network_evidence_row(row)
 
         if row.status == "ok" and backend == "tachyon":
@@ -2085,6 +2097,7 @@ def build_dry_run_rows(
                 checksum=None,
                 write_ops=None,
                 read_ops=None,
+                op_count=None,
                 fsync_count=None,
                 write_seconds=None,
                 read_seconds=None,
@@ -2131,9 +2144,14 @@ def result_columns() -> List[str]:
         "checksum",
         "write_ops",
         "read_ops",
+        "op_count",
         "fsync_count",
         "final_fsync_enabled",
-        *STRACE_RESULT_FIELDS,
+        "strace_capture_status",
+        "strace_total_calls",
+        "strace_total_calls_per_million_ops",
+        "strace_total_errors",
+        *STRACE_CATEGORY_FIELDS,
         *RUSAGE_RESULT_FIELDS,
         *NETWORK_EVIDENCE_RESULT_FIELDS,
         *TRACE_REPLAY_RESULT_FIELDS,
@@ -2222,10 +2240,12 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.checksum is None else str(row.checksum),
         "" if row.write_ops is None else str(row.write_ops),
         "" if row.read_ops is None else str(row.read_ops),
+        "" if row.op_count is None else str(row.op_count),
         "" if row.fsync_count is None else str(row.fsync_count),
         "" if row.final_fsync_enabled is None else str(row.final_fsync_enabled),
         "" if row.strace_capture_status is None else row.strace_capture_status,
         "" if row.strace_total_calls is None else str(row.strace_total_calls),
+        "" if row.strace_total_calls_per_million_ops is None else f"{row.strace_total_calls_per_million_ops:.6f}",
         "" if row.strace_total_errors is None else str(row.strace_total_errors),
         "" if row.strace_open_calls is None else str(row.strace_open_calls),
         "" if row.strace_read_calls is None else str(row.strace_read_calls),
