@@ -1293,6 +1293,11 @@ collect_benchmark_samples() {
       rand_read_ops = "0";
       hot_write_ops = "0";
       cold_write_ops = "0";
+      mixed_read_verify_ok = "0";
+      mixed_read_verify_samples = "0";
+      mixed_read_verify_mismatches = "0";
+      mixed_read_verify_sample_stride = "0";
+      mixed_read_verify_expected_tag_bytes = "0";
       for (i = 1; i <= NF; i++) {
         split($i, kv, "=");
         key = kv[1];
@@ -1311,9 +1316,14 @@ collect_benchmark_samples() {
         else if (key == "rand_read_ops") rand_read_ops = val;
         else if (key == "hot_write_ops") hot_write_ops = val;
         else if (key == "cold_write_ops") cold_write_ops = val;
+        else if (key == "mixed_read_verify_ok") mixed_read_verify_ok = val;
+        else if (key == "mixed_read_verify_samples") mixed_read_verify_samples = val;
+        else if (key == "mixed_read_verify_mismatches") mixed_read_verify_mismatches = val;
+        else if (key == "mixed_read_verify_sample_stride") mixed_read_verify_sample_stride = val;
+        else if (key == "mixed_read_verify_expected_tag_bytes") mixed_read_verify_expected_tag_bytes = val;
       }
       if (read_mbps != "" && write_mbps != "" && read_iops != "" && write_iops != "") {
-        print read_mbps " " write_mbps " " read_iops " " write_iops " " write_p95_us " " write_p99_us " " read_p95_us " " read_p99_us " " fsync_p95_us " " fsync_p99_us " " seq_read_ops " " rand_read_ops " " hot_write_ops " " cold_write_ops;
+        print read_mbps " " write_mbps " " read_iops " " write_iops " " write_p95_us " " write_p99_us " " read_p95_us " " read_p99_us " " fsync_p95_us " " fsync_p99_us " " seq_read_ops " " rand_read_ops " " hot_write_ops " " cold_write_ops " " mixed_read_verify_ok " " mixed_read_verify_samples " " mixed_read_verify_mismatches " " mixed_read_verify_sample_stride " " mixed_read_verify_expected_tag_bytes;
       }
     }
   ' "${stats_file}" "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
@@ -1430,6 +1440,31 @@ sum_from_bench_samples() {
         print 0;
       } else {
         printf "%.0f\n", sum;
+      }
+    }
+  ' "${samples_file}"
+}
+
+max_from_bench_samples() {
+  local samples_file="$1"
+  local column="$2"
+  if [[ ! -s "${samples_file}" ]]; then
+    printf '%s\n' '0'
+    return 0
+  fi
+  awk -v col="${column}" '
+    NF >= col && $col ~ /^[0-9]+([.][0-9]+)?$/ {
+      value = $col + 0;
+      if (!seen || value > max_value) {
+        max_value = value;
+      }
+      seen = 1;
+    }
+    END {
+      if (!seen) {
+        print 0;
+      } else {
+        printf "%.0f\n", max_value;
       }
     }
   ' "${samples_file}"
@@ -1804,6 +1839,8 @@ run_single_session_benchmark() {
   local bench_target_file bench_rc result_line
   local throughput_mib elapsed_seconds transfer_bytes logical_write_bytes read_bytes
   local write_ops read_ops seq_read_ops rand_read_ops hot_write_ops cold_write_ops
+  local mixed_read_verify_ok mixed_read_verify_samples mixed_read_verify_mismatches
+  local mixed_read_verify_sample_stride mixed_read_verify_expected_tag_bytes
   local read_mbps write_mbps read_iops write_iops
   local write_p95_us write_p99_us read_p95_us read_p99_us fsync_p95_us fsync_p99_us
   local -a bench_cmd
@@ -1876,6 +1913,11 @@ run_single_session_benchmark() {
   read_p99_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'read_p99_us')")"
   fsync_p95_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'fsync_p95_us')")"
   fsync_p99_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'fsync_p99_us')")"
+  mixed_read_verify_ok="$(normalize_uint_token "$(extract_result_token "${result_line}" 'mixed_read_verify_ok')")"
+  mixed_read_verify_samples="$(normalize_uint_token "$(extract_result_token "${result_line}" 'mixed_read_verify_samples')")"
+  mixed_read_verify_mismatches="$(normalize_uint_token "$(extract_result_token "${result_line}" 'mixed_read_verify_mismatches')")"
+  mixed_read_verify_sample_stride="$(normalize_uint_token "$(extract_result_token "${result_line}" 'mixed_read_verify_sample_stride')")"
+  mixed_read_verify_expected_tag_bytes="$(normalize_uint_token "$(extract_result_token "${result_line}" 'mixed_read_verify_expected_tag_bytes')")"
 
   if ! is_plain_float_token "${throughput_mib}" || \
      ! is_plain_float_token "${elapsed_seconds}" || \
@@ -1887,6 +1929,11 @@ run_single_session_benchmark() {
      ! [[ "${rand_read_ops}" =~ ^[0-9]+$ ]] || \
      ! [[ "${hot_write_ops}" =~ ^[0-9]+$ ]] || \
      ! [[ "${cold_write_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${mixed_read_verify_ok}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${mixed_read_verify_samples}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${mixed_read_verify_mismatches}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${mixed_read_verify_sample_stride}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${mixed_read_verify_expected_tag_bytes}" =~ ^[0-9]+$ ]] || \
      ! is_plain_float_token "${write_p95_us}" || \
      ! is_plain_float_token "${write_p99_us}" || \
      ! is_plain_float_token "${read_p95_us}" || \
@@ -1903,10 +1950,11 @@ run_single_session_benchmark() {
   read_iops="$(awk -v ops="${read_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
   write_iops="$(awk -v ops="${write_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
 
-  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s seq_read_ops=%s rand_read_ops=%s hot_write_ops=%s cold_write_ops=%s\n' \
+  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s seq_read_ops=%s rand_read_ops=%s hot_write_ops=%s cold_write_ops=%s mixed_read_verify_ok=%s mixed_read_verify_samples=%s mixed_read_verify_mismatches=%s mixed_read_verify_sample_stride=%s mixed_read_verify_expected_tag_bytes=%s\n' \
     "${SINGLE_SESSION_BENCH_WORKLOAD}" "${read_mbps}" "${write_mbps}" "${read_iops}" "${write_iops}" \
     "${write_p95_us}" "${write_p99_us}" "${read_p95_us}" "${read_p99_us}" "${fsync_p95_us}" "${fsync_p99_us}" \
     "${throughput_mib}" "${transfer_bytes}" "${elapsed_seconds}" "${seq_read_ops}" "${rand_read_ops}" "${hot_write_ops}" "${cold_write_ops}" \
+    "${mixed_read_verify_ok}" "${mixed_read_verify_samples}" "${mixed_read_verify_mismatches}" "${mixed_read_verify_sample_stride}" "${mixed_read_verify_expected_tag_bytes}" \
     >> "${bench_log}"
 
   log "round=${ROUND} single_session_bench source=single_session_bench count=1 throughput_mib_per_s=${throughput_mib} read_mbps=${read_mbps} write_mbps=${write_mbps} read_iops=${read_iops} write_iops=${write_iops} write_p99_us=${write_p99_us} read_p99_us=${read_p99_us} fsync_p99_us=${fsync_p99_us}"
@@ -2130,7 +2178,9 @@ finalize_and_exit() {
   local wait_p50 wait_p95 wait_p99 wait_p999 lock_timeout_rate_ppm
   local bench_read_mbps bench_write_mbps bench_read_iops bench_write_iops
   local bench_seq_read_ops_total bench_rand_read_ops_total bench_hot_write_ops_total bench_cold_write_ops_total
-  local bench_mixed_split_summary
+  local bench_mixed_split_summary bench_mixed_read_verify_ok_total bench_mixed_read_verify_samples_total
+  local bench_mixed_read_verify_mismatches_total bench_mixed_read_verify_sample_stride_max
+  local bench_mixed_read_verify_expected_tag_bytes_max bench_correctness_summary bench_correctness_status
   local mechanism_dirty_pinned_summary mechanism_queue_backpressure_summary mechanism_consistency_summary
   local wait_source bench_source effective_recommendation nonzero_gate_hit nonzero_gate_enforced
   local tail_latency_count tail_latency_source tail_latency_nonzero_gate_hit tail_latency_drift_summary
@@ -2159,7 +2209,19 @@ finalize_and_exit() {
   bench_rand_read_ops_total="$(sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 12)"
   bench_hot_write_ops_total="$(sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 13)"
   bench_cold_write_ops_total="$(sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 14)"
+  bench_mixed_read_verify_ok_total="$(sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 15)"
+  bench_mixed_read_verify_samples_total="$(sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 16)"
+  bench_mixed_read_verify_mismatches_total="$(sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 17)"
+  bench_mixed_read_verify_sample_stride_max="$(max_from_bench_samples "${BENCH_SAMPLES_FILE}" 18)"
+  bench_mixed_read_verify_expected_tag_bytes_max="$(max_from_bench_samples "${BENCH_SAMPLES_FILE}" 19)"
   bench_mixed_split_summary="seq_read_ops_total=${bench_seq_read_ops_total};rand_read_ops_total=${bench_rand_read_ops_total};hot_write_ops_total=${bench_hot_write_ops_total};cold_write_ops_total=${bench_cold_write_ops_total}"
+  bench_correctness_status='insufficient_evidence'
+  if (( bench_mixed_read_verify_mismatches_total > 0 )); then
+    bench_correctness_status='mismatch'
+  elif (( bench_mixed_read_verify_samples_total > 0 )); then
+    bench_correctness_status='ok'
+  fi
+  bench_correctness_summary="status=${bench_correctness_status};read_verify_ok_total=${bench_mixed_read_verify_ok_total};read_verify_samples_total=${bench_mixed_read_verify_samples_total};read_verify_mismatches_total=${bench_mixed_read_verify_mismatches_total};sample_stride_max=${bench_mixed_read_verify_sample_stride_max};expected_tag_bytes_max=${bench_mixed_read_verify_expected_tag_bytes_max}"
   mechanism_dirty_pinned_summary="pool_max_dirty_pages=${POOL_TIMESERIES_MAX_DIRTY_PAGES};pool_max_pinned_pages=${POOL_TIMESERIES_MAX_PINNED_PAGES};mechanism_file_dirty_pages_max=${MECHANISM_TIMESERIES_MAX_FILE_DIRTY_PAGES};mechanism_file_pinned_pages_max=${MECHANISM_TIMESERIES_MAX_FILE_PINNED_PAGES}"
   mechanism_queue_backpressure_summary="queue_depth_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SAMPLES};queue_depth_sum_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SUM};queue_depth_peak_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK};queue_pending_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING};queue_inflight_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT};queue_pending_peak_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING_PEAK};queue_inflight_peak_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT_PEAK};queue_depth_nonzero_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_NONZERO_SAMPLES};queue_depth_ge_2_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_2_SAMPLES};queue_depth_ge_4_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_4_SAMPLES};backpressure_notify_open_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_NOTIFY_OPEN_TOTAL};backpressure_enter_throttled_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_ENTER_THROTTLED_TOTAL};backpressure_exit_throttled_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL};backpressure_wait_wakeup_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL};backpressure_wait_timeout_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL};last_gate_state=${MECHANISM_TIMESERIES_LAST_GATE_STATE}"
   mechanism_consistency_summary="$(build_mechanism_consistency_summary)"
@@ -2232,6 +2294,12 @@ H6B2_BENCH_RAND_READ_OPS_TOTAL=${bench_rand_read_ops_total}
 H6B2_BENCH_HOT_WRITE_OPS_TOTAL=${bench_hot_write_ops_total}
 H6B2_BENCH_COLD_WRITE_OPS_TOTAL=${bench_cold_write_ops_total}
 H6B2_BENCH_MIXED_SPLIT_SUMMARY=${bench_mixed_split_summary}
+H6B2_BENCH_MIXED_READ_VERIFY_OK_TOTAL=${bench_mixed_read_verify_ok_total}
+H6B2_BENCH_MIXED_READ_VERIFY_SAMPLES_TOTAL=${bench_mixed_read_verify_samples_total}
+H6B2_BENCH_MIXED_READ_VERIFY_MISMATCHES_TOTAL=${bench_mixed_read_verify_mismatches_total}
+H6B2_BENCH_MIXED_READ_VERIFY_SAMPLE_STRIDE_MAX=${bench_mixed_read_verify_sample_stride_max}
+H6B2_BENCH_MIXED_READ_VERIFY_EXPECTED_TAG_BYTES_MAX=${bench_mixed_read_verify_expected_tag_bytes_max}
+H6B2_BENCH_CORRECTNESS_SUMMARY=${bench_correctness_summary}
 H6B2_TAIL_LATENCY_TIMESERIES_FILE=${TAIL_LATENCY_TIMESERIES_FILE}
 H6B2_TAIL_LATENCY_TIMESERIES_SAMPLE_COUNT=${tail_latency_count}
 H6B2_TAIL_LATENCY_SOURCE=${tail_latency_source}
@@ -2309,6 +2377,12 @@ bench_rand_read_ops_total=${bench_rand_read_ops_total}
 bench_hot_write_ops_total=${bench_hot_write_ops_total}
 bench_cold_write_ops_total=${bench_cold_write_ops_total}
 bench_mixed_split_summary=${bench_mixed_split_summary}
+bench_mixed_read_verify_ok_total=${bench_mixed_read_verify_ok_total}
+bench_mixed_read_verify_samples_total=${bench_mixed_read_verify_samples_total}
+bench_mixed_read_verify_mismatches_total=${bench_mixed_read_verify_mismatches_total}
+bench_mixed_read_verify_sample_stride_max=${bench_mixed_read_verify_sample_stride_max}
+bench_mixed_read_verify_expected_tag_bytes_max=${bench_mixed_read_verify_expected_tag_bytes_max}
+bench_correctness_summary=${bench_correctness_summary}
 tail_latency_timeseries_file=${TAIL_LATENCY_TIMESERIES_FILE}
 tail_latency_timeseries_sample_count=${tail_latency_count}
 tail_latency_sample_source=${tail_latency_source}
@@ -2361,6 +2435,7 @@ H6B2_RECOMMENDATION=${effective_recommendation}
 EOF_DECISION
 
   printf 'BENCH_MIXED_SPLIT summary=%s\n' "${bench_mixed_split_summary}" >> "${SUMMARY_LOG}"
+  printf 'BENCH_CORRECTNESS summary=%s\n' "${bench_correctness_summary}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_DIRTY_PINNED summary=%s\n' "${mechanism_dirty_pinned_summary}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_QUEUE_BACKPRESSURE summary=%s\n' "${mechanism_queue_backpressure_summary}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_CONSISTENCY summary=%s\n' "${mechanism_consistency_summary}" >> "${SUMMARY_LOG}"

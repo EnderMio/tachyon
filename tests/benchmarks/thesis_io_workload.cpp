@@ -23,6 +23,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr size_t kDefaultBlockSize = 64 * 1024;
 constexpr uint64_t kDefaultPrefillIOSizeBytes = 1024 * 1024;
+constexpr uint64_t kMixedReadVerifySampleStride = 64;
 
 enum class Workload {
     Sequential,
@@ -76,6 +77,14 @@ struct BenchMetrics {
     uint32_t mixed_hot_write_pct = 0;
     uint64_t mixed_hot_region_bytes = 0;
     uint64_t mixed_hot_block_count = 0;
+    std::string mixed_read_verify_status = "disabled";
+    uint32_t mixed_read_verify_ok = 0;
+    uint64_t mixed_read_verify_sample_stride = 0;
+    uint64_t mixed_read_verify_samples = 0;
+    uint64_t mixed_read_verify_mismatches = 0;
+    uint64_t mixed_read_verify_expected_tag_bytes = 0;
+    uint64_t mixed_read_verify_failed_block = 0;
+    uint64_t mixed_read_verify_failed_expected_tag = 0;
     uint64_t prefill_fsync_interval_ops = 0;
     uint32_t prefill_final_fsync_enabled = 1;
     uint64_t prefill_io_size_bytes = 0;
@@ -406,6 +415,34 @@ void set_trace_replay_failure(BenchMetrics* metrics, const std::string& status) 
     metrics->trace_replay_status = status;
 }
 
+void set_mixed_read_verify_failure(BenchMetrics* metrics,
+                                   const std::string& status,
+                                   uint64_t failed_block,
+                                   uint64_t expected_tag) {
+    if (!metrics) {
+        return;
+    }
+    metrics->mixed_read_verify_ok = 0U;
+    metrics->mixed_read_verify_status = status;
+    metrics->mixed_read_verify_mismatches += 1;
+    metrics->mixed_read_verify_failed_block = failed_block;
+    metrics->mixed_read_verify_failed_expected_tag = expected_tag;
+}
+
+uint64_t mixed_expected_tag(uint64_t seed, uint64_t completed_ops, uint64_t block_idx) {
+    return (seed << 24) ^ completed_ops ^ (block_idx * 1315423911ULL);
+}
+
+bool verify_expected_block(const std::vector<char>& actual,
+                           std::vector<char>* expected,
+                           uint64_t expected_tag) {
+    if (!expected || expected->size() != actual.size()) {
+        return false;
+    }
+    fill_block_pattern(*expected, expected_tag);
+    return std::memcmp(actual.data(), expected->data(), actual.size()) == 0;
+}
+
 void mark_trace_consistency_failure(BenchMetrics* metrics, const std::string& status) {
     if (!metrics) {
         return;
@@ -661,6 +698,11 @@ bool run_random64k(int fd,
         return false;
     }
 
+    if (out->read_ops == 0) {
+        out->mixed_read_verify_status = "no_reads";
+        out->mixed_read_verify_ok = 0U;
+    }
+
     const auto t1 = Clock::now();
     out->elapsed_seconds = seconds_between(t0, t1);
     out->transfer_bytes = transfer;
@@ -697,6 +739,14 @@ bool run_mixed(int fd,
     out->mixed_hot_write_pct = options.mixed_hot_write_pct;
     out->mixed_hot_region_bytes = hot_region_bytes;
     out->mixed_hot_block_count = hot_block_count;
+    out->mixed_read_verify_status = "ok";
+    out->mixed_read_verify_ok = 1U;
+    out->mixed_read_verify_sample_stride = kMixedReadVerifySampleStride;
+    out->mixed_read_verify_samples = 0;
+    out->mixed_read_verify_mismatches = 0;
+    out->mixed_read_verify_expected_tag_bytes = block_count * sizeof(uint64_t);
+    out->mixed_read_verify_failed_block = 0;
+    out->mixed_read_verify_failed_expected_tag = 0;
     out->prefill_fsync_interval_ops = options.prefill_fsync_interval_ops;
     out->duration_limit_seconds = options.duration_seconds;
 
@@ -719,6 +769,11 @@ bool run_mixed(int fd,
     std::uniform_int_distribution<uint64_t> global_block_dist(0, block_count - 1);
     std::uniform_int_distribution<uint64_t> hot_block_dist(0, hot_block_count - 1);
     std::uniform_int_distribution<uint32_t> percent_dist(0, 99);
+    std::vector<uint64_t> expected_tags(static_cast<size_t>(block_count), 0);
+    for (uint64_t block_idx = 0; block_idx < block_count; ++block_idx) {
+        expected_tags[static_cast<size_t>(block_idx)] = block_idx;
+    }
+    std::vector<char> expected_block(block_buf.size(), 0);
 
     auto draw_percent = [&](uint32_t pct) -> bool {
         return pct >= 100U || (pct > 0U && percent_dist(rng) < pct);
@@ -775,6 +830,15 @@ bool run_mixed(int fd,
             } else {
                 out->rand_read_ops += 1;
             }
+            const uint64_t read_index = out->read_ops;
+            if (read_index == 1 || ((read_index - 1) % kMixedReadVerifySampleStride) == 0) {
+                const uint64_t expected_tag = expected_tags[static_cast<size_t>(block_idx)];
+                out->mixed_read_verify_samples += 1;
+                if (!verify_expected_block(block_buf, &expected_block, expected_tag)) {
+                    set_mixed_read_verify_failure(out, "mixed_read_data_mismatch", block_idx, expected_tag);
+                    return false;
+                }
+            }
             checksum += checksum_bytes(block_buf);
         } else {
             if (used_hot_write) {
@@ -782,10 +846,12 @@ bool run_mixed(int fd,
             } else {
                 out->cold_write_ops += 1;
             }
-            fill_block_pattern(block_buf, (seed << 24) ^ completed_ops ^ (block_idx * 1315423911ULL));
+            const uint64_t expected_tag = mixed_expected_tag(seed, completed_ops, block_idx);
+            fill_block_pattern(block_buf, expected_tag);
             if (!timed_write_full(fd, block_buf.data(), block_buf.size(), out)) {
                 return false;
             }
+            expected_tags[static_cast<size_t>(block_idx)] = expected_tag;
             writes_since_fsync += 1;
             if (!maybe_run_periodic_fsync(fd, &writes_since_fsync, options, out)) {
                 return false;
@@ -1185,6 +1251,14 @@ int main(int argc, char** argv) {
               << " mixed_hot_write_pct=" << metrics.mixed_hot_write_pct
               << " mixed_hot_region_bytes=" << metrics.mixed_hot_region_bytes
               << " mixed_hot_block_count=" << metrics.mixed_hot_block_count
+              << " mixed_read_verify_status=" << metrics.mixed_read_verify_status
+              << " mixed_read_verify_ok=" << metrics.mixed_read_verify_ok
+              << " mixed_read_verify_sample_stride=" << metrics.mixed_read_verify_sample_stride
+              << " mixed_read_verify_samples=" << metrics.mixed_read_verify_samples
+              << " mixed_read_verify_mismatches=" << metrics.mixed_read_verify_mismatches
+              << " mixed_read_verify_expected_tag_bytes=" << metrics.mixed_read_verify_expected_tag_bytes
+              << " mixed_read_verify_failed_block=" << metrics.mixed_read_verify_failed_block
+              << " mixed_read_verify_failed_expected_tag=" << metrics.mixed_read_verify_failed_expected_tag
               << " prefill_fsync_interval_ops=" << metrics.prefill_fsync_interval_ops
               << " prefill_final_fsync_enabled=" << metrics.prefill_final_fsync_enabled
               << " prefill_io_size_bytes=" << metrics.prefill_io_size_bytes
