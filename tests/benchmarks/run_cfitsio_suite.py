@@ -61,6 +61,12 @@ NETWORK_EVIDENCE_FIELD_NAMES = (
     "worker_network_request_calls",
     "worker_network_upload_bytes",
 )
+APP_NETWORK_EVIDENCE_FIELD_NAMES = (
+    "app_network_tx_calls",
+    "app_network_rx_calls",
+    "app_network_tx_bytes",
+    "app_network_rx_bytes",
+)
 STRACE_DERIVED_FIELD_NAMES = (
     "strace_capture_source",
     "strace_capture_scope",
@@ -181,26 +187,66 @@ WORKER_RETRY_OBS_RE = re.compile(
 STRACE_DETAIL_LINE_RE = re.compile(
     r"^\s*(?:\[pid\s+\d+\]\s+|\d+\s+)?(?:\d+(?:\.\d+)?\s+)?(?P<syscall>[A-Za-z_][A-Za-z0-9_]*)\("
 )
+STRACE_DETAIL_COMPLETE_RE = re.compile(
+    r"^\s*(?:\[pid\s+(?P<pid_bracket>\d+)\]\s+|(?P<pid_plain>\d+)\s+)?"
+    r"(?:\d+(?:\.\d+)?\s+)?"
+    r"(?P<syscall>[A-Za-z_][A-Za-z0-9_]*)\((?P<args>.*)\)\s+=\s+"
+    r"(?P<result>.+?)(?:\s+<[\d.]+>)?\s*$"
+)
+STRACE_DETAIL_UNFINISHED_RE = re.compile(
+    r"^\s*(?:\[pid\s+(?P<pid_bracket>\d+)\]\s+|(?P<pid_plain>\d+)\s+)?"
+    r"(?:\d+(?:\.\d+)?\s+)?"
+    r"(?P<syscall>[A-Za-z_][A-Za-z0-9_]*)\((?P<args>.*)<unfinished \.\.\.>\s*$"
+)
+STRACE_DETAIL_RESUMED_RE = re.compile(
+    r"^\s*(?:\[pid\s+(?P<pid_bracket>\d+)\]\s+|(?P<pid_plain>\d+)\s+)?"
+    r"(?:\d+(?:\.\d+)?\s+)?<\.\.\. (?P<syscall>[A-Za-z_][A-Za-z0-9_]*) resumed>"
+    r"(?P<tail>.*)$"
+)
 STRACE_DETAIL_ERROR_RE = re.compile(r"=\s*-1(?:\s|$)")
+STRACE_DETAIL_RESUMED_RESULT_RE = re.compile(
+    r"^(?P<args>.*)\)\s+=\s+(?P<result>.+?)(?:\s+<[\d.]+>)?\s*$"
+)
+STRACE_DETAIL_RESULT_VALUE_RE = re.compile(r"^\s*(?P<value>-?\d+)")
+STRACE_DETAIL_SOCKET_FD_RE = re.compile(
+    r"<(?:socket:|TCP:|UDP:|UNIX|NETLINK|PACKET|SCTP|RAW|VSOCK)",
+    re.IGNORECASE,
+)
 STRACE_DETAIL_CATEGORY_SYSCALLS = {
     "open": ("open", "openat", "openat2"),
-    "read": ("read", "pread64", "preadv", "preadv2"),
-    "write": ("write", "pwrite64", "pwritev", "pwritev2"),
-    "seek": ("lseek",),
+    "read": ("read", "readv", "pread", "pread64", "preadv", "preadv2"),
+    "write": ("write", "writev", "pwrite", "pwrite64", "pwritev", "pwritev2"),
+    "seek": ("lseek", "_llseek"),
     "fsync": ("fsync", "fdatasync"),
-    "close": ("close",),
+    "close": ("close", "close_range"),
     "network": (
         "socket",
+        "socketpair",
         "connect",
         "accept",
         "accept4",
+        "bind",
+        "listen",
+        "send",
         "sendto",
+        "recv",
         "recvfrom",
         "sendmsg",
         "recvmsg",
         "sendmmsg",
         "recvmmsg",
+        "poll",
+        "ppoll",
+        "select",
+        "pselect6",
+        "epoll_wait",
+        "epoll_pwait",
+        "epoll_pwait2",
         "shutdown",
+        "getsockopt",
+        "setsockopt",
+        "getsockname",
+        "getpeername",
     ),
 }
 STRACE_DETAIL_SYSCALL_TO_CATEGORY = {
@@ -208,6 +254,34 @@ STRACE_DETAIL_SYSCALL_TO_CATEGORY = {
     for category, syscall_names in STRACE_DETAIL_CATEGORY_SYSCALLS.items()
     for syscall_name in syscall_names
 }
+STRACE_DETAIL_SOCKET_WRITE_SYSCALLS = ("write", "writev", "pwrite", "pwrite64", "pwritev", "pwritev2")
+STRACE_DETAIL_SOCKET_READ_SYSCALLS = ("read", "readv", "pread", "pread64", "preadv", "preadv2")
+STRACE_DETAIL_NETWORK_TX_SYSCALLS = ("send", "sendto", "sendmsg", "sendmmsg")
+STRACE_DETAIL_NETWORK_RX_SYSCALLS = ("recv", "recvfrom", "recvmsg", "recvmmsg")
+STRACE_DETAIL_TRACE_SPEC = ",".join(
+    (
+        "%network",
+        "open",
+        "openat",
+        "openat2",
+        "read",
+        "readv",
+        "pread64",
+        "preadv",
+        "preadv2",
+        "write",
+        "writev",
+        "pwrite64",
+        "pwritev",
+        "pwritev2",
+        "lseek",
+        "_llseek",
+        "fsync",
+        "fdatasync",
+        "close",
+        "close_range",
+    )
+)
 AGGREGATE_GROUP_FIELDS = (
     "profile",
     "backend",
@@ -323,6 +397,10 @@ class ResultRow:
     worker_maxrss_kib: Optional[int] = None
     worker_voluntary_ctx_switches: Optional[int] = None
     worker_involuntary_ctx_switches: Optional[int] = None
+    app_network_tx_calls: Optional[int] = None
+    app_network_rx_calls: Optional[int] = None
+    app_network_tx_bytes: Optional[int] = None
+    app_network_rx_bytes: Optional[int] = None
     worker_network_request_calls: Optional[int] = None
     worker_network_upload_bytes: Optional[int] = None
     flush_trigger_reason: Optional[str] = None
@@ -935,6 +1013,52 @@ def enrich_strace_summary(
     return enriched
 
 
+def strace_detail_pid(groups: Dict[str, str]) -> str:
+    return groups.get("pid_bracket") or groups.get("pid_plain") or "main"
+
+
+def strace_detail_result_value(raw_result: str) -> Optional[int]:
+    match = STRACE_DETAIL_RESULT_VALUE_RE.match(raw_result)
+    if match is None:
+        return None
+    return optional_int(match.group("value"))
+
+
+def strace_detail_first_arg(args: str) -> str:
+    return args.split(",", 1)[0].strip()
+
+
+def strace_detail_is_socket_fd(first_arg: str) -> bool:
+    return bool(first_arg and STRACE_DETAIL_SOCKET_FD_RE.search(first_arg))
+
+
+def classify_app_network_observation(syscall_name: str, args: str, result_value: Optional[int]) -> Dict[str, int]:
+    observation = {field: 0 for field in APP_NETWORK_EVIDENCE_FIELD_NAMES}
+    if result_value is None or result_value < 0:
+        return observation
+
+    first_arg = strace_detail_first_arg(args)
+    if syscall_name in STRACE_DETAIL_NETWORK_TX_SYSCALLS:
+        observation["app_network_tx_calls"] = 1
+        if syscall_name != "sendmmsg":
+            observation["app_network_tx_bytes"] = result_value
+        return observation
+    if syscall_name in STRACE_DETAIL_NETWORK_RX_SYSCALLS:
+        observation["app_network_rx_calls"] = 1
+        if syscall_name != "recvmmsg":
+            observation["app_network_rx_bytes"] = result_value
+        return observation
+    if not strace_detail_is_socket_fd(first_arg):
+        return observation
+    if syscall_name in STRACE_DETAIL_SOCKET_WRITE_SYSCALLS:
+        observation["app_network_tx_calls"] = 1
+        observation["app_network_tx_bytes"] = result_value
+    elif syscall_name in STRACE_DETAIL_SOCKET_READ_SYSCALLS:
+        observation["app_network_rx_calls"] = 1
+        observation["app_network_rx_bytes"] = result_value
+    return observation
+
+
 def parse_strace_detail_summary(path: pathlib.Path) -> Dict[str, Any]:
     summary: Dict[str, Any] = {
         "status": "missing",
@@ -945,6 +1069,8 @@ def parse_strace_detail_summary(path: pathlib.Path) -> Dict[str, Any]:
         "capture_scope": "q1_traced_syscalls",
     }
     for field in STRACE_CATEGORY_FIELD_NAMES:
+        summary[field] = None
+    for field in APP_NETWORK_EVIDENCE_FIELD_NAMES:
         summary[field] = None
 
     if not path.exists():
@@ -957,20 +1083,71 @@ def parse_strace_detail_summary(path: pathlib.Path) -> Dict[str, Any]:
         summary["total_errors"] = 0
         for field in STRACE_CATEGORY_FIELD_NAMES:
             summary[field] = 0
+        for field in APP_NETWORK_EVIDENCE_FIELD_NAMES:
+            summary[field] = 0
         return summary
 
     syscall_counts: Dict[str, int] = {}
     total_errors = 0
     parsed_calls = 0
-    for line in lines:
-        match = STRACE_DETAIL_LINE_RE.match(line)
-        if match is None:
-            continue
-        syscall_name = match.group("syscall")
+    app_network_totals = {field: 0 for field in APP_NETWORK_EVIDENCE_FIELD_NAMES}
+    pending_syscalls: Dict[tuple[str, str], str] = {}
+
+    def observe_syscall(syscall_name: str, args: str, raw_result: str, raw_line: str) -> None:
+        nonlocal parsed_calls, total_errors
         parsed_calls += 1
         syscall_counts[syscall_name] = syscall_counts.get(syscall_name, 0) + 1
-        if STRACE_DETAIL_ERROR_RE.search(line):
+        if STRACE_DETAIL_ERROR_RE.search(raw_line):
             total_errors += 1
+        observation = classify_app_network_observation(
+            syscall_name,
+            args,
+            strace_detail_result_value(raw_result),
+        )
+        for field, value in observation.items():
+            app_network_totals[field] += value
+
+    for line in lines:
+        complete_match = STRACE_DETAIL_COMPLETE_RE.match(line)
+        if complete_match is not None:
+            observe_syscall(
+                complete_match.group("syscall"),
+                complete_match.group("args"),
+                complete_match.group("result"),
+                line,
+            )
+            continue
+
+        unfinished_match = STRACE_DETAIL_UNFINISHED_RE.match(line)
+        if unfinished_match is not None:
+            pending_syscalls[(
+                strace_detail_pid(unfinished_match.groupdict(default="")),
+                unfinished_match.group("syscall"),
+            )] = unfinished_match.group("args")
+            continue
+
+        resumed_match = STRACE_DETAIL_RESUMED_RE.match(line)
+        if resumed_match is None:
+            if STRACE_DETAIL_LINE_RE.match(line) is None:
+                continue
+            continue
+
+        resumed_tail = STRACE_DETAIL_RESUMED_RESULT_RE.match(resumed_match.group("tail"))
+        if resumed_tail is None:
+            continue
+        syscall_name = resumed_match.group("syscall")
+        observe_syscall(
+            syscall_name,
+            pending_syscalls.pop(
+                (
+                    strace_detail_pid(resumed_match.groupdict(default="")),
+                    syscall_name,
+                ),
+                resumed_tail.group("args"),
+            ),
+            resumed_tail.group("result"),
+            line,
+        )
 
     summary["status"] = "ok" if parsed_calls > 0 else "unparsed"
     if parsed_calls <= 0:
@@ -985,6 +1162,7 @@ def parse_strace_detail_summary(path: pathlib.Path) -> Dict[str, Any]:
             continue
         category_totals[f"strace_{category}_calls"] += count
     summary.update(category_totals)
+    summary.update(app_network_totals)
     return summary
 
 
@@ -999,6 +1177,10 @@ def derive_logical_operation_count(row: ResultRow) -> Optional[int]:
 
 
 def finalize_strace_evidence_row(row: ResultRow) -> ResultRow:
+    if row.strace_capture_source == "detail" and row.strace_capture_status == "ok":
+        for field in APP_NETWORK_EVIDENCE_FIELD_NAMES:
+            if getattr(row, field) is None:
+                setattr(row, field, 0)
     if row.strace_data_calls is None:
         row.strace_data_calls = optional_int_sum([row.strace_read_calls, row.strace_write_calls])
     if row.strace_metadata_calls is None:
@@ -1075,6 +1257,10 @@ def q1_evidence_row_summary(row: ResultRow) -> Dict[str, Any]:
         "flush_seconds": row.flush_seconds,
         "close_seconds": row.close_seconds,
         "app_system_cpu_seconds": row.app_system_cpu_seconds,
+        "app_network_tx_calls": row.app_network_tx_calls,
+        "app_network_rx_calls": row.app_network_rx_calls,
+        "app_network_tx_bytes": row.app_network_tx_bytes,
+        "app_network_rx_bytes": row.app_network_rx_bytes,
         "worker_system_cpu_seconds": row.worker_system_cpu_seconds,
         "worker_network_request_calls": row.worker_network_request_calls,
         "worker_network_upload_bytes": row.worker_network_upload_bytes,
@@ -1133,6 +1319,7 @@ def strace_summary_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Option
             "strace_metadata_calls": None,
             "strace_classified_calls": None,
             "strace_other_calls": None,
+            **{field: None for field in APP_NETWORK_EVIDENCE_FIELD_NAMES},
             **strace_category_fields(None),
         }
     category_fields = strace_category_fields(summary)
@@ -1159,6 +1346,7 @@ def strace_summary_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Option
         "strace_other_calls": (
             None if total_calls is None or classified_calls is None else max(0, total_calls - classified_calls)
         ),
+        **{field: optional_int(summary.get(field)) for field in APP_NETWORK_EVIDENCE_FIELD_NAMES},
         **category_fields,
     }
 
@@ -1852,6 +2040,7 @@ def result_columns() -> List[str]:
         "strace_other_calls",
         "strace_logical_operation_count",
         "strace_syscalls_per_million_logical_ops",
+        *APP_NETWORK_EVIDENCE_FIELD_NAMES,
         *NETWORK_EVIDENCE_FIELD_NAMES,
         *WORKER_ARTIFACT_FIELD_NAMES,
         "status",
@@ -1928,6 +2117,10 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         ""
         if row.strace_syscalls_per_million_logical_ops is None
         else f"{row.strace_syscalls_per_million_logical_ops:.6f}",
+        "" if row.app_network_tx_calls is None else str(row.app_network_tx_calls),
+        "" if row.app_network_rx_calls is None else str(row.app_network_rx_calls),
+        "" if row.app_network_tx_bytes is None else str(row.app_network_tx_bytes),
+        "" if row.app_network_rx_bytes is None else str(row.app_network_rx_bytes),
         "" if row.worker_network_request_calls is None else str(row.worker_network_request_calls),
         "" if row.worker_network_upload_bytes is None else str(row.worker_network_upload_bytes),
         "" if row.flush_trigger_reason is None else row.flush_trigger_reason,
@@ -2215,7 +2408,7 @@ def run_single(
                 "-o",
                 str(strace_detail_log),
                 "-e",
-                "trace=open,openat,read,pread64,write,pwrite64,lseek,fsync,fdatasync,close",
+                f"trace={STRACE_DETAIL_TRACE_SPEC}",
                 "--",
                 *actual_cmd,
             ]
@@ -2683,6 +2876,7 @@ def main() -> int:
                 f"seed={args.seed}",
                 f"reopen_wait_ms={args.reopen_wait_ms}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
+                f"capture_strace_detail={int(args.capture_strace_detail)}",
                 f"cleanup_targets={int(args.cleanup_targets)}",
             ]
             plan_lines.extend(

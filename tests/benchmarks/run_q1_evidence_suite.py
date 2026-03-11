@@ -136,7 +136,10 @@ def build_gap(row: Dict[str, Any], *, suite: str, backend: str) -> str:
             gaps.append("worker_network_request_calls")
         if row.get("worker_network_upload_bytes") in (None, ""):
             gaps.append("worker_network_upload_bytes")
-        gaps.append("app_tx_rx_bytes_not_captured")
+        if row.get("app_network_tx_bytes") in (None, ""):
+            gaps.append("app_network_tx_bytes")
+        if row.get("app_network_rx_bytes") in (None, ""):
+            gaps.append("app_network_rx_bytes")
     return "NONE" if not gaps else ",".join(gaps)
 
 
@@ -161,6 +164,8 @@ def summarize_thesis_rows(rows: Sequence[Dict[str, str]], result_csv: pathlib.Pa
                 "fsync_p99_us": row.get("fsync_p99_us"),
                 "close_p99_us": row.get("close_p99_us"),
                 "app_system_cpu_seconds": row.get("app_system_cpu_seconds"),
+                "app_network_tx_bytes": row.get("app_network_tx_bytes"),
+                "app_network_rx_bytes": row.get("app_network_rx_bytes"),
                 "worker_system_cpu_seconds": row.get("worker_system_cpu_seconds"),
                 "write_stage_seconds": row.get("write_seconds"),
                 "barrier_stage_seconds": row.get("barrier_seconds"),
@@ -195,6 +200,8 @@ def summarize_w4_rows(rows: Sequence[Dict[str, str]], result_csv: pathlib.Path) 
                 "fsync_p99_us": row.get("fsync_p99_us"),
                 "close_p99_us": row.get("close_p99_us"),
                 "app_system_cpu_seconds": row.get("app_system_cpu_seconds"),
+                "app_network_tx_bytes": row.get("app_network_tx_bytes"),
+                "app_network_rx_bytes": row.get("app_network_rx_bytes"),
                 "worker_system_cpu_seconds": row.get("worker_system_cpu_seconds"),
                 "write_stage_seconds": row.get("write_stage_seconds"),
                 "barrier_stage_seconds": row.get("prepare_seconds") or row.get("flush_seconds"),
@@ -225,6 +232,8 @@ def write_summary_csv(path: pathlib.Path, rows: Sequence[Dict[str, Any]]) -> Non
         "fsync_p99_us",
         "close_p99_us",
         "app_system_cpu_seconds",
+        "app_network_tx_bytes",
+        "app_network_rx_bytes",
         "worker_system_cpu_seconds",
         "write_stage_seconds",
         "barrier_stage_seconds",
@@ -258,12 +267,12 @@ def write_summary_md(path: pathlib.Path, run_id: str, thesis_workload: str, rows
         "",
         "## 行级摘要",
         "",
-        "| suite | backend | workload | status | syscall_total | syscall_density/Mops | write_p99_us | app_sys_cpu_s | worker_sys_cpu_s | write_stage_s | barrier_stage_s | worker_net_req | worker_upload_bytes | gap |",
-        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| suite | backend | workload | status | syscall_total | syscall_density/Mops | write_p99_us | app_sys_cpu_s | app_tx_bytes | app_rx_bytes | worker_sys_cpu_s | write_stage_s | barrier_stage_s | worker_net_req | worker_upload_bytes | gap |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ])
     for row in rows:
         lines.append(
-            "| {suite} | {backend} | {workload} | {status} | {syscall_total_calls} | {syscall_density_per_million_ops} | {write_p99_us} | {app_system_cpu_seconds} | {worker_system_cpu_seconds} | {write_stage_seconds} | {barrier_stage_seconds} | {worker_network_request_calls} | {worker_network_upload_bytes} | {q1_evidence_gap} |".format(
+            "| {suite} | {backend} | {workload} | {status} | {syscall_total_calls} | {syscall_density_per_million_ops} | {write_p99_us} | {app_system_cpu_seconds} | {app_network_tx_bytes} | {app_network_rx_bytes} | {worker_system_cpu_seconds} | {write_stage_seconds} | {barrier_stage_seconds} | {worker_network_request_calls} | {worker_network_upload_bytes} | {q1_evidence_gap} |".format(
                 **{k: optional_str(v) for k, v in row.items()}
             )
         )
@@ -314,8 +323,16 @@ def main() -> int:
         "--bench-bin", str(thesis_bench_bin),
         "--output-dir", str(thesis_output_dir),
     ]
-    if "--capture-strace-workloads" in subprocess.run([sys.executable, str(thesis_runner), "--help"], capture_output=True, text=True, check=False).stdout:
+    thesis_help = subprocess.run(
+        [sys.executable, str(thesis_runner), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    if "--capture-strace-workloads" in thesis_help:
         thesis_cmd.extend(["--capture-strace-workloads", ",".join(thesis_workloads)])
+    if "--capture-strace-detail" in thesis_help:
+        thesis_cmd.append("--capture-strace-detail")
     else:
         thesis_cmd.append("--capture-strace-summary")
     if args.dry_run:
@@ -329,7 +346,7 @@ def main() -> int:
         "--matrix-profile", "single",
         "--bench-bin", str(w4_bench_bin),
         "--output-dir", str(w4_output_dir),
-        "--capture-strace-summary",
+        "--capture-strace-detail",
     ]
     if args.dry_run:
         w4_cmd.append("--dry-run")
@@ -350,9 +367,14 @@ def main() -> int:
     manifest["exit_codes"] = {"thesis": thesis_rc, "w4": w4_rc}
 
     all_rows: List[Dict[str, Any]] = []
+    thesis_detail_enabled = "--capture-strace-detail" in thesis_help
     notes = [
         "Q1 主证据优先关注 syscall、write p99、CPU system 与阶段耗时；网络分布仅为 G3 补充证据。",
-        "当前 summary 对 G3 仅直接汇总 worker 网络请求/上传字节；app TX/RX bytes 仍未直接采集。",
+        (
+            "thesis/W4 runner 均使用 strace detail 模式采集 app TX/RX bytes；若字段缺失会直接落到 gap。"
+            if thesis_detail_enabled else
+            "W4 runner 使用 strace detail，thesis runner 回退到 strace summary；若 app TX/RX bytes 缺失会直接落到 gap。"
+        ),
     ]
     status = "FAILED"
     if thesis_rc == 0 and w4_rc == 0:

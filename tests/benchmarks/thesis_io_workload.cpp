@@ -24,10 +24,14 @@ using Clock = std::chrono::steady_clock;
 constexpr size_t kDefaultBlockSize = 64 * 1024;
 constexpr uint64_t kDefaultPrefillIOSizeBytes = 1024 * 1024;
 constexpr uint64_t kMixedReadVerifySampleStride = 64;
+constexpr uint64_t kW2HotRegionBytes = 1024 * 1024;
+constexpr uint64_t kW2DefaultFsyncIntervalOps = 1000;
+constexpr uint64_t kW2OffsetAlignmentBytes = 64;
 
 enum class Workload {
     Sequential,
     Random64K,
+    W2SmallRandomSeek,
     Mixed,
     W3CfitsioTrace
 };
@@ -134,6 +138,10 @@ bool parse_workload(const std::string& name, Workload* out) {
     }
     if (name == "random64k") {
         *out = Workload::Random64K;
+        return true;
+    }
+    if (name == "w2_small_random_seek") {
+        *out = Workload::W2SmallRandomSeek;
         return true;
     }
     if (name == "mixed") {
@@ -291,6 +299,50 @@ uint64_t checksum_bytes(const std::vector<char>& buf) {
         sum += static_cast<uint64_t>(c);
     }
     return sum;
+}
+
+uint64_t checksum_bytes(const char* data, size_t bytes) {
+    uint64_t sum = 0;
+    for (size_t idx = 0; idx < bytes; ++idx) {
+        sum += static_cast<uint64_t>(static_cast<unsigned char>(data[idx]));
+    }
+    return sum;
+}
+
+uint64_t w2_small_random_seek_write_size(std::mt19937_64& rng, size_t max_size_bytes) {
+    struct Candidate {
+        uint64_t size_bytes;
+        uint32_t cumulative_pct;
+    };
+    static constexpr Candidate candidates[] = {
+        {64, 40},
+        {512, 70},
+        {4 * 1024, 90},
+        {16 * 1024, 100},
+    };
+    const uint64_t bounded_max = std::max<uint64_t>(1, static_cast<uint64_t>(max_size_bytes));
+    std::uniform_int_distribution<uint32_t> percent_dist(0, 99);
+    const uint32_t roll = percent_dist(rng);
+    for (const auto& candidate : candidates) {
+        if (roll < candidate.cumulative_pct) {
+            return std::max<uint64_t>(1, std::min<uint64_t>(candidate.size_bytes, bounded_max));
+        }
+    }
+    return std::max<uint64_t>(1, std::min<uint64_t>(candidates[3].size_bytes, bounded_max));
+}
+
+uint64_t random_aligned_offset(std::mt19937_64& rng,
+                               uint64_t region_bytes,
+                               uint64_t io_bytes,
+                               uint64_t alignment_bytes) {
+    const uint64_t bounded_alignment = std::max<uint64_t>(1, alignment_bytes);
+    if (region_bytes <= io_bytes) {
+        return 0;
+    }
+    const uint64_t max_offset = region_bytes - io_bytes;
+    const uint64_t slot_count = (max_offset / bounded_alignment) + 1;
+    std::uniform_int_distribution<uint64_t> slot_dist(0, slot_count - 1);
+    return slot_dist(rng) * bounded_alignment;
 }
 
 double seconds_between(Clock::time_point start, Clock::time_point end) {
@@ -710,6 +762,98 @@ bool run_random64k(int fd,
     return true;
 }
 
+bool run_w2_small_random_seek(int fd,
+                              uint64_t total_bytes,
+                              uint64_t seed,
+                              const BenchOptions& options,
+                              std::vector<char>& block_buf,
+                              BenchMetrics* out) {
+    if (!out) {
+        return false;
+    }
+
+    BenchOptions effective_options = options;
+    if (effective_options.fsync_interval_ops == 0) {
+        effective_options.fsync_interval_ops = kW2DefaultFsyncIntervalOps;
+    }
+
+    out->fsync_interval_ops = effective_options.fsync_interval_ops;
+    out->final_fsync_enabled = effective_options.final_fsync_enabled ? 1U : 0U;
+    out->io_size_bytes = static_cast<uint64_t>(block_buf.size());
+
+    const uint64_t working_set_bytes = std::max<uint64_t>(static_cast<uint64_t>(block_buf.size()), total_bytes);
+    const uint64_t block_count = std::max<uint64_t>(1, (working_set_bytes + block_buf.size() - 1) / block_buf.size());
+    const uint64_t hot_region_bytes = std::min<uint64_t>(working_set_bytes, kW2HotRegionBytes);
+
+    out->working_set_bytes = block_count * static_cast<uint64_t>(block_buf.size());
+    out->block_count = block_count;
+    out->mixed_hot_region_bytes = hot_region_bytes;
+
+    out->prefill_fsync_interval_ops = effective_options.prefill_fsync_interval_ops;
+    out->prefill_final_fsync_enabled = effective_options.prefill_final_fsync_enabled ? 1U : 0U;
+    out->prefill_io_size_bytes = resolve_prefill_io_size_bytes(
+        block_buf.size(),
+        effective_options.prefill_io_size_bytes,
+        block_count
+    );
+    if (!prefill_blocks(
+            fd,
+            block_count,
+            block_buf.size(),
+            effective_options.prefill_io_size_bytes,
+            effective_options.prefill_fsync_interval_ops,
+            effective_options.prefill_final_fsync_enabled)) {
+        return false;
+    }
+
+    std::mt19937_64 rng(seed);
+    std::uniform_int_distribution<uint32_t> hot_region_roll(0, 99);
+    uint64_t writes_since_fsync = 0;
+    uint64_t logical_target_bytes = total_bytes;
+    uint64_t logical_written_bytes = 0;
+    uint64_t checksum = 0;
+
+    const auto t0 = Clock::now();
+    while (logical_written_bytes < logical_target_bytes) {
+        const uint64_t requested_io_bytes = w2_small_random_seek_write_size(rng, block_buf.size());
+        const uint64_t remaining_bytes = logical_target_bytes - logical_written_bytes;
+        const uint64_t io_bytes = std::max<uint64_t>(1, std::min<uint64_t>(requested_io_bytes, remaining_bytes));
+        const bool use_hot_region = hot_region_roll(rng) < 70U;
+        const uint64_t region_bytes = use_hot_region ? hot_region_bytes : out->working_set_bytes;
+        const uint64_t offset = random_aligned_offset(rng, region_bytes, io_bytes, kW2OffsetAlignmentBytes);
+
+        if (!seek_to(fd, offset)) {
+            return false;
+        }
+
+        fill_block_pattern_bytes(
+            block_buf.data(),
+            static_cast<size_t>(io_bytes),
+            (seed << 32) ^ logical_written_bytes ^ offset ^ io_bytes
+        );
+        checksum += checksum_bytes(block_buf.data(), static_cast<size_t>(io_bytes));
+        if (!timed_write_full(fd, block_buf.data(), static_cast<size_t>(io_bytes), out)) {
+            return false;
+        }
+        logical_written_bytes += io_bytes;
+        writes_since_fsync += 1;
+        if (!maybe_run_periodic_fsync(fd, &writes_since_fsync, effective_options, out)) {
+            return false;
+        }
+    }
+
+    out->op_count = out->write_ops;
+    if (!flush_remaining_writes(fd, writes_since_fsync, out->write_ops, effective_options, out)) {
+        return false;
+    }
+
+    const auto t1 = Clock::now();
+    out->elapsed_seconds = seconds_between(t0, t1);
+    out->transfer_bytes = out->logical_write_bytes;
+    out->checksum = checksum;
+    return true;
+}
+
 bool run_mixed(int fd,
                uint64_t total_bytes,
                uint64_t seed,
@@ -1113,7 +1257,7 @@ bool parse_options(int start_index, int argc, char** argv, BenchOptions* options
 
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
-              << " <file_path> <sequential|random64k|mixed|w3_cfitsio_trace> <total_bytes> [seed]"
+              << " <file_path> <sequential|random64k|w2_small_random_seek|mixed|w3_cfitsio_trace> <total_bytes> [seed]"
               << " [--fsync-interval-ops N] [--io-size-bytes N]"
               << " [--mixed-read-pct N] [--mixed-seq-read-pct N]"
               << " [--mixed-hot-write-pct N] [--mixed-hot-region-bytes N]"
@@ -1180,6 +1324,9 @@ int main(int argc, char** argv) {
             break;
         case Workload::Random64K:
             ok = run_random64k(fd, total_bytes, seed, options, block_buf, &metrics);
+            break;
+        case Workload::W2SmallRandomSeek:
+            ok = run_w2_small_random_seek(fd, total_bytes, seed, options, block_buf, &metrics);
             break;
         case Workload::Mixed:
             ok = run_mixed(fd, total_bytes, seed, options, block_buf, &metrics);

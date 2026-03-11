@@ -22,8 +22,10 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
+W2_SMALL_RANDOM_SEEK_WORKLOAD = "w2_small_random_seek"
 W3_CFITSIO_TRACE_WORKLOAD = "w3_cfitsio_trace"
-WORKLOADS = ("sequential", "random64k", "mixed", W3_CFITSIO_TRACE_WORKLOAD)
+SUPPORTED_WORKLOADS = ("sequential", "random64k", W2_SMALL_RANDOM_SEEK_WORKLOAD, "mixed", W3_CFITSIO_TRACE_WORKLOAD)
+DEFAULT_WORKLOADS = ("sequential", "random64k", "mixed", W3_CFITSIO_TRACE_WORKLOAD)
 SUPPORTED_BACKENDS = ("native_posix", "ramfs_direct", "shm_only", "tachyon")
 DEFAULT_BACKENDS = ("native_posix", "shm_only", "tachyon")
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
@@ -77,6 +79,21 @@ STRACE_CONSOLE_SUMMARY_FIELDS = (
     "strace_total_calls_per_million_ops",
     *STRACE_PRIMARY_SUMMARY_FIELDS,
 )
+STRACE_DETAIL_LINE_RE = re.compile(
+    r"^\s*(?:\[pid\s+\d+\]\s+|\d+\s+)?(?:\d+(?:\.\d+)?\s+)?(?P<syscall>[A-Za-z_][A-Za-z0-9_]*)\("
+)
+STRACE_DETAIL_ERROR_RE = re.compile(r"=\s*-1(?:\s|$)")
+STRACE_DETAIL_RETURN_VALUE_RE = re.compile(r"=\s*(?P<value>-?\d+)(?:\s|$)")
+STRACE_DETAIL_TX_SYSCALLS = ("send", "sendto", "sendmsg", "sendmmsg")
+STRACE_DETAIL_RX_SYSCALLS = ("recv", "recvfrom", "recvmsg", "recvmmsg")
+STRACE_DETAIL_TRACE_SYSCALLS = tuple(
+    dict.fromkeys(
+        syscall
+        for syscall_names in STRACE_CATEGORY_SYSCALLS.values()
+        for syscall in syscall_names
+        if syscall not in {"pread", "pwrite"}
+    )
+)
 STRACE_RESULT_FIELDS = (
     "strace_capture_status",
     "strace_total_calls",
@@ -106,6 +123,8 @@ RUSAGE_RESULT_FIELDS = (
     "worker_involuntary_ctx_switches",
 )
 NETWORK_EVIDENCE_RESULT_FIELDS = (
+    "app_network_tx_bytes",
+    "app_network_rx_bytes",
     "worker_network_request_calls",
     "worker_network_upload_bytes",
     "worker_network_upload_request_calls",
@@ -273,6 +292,8 @@ class ResultRow:
     app_maxrss_kib: Optional[int] = None
     app_voluntary_ctx_switches: Optional[int] = None
     app_involuntary_ctx_switches: Optional[int] = None
+    app_network_tx_bytes: Optional[int] = None
+    app_network_rx_bytes: Optional[int] = None
     worker_user_cpu_seconds: Optional[float] = None
     worker_system_cpu_seconds: Optional[float] = None
     worker_maxrss_kib: Optional[int] = None
@@ -1503,6 +1524,8 @@ def strace_result_values(strace_summary: Optional[Dict[str, Any]]) -> Dict[str, 
         "strace_capture_status": None,
         "strace_total_calls": None,
         "strace_total_errors": None,
+        "app_network_tx_bytes": None,
+        "app_network_rx_bytes": None,
     }
     for field in STRACE_CATEGORY_FIELDS:
         values[field] = None
@@ -1512,6 +1535,8 @@ def strace_result_values(strace_summary: Optional[Dict[str, Any]]) -> Dict[str, 
     values["strace_capture_status"] = strace_summary.get("status")
     values["strace_total_calls"] = strace_summary.get("total_calls")
     values["strace_total_errors"] = strace_summary.get("total_errors")
+    values["app_network_tx_bytes"] = strace_summary.get("app_network_tx_bytes")
+    values["app_network_rx_bytes"] = strace_summary.get("app_network_rx_bytes")
     for field in STRACE_CATEGORY_FIELDS:
         values[field] = strace_summary.get(field)
     return values
@@ -1591,6 +1616,73 @@ def parse_strace_summary(path: pathlib.Path) -> Dict[str, Any]:
     return summary
 
 
+def parse_strace_detail_summary(path: pathlib.Path) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {
+        "status": "missing",
+        "path": str(path),
+        "total_calls": None,
+        "total_errors": None,
+        "app_network_tx_bytes": None,
+        "app_network_rx_bytes": None,
+    }
+    for field in STRACE_CATEGORY_FIELDS:
+        summary[field] = None
+
+    if not path.exists():
+        return summary
+
+    lines = [line.rstrip("\n") for line in path.read_text(errors="replace").splitlines() if line.strip()]
+    if not lines:
+        summary["status"] = "ok"
+        summary["total_calls"] = 0
+        summary["total_errors"] = 0
+        summary["app_network_tx_bytes"] = 0
+        summary["app_network_rx_bytes"] = 0
+        for field in STRACE_CATEGORY_FIELDS:
+            summary[field] = 0
+        return summary
+
+    syscall_counts: Dict[str, int] = {}
+    total_errors = 0
+    parsed_calls = 0
+    tx_bytes = 0
+    rx_bytes = 0
+    for line in lines:
+        match = STRACE_DETAIL_LINE_RE.match(line)
+        if match is None:
+            continue
+        syscall_name = match.group("syscall")
+        parsed_calls += 1
+        syscall_counts[syscall_name] = syscall_counts.get(syscall_name, 0) + 1
+        if STRACE_DETAIL_ERROR_RE.search(line):
+            total_errors += 1
+        value_match = STRACE_DETAIL_RETURN_VALUE_RE.search(line)
+        if value_match is None:
+            continue
+        try:
+            returned_value = int(value_match.group("value"))
+        except ValueError:
+            continue
+        if returned_value <= 0:
+            continue
+        if syscall_name in STRACE_DETAIL_TX_SYSCALLS:
+            tx_bytes += returned_value
+        elif syscall_name in STRACE_DETAIL_RX_SYSCALLS:
+            rx_bytes += returned_value
+
+    summary["status"] = "ok" if parsed_calls > 0 else "unparsed"
+    if parsed_calls <= 0:
+        return summary
+
+    summary["total_calls"] = parsed_calls
+    summary["total_errors"] = total_errors
+    summary["app_network_tx_bytes"] = tx_bytes
+    summary["app_network_rx_bytes"] = rx_bytes
+    for field, syscall_names in STRACE_CATEGORY_SYSCALLS.items():
+        summary[field] = sum(syscall_counts.get(syscall_name, 0) for syscall_name in syscall_names)
+    return summary
+
+
 def null_result_metric_fields() -> Dict[str, Any]:
     return {
         "elapsed_seconds": None,
@@ -1599,6 +1691,7 @@ def null_result_metric_fields() -> Dict[str, Any]:
         "checksum": None,
         "write_ops": None,
         "read_ops": None,
+        "op_count": None,
         "fsync_count": None,
         "write_seconds": None,
         "read_seconds": None,
@@ -1786,9 +1879,9 @@ def parse_workloads(raw: str) -> List[str]:
         workload = token.strip()
         if not workload:
             continue
-        if workload not in WORKLOADS:
+        if workload not in SUPPORTED_WORKLOADS:
             raise argparse.ArgumentTypeError(
-                f"Unsupported workload '{workload}'. Expected one of: {', '.join(WORKLOADS)}"
+                f"Unsupported workload '{workload}'. Expected one of: {', '.join(SUPPORTED_WORKLOADS)}"
             )
         if workload not in seen:
             selected.append(workload)
@@ -1821,7 +1914,7 @@ def resolve_capture_strace_workloads(args: argparse.Namespace, workloads: Sequen
                 f"got {', '.join(invalid_workloads)} outside {', '.join(selected_workloads)}"
             )
         return tuple(workload for workload in selected_workloads if workload in requested_workloads)
-    if args.capture_strace_summary:
+    if args.capture_strace_summary or args.capture_strace_detail:
         return selected_workloads
     return ()
 
@@ -1880,6 +1973,7 @@ def run_single(
     fsync_interval_ops: int,
     skip_final_fsync: bool,
     capture_strace_summary: bool,
+    capture_strace_detail: bool,
     cleanup_targets: bool,
     logs_dir: pathlib.Path,
     trace_path: Optional[pathlib.Path] = None,
@@ -1898,6 +1992,7 @@ def run_single(
     command_log = logs_dir / f"{log_stem}.command.txt"
     metrics_log = logs_dir / f"{log_stem}.metrics.json"
     strace_log = logs_dir / f"{log_stem}.strace_summary.log"
+    strace_detail_log = logs_dir / f"{log_stem}.strace_detail.log"
     error = ""
     extra_env = backend_env(
         backend,
@@ -1959,15 +2054,29 @@ def run_single(
             cmd.extend(["--trace-path", str(trace_path), "--golden-path", str(golden_path)])
 
         actual_cmd = list(cmd)
-        if capture_strace_summary:
+        if capture_strace_summary or capture_strace_detail:
             if shutil.which("strace") is None:
-                raise RuntimeError("strace not found in PATH while --capture-strace-summary is enabled")
+                raise RuntimeError("strace not found in PATH while syscall capture is enabled")
+        if capture_strace_summary:
             actual_cmd = [
                 "strace",
                 "-f",
                 "-c",
                 "-o",
                 str(strace_log),
+                "--",
+                *actual_cmd,
+            ]
+        elif capture_strace_detail:
+            actual_cmd = [
+                "strace",
+                "-f",
+                "-ttt",
+                "-T",
+                "-e",
+                f"trace={','.join(STRACE_DETAIL_TRACE_SYSCALLS)}",
+                "-o",
+                str(strace_detail_log),
                 "--",
                 *actual_cmd,
             ]
@@ -1982,6 +2091,8 @@ def run_single(
         )
         if capture_strace_summary:
             strace_summary = parse_strace_summary(strace_log)
+        elif capture_strace_detail:
+            strace_summary = parse_strace_detail_summary(strace_detail_log)
         if backend in ("tachyon", "shm_only"):
             worker_log_summary = parse_worker_log_summary(worker_log)
 
@@ -2348,6 +2459,8 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.worker_maxrss_kib is None else str(row.worker_maxrss_kib),
         "" if row.worker_voluntary_ctx_switches is None else str(row.worker_voluntary_ctx_switches),
         "" if row.worker_involuntary_ctx_switches is None else str(row.worker_involuntary_ctx_switches),
+        "" if row.app_network_tx_bytes is None else str(row.app_network_tx_bytes),
+        "" if row.app_network_rx_bytes is None else str(row.app_network_rx_bytes),
         "" if row.worker_network_request_calls is None else str(row.worker_network_request_calls),
         "" if row.worker_network_upload_bytes is None else str(row.worker_network_upload_bytes),
         "" if row.worker_network_upload_request_calls is None else str(row.worker_network_upload_request_calls),
@@ -2444,6 +2557,7 @@ def write_manifest(
         "fsync_interval_bytes": args.fsync_interval_bytes,
         "skip_final_fsync": args.skip_final_fsync,
         "capture_strace_summary": args.capture_strace_summary,
+        "capture_strace_detail": args.capture_strace_detail,
         "capture_strace_workloads": list(resolve_capture_strace_workloads(args, workloads)),
         "trace_replay": (
             None
@@ -2513,8 +2627,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--workloads",
         type=parse_workloads,
-        default=list(WORKLOADS),
-        help="Comma-separated workload list to run. Defaults to all thesis workloads.",
+        default=list(DEFAULT_WORKLOADS),
+        help="Comma-separated workload list to run. Defaults to the stable thesis workload set.",
     )
     parser.add_argument(
         "--total-bytes",
@@ -2557,6 +2671,11 @@ def parse_args() -> argparse.Namespace:
         "--capture-strace-summary",
         action="store_true",
         help="Capture application-side syscall summary via `strace -f -c` and store it as a sidecar log/metric.",
+    )
+    parser.add_argument(
+        "--capture-strace-detail",
+        action="store_true",
+        help="Capture raw syscall traces via `strace -f -ttt -T` and derive app TX/RX bytes from send/recv syscalls.",
     )
     parser.add_argument(
         "--strace-workloads",
@@ -2624,6 +2743,10 @@ def main() -> int:
     args = parse_args()
     repo_root = pathlib.Path(__file__).resolve().parents[2]
 
+    if args.capture_strace_summary and args.capture_strace_detail:
+        print("Error: --capture-strace-summary and --capture-strace-detail are mutually exclusive", file=sys.stderr)
+        return 1
+
     if args.total_bytes <= 0:
         print("Error: --total-bytes must be > 0", file=sys.stderr)
         return 1
@@ -2685,6 +2808,7 @@ def main() -> int:
                 f"fsync_interval_bytes={args.fsync_interval_bytes}",
                 f"skip_final_fsync={int(args.skip_final_fsync)}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
+                f"capture_strace_detail={int(args.capture_strace_detail)}",
                 (
                     "capture_strace_workloads="
                     f"{','.join(selected_strace_workloads) if selected_strace_workloads else 'NONE'}"
@@ -2721,10 +2845,8 @@ def main() -> int:
                         backend="<setup>",
                         workload="<setup>",
                         total_bytes=args.total_bytes,
-                        elapsed_seconds=None,
-                        transfer_bytes=None,
-                        throughput_mib_per_s=None,
-                        checksum=None,
+                        fsync_interval_ops=None,
+                        **null_result_metric_fields(),
                         status="failed",
                         error=f"benchmark binary not found: {bench_bin}",
                     )
@@ -2750,9 +2872,13 @@ def main() -> int:
                                 seed=args.seed,
                                 fsync_interval_ops=resolved_fsync_interval_ops,
                                 skip_final_fsync=args.skip_final_fsync,
-                                capture_strace_summary=should_capture_strace_for_workload(
-                                    workload,
-                                    selected_strace_workloads,
+                                capture_strace_summary=(
+                                    args.capture_strace_summary
+                                    and should_capture_strace_for_workload(workload, selected_strace_workloads)
+                                ),
+                                capture_strace_detail=(
+                                    args.capture_strace_detail
+                                    and should_capture_strace_for_workload(workload, selected_strace_workloads)
                                 ),
                                 cleanup_targets=args.cleanup_targets,
                                 logs_dir=artifacts.logs_dir,
