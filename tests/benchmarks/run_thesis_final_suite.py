@@ -58,6 +58,25 @@ STRACE_CATEGORY_SYSCALLS = {
     "strace_network_control_calls": ("bind", "listen", "shutdown", "getsockopt", "setsockopt", "getsockname", "getpeername"),
 }
 STRACE_CATEGORY_FIELDS = tuple(STRACE_CATEGORY_SYSCALLS.keys())
+STRACE_PRIMARY_SUMMARY_FIELDS = (
+    "strace_open_calls",
+    "strace_read_calls",
+    "strace_write_calls",
+    "strace_seek_calls",
+    "strace_fsync_calls",
+    "strace_close_calls",
+    "strace_network_calls",
+)
+STRACE_AGGREGATE_SUMMARY_FIELDS = (
+    "strace_total_calls",
+    "strace_total_calls_per_million_ops",
+    *STRACE_CATEGORY_FIELDS,
+)
+STRACE_CONSOLE_SUMMARY_FIELDS = (
+    "strace_total_calls",
+    "strace_total_calls_per_million_ops",
+    *STRACE_PRIMARY_SUMMARY_FIELDS,
+)
 STRACE_RESULT_FIELDS = (
     "strace_capture_status",
     "strace_total_calls",
@@ -1790,8 +1809,25 @@ def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dic
     return [{"backend": backend, "workload": workload} for workload in workloads for backend in backends]
 
 
-def should_capture_strace_for_workload(args: argparse.Namespace, workload: str) -> bool:
-    return bool(args.capture_strace_summary or workload in args.capture_strace_workloads)
+def resolve_capture_strace_workloads(args: argparse.Namespace, workloads: Sequence[str]) -> Tuple[str, ...]:
+    selected_workloads = tuple(workloads)
+    requested_workloads = tuple(args.capture_strace_workloads)
+    if requested_workloads:
+        selected_set = set(selected_workloads)
+        invalid_workloads = [workload for workload in requested_workloads if workload not in selected_set]
+        if invalid_workloads:
+            raise ValueError(
+                "--strace-workloads/--capture-strace-workloads must be a subset of --workloads; "
+                f"got {', '.join(invalid_workloads)} outside {', '.join(selected_workloads)}"
+            )
+        return tuple(workload for workload in selected_workloads if workload in requested_workloads)
+    if args.capture_strace_summary:
+        return selected_workloads
+    return ()
+
+
+def should_capture_strace_for_workload(workload: str, capture_strace_workloads: Sequence[str]) -> bool:
+    return workload in capture_strace_workloads
 
 
 def backend_env(
@@ -2408,7 +2444,7 @@ def write_manifest(
         "fsync_interval_bytes": args.fsync_interval_bytes,
         "skip_final_fsync": args.skip_final_fsync,
         "capture_strace_summary": args.capture_strace_summary,
-        "capture_strace_workloads": list(args.capture_strace_workloads),
+        "capture_strace_workloads": list(resolve_capture_strace_workloads(args, workloads)),
         "trace_replay": (
             None
             if W3_CFITSIO_TRACE_WORKLOAD not in workloads
@@ -2523,12 +2559,14 @@ def parse_args() -> argparse.Namespace:
         help="Capture application-side syscall summary via `strace -f -c` and store it as a sidecar log/metric.",
     )
     parser.add_argument(
+        "--strace-workloads",
         "--capture-strace-workloads",
         type=parse_optional_workloads_for_strace,
+        dest="capture_strace_workloads",
         default=[],
         help=(
             "Comma-separated workload subset that should capture syscall summary via strace. "
-            "This augments --capture-strace-summary without changing default full-suite behavior."
+            "When omitted, --capture-strace-summary still captures every selected workload."
         ),
     )
     parser.add_argument(
@@ -2608,6 +2646,11 @@ def main() -> int:
     mode = "DRY_RUN" if args.dry_run else "EXECUTION"
     selected_backends = list(args.backends)
     selected_workloads = list(args.workloads)
+    try:
+        selected_strace_workloads = resolve_capture_strace_workloads(args, selected_workloads)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     trace_inputs_by_workload = {
         workload: resolve_trace_replay_inputs(repo_root, args, workload) for workload in selected_workloads
     }
@@ -2642,7 +2685,10 @@ def main() -> int:
                 f"fsync_interval_bytes={args.fsync_interval_bytes}",
                 f"skip_final_fsync={int(args.skip_final_fsync)}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
-                f"capture_strace_workloads={','.join(args.capture_strace_workloads) if args.capture_strace_workloads else 'NONE'}",
+                (
+                    "capture_strace_workloads="
+                    f"{','.join(selected_strace_workloads) if selected_strace_workloads else 'NONE'}"
+                ),
                 f"seed={args.seed}",
             ]
             plan_lines.extend(
@@ -2704,7 +2750,10 @@ def main() -> int:
                                 seed=args.seed,
                                 fsync_interval_ops=resolved_fsync_interval_ops,
                                 skip_final_fsync=args.skip_final_fsync,
-                                capture_strace_summary=should_capture_strace_for_workload(args, workload),
+                                capture_strace_summary=should_capture_strace_for_workload(
+                                    workload,
+                                    selected_strace_workloads,
+                                ),
                                 cleanup_targets=args.cleanup_targets,
                                 logs_dir=artifacts.logs_dir,
                                 trace_path=trace_path,
@@ -2751,15 +2800,7 @@ def main() -> int:
                 "elapsed_seconds",
                 "throughput_mib_per_s",
                 *RUSAGE_RESULT_FIELDS,
-                "strace_total_calls",
-                "strace_total_calls_per_million_ops",
-                "strace_open_calls",
-                "strace_read_calls",
-                "strace_write_calls",
-                "strace_seek_calls",
-                "strace_fsync_calls",
-                "strace_close_calls",
-                "strace_network_calls",
+                *STRACE_AGGREGATE_SUMMARY_FIELDS,
                 "write_seconds",
                 "read_seconds",
                 "barrier_seconds",
@@ -2801,7 +2842,7 @@ def main() -> int:
     for line in format_aggregate_summary_lines(
         aggregate_summary,
         label_fields=("backend", "workload"),
-        preferred_metrics=("elapsed_seconds", "throughput_mib_per_s"),
+        preferred_metrics=("elapsed_seconds", "throughput_mib_per_s", *STRACE_CONSOLE_SUMMARY_FIELDS),
     ):
         print(line)
     return exit_code
