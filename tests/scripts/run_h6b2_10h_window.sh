@@ -13,6 +13,85 @@ fi
 # shellcheck disable=SC1091
 source tachyon.env
 
+resolve_path() {
+  python3 - "$ROOT_DIR" "$1" <<'PY'
+import pathlib
+import sys
+root = pathlib.Path(sys.argv[1])
+raw = pathlib.Path(sys.argv[2]).expanduser()
+path = raw if raw.is_absolute() else root / raw
+print(path.resolve())
+PY
+}
+
+ensure_output_root_not_memory_backed() {
+  local path="$1"
+  local reason=''
+  local rc=0
+  reason="$(python3 - "${path}" <<'PY'
+import os
+import pathlib
+import sys
+
+def decode_mount_field(value: str) -> str:
+    return value.replace('\\040', ' ').replace('\\011', '\\t').replace('\\012', '\\n').replace('\\134', '\\\\')
+
+def nearest_existing(path: pathlib.Path) -> pathlib.Path:
+    candidate = path
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            break
+        candidate = parent
+    return candidate
+
+def linux_reason(candidate: pathlib.Path):
+    target = os.path.realpath(str(candidate))
+    best_mount = None
+    best_fstype = None
+    with open('/proc/self/mountinfo', encoding='utf-8') as fp:
+        for line in fp:
+            left, right = line.rstrip('\n').split(' - ', 1)
+            fields = left.split()
+            mount_point = decode_mount_field(fields[4])
+            fstype = right.split()[0]
+            normalized_mount = mount_point.rstrip('/') or '/'
+            if target == mount_point or target.startswith(normalized_mount + '/'):
+                if best_mount is None or len(mount_point) > len(best_mount):
+                    best_mount = mount_point
+                    best_fstype = fstype
+    if best_fstype in {'tmpfs', 'ramfs'}:
+        return f'{best_fstype} mount {best_mount}'
+    return None
+
+candidate = nearest_existing(pathlib.Path(sys.argv[1]).expanduser())
+try:
+    if sys.platform.startswith('linux'):
+        reason = linux_reason(candidate)
+    else:
+        reason = None
+except Exception as exc:
+    print(f'ERROR:{exc}')
+    sys.exit(2)
+if reason is not None:
+    print(reason)
+    sys.exit(1)
+PY
+)" || rc=$?
+  case "${rc}" in
+    0)
+      ;;
+    1)
+      echo "[H6B2] ERROR: output root must not be on tmpfs or a memory-backed disk (path=${path}; ${reason})" >&2
+      exit 2
+      ;;
+    *)
+      echo "[H6B2] ERROR: failed to inspect output root mount (path=${path}; ${reason:-unknown error})" >&2
+      exit 2
+      ;;
+  esac
+}
+
 TARGET_SEC="${H6B2_TARGET_SEC:-36000}"
 CASE_MAX_ATTEMPTS="${H6B2_CASE_MAX_ATTEMPTS:-3}"
 ROUND_COOLDOWN_SEC="${H6B2_ROUND_COOLDOWN_SEC:-2}"
@@ -59,7 +138,9 @@ if [[ "${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC}" != "0" && "${SINGLE_SES
   echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC must be 0 or 1 (got '${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC}')." >&2
   exit 2
 fi
-LOG_ROOT="${H6B2_LOG_ROOT:-/tmp/tachyon_h6b2_10h}"
+LOG_ROOT="${H6B2_LOG_ROOT:-${ROOT_DIR}/tmp/tachyon_h6b2_10h}"
+LOG_ROOT="$(resolve_path "${LOG_ROOT}")"
+ensure_output_root_not_memory_backed "${LOG_ROOT}"
 RUN_DIR="${LOG_ROOT}/${RUN_ID}"
 mkdir -p "${RUN_DIR}"
 ln -sfn "${RUN_DIR}" "${LOG_ROOT}/latest"

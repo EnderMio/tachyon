@@ -12,6 +12,219 @@ fi
 
 source tachyon.env
 
+usage() {
+  cat <<'EOF'
+Usage: bash tests/scripts/run_w5_ke7_matrix.sh [--dry-run] [--help]
+
+Environment overrides:
+  W5_KE7_DRY_RUN=1              Plan profiles and write suite artifacts without executing runs.
+  W5_KE7_LOG_ROOT=<path>        Safe disk-backed root for matrix outputs.
+  W5_KE7_MATRIX_ROOT=<path>     Explicit matrix run root (overrides LOG_ROOT/RUN_ID composition).
+  W5_KE7_RUN_ID=<id>            Stable matrix run identifier.
+  W5_KE7_INDEX_FILE=<path>      Override matrix_summary.tsv path.
+EOF
+}
+
+resolve_path() {
+  python3 - "$ROOT_DIR" "$1" <<'PY'
+import pathlib
+import sys
+root = pathlib.Path(sys.argv[1])
+raw = pathlib.Path(sys.argv[2]).expanduser()
+path = raw if raw.is_absolute() else root / raw
+print(path.resolve())
+PY
+}
+
+ensure_output_root_not_memory_backed() {
+  local path="$1"
+  local reason=''
+  local rc=0
+
+  reason="$(python3 - "${path}" <<'PY'
+import os
+import pathlib
+import plistlib
+import shutil
+import subprocess
+import sys
+
+def decode_mount_field(value: str) -> str:
+    return value.replace('\\040', ' ').replace('\\011', '\\t').replace('\\012', '\\n').replace('\\134', '\\\\')
+
+def nearest_existing(path: pathlib.Path) -> pathlib.Path:
+    candidate = path
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            break
+        candidate = parent
+    return candidate
+
+def linux_reason(candidate: pathlib.Path):
+    target = os.path.realpath(str(candidate))
+    best_mount = None
+    best_fstype = None
+    with open('/proc/self/mountinfo', encoding='utf-8') as fp:
+        for line in fp:
+            left, right = line.rstrip('\n').split(' - ', 1)
+            fields = left.split()
+            mount_point = decode_mount_field(fields[4])
+            fstype = right.split()[0]
+            normalized_mount = mount_point.rstrip('/') or '/'
+            if target == mount_point or target.startswith(normalized_mount + '/'):
+                if best_mount is None or len(mount_point) > len(best_mount):
+                    best_mount = mount_point
+                    best_fstype = fstype
+    if best_fstype in {'tmpfs', 'ramfs'}:
+        return f'{best_fstype} mount {best_mount}'
+    return None
+
+def darwin_reason(candidate: pathlib.Path):
+    df_result = subprocess.run(['df', '-P', str(candidate)], capture_output=True, text=True, check=False)
+    if df_result.returncode != 0:
+        raise RuntimeError(df_result.stderr.strip() or 'df -P failed')
+    lines = [line for line in df_result.stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        raise RuntimeError('unexpected df -P output')
+    source = lines[1].split()[0]
+    source_lower = source.lower()
+    if source_lower == 'tmpfs' or source_lower.startswith('ram://'):
+        return f'{source} for {candidate}'
+    hdiutil = shutil.which('hdiutil')
+    if not source.startswith('/dev/disk') or not hdiutil:
+        return None
+    info_result = subprocess.run([hdiutil, 'info', '-plist'], capture_output=True, check=False)
+    if info_result.returncode != 0 or not info_result.stdout:
+        return None
+    payload = plistlib.loads(info_result.stdout)
+    for image in payload.get('images', []):
+        image_path = image.get('image-path') or image.get('image-path-name') or image.get('image-alias') or ''
+        if isinstance(image_path, bytes):
+            image_path = image_path.decode('utf-8', errors='replace')
+        if not str(image_path).startswith('ram://'):
+            continue
+        for entity in image.get('system-entities', []):
+            if entity.get('dev-entry') == source:
+                return f'ram:// device {source}'
+    return None
+
+candidate = nearest_existing(pathlib.Path(sys.argv[1]).expanduser())
+try:
+    if sys.platform.startswith('linux'):
+        reason = linux_reason(candidate)
+    elif sys.platform == 'darwin':
+        reason = darwin_reason(candidate)
+    else:
+        reason = None
+except Exception as exc:
+    print(f'ERROR:{exc}')
+    sys.exit(2)
+if reason is not None:
+    print(reason)
+    sys.exit(1)
+PY
+)" || rc=$?
+
+  case "${rc}" in
+    0)
+      ;;
+    1)
+      echo "[W5KE7] ERROR: output root must not be on tmpfs or a memory-backed disk (path=${path}; ${reason})" >&2
+      exit 2
+      ;;
+    *)
+      echo "[W5KE7] ERROR: failed to inspect output root mount (path=${path}; ${reason:-unknown error})" >&2
+      exit 2
+      ;;
+  esac
+}
+
+write_matrix_manifest() {
+  python3 - "${MANIFEST_FILE}" "${MATRIX_RUN_ID}" "${MATRIX_MODE}" "${MATRIX_ROOT}" "${INDEX_FILE}" "${DECISION_FILE}" "${STATUS_FILE}" <<'PY'
+import json
+import pathlib
+import sys
+path = pathlib.Path(sys.argv[1])
+payload = {
+    'suite': 'w5',
+    'run_id': sys.argv[2],
+    'mode': sys.argv[3],
+    'output_dir': sys.argv[4],
+    'result_csv': sys.argv[5],
+    'decision_path': sys.argv[6],
+    'env_summary_path': sys.argv[7],
+}
+path.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+PY
+}
+
+write_matrix_summary_json() {
+  local status="$1"
+  python3 - "${MATRIX_SUMMARY_JSON}" "${MATRIX_RUN_ID}" "${MATRIX_MODE}" "${status}" "${MATRIX_ROOT}" "${RUNS_ROOT}" "${INDEX_FILE}" "${PLANNED_PROFILES}" "${EXECUTED_PROFILES}" "${SUCCESSFUL_PROFILES}" "${OVERALL_RC}" <<'PY'
+import json
+import pathlib
+import sys
+path = pathlib.Path(sys.argv[1])
+payload = {
+    'suite': 'w5',
+    'run_id': sys.argv[2],
+    'mode': sys.argv[3],
+    'status': sys.argv[4],
+    'matrix_root': sys.argv[5],
+    'runs_root': sys.argv[6],
+    'index_file': sys.argv[7],
+    'planned_profiles': int(sys.argv[8]),
+    'executed_profiles': int(sys.argv[9]),
+    'successful_profiles': int(sys.argv[10]),
+    'overall_rc': int(sys.argv[11]),
+}
+path.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+PY
+}
+
+write_matrix_status() {
+  local status="$1"
+  local last_event="$2"
+  cat > "${STATUS_FILE}.tmp" <<EOF
+W5_KE7_RUN_ID=${MATRIX_RUN_ID}
+W5_KE7_MODE=${MATRIX_MODE}
+W5_KE7_STATUS=${status}
+W5_KE7_MATRIX_ROOT=${MATRIX_ROOT}
+W5_KE7_RUNS_ROOT=${RUNS_ROOT}
+W5_KE7_INDEX_FILE=${INDEX_FILE}
+W5_KE7_MANIFEST_FILE=${MANIFEST_FILE}
+W5_KE7_MATRIX_SUMMARY_JSON=${MATRIX_SUMMARY_JSON}
+W5_KE7_DECISION_FILE=${DECISION_FILE}
+W5_KE7_PLANNED_PROFILES=${PLANNED_PROFILES}
+W5_KE7_EXECUTED_PROFILES=${EXECUTED_PROFILES}
+W5_KE7_SUCCESSFUL_PROFILES=${SUCCESSFUL_PROFILES}
+W5_KE7_OVERALL_RC=${OVERALL_RC}
+LAST_EVENT=${last_event}
+EOF
+  mv "${STATUS_FILE}.tmp" "${STATUS_FILE}"
+}
+
+write_matrix_decision() {
+  local status="$1"
+  cat > "${DECISION_FILE}" <<EOF
+W5_KE7_RUN_ID=${MATRIX_RUN_ID}
+W5_KE7_MODE=${MATRIX_MODE}
+W5_KE7_STATUS=${status}
+W5_KE7_MATRIX_ROOT=${MATRIX_ROOT}
+W5_KE7_RUNS_ROOT=${RUNS_ROOT}
+W5_KE7_INDEX_FILE=${INDEX_FILE}
+W5_KE7_MANIFEST_FILE=${MANIFEST_FILE}
+W5_KE7_MATRIX_SUMMARY_JSON=${MATRIX_SUMMARY_JSON}
+W5_KE7_DECISION_FILE=${DECISION_FILE}
+W5_KE7_PLANNED_PROFILES=${PLANNED_PROFILES}
+W5_KE7_EXECUTED_PROFILES=${EXECUTED_PROFILES}
+W5_KE7_SUCCESSFUL_PROFILES=${SUCCESSFUL_PROFILES}
+W5_KE7_OVERALL_RC=${OVERALL_RC}
+W5_KE7_RECOMMENDATION=$([[ "${status}" == 'SUCCESS' || "${status}" == 'DRY_RUN_READY' ]] && echo READY || echo KEEP_BLOCKED)
+EOF
+}
+
 log() {
   printf '%s %s\n' '[W5KE7]' "$*" >&2
 }
@@ -352,6 +565,30 @@ require_cmd bash
 require_cmd awk
 require_cmd date
 require_cmd mkdir
+require_cmd python3
+
+DRY_RUN="${W5_KE7_DRY_RUN:-0}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;&
+    --help|-h)
+      usage
+      exit 0
+      ;;&
+    *)
+      echo "[W5KE7] ERROR: unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "${DRY_RUN}" != '0' && "${DRY_RUN}" != '1' ]]; then
+  echo "[W5KE7] ERROR: W5_KE7_DRY_RUN must be 0 or 1 (got '${DRY_RUN}')." >&2
+  exit 2
+fi
 
 ensure_positive_uint 'TACHYON_POOL_SIZE' "${TACHYON_POOL_SIZE:-}"
 
@@ -388,10 +625,27 @@ BP_LOW_PAGES="${W5_KE7_BP_LOW_PAGES:-}"
 BP_WAIT_TIMEOUT_MS="${W5_KE7_BP_WAIT_TIMEOUT_MS:-}"
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 MATRIX_RUN_ID="${W5_KE7_RUN_ID:-w5_ke7_${RUN_TS}_$$_${RANDOM}}"
-LOG_ROOT_BASE="${W5_KE7_LOG_ROOT:-/tmp/tachyon_w5_ke7_matrix}"
-MATRIX_ROOT="${LOG_ROOT_BASE}/${MATRIX_RUN_ID}"
+LOG_ROOT_BASE="${W5_KE7_LOG_ROOT:-${ROOT_DIR}/tmp/tachyon_w5_ke7_matrix}"
+MATRIX_ROOT_OVERRIDE="${W5_KE7_MATRIX_ROOT:-}"
+
+LOG_ROOT_BASE="$(resolve_path "${LOG_ROOT_BASE}")"
+ensure_output_root_not_memory_backed "${LOG_ROOT_BASE}"
+if [[ -n "${MATRIX_ROOT_OVERRIDE}" ]]; then
+  MATRIX_ROOT="$(resolve_path "${MATRIX_ROOT_OVERRIDE}")"
+else
+  MATRIX_ROOT="${LOG_ROOT_BASE}/${MATRIX_RUN_ID}"
+fi
 RUNS_ROOT="${MATRIX_ROOT}/runs"
 INDEX_FILE="${W5_KE7_INDEX_FILE:-${MATRIX_ROOT}/matrix_summary.tsv}"
+INDEX_FILE="$(resolve_path "${INDEX_FILE}")"
+STATUS_FILE="${MATRIX_ROOT}/status.env"
+DECISION_FILE="${MATRIX_ROOT}/decision.out"
+MANIFEST_FILE="${MATRIX_ROOT}/manifest.json"
+MATRIX_SUMMARY_JSON="${MATRIX_ROOT}/matrix_summary.json"
+MATRIX_MODE='EXECUTION'
+if (( DRY_RUN == 1 )); then
+  MATRIX_MODE='DRY_RUN'
+fi
 
 ensure_positive_uint 'W5_KE7_TARGET_SEC' "${TARGET_SEC}"
 ensure_positive_uint 'W5_KE7_BENCH_DURATION_SEC' "${BENCH_DURATION_SEC}"
@@ -443,30 +697,61 @@ if (( ${#READ_PCTS[@]} == 0 )); then
   exit 2
 fi
 
-mkdir -p "${RUNS_ROOT}" "$(dirname "${INDEX_FILE}")"
-write_index_header
-
-log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
-
+PLANNED_PROFILES=$(( ${#READ_PCTS[@]} * 2 ))
+EXECUTED_PROFILES=0
+SUCCESSFUL_PROFILES=0
 OVERALL_RC=0
+
+mkdir -p "${MATRIX_ROOT}" "${RUNS_ROOT}" "$(dirname "${INDEX_FILE}")"
+write_index_header
+write_matrix_manifest
+
+log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} matrix_mode=${MATRIX_MODE} matrix_root=${MATRIX_ROOT} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
+
+if (( DRY_RUN == 1 )); then
+  MATRIX_STATUS='DRY_RUN_READY'
+  write_matrix_summary_json "${MATRIX_STATUS}"
+  write_matrix_status "${MATRIX_STATUS}" 'planned_profiles_only'
+  write_matrix_decision "${MATRIX_STATUS}"
+  log "matrix_root=${MATRIX_ROOT}"
+  log "index_file=${INDEX_FILE}"
+  log "planned_profiles=${PLANNED_PROFILES}"
+  exit 0
+fi
+
 for read_pct in "${READ_PCTS[@]}"; do
   ensure_ratio_pct 'W5_KE7_MIXED_READ_PCT' "${read_pct}"
   write_pct=$((100 - read_pct))
 
   run_profile '<SHM' "lt_shm_read${read_pct}_write${write_pct}" "${LT_SHM_TARGET_BYTES}" "${read_pct}"
   profile_rc=$?
-  if (( profile_rc != 0 )); then
+  EXECUTED_PROFILES=$((EXECUTED_PROFILES + 1))
+  if (( profile_rc == 0 )); then
+    SUCCESSFUL_PROFILES=$((SUCCESSFUL_PROFILES + 1))
+  else
     OVERALL_RC=1
   fi
 
   run_profile '>SHM' "gt_shm_read${read_pct}_write${write_pct}" "${GT_SHM_TARGET_BYTES}" "${read_pct}"
   profile_rc=$?
-  if (( profile_rc != 0 )); then
+  EXECUTED_PROFILES=$((EXECUTED_PROFILES + 1))
+  if (( profile_rc == 0 )); then
+    SUCCESSFUL_PROFILES=$((SUCCESSFUL_PROFILES + 1))
+  else
     OVERALL_RC=1
   fi
 done
 
+MATRIX_STATUS='FAILED'
+if (( OVERALL_RC == 0 )); then
+  MATRIX_STATUS='SUCCESS'
+fi
+write_matrix_summary_json "${MATRIX_STATUS}"
+write_matrix_status "${MATRIX_STATUS}" 'execution_complete'
+write_matrix_decision "${MATRIX_STATUS}"
+
 log "matrix_root=${MATRIX_ROOT}"
 log "index_file=${INDEX_FILE}"
+log "planned_profiles=${PLANNED_PROFILES} executed_profiles=${EXECUTED_PROFILES} successful_profiles=${SUCCESSFUL_PROFILES}"
 
 exit "${OVERALL_RC}"

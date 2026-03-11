@@ -13,6 +13,85 @@ fi
 # shellcheck disable=SC1091
 source tachyon.env
 
+resolve_path() {
+  python3 - "$ROOT_DIR" "$1" <<'PY'
+import pathlib
+import sys
+root = pathlib.Path(sys.argv[1])
+raw = pathlib.Path(sys.argv[2]).expanduser()
+path = raw if raw.is_absolute() else root / raw
+print(path.resolve())
+PY
+}
+
+ensure_output_root_not_memory_backed() {
+  local path="$1"
+  local reason=''
+  local rc=0
+  reason="$(python3 - "${path}" <<'PY'
+import os
+import pathlib
+import sys
+
+def decode_mount_field(value: str) -> str:
+    return value.replace('\\040', ' ').replace('\\011', '\\t').replace('\\012', '\\n').replace('\\134', '\\\\')
+
+def nearest_existing(path: pathlib.Path) -> pathlib.Path:
+    candidate = path
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            break
+        candidate = parent
+    return candidate
+
+def linux_reason(candidate: pathlib.Path):
+    target = os.path.realpath(str(candidate))
+    best_mount = None
+    best_fstype = None
+    with open('/proc/self/mountinfo', encoding='utf-8') as fp:
+        for line in fp:
+            left, right = line.rstrip('\n').split(' - ', 1)
+            fields = left.split()
+            mount_point = decode_mount_field(fields[4])
+            fstype = right.split()[0]
+            normalized_mount = mount_point.rstrip('/') or '/'
+            if target == mount_point or target.startswith(normalized_mount + '/'):
+                if best_mount is None or len(mount_point) > len(best_mount):
+                    best_mount = mount_point
+                    best_fstype = fstype
+    if best_fstype in {'tmpfs', 'ramfs'}:
+        return f'{best_fstype} mount {best_mount}'
+    return None
+
+candidate = nearest_existing(pathlib.Path(sys.argv[1]).expanduser())
+try:
+    if sys.platform.startswith('linux'):
+        reason = linux_reason(candidate)
+    else:
+        reason = None
+except Exception as exc:
+    print(f'ERROR:{exc}')
+    sys.exit(2)
+if reason is not None:
+    print(reason)
+    sys.exit(1)
+PY
+)" || rc=$?
+  case "${rc}" in
+    0)
+      ;;
+    1)
+      echo "[H6B2-SUP] ERROR: output root must not be on tmpfs or a memory-backed disk (path=${path}; ${reason})" >&2
+      exit 2
+      ;;
+    *)
+      echo "[H6B2-SUP] ERROR: failed to inspect output root mount (path=${path}; ${reason:-unknown error})" >&2
+      exit 2
+      ;;
+  esac
+}
+
 TOTAL_TARGET_SEC="${H6B2_SUP_TARGET_SEC:-36000}"
 CASE_SET="${H6B2_CASE_SET:-full}"
 CASE_MAX_ATTEMPTS="${H6B2_CASE_MAX_ATTEMPTS:-3}"
@@ -26,7 +105,11 @@ EXEC_MODEL="${H6B2_EXEC_MODEL:-short_matrix_loop}"
 
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 SUP_RUN_ID="${H6B2_SUP_RUN_ID:-h6b2_super_${RUN_TS}_$$_${RANDOM}}"
-SUP_ROOT="${H6B2_SUP_LOG_ROOT:-/tmp/tachyon_h6b2_10h_supervised}"
+SUP_ROOT="${H6B2_SUP_LOG_ROOT:-${ROOT_DIR}/tmp/tachyon_h6b2_10h_supervised}"
+SUP_ROOT="$(resolve_path "${SUP_ROOT}")"
+ensure_output_root_not_memory_backed "${SUP_ROOT}"
+WINDOW_LOG_ROOT="${H6B2_LOG_ROOT:-${ROOT_DIR}/tmp/tachyon_h6b2_10h}"
+WINDOW_LOG_ROOT="$(resolve_path "${WINDOW_LOG_ROOT}")"
 SUP_DIR="${SUP_ROOT}/${SUP_RUN_ID}"
 mkdir -p "${SUP_DIR}"
 
@@ -210,6 +293,7 @@ while true; do
     H6B2_ROUND_COOLDOWN_SEC="${ROUND_COOLDOWN_SEC}" \
     H6B2_NOFILE_LIMIT="${NOFILE_LIMIT}" \
     H6B2_AUTO_BUILD=0 \
+    H6B2_LOG_ROOT="${WINDOW_LOG_ROOT}" \
     bash tests/scripts/run_h6b2_10h_window.sh > "${segment_launcher_log}" 2>&1
   seg_rc=$?
 
@@ -218,7 +302,7 @@ while true; do
   log "segment=${SEGMENT_COUNT} run_id=${segment_run_id} exit_rc=${seg_rc}"
   echo "SEGMENT=${SEGMENT_COUNT} RUN_ID=${segment_run_id} END_EPOCH=$(date +%s) RC=${seg_rc}" >> "${SEGMENT_LIST}"
 
-  segment_decision="/tmp/tachyon_h6b2_10h/${segment_run_id}/decision.out"
+  segment_decision="${WINDOW_LOG_ROOT}/${segment_run_id}/decision.out"
   if [[ -f "${segment_decision}" ]]; then
     SUP_LOCK_WAIT_SAMPLE_COUNT="$(extract_decision_value "${segment_decision}" "lock_wait_sample_count" "0")"
     SUP_LOCK_WAIT_SOURCE="$(extract_decision_value "${segment_decision}" "lock_wait_sample_source" "none")"
