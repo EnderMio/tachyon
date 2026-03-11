@@ -76,8 +76,14 @@ TRACE_REPLAY_RESULT_FIELDS = (
 RUSAGE_RESULT_FIELDS = (
     "app_user_cpu_seconds",
     "app_system_cpu_seconds",
+    "app_maxrss_kib",
+    "app_voluntary_ctx_switches",
+    "app_involuntary_ctx_switches",
     "worker_user_cpu_seconds",
     "worker_system_cpu_seconds",
+    "worker_maxrss_kib",
+    "worker_voluntary_ctx_switches",
+    "worker_involuntary_ctx_switches",
 )
 NETWORK_EVIDENCE_RESULT_FIELDS = (
     "worker_network_request_calls",
@@ -242,8 +248,14 @@ class ResultRow:
     strace_network_control_calls: Optional[int] = None
     app_user_cpu_seconds: Optional[float] = None
     app_system_cpu_seconds: Optional[float] = None
+    app_maxrss_kib: Optional[int] = None
+    app_voluntary_ctx_switches: Optional[int] = None
+    app_involuntary_ctx_switches: Optional[int] = None
     worker_user_cpu_seconds: Optional[float] = None
     worker_system_cpu_seconds: Optional[float] = None
+    worker_maxrss_kib: Optional[int] = None
+    worker_voluntary_ctx_switches: Optional[int] = None
+    worker_involuntary_ctx_switches: Optional[int] = None
     worker_network_request_calls: Optional[int] = None
     worker_network_upload_bytes: Optional[int] = None
     worker_network_upload_request_calls: Optional[int] = None
@@ -835,12 +847,24 @@ def stop_worker(proc: subprocess.Popen) -> None:
 class ProcessRusage:
     user_cpu_seconds: float
     system_cpu_seconds: float
+    maxrss_kib: int
+    voluntary_ctx_switches: int
+    involuntary_ctx_switches: int
+
+
+def _maxrss_kib(raw_maxrss: int) -> int:
+    if sys.platform == "darwin":
+        return int((raw_maxrss + 1023) // 1024)
+    return int(raw_maxrss)
 
 
 def process_rusage_from_struct(rusage: resource.struct_rusage) -> ProcessRusage:
     return ProcessRusage(
         user_cpu_seconds=float(rusage.ru_utime),
         system_cpu_seconds=float(rusage.ru_stime),
+        maxrss_kib=_maxrss_kib(int(rusage.ru_maxrss)),
+        voluntary_ctx_switches=int(rusage.ru_nvcsw),
+        involuntary_ctx_switches=int(rusage.ru_nivcsw),
     )
 
 
@@ -849,10 +873,16 @@ def process_rusage_fields(prefix: str, rusage: Optional[ProcessRusage]) -> Dict[
         return {
             f"{prefix}_user_cpu_seconds": None,
             f"{prefix}_system_cpu_seconds": None,
+            f"{prefix}_maxrss_kib": None,
+            f"{prefix}_voluntary_ctx_switches": None,
+            f"{prefix}_involuntary_ctx_switches": None,
         }
     return {
         f"{prefix}_user_cpu_seconds": rusage.user_cpu_seconds,
         f"{prefix}_system_cpu_seconds": rusage.system_cpu_seconds,
+        f"{prefix}_maxrss_kib": rusage.maxrss_kib,
+        f"{prefix}_voluntary_ctx_switches": rusage.voluntary_ctx_switches,
+        f"{prefix}_involuntary_ctx_switches": rusage.involuntary_ctx_switches,
     }
 
 
@@ -2212,8 +2242,14 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_network_control_calls is None else str(row.strace_network_control_calls),
         "" if row.app_user_cpu_seconds is None else f"{row.app_user_cpu_seconds:.6f}",
         "" if row.app_system_cpu_seconds is None else f"{row.app_system_cpu_seconds:.6f}",
+        "" if row.app_maxrss_kib is None else str(row.app_maxrss_kib),
+        "" if row.app_voluntary_ctx_switches is None else str(row.app_voluntary_ctx_switches),
+        "" if row.app_involuntary_ctx_switches is None else str(row.app_involuntary_ctx_switches),
         "" if row.worker_user_cpu_seconds is None else f"{row.worker_user_cpu_seconds:.6f}",
         "" if row.worker_system_cpu_seconds is None else f"{row.worker_system_cpu_seconds:.6f}",
+        "" if row.worker_maxrss_kib is None else str(row.worker_maxrss_kib),
+        "" if row.worker_voluntary_ctx_switches is None else str(row.worker_voluntary_ctx_switches),
+        "" if row.worker_involuntary_ctx_switches is None else str(row.worker_involuntary_ctx_switches),
         "" if row.worker_network_request_calls is None else str(row.worker_network_request_calls),
         "" if row.worker_network_upload_bytes is None else str(row.worker_network_upload_bytes),
         "" if row.worker_network_upload_request_calls is None else str(row.worker_network_upload_request_calls),
@@ -2641,6 +2677,7 @@ def main() -> int:
             metric_fields=(
                 "elapsed_seconds",
                 "throughput_mib_per_s",
+                *RUSAGE_RESULT_FIELDS,
                 "write_seconds",
                 "read_seconds",
                 "barrier_seconds",
