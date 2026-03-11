@@ -183,6 +183,13 @@ public:
         return it->second;
     }
 
+    FileMeta* get_meta(int fd) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        auto it = table_.find(fd);
+        if (it == table_.end() || !it->second) return nullptr;
+        return it->second->meta;
+    }
+
     TachyonHandle* remove(int fd) {
         std::lock_guard<std::mutex> guard(mutex_);
         auto it = table_.find(fd);
@@ -1835,6 +1842,87 @@ int access(const char* pathname, int mode) {
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
+
+int fill_virtual_stat(FileMeta* meta, struct stat* statbuf) {
+    if (!meta || !statbuf) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    const uint64_t logical_file_size = is_unknown_remote_file_size(meta->file_size)
+        ? 0
+        : meta->file_size;
+
+    std::memset(statbuf, 0, sizeof(*statbuf));
+    statbuf->st_mode = static_cast<mode_t>(S_IFREG | 0644);
+    statbuf->st_nlink = 1;
+    statbuf->st_size = static_cast<off_t>(logical_file_size);
+    statbuf->st_blksize = static_cast<blksize_t>(TachyonConfig::Get().page_size);
+    statbuf->st_blocks = static_cast<blkcnt_t>((logical_file_size + 511) / 512);
+    return 0;
+}
+
+int fstat(int fd, struct stat* statbuf) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using fstat_t = int (*)(int, struct stat*);
+    static fstat_t real_fstat = reinterpret_cast<fstat_t>(dlsym(RTLD_NEXT, "fstat"));
+    if (!real_fstat) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (fd < kVirtualFdStart) {
+        return real_fstat(fd, statbuf);
+    }
+
+    FileMeta* meta = VirtualFDPool::Get().get_meta(fd);
+    if (!meta) {
+        errno = EBADF;
+        return -1;
+    }
+
+    return fill_virtual_stat(meta, statbuf);
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+#ifdef __USE_LARGEFILE64
+int fstat64(int fd, struct stat64* statbuf) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using fstat64_t = int (*)(int, struct stat64*);
+    static fstat64_t real_fstat64 = reinterpret_cast<fstat64_t>(dlsym(RTLD_NEXT, "fstat64"));
+    if (!real_fstat64) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (fd < kVirtualFdStart) {
+        return real_fstat64(fd, statbuf);
+    }
+
+    FileMeta* meta = VirtualFDPool::Get().get_meta(fd);
+    if (!meta) {
+        errno = EBADF;
+        return -1;
+    }
+
+    struct stat local_stat {};
+    if (fill_virtual_stat(meta, &local_stat) != 0) {
+        return -1;
+    }
+    std::memset(statbuf, 0, sizeof(*statbuf));
+    statbuf->st_mode = local_stat.st_mode;
+    statbuf->st_nlink = local_stat.st_nlink;
+    statbuf->st_size = static_cast<off64_t>(local_stat.st_size);
+    statbuf->st_blksize = static_cast<blksize_t>(local_stat.st_blksize);
+    statbuf->st_blocks = static_cast<blkcnt64_t>(local_stat.st_blocks);
+    return 0;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+#endif
 
 int stat(const char* pathname, struct stat* statbuf) {
     SHIM_EXCEPTION_GUARD_BEGIN
