@@ -2024,6 +2024,8 @@ def run_single(
     finally:
         if worker_proc is not None:
             stop_worker(worker_proc)
+        if backend in ("tachyon", "shm_only"):
+            cleanup_environment(repo_root, env=extra_env, shm_name=worker_shm_name)
         if cleanup_targets:
             remove_if_exists(path)
 
