@@ -56,3 +56,15 @@ SUPERVISOR.md
 archive
 
 docs/slides
+
+.centaur/
+
+.centaur_prompts_backup/
+
+.worktrees/
+
+.centaur_project.json
+
+.centaur_state.json
+
+.DS_Store
