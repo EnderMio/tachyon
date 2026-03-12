@@ -13,6 +13,7 @@
 #include <chrono>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -50,6 +51,32 @@ extern "C" {
 namespace {
 const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timing();
 void print_shim_lock_timing();
+std::mutex g_deleted_paths_mutex;
+std::unordered_set<std::string> g_deleted_paths;
+
+bool is_path_tombstoned(const char* normalized_path) {
+    if (!normalized_path) {
+        return false;
+    }
+    std::lock_guard<std::mutex> guard(g_deleted_paths_mutex);
+    return g_deleted_paths.find(normalized_path) != g_deleted_paths.end();
+}
+
+void mark_path_tombstoned(const char* normalized_path) {
+    if (!normalized_path) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(g_deleted_paths_mutex);
+    g_deleted_paths.insert(normalized_path);
+}
+
+void clear_path_tombstoned(const char* normalized_path) {
+    if (!normalized_path) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(g_deleted_paths_mutex);
+    g_deleted_paths.erase(normalized_path);
+}
 }
 
 // ==========================================
@@ -120,6 +147,35 @@ uint64_t shim_lock_owner_session_id(const TachyonHandle* handle) {
         return kShimPerFileOwnerTag;
     }
     return handle->session_id ^ kShimPerFileOwnerTag;
+}
+
+bool shim_close_trace_enabled() {
+    static const bool enabled = []() {
+        const char* raw = std::getenv("TACHYON_SHIM_CLOSE_TRACE");
+        return raw && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+void trace_shim_close(const char* phase,
+                      TachyonHandle* handle,
+                      uint32_t meta_offset,
+                      uint32_t req_seq) {
+    if (!shim_close_trace_enabled()) {
+        return;
+    }
+    const char* path =
+        (handle && handle->meta && handle->meta->filename[0] != '\0') ? handle->meta->filename : "<null>";
+    const uint64_t session_id = handle ? handle->session_id : 0;
+    std::fprintf(stderr,
+                 "[Shim][fclose] phase=%s pid=%lld session_id=%llu meta_offset=%u req_seq=%u errno=%d path=%s\n",
+                 phase ? phase : "<null>",
+                 static_cast<long long>(::getpid()),
+                 static_cast<unsigned long long>(session_id),
+                 meta_offset,
+                 req_seq,
+                 errno,
+                 path);
 }
 
 bool is_tachyon_intercept_path(const char* path) {
@@ -263,6 +319,11 @@ bool acquire_per_file_read_guard(PerFileRWLockTable* lock_table,
                                  TachyonHandle* handle,
                                  uint32_t meta_offset,
                                  PerFileReadGuard* out_guard);
+bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
+                                  TachyonHandle* handle,
+                                  uint32_t meta_offset,
+                                  PerFileWriteGuard* out_guard);
+bool wait_until_ready(TachyonShimContext& ctx);
 void unpin_page_for_io(Page* page);
 
 uint32_t get_page_for_cursor(TachyonHandle* handle,
@@ -359,6 +420,41 @@ void rollback_readonly_registration(TachyonShimContext& ctx, FileMeta* meta) {
     meta->file_size = 0;
     invalidate_file_crc32_metadata(meta);
     ctx.registry->release_file(meta);
+}
+
+bool unlink_tachyon_path(const char* pathname) {
+    auto& ctx = TachyonShimContext::Get();
+    if (!ctx.ready) {
+        errno = ENOENT;
+        return false;
+    }
+
+    if (!wait_until_ready(ctx)) {
+        return false;
+    }
+
+    const char* normalized_path = canonical_tachyon_path(pathname);
+    FileMeta* meta = ctx.registry->find(normalized_path);
+    if (!meta) {
+        mark_path_tombstoned(normalized_path);
+        return true;
+    }
+
+    TachyonHandle handle(meta, ctx.sb->session_id.load(std::memory_order_acquire));
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(ctx, &handle, &meta_offset)) {
+        return false;
+    }
+
+    PerFileRWLockTable lock_table(ctx.shm->get_base());
+    PerFileWriteGuard write_guard;
+    if (!acquire_per_file_write_guard(&lock_table, &handle, meta_offset, &write_guard)) {
+        return false;
+    }
+
+    rollback_readonly_registration(ctx, meta);
+    mark_path_tombstoned(normalized_path);
+    return true;
 }
 
 bool resolve_meta_offset(TachyonShimContext& ctx, TachyonHandle* handle, uint32_t* out_meta_offset) {
@@ -659,6 +755,11 @@ bool wait_until_ready(TachyonShimContext& ctx) {
 }
 
 FileMeta* find_or_register_readonly_meta(TachyonShimContext& ctx, const char* normalized_path) {
+    if (is_path_tombstoned(normalized_path)) {
+        errno = ENOENT;
+        return nullptr;
+    }
+
     FileMeta* meta = ctx.registry->find(normalized_path);
     bool created_unknown_sentinel = false;
     if (meta) {
@@ -712,6 +813,9 @@ TachyonHandle* open_tachyon_handle(const char* path,
 
     const uint64_t current_sid = ctx.sb->session_id.load(std::memory_order_acquire);
     const char* normalized_path = canonical_tachyon_path(path);
+    if (create_or_write_mode) {
+        clear_path_tombstoned(normalized_path);
+    }
 
     FileMeta* meta = nullptr;
     if (create_or_write_mode) {
@@ -1492,24 +1596,35 @@ int shim_fclose(void* cookie) {
                 } else {
                     uint32_t req_seq = 0;
                     bool fsync_queued = false;
+                    trace_shim_close("before_queue_fsync", handle, meta_offset, req_seq);
                     if (shim_queue_fsync_request_serialized(handle, ctx, meta_offset, &req_seq) != 0) {
+                        trace_shim_close("queue_fsync_failed", handle, meta_offset, req_seq);
                         sync_rc = -1;
                     } else {
                         fsync_queued = true;
+                        trace_shim_close("after_queue_fsync", handle, meta_offset, req_seq);
                     }
 
                     if (fsync_queued) {
+                        trace_shim_close("before_wait_fsync_ack", handle, meta_offset, req_seq);
                         sync_rc = shim_wait_fsync_ack(handle, ctx, req_seq);
+                        trace_shim_close("after_wait_fsync_ack", handle, meta_offset, req_seq);
 
-                        // 2. 推送 FILE_CLOSE 事件到 Ring Buffer
-                        // 这是一个“同步屏障”事件，绝不能丢失。
-                        // 如果队列满，必须自旋等待 (Backpressure)，直到推入成功。
-                        int retries = 0;
-                        while (!ctx.sb->ring_buffer.push(EventType::FILE_CLOSE, meta_offset)) {
-                            // 简单的指数退避或让出 CPU，避免死锁整个核心
-                            if (++retries % 100 == 0) {
-                                std::this_thread::yield();
+                        if (sync_rc == 0) {
+                            // 2. 推送 FILE_CLOSE 事件到 Ring Buffer
+                            // 这是一个“同步屏障”事件，绝不能丢失。
+                            // 如果队列满，必须自旋等待 (Backpressure)，直到推入成功。
+                            int retries = 0;
+                            trace_shim_close("before_file_close_push", handle, meta_offset, req_seq);
+                            while (!ctx.sb->ring_buffer.push(EventType::FILE_CLOSE, meta_offset)) {
+                                // 简单的指数退避或让出 CPU，避免死锁整个核心
+                                if (++retries % 100 == 0) {
+                                    std::this_thread::yield();
+                                }
                             }
+                            trace_shim_close("after_file_close_push", handle, meta_offset, req_seq);
+                        } else {
+                            trace_shim_close("skip_file_close_push_due_sync_error", handle, meta_offset, req_seq);
                         }
                     }
                 }
@@ -1808,6 +1923,50 @@ int fsync(int fd) {
 int fdatasync(int fd) {
     SHIM_EXCEPTION_GUARD_BEGIN
     return fsync(fd);
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+int unlink(const char* pathname) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using unlink_t = int (*)(const char*);
+    static unlink_t real_unlink = reinterpret_cast<unlink_t>(dlsym(RTLD_NEXT, "unlink"));
+    if (!real_unlink) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (!is_tachyon_intercept_path(pathname)) {
+        return real_unlink(pathname);
+    }
+
+    return unlink_tachyon_path(pathname) ? 0 : -1;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+int unlinkat(int dirfd, const char* pathname, int flags) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+
+    using unlinkat_t = int (*)(int, const char*, int);
+    static unlinkat_t real_unlinkat = reinterpret_cast<unlinkat_t>(dlsym(RTLD_NEXT, "unlinkat"));
+    if (!real_unlinkat) {
+        errno = EIO;
+        return -1;
+    }
+
+    if ((flags & AT_REMOVEDIR) != 0 || !is_tachyon_intercept_path(pathname)) {
+        return real_unlinkat(dirfd, pathname, flags);
+    }
+
+    return unlink_tachyon_path(pathname) ? 0 : -1;
+
+    SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+int remove(const char* pathname) {
+    SHIM_EXCEPTION_GUARD_BEGIN
+    return unlink(pathname);
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 

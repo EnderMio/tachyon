@@ -314,6 +314,31 @@ public:
         return lock_at(slot)->lock_epoch.load(std::memory_order_acquire);
     }
 
+    uint32_t force_reset_all() {
+        if (!is_enabled()) {
+            return 0;
+        }
+
+        uint32_t reset_count = 0;
+        for (uint32_t slot = 0; slot < sb_->per_file_lock_area_capacity; ++slot) {
+            PerFileRWLock* lock = lock_at(slot);
+            const uint32_t readers = lock->reader_count.load(std::memory_order_acquire);
+            const uint32_t writer = lock->writer_active.load(std::memory_order_acquire);
+            const uint64_t owner = lock->owner_session_id.load(std::memory_order_acquire);
+            const uint64_t lease = lock->lease_deadline_ns.load(std::memory_order_acquire);
+            if (readers == 0 && writer == 0 && owner == 0 && lease == 0) {
+                continue;
+            }
+            lock->reader_count.store(0, std::memory_order_release);
+            lock->writer_active.store(0, std::memory_order_release);
+            lock->owner_session_id.store(0, std::memory_order_release);
+            lock->lease_deadline_ns.store(0, std::memory_order_release);
+            lock->lock_epoch.fetch_add(1, std::memory_order_acq_rel);
+            ++reset_count;
+        }
+        return reset_count;
+    }
+
 private:
     static uint64_t now_ns() {
         using Clock = std::chrono::steady_clock;

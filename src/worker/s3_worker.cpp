@@ -56,6 +56,7 @@
 #include "core/file_registry.hpp"
 #include "core/file_crc32.hpp"
 #include "core/per_file_rwlock.hpp"
+#include "core/sync_barrier_recovery.hpp"
 #include "core/per_file_lock_tuning.hpp"
 #include "core/backpressure.hpp"
 
@@ -1585,6 +1586,23 @@ bool file_has_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileM
     return false;
 }
 
+bool try_reclaim_clean_file_cache(SharedMemoryManager& shm,
+                                  const SuperBlock* sb,
+                                  PageAllocator& allocator,
+                                  FileMeta* meta) {
+    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+    if (file_has_dirty_pages(shm, sb, meta) || file_has_pinned_pages(shm, sb, meta)) {
+        return false;
+    }
+
+    allocator.deallocate_chain(meta->first_page_offset);
+    meta->first_page_offset = TachyonConfig::NULL_OFFSET;
+    meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+    return true;
+}
+
 uint32_t count_file_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
     if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
         return 0;
@@ -2945,16 +2963,41 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         return false;
     }
 
-    precheck_guard.release();
-
     // 小文件仅在 FILE_CLOSE/EMERGENCY_FLUSH 时同步，避免后台频繁 PutObject。
+    std::vector<DirtyPageCommitInfo> small_file_dirty_pages;
     if (file_size < kS3MultipartMinPartSize) {
         const bool force_small_file_sync =
             finalize_upload || (reason_tag && std::strcmp(reason_tag, "EMERGENCY_FLUSH") == 0);
         if (!force_small_file_sync) {
+            precheck_guard.release();
             return true;
         }
 
+        std::vector<DirtyPartPlan> small_file_plans;
+        std::string small_file_scan_err;
+        if (!collect_dirty_part_plans(
+                shm,
+                sb,
+                meta,
+                file_size,
+                true,
+                true,
+                small_file_plans,
+                &small_file_scan_err)) {
+            errno = EIO;
+            std::cerr << "[Upload][" << reason_tag << "] Failed to snapshot small-file dirty pages for "
+                      << key_name << ": " << small_file_scan_err << std::endl;
+            return false;
+        }
+
+        if (!small_file_plans.empty()) {
+            small_file_dirty_pages = std::move(small_file_plans.front().dirty_pages);
+        }
+    }
+
+    precheck_guard.release();
+
+    if (file_size < kS3MultipartMinPartSize) {
         const int retry_limit = g_worker_runtime_tuning.upload_retry_count.value;
         const int retry_base_delay_ms = g_worker_runtime_tuning.upload_retry_base_delay_ms.value;
         for (int attempt = 0; attempt < retry_limit; ++attempt) {
@@ -2992,6 +3035,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             local_bench_q3.put_object_requests++;
             auto outcome = s3_client.PutObject(request);
             if (outcome.IsSuccess()) {
+                mark_uploaded_pages_clean(shm, sb, small_file_dirty_pages);
                 emit_bench_q3_v1(
                     std::cout,
                     reason_tag,
@@ -3351,6 +3395,85 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     std::cerr << "[Upload][" << reason_tag << "] Finalization rounds exceeded for "
               << key_name << std::endl;
     return false;
+}
+
+struct StartupDirtyOrphanRecoveryStats {
+    uint32_t dirty_orphan_files = 0;
+    uint32_t recovered_files = 0;
+    uint32_t failed_files = 0;
+    uint32_t reclaimed_files = 0;
+    uint32_t residual_dirty_orphan_files = 0;
+};
+
+StartupDirtyOrphanRecoveryStats recover_dirty_orphan_files_on_startup(
+    Aws::S3::S3Client& s3_client,
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    PageAllocator& allocator,
+    const std::string& bucket_name,
+    BackgroundFlushPool* mpu_part_pool,
+    MPURuntimeContext& mpu_ctx) {
+    StartupDirtyOrphanRecoveryStats stats;
+    if (!sb || !mpu_part_pool) {
+        return stats;
+    }
+
+    auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+    for (uint32_t i = 0; i < sb->max_files; ++i) {
+        FileMeta* meta = &metas[i];
+        if (!meta->is_valid || meta->file_size == 0 ||
+            meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            continue;
+        }
+        if (!file_has_dirty_pages(shm, sb, meta)) {
+            continue;
+        }
+
+        stats.dirty_orphan_files++;
+        std::cout << "[Worker] Crash recovery syncing dirty orphan file: "
+                  << meta->filename << std::endl;
+        if (!upload_file_to_s3(
+                s3_client,
+                shm,
+                sb,
+                bucket_name,
+                meta,
+                mpu_part_pool,
+                mpu_ctx,
+                "CRASH_RECOVERY_ORPHAN",
+                true)) {
+            stats.failed_files++;
+            std::cerr << "[Worker] Crash recovery failed for dirty orphan file: "
+                      << meta->filename << " errno=" << ((errno != 0) ? errno : EIO)
+                      << std::endl;
+            continue;
+        }
+
+        if (file_has_dirty_pages(shm, sb, meta)) {
+            stats.failed_files++;
+            std::cerr << "[Worker] Crash recovery upload completed but file is still dirty: "
+                      << meta->filename << std::endl;
+            continue;
+        }
+
+        stats.recovered_files++;
+        if (try_reclaim_clean_file_cache(shm, sb, allocator, meta)) {
+            stats.reclaimed_files++;
+        }
+    }
+
+    for (uint32_t i = 0; i < sb->max_files; ++i) {
+        FileMeta* meta = &metas[i];
+        if (!meta->is_valid || meta->file_size == 0 ||
+            meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            continue;
+        }
+        if (file_has_dirty_pages(shm, sb, meta)) {
+            stats.residual_dirty_orphan_files++;
+        }
+    }
+
+    return stats;
 }
 
 uint32_t ensure_page_for_index(SharedMemoryManager& shm,
@@ -4538,6 +4661,14 @@ int main() {
         // 实例化 Allocator 用于回收内存
         PageAllocator allocator(shm.get_base());
         FileRegistry registry(shm.get_base());
+        if (!shm.is_creator()) {
+            const SyncBarrierRecoveryStats barrier_recovery =
+                abort_stale_sync_barriers(shm.get_base(), ECONNRESET);
+            std::cout << "[Worker] Crash recovery sync barrier sweep: scanned_valid_files="
+                      << barrier_recovery.scanned_valid_files
+                      << " stale_barriers_aborted="
+                      << barrier_recovery.stale_barriers_aborted << std::endl;
+        }
 
         std::cout << "[Worker] Persistence mode: " << config.persistence_mode << std::endl;
         if (is_shm_only_persistence_mode(config)) {
@@ -4580,14 +4711,6 @@ int main() {
              return 1;
         }
 
-        // 2. 同步元数据
-        sync_s3_to_registry(s3_client, config.s3_bucket, registry);
-
-        // 3. 发布同步屏障
-        sb->state.store(SharedMemoryState::READY, std::memory_order_release);
-        std::cout << "[Worker] State transitioned to READY. System fully operational." << std::endl;
-        std::cout << "[Worker] S3 Client Ready. Watching RingBuffer..." << std::endl;
-
         const size_t hw_threads = std::thread::hardware_concurrency();
         const size_t background_threads = std::clamp<size_t>(
             (hw_threads == 0 ? g_worker_runtime_tuning.background_flush_min_threads.value : hw_threads / 2),
@@ -4595,8 +4718,6 @@ int main() {
             g_worker_runtime_tuning.background_flush_max_threads.value
         );
 
-        std::mutex flush_debounce_mutex;
-        std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_flush_time_by_meta;
         MPURuntimeContext mpu_ctx;
         PerFileRWLockTable per_file_lock_table(shm.get_base());
         per_file_lock_table.set_enabled(true);
@@ -4607,9 +4728,11 @@ int main() {
                       << " (offset=" << sb->per_file_lock_area_offset
                       << ", capacity=" << sb->per_file_lock_area_capacity
                       << ")." << std::endl;
+        } else if (!shm.is_creator()) {
+            const uint32_t reset_slots = per_file_lock_table.force_reset_all();
+            std::cout << "[Worker] Crash recovery per-file lock sweep: reset_slots="
+                      << reset_slots << std::endl;
         }
-
-        initialize_bench_q3_backpressure_observer(sb);
 
         BackgroundFlushPool* mpu_part_pool_ptr = nullptr;
         BackgroundFlushPool mpu_part_pool(
@@ -4625,6 +4748,50 @@ int main() {
             }
         );
         mpu_part_pool_ptr = &mpu_part_pool;
+
+        if (!shm.is_creator()) {
+            const StartupDirtyOrphanRecoveryStats orphan_recovery =
+                recover_dirty_orphan_files_on_startup(
+                    s3_client,
+                    shm,
+                    sb,
+                    allocator,
+                    config.s3_bucket,
+                    mpu_part_pool_ptr,
+                    mpu_ctx);
+            std::cout << "[Worker] Crash recovery orphan sweep: dirty_orphan_files="
+                      << orphan_recovery.dirty_orphan_files
+                      << " recovered_files=" << orphan_recovery.recovered_files
+                      << " failed_files=" << orphan_recovery.failed_files
+                      << " reclaimed_files=" << orphan_recovery.reclaimed_files
+                      << " residual_dirty_orphan_files="
+                      << orphan_recovery.residual_dirty_orphan_files << std::endl;
+            if (orphan_recovery.failed_files > 0 ||
+                orphan_recovery.residual_dirty_orphan_files > 0) {
+                std::cerr << "[Worker] Crash recovery orphan sweep incomplete; refusing READY transition."
+                          << " failed_files=" << orphan_recovery.failed_files
+                          << " residual_dirty_orphan_files="
+                          << orphan_recovery.residual_dirty_orphan_files << std::endl;
+                sb->last_error.store(static_cast<uint32_t>(TachyonError::WORKER_CRASHED),
+                                     std::memory_order_release);
+                sb->state.store(SharedMemoryState::CORRUPTED, std::memory_order_release);
+                Aws::ShutdownAPI(options);
+                return 1;
+            }
+        }
+
+        // 2. 同步元数据
+        sync_s3_to_registry(s3_client, config.s3_bucket, registry);
+
+        // 3. 发布同步屏障
+        sb->state.store(SharedMemoryState::READY, std::memory_order_release);
+        std::cout << "[Worker] State transitioned to READY. System fully operational." << std::endl;
+        std::cout << "[Worker] S3 Client Ready. Watching RingBuffer..." << std::endl;
+
+        std::mutex flush_debounce_mutex;
+        std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_flush_time_by_meta;
+
+        initialize_bench_q3_backpressure_observer(sb);
 
         BackgroundFlushPool flush_pool(
             background_threads,
