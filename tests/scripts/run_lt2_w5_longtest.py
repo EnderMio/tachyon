@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import pathlib
+import threading
+import time
+import subprocess
+from typing import Any, Dict, List, Optional
+
+from longtest_common import (
+    default_run_id,
+    ensure_dir,
+    json_dumps,
+    load_csv_rows,
+    maybe_float_text,
+    maybe_int_text,
+    parse_optional_float,
+    parse_optional_int,
+    process_alive,
+    read_env_file,
+    resolve_path,
+    run_capture,
+    run_longtest_s3_capacity_guard,
+    sample_pid_fd_count,
+    sample_pid_rss_kib,
+    utc_iso,
+    write_env_file,
+    write_json,
+)
+
+DEFAULT_OUTPUT_ROOT = pathlib.Path('/Users/ender/Workspace/.tachyon-validation/longtests')
+
+
+class LT2SystemSampler(threading.Thread):
+    def __init__(
+        self,
+        *,
+        matrix_root: pathlib.Path,
+        sample_interval_sec: int,
+        fd_interval_sec: int,
+    ) -> None:
+        super().__init__(daemon=True)
+        self.matrix_root = matrix_root
+        self.sample_interval_sec = sample_interval_sec
+        self.fd_interval_sec = fd_interval_sec
+        self.stop_event = threading.Event()
+        self.output_path = matrix_root / 'system_timeseries.csv'
+        self.fp = self.output_path.open('w', newline='', encoding='utf-8')
+        self.writer = csv.writer(self.fp)
+        self.writer.writerow([
+            'sample_epoch', 'sample_utc', 'run_dir', 'worker_pid', 'worker_alive', 'worker_rss_kib', 'worker_fd_count'
+        ])
+        self.last_fd_by_pid: Dict[int, float] = {}
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def run(self) -> None:
+        while not self.stop_event.is_set():
+            sample_epoch = time.time()
+            runs_root = self.matrix_root / 'runs'
+            if runs_root.exists():
+                for worker_pid_file in sorted(runs_root.glob('*/worker.pid')):
+                    run_dir = worker_pid_file.parent
+                    worker_pid = None
+                    try:
+                        worker_pid = int(worker_pid_file.read_text(encoding='utf-8').strip())
+                    except (OSError, ValueError):
+                        worker_pid = None
+                    alive = 1 if process_alive(worker_pid) else 0
+                    rss_kib = sample_pid_rss_kib(worker_pid)
+                    fd_count = None
+                    if worker_pid is not None:
+                        last_fd_ts = self.last_fd_by_pid.get(worker_pid, 0.0)
+                        if sample_epoch - last_fd_ts >= self.fd_interval_sec:
+                            fd_count = sample_pid_fd_count(worker_pid)
+                            self.last_fd_by_pid[worker_pid] = sample_epoch
+                    self.writer.writerow([
+                        f'{sample_epoch:.3f}', utc_iso(sample_epoch), run_dir.name,
+                        '' if worker_pid is None else str(worker_pid), alive,
+                        maybe_int_text(rss_kib), maybe_int_text(fd_count),
+                    ])
+                self.fp.flush()
+            if self.stop_event.wait(self.sample_interval_sec):
+                break
+        self.fp.close()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description='Run LT2: W5-derived mixed read/write steady-state longtest across <SHM and >SHM.')
+    parser.add_argument('--output-root', default=str(DEFAULT_OUTPUT_ROOT), help='Disk-backed root for longtest artifacts.')
+    parser.add_argument('--output-dir', help='Explicit output directory.')
+    parser.add_argument('--run-id', help='Stable run identifier.')
+    parser.add_argument('--profile-target-sec', type=int, default=4 * 60 * 60, help='Per-profile target seconds; with two profiles this yields 8h total by default.')
+    parser.add_argument('--sample-interval-sec', type=int, default=15, help='External RSS sampler interval.')
+    parser.add_argument('--fd-interval-sec', type=int, default=60, help='External FD sampler interval.')
+    parser.add_argument('--mixed-read-pcts', default='50', help='Space/comma separated mixed read percentages. Default keeps one ratio and two profiles total.')
+    parser.add_argument('--lt-shm-ratio-pct', type=int, default=50, help='<SHM working-set ratio relative to pool size.')
+    parser.add_argument('--gt-shm-ratio-pct', type=int, default=150, help='>SHM working-set ratio relative to pool size.')
+    parser.add_argument('--bp-wait-timeout-ms', type=int, default=30000, help='Backpressure wait timeout used for the long steady-state matrix.')
+    return parser.parse_args()
+
+
+def repo_root_from_script() -> pathlib.Path:
+    return pathlib.Path(__file__).resolve().parents[2]
+
+
+def make_run_dir(repo_root: pathlib.Path, args: argparse.Namespace) -> pathlib.Path:
+    if args.output_dir:
+        return resolve_path(repo_root, args.output_dir)
+    root = pathlib.Path(args.output_root).expanduser()
+    run_id = args.run_id or default_run_id('lt2-w5-longtest')
+    return (root / run_id).resolve()
+
+
+def derive_oldest_dirty_age(pool_csv: pathlib.Path, out_csv: pathlib.Path) -> Dict[str, Any]:
+    rows = load_csv_rows(pool_csv)
+    current_dirty_since: Optional[float] = None
+    max_age = 0.0
+    spans = 0
+    last_age = 0.0
+    final_quiesced = 1
+    with out_csv.open('w', newline='', encoding='utf-8') as fp:
+        writer = csv.writer(fp)
+        writer.writerow([
+            'sample_epoch', 'sample_utc', 'state', 'ring_has_data', 'used_pages', 'free_pages', 'dirty_pages', 'pinned_pages',
+            'backpressure_gate_state', 'oldest_dirty_age_proxy_sec'
+        ])
+        for row in rows:
+            sample_epoch = parse_optional_float(row.get('sample_epoch'))
+            ring_has_data = parse_optional_int(row.get('ring_has_data')) or 0
+            dirty_pages = parse_optional_int(row.get('dirty_pages')) or 0
+            used_pages = parse_optional_int(row.get('used_pages'))
+            free_pages = parse_optional_int(row.get('free_pages'))
+            pinned_pages = parse_optional_int(row.get('pinned_pages'))
+            if sample_epoch is None:
+                continue
+            active = (dirty_pages > 0) or (ring_has_data > 0)
+            if active:
+                if current_dirty_since is None:
+                    current_dirty_since = sample_epoch
+                    spans += 1
+                age = max(0.0, sample_epoch - current_dirty_since)
+            else:
+                current_dirty_since = None
+                age = 0.0
+            max_age = max(max_age, age)
+            last_age = age
+            final_quiesced = 0 if active else 1
+            writer.writerow([
+                f'{sample_epoch:.3f}', row.get('sample_utc', ''), row.get('state', ''), ring_has_data,
+                maybe_int_text(used_pages), maybe_int_text(free_pages), dirty_pages, maybe_int_text(pinned_pages),
+                row.get('backpressure_gate_state', ''), f'{age:.3f}',
+            ])
+    return {
+        'pool_sample_count': len(rows),
+        'oldest_dirty_age_proxy_sec_max': round(max_age, 3),
+        'oldest_dirty_age_proxy_sec_last': round(last_age, 3),
+        'dirty_active_span_count': spans,
+        'final_quiesced': final_quiesced,
+    }
+
+
+def summarize_external_samples(system_csv: pathlib.Path, run_dir_name: str) -> Dict[str, Any]:
+    rows = [row for row in load_csv_rows(system_csv) if row.get('run_dir') == run_dir_name]
+    rss_values = [parse_optional_int(row.get('worker_rss_kib')) for row in rows]
+    rss_values = [value for value in rss_values if value is not None]
+    fd_values = [parse_optional_int(row.get('worker_fd_count')) for row in rows]
+    fd_values = [value for value in fd_values if value is not None]
+    return {
+        'external_sample_count': len(rows),
+        'worker_rss_kib_max': max(rss_values) if rss_values else None,
+        'worker_rss_kib_last': rss_values[-1] if rss_values else None,
+        'worker_fd_count_max': max(fd_values) if fd_values else None,
+        'worker_fd_count_last': fd_values[-1] if fd_values else None,
+    }
+
+
+def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: List[Dict[str, Any]]) -> None:
+    lines = [
+        '# LT2 W5 稳态混合读写长测报告',
+        '',
+        '## 协议',
+        f"- run_id: `{payload['run_id']}`",
+        f"- output_dir: `{payload['output_dir']}`",
+        f"- profile_target_sec: `{payload['profile_target_sec']}`",
+        f"- total_profiles: `{payload['profile_count']}`",
+        f"- mixed_read_pcts: `{payload['mixed_read_pcts']}`",
+        f"- bp_wait_timeout_ms: `{payload['bp_wait_timeout_ms']}`",
+        '',
+        '## Correctness',
+        f"- matrix_rc: `{payload['matrix_rc']}`",
+        f"- successful_profiles: `{payload['successful_profiles']}` / `{payload['profile_count']}`",
+        f"- all_profile_rc_zero: `{payload['all_profile_rc_zero']}`",
+        f"- all_correctness_clean: `{payload['all_correctness_clean']}`",
+        '',
+        '## 稳态',
+        f"- max_read_miss_total: `{payload.get('max_read_miss_total')}`",
+        f"- max_range_get_requests: `{payload.get('max_range_get_requests')}`",
+        f"- max_queue_depth_peak: `{payload.get('max_queue_depth_peak')}`",
+        f"- min_free_pages: `{payload.get('min_free_pages')}`",
+        f"- max_dirty_pages: `{payload.get('max_dirty_pages')}`",
+        f"- max_pinned_pages: `{payload.get('max_pinned_pages')}`",
+        f"- max_oldest_dirty_age_proxy_sec: `{payload.get('max_oldest_dirty_age_proxy_sec')}`",
+        f"- max_worker_rss_kib: `{payload.get('max_worker_rss_kib')}`",
+        f"- max_worker_fd_count: `{payload.get('max_worker_fd_count')}`",
+        '',
+        '## Profile 明细',
+    ]
+    for row in profile_rows:
+        lines.append(
+            f"- `{row['profile']}`: ws_scope=`{row['ws_scope']}` run_rc=`{row['run_rc']}` read_miss_max=`{row['read_miss_max']}` range_get_requests_max=`{row['range_get_requests_max']}` queue_depth_peak_max=`{row['queue_depth_peak_max']}` oldest_dirty_age_proxy_sec_max=`{row['oldest_dirty_age_proxy_sec_max']}` rss_max_kib=`{row['worker_rss_kib_max']}` fd_max=`{row['worker_fd_count_max']}` correctness=`{row['bench_correctness_summary']}`"
+        )
+    lines.extend([
+        '',
+        '## 结论',
+        f"- final_status: `{payload['final_status']}`",
+        f"- decision: `{payload['decision']}`",
+        '',
+        '## 产物',
+        '- `matrix_summary.tsv` / `matrix_summary.json` / `status.env` / `decision.out`',
+        '- `system_timeseries.csv`',
+        '- `runs/*/pool_timeseries.csv` / `mechanism_timeseries.csv` / `tail_latency_timeseries.csv`',
+        '- `runs/*/derived_stability_timeseries.csv`',
+        '- `stability_summary.csv`',
+    ])
+    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def main() -> int:
+    args = parse_args()
+    repo_root = repo_root_from_script()
+    matrix_root = make_run_dir(repo_root, args)
+    run_id = args.run_id or default_run_id('lt2-w5-longtest')
+    ensure_dir(matrix_root)
+
+    manifest = {
+        'run_id': run_id,
+        'kind': 'LT2_W5_LONGTEST',
+        'output_dir': str(matrix_root),
+        'repo_root': str(repo_root),
+        'profile_target_sec': args.profile_target_sec,
+        'mixed_read_pcts': args.mixed_read_pcts,
+        'lt_shm_ratio_pct': args.lt_shm_ratio_pct,
+        'gt_shm_ratio_pct': args.gt_shm_ratio_pct,
+        'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
+    }
+    write_json(matrix_root / 'manifest.json', manifest)
+
+    env = os.environ.copy()
+    pool_size_bytes = parse_optional_int(env.get('TACHYON_POOL_SIZE')) or 0
+    estimated_active_bytes = 0
+    if pool_size_bytes > 0:
+        estimated_active_bytes += (pool_size_bytes * max(1, args.lt_shm_ratio_pct)) // 100
+        estimated_active_bytes += (pool_size_bytes * max(1, args.gt_shm_ratio_pct)) // 100
+    guard = run_longtest_s3_capacity_guard(
+        repo_root=repo_root,
+        output_dir=matrix_root,
+        env=env,
+        current_run_tokens=[run_id],
+        object_prefixes=['tachyon/lt1_', 'tachyon/h6b2_single_bench_'],
+        required_free_bytes=max(estimated_active_bytes * 4, 24 * 1024 * 1024 * 1024),
+    )
+    if guard.get('guard_status') != 'ok':
+        payload = {
+            'run_id': run_id,
+            'output_dir': str(matrix_root),
+            'profile_target_sec': args.profile_target_sec,
+            'mixed_read_pcts': args.mixed_read_pcts,
+            'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
+            'matrix_rc': None,
+            'profile_count': 0,
+            'successful_profiles': 0,
+            'all_profile_rc_zero': 0,
+            'all_correctness_clean': 0,
+            'max_read_miss_total': None,
+            'max_range_get_requests': None,
+            'max_queue_depth_peak': None,
+            'min_free_pages': None,
+            'max_dirty_pages': None,
+            'max_pinned_pages': None,
+            'max_oldest_dirty_age_proxy_sec': None,
+            'max_worker_rss_kib': None,
+            'max_worker_fd_count': None,
+            'final_status': 'BLOCKED_ENV',
+            'decision': 'FAIL',
+            'seaweed_guard_status': guard.get('guard_status'),
+            'seaweed_guard_blocked_reason': guard.get('blocked_reason', ''),
+            'seaweed_guard_report': str(matrix_root / 'seaweed_s3_guard.json'),
+        }
+        write_json(matrix_root / 'summary.json', payload)
+        write_env_file(matrix_root / 'status.env', {
+            'LT2_RUN_ID': run_id,
+            'LT2_STATUS': payload['final_status'],
+            'LT2_DECISION': payload['decision'],
+            'LT2_SEAWEED_GUARD_STATUS': payload['seaweed_guard_status'],
+            'LT2_SEAWEED_GUARD_REASON': payload['seaweed_guard_blocked_reason'],
+            'LT2_SEAWEED_GUARD_REPORT': payload['seaweed_guard_report'],
+        })
+        write_env_file(matrix_root / 'decision.out', {
+            'recommendation': payload['decision'],
+            'status': payload['final_status'],
+            'seaweed_guard_report': payload['seaweed_guard_report'],
+        })
+        render_report(matrix_root / 'report.md', payload, [])
+        print(json_dumps(payload))
+        return 2
+
+    env.update({
+        'W5_KE7_RUN_ID': run_id,
+        'W5_KE7_MATRIX_ROOT': str(matrix_root),
+        'W5_KE7_LOG_ROOT': str(matrix_root.parent),
+        'W5_KE7_TARGET_SEC': str(args.profile_target_sec),
+        'W5_KE7_BENCH_DURATION_SEC': str(args.profile_target_sec),
+        'W5_KE7_MIXED_READ_PCTS': args.mixed_read_pcts,
+        'W5_KE7_LT_SHM_RATIO_PCT': str(args.lt_shm_ratio_pct),
+        'W5_KE7_GT_SHM_RATIO_PCT': str(args.gt_shm_ratio_pct),
+        'W5_KE7_BP_WAIT_TIMEOUT_MS': str(args.bp_wait_timeout_ms),
+        'H6B2_EXEC_MODEL': 'single_session_soak',
+        'H6B2_SINGLE_SESSION_BENCH_WORKLOAD': 'mixed',
+    })
+
+    sampler = LT2SystemSampler(matrix_root=matrix_root, sample_interval_sec=args.sample_interval_sec, fd_interval_sec=args.fd_interval_sec)
+    sampler.start()
+    cmd = ['bash', str(repo_root / 'tests' / 'scripts' / 'run_w5_ke7_matrix.sh')]
+    stdout_log = matrix_root / 'matrix_runner.stdout.log'
+    stderr_log = matrix_root / 'matrix_runner.stderr.log'
+    with stdout_log.open('w', encoding='utf-8') as out_fp, stderr_log.open('w', encoding='utf-8') as err_fp:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root),
+            env=env,
+            stdout=out_fp,
+            stderr=err_fp,
+            text=True,
+            check=False,
+            timeout=(args.profile_target_sec * 4) + 3600,
+        )
+    sampler.stop()
+    sampler.join(timeout=max(10, args.sample_interval_sec + 2))
+
+    profile_rows_input = load_csv_rows(matrix_root / 'matrix_summary.tsv', delimiter='\t')
+    stability_summary_path = matrix_root / 'stability_summary.csv'
+    profile_rows: List[Dict[str, Any]] = []
+    with stability_summary_path.open('w', newline='', encoding='utf-8') as fp:
+        writer = csv.writer(fp)
+        writer.writerow([
+            'profile', 'ws_scope', 'run_dir', 'run_rc', 'recommendation', 'bench_correctness_summary',
+            'read_miss_max', 'range_get_requests_max', 'range_get_bytes_max', 'queue_depth_peak_max',
+            'pool_min_free_pages', 'pool_max_dirty_pages', 'pool_max_pinned_pages',
+            'oldest_dirty_age_proxy_sec_max', 'oldest_dirty_age_proxy_sec_last', 'dirty_active_span_count', 'final_quiesced',
+            'worker_rss_kib_max', 'worker_rss_kib_last', 'worker_fd_count_max', 'worker_fd_count_last',
+        ])
+        for row in profile_rows_input:
+            run_dir = pathlib.Path(row['run_dir'])
+            derived = derive_oldest_dirty_age(run_dir / 'pool_timeseries.csv', run_dir / 'derived_stability_timeseries.csv')
+            external = summarize_external_samples(matrix_root / 'system_timeseries.csv', run_dir.name)
+            summary_row = {
+                'profile': row.get('profile', run_dir.name),
+                'ws_scope': row.get('ws_scope', ''),
+                'run_dir': str(run_dir),
+                'run_rc': parse_optional_int(row.get('run_rc')),
+                'recommendation': row.get('recommendation', ''),
+                'bench_correctness_summary': row.get('bench_correctness_summary', ''),
+                'read_miss_max': parse_optional_int(row.get('read_miss_max')),
+                'range_get_requests_max': parse_optional_int(row.get('range_get_requests_max')),
+                'range_get_bytes_max': parse_optional_int(row.get('range_get_bytes_max')),
+                'queue_depth_peak_max': parse_optional_int(row.get('queue_depth_peak_max')),
+                'pool_min_free_pages': parse_optional_int(row.get('pool_min_free_pages')),
+                'pool_max_dirty_pages': parse_optional_int(row.get('pool_max_dirty_pages')),
+                'pool_max_pinned_pages': parse_optional_int(row.get('pool_max_pinned_pages')),
+                **derived,
+                **external,
+            }
+            profile_rows.append(summary_row)
+            writer.writerow([
+                summary_row['profile'], summary_row['ws_scope'], summary_row['run_dir'], maybe_int_text(summary_row['run_rc']), summary_row['recommendation'], summary_row['bench_correctness_summary'],
+                maybe_int_text(summary_row['read_miss_max']), maybe_int_text(summary_row['range_get_requests_max']), maybe_int_text(summary_row['range_get_bytes_max']), maybe_int_text(summary_row['queue_depth_peak_max']),
+                maybe_int_text(summary_row['pool_min_free_pages']), maybe_int_text(summary_row['pool_max_dirty_pages']), maybe_int_text(summary_row['pool_max_pinned_pages']),
+                maybe_float_text(summary_row['oldest_dirty_age_proxy_sec_max'], 3), maybe_float_text(summary_row['oldest_dirty_age_proxy_sec_last'], 3), maybe_int_text(summary_row['dirty_active_span_count']), maybe_int_text(summary_row['final_quiesced']),
+                maybe_int_text(summary_row['worker_rss_kib_max']), maybe_int_text(summary_row['worker_rss_kib_last']), maybe_int_text(summary_row['worker_fd_count_max']), maybe_int_text(summary_row['worker_fd_count_last']),
+            ])
+
+    def rc_is_zero(row: Dict[str, Any]) -> bool:
+        rc = row.get('run_rc')
+        return rc is not None and int(rc) == 0
+
+    def correctness_clean(row: Dict[str, Any]) -> bool:
+        summary = (row.get('bench_correctness_summary') or '').lower()
+        if 'mismatch' not in summary:
+            return True
+        for token in summary.replace(';', ' ').replace(',', ' ').split():
+            if 'mismatch' in token and '=' in token:
+                if not token.endswith('=0'):
+                    return False
+        return True
+
+    all_profile_rc_zero = all(rc_is_zero(row) for row in profile_rows)
+    all_correctness_clean = all(correctness_clean(row) for row in profile_rows)
+    payload = {
+        'run_id': run_id,
+        'output_dir': str(matrix_root),
+        'profile_target_sec': args.profile_target_sec,
+        'mixed_read_pcts': args.mixed_read_pcts,
+        'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
+        'matrix_rc': proc.returncode,
+        'profile_count': len(profile_rows),
+        'successful_profiles': sum(1 for row in profile_rows if rc_is_zero(row)),
+        'all_profile_rc_zero': int(all_profile_rc_zero),
+        'all_correctness_clean': int(all_correctness_clean),
+        'max_read_miss_total': max((row.get('read_miss_max') or 0) for row in profile_rows) if profile_rows else None,
+        'max_range_get_requests': max((row.get('range_get_requests_max') or 0) for row in profile_rows) if profile_rows else None,
+        'max_queue_depth_peak': max((row.get('queue_depth_peak_max') or 0) for row in profile_rows) if profile_rows else None,
+        'min_free_pages': min((row.get('pool_min_free_pages') for row in profile_rows if row.get('pool_min_free_pages') is not None), default=None),
+        'max_dirty_pages': max((row.get('pool_max_dirty_pages') or 0) for row in profile_rows) if profile_rows else None,
+        'max_pinned_pages': max((row.get('pool_max_pinned_pages') or 0) for row in profile_rows) if profile_rows else None,
+        'max_oldest_dirty_age_proxy_sec': max((row.get('oldest_dirty_age_proxy_sec_max') or 0.0) for row in profile_rows) if profile_rows else None,
+        'max_worker_rss_kib': max((row.get('worker_rss_kib_max') or 0) for row in profile_rows) if profile_rows else None,
+        'max_worker_fd_count': max((row.get('worker_fd_count_max') or 0) for row in profile_rows) if profile_rows else None,
+    }
+    payload['final_status'] = 'SUCCESS' if (proc.returncode == 0 and all_profile_rc_zero and all_correctness_clean) else 'FAILED'
+    payload['decision'] = 'PASS' if payload['final_status'] == 'SUCCESS' else 'FAIL'
+
+    write_json(matrix_root / 'summary.json', payload)
+    write_env_file(matrix_root / 'status.env', {
+        'LT2_RUN_ID': run_id,
+        'LT2_STATUS': payload['final_status'],
+        'LT2_DECISION': payload['decision'],
+        'LT2_MATRIX_RC': proc.returncode,
+        'LT2_PROFILE_COUNT': payload['profile_count'],
+        'LT2_SUCCESSFUL_PROFILES': payload['successful_profiles'],
+        'LT2_MAX_READ_MISS_TOTAL': payload['max_read_miss_total'],
+        'LT2_MAX_RANGE_GET_REQUESTS': payload['max_range_get_requests'],
+        'LT2_MAX_QUEUE_DEPTH_PEAK': payload['max_queue_depth_peak'],
+        'LT2_MAX_OLDEST_DIRTY_AGE_PROXY_SEC': payload['max_oldest_dirty_age_proxy_sec'],
+        'LT2_MAX_WORKER_RSS_KIB': payload['max_worker_rss_kib'],
+        'LT2_MAX_WORKER_FD_COUNT': payload['max_worker_fd_count'],
+    })
+    write_env_file(matrix_root / 'decision.out', {
+        'recommendation': payload['decision'],
+        'status': payload['final_status'],
+        'matrix_summary_tsv': matrix_root / 'matrix_summary.tsv',
+        'stability_summary_csv': matrix_root / 'stability_summary.csv',
+        'system_timeseries_csv': matrix_root / 'system_timeseries.csv',
+    })
+    render_report(matrix_root / 'report.md', payload, profile_rows)
+    print(json_dumps(payload))
+    return 0 if payload['final_status'] == 'SUCCESS' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
