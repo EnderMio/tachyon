@@ -10,7 +10,10 @@ SHM_JANITOR_POST_REPORT_NAME='cleanup_stale_shm_post_profile.env'
 SHM_JANITOR_PREFIXES=(
   'tachyon_h6b2_single_'
   'tachyon_shm_pool_thesis_suite_'
+  'h6b2_single_probe_'
 )
+SHM_JANITOR_STALE_AGE_SEC=900
+SHM_JANITOR_FRESH_ORPHAN_AGE_SEC=0
 
 if [[ ! -f "tachyon.env" ]]; then
   echo "[W5KE7] ERROR: tachyon.env not found at project root." >&2
@@ -331,29 +334,50 @@ append_index_row() {
 run_shm_janitor() {
   local phase="$1"
   local report_file="$2"
+  local age_sec="$3"
+  shift 3
   local prefix
   local janitor_rc
   local -a janitor_cmd
+  local -a janitor_prefixes=("$@")
 
   if [[ ! -f "${SHM_JANITOR_SCRIPT}" ]]; then
     echo "[W5KE7] ERROR: shm janitor script not found: ${SHM_JANITOR_SCRIPT}" >&2
     return 1
   fi
+  if ! is_uint "${age_sec}"; then
+    echo "[W5KE7] ERROR: shm janitor age_sec must be a non-negative integer (phase=${phase}; age_sec=${age_sec})." >&2
+    return 2
+  fi
+  if (( ${#janitor_prefixes[@]} == 0 )); then
+    echo "[W5KE7] ERROR: shm janitor requires at least one prefix (phase=${phase})." >&2
+    return 2
+  fi
 
   mkdir -p "$(dirname "${report_file}")"
   janitor_cmd=(bash "${SHM_JANITOR_SCRIPT}")
-  for prefix in "${SHM_JANITOR_PREFIXES[@]}"; do
+  for prefix in "${janitor_prefixes[@]}"; do
     janitor_cmd+=(--prefix "${prefix}")
   done
-  janitor_cmd+=(--report "${report_file}")
+  janitor_cmd+=(--age-sec "${age_sec}" --report "${report_file}")
 
-  log "shm_janitor phase=${phase} report=${report_file}"
+  log "shm_janitor phase=${phase} age_sec=${age_sec} report=${report_file}"
   "${janitor_cmd[@]}"
   janitor_rc=$?
   if (( janitor_rc != 0 )); then
-    echo "[W5KE7] ERROR: shm janitor failed (phase=${phase}; report=${report_file}; rc=${janitor_rc})." >&2
+    echo "[W5KE7] ERROR: shm janitor failed (phase=${phase}; age_sec=${age_sec}; report=${report_file}; rc=${janitor_rc})." >&2
   fi
   return "${janitor_rc}"
+}
+
+build_profile_shm_janitor_prefixes() {
+  local run_id="$1"
+  printf '%s\n' \
+    "tachyon_h6b2_single_${run_id}" \
+    "tachyon_shm_pool_${run_id}" \
+    "h6b2_probe_${run_id}_" \
+    "h6b2_single_probe_${run_id}_" \
+    "tachyon_read_miss_probe_${run_id}_"
 }
 
 run_profile() {
@@ -633,8 +657,15 @@ execute_profile() {
   local profile_slug="$2"
   local target_bytes="$3"
   local read_pct="$4"
+  local profile_run_id="${MATRIX_RUN_ID}_${profile_slug}"
   local profile_rc
   local janitor_report
+  local prefix
+  local -a profile_janitor_prefixes=()
+
+  while IFS= read -r prefix; do
+    profile_janitor_prefixes+=("${prefix}")
+  done < <(build_profile_shm_janitor_prefixes "${profile_run_id}")
 
   run_profile "${ws_scope}" "${profile_slug}" "${target_bytes}" "${read_pct}"
   profile_rc=$?
@@ -646,7 +677,11 @@ execute_profile() {
   fi
 
   janitor_report="${LAST_RUN_DIR}/${SHM_JANITOR_POST_REPORT_NAME}"
-  if ! run_shm_janitor "post_profile:${LAST_PROFILE_LABEL}" "${janitor_report}"; then
+  if ! run_shm_janitor \
+    "post_profile_fresh:${LAST_PROFILE_LABEL}" \
+    "${janitor_report}" \
+    "${SHM_JANITOR_FRESH_ORPHAN_AGE_SEC}" \
+    "${profile_janitor_prefixes[@]}"; then
     OVERALL_RC=1
     return 1
   fi
@@ -827,7 +862,11 @@ if (( DRY_RUN == 1 )); then
   exit 0
 fi
 
-if ! run_shm_janitor 'pre_matrix' "${MATRIX_ROOT}/${SHM_JANITOR_PRE_REPORT_NAME}"; then
+if ! run_shm_janitor \
+  'pre_matrix' \
+  "${MATRIX_ROOT}/${SHM_JANITOR_PRE_REPORT_NAME}" \
+  "${SHM_JANITOR_STALE_AGE_SEC}" \
+  "${SHM_JANITOR_PREFIXES[@]}"; then
   MATRIX_STATUS='FAILED'
   OVERALL_RC=1
   write_matrix_summary_json "${MATRIX_STATUS}"
