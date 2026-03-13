@@ -9,6 +9,7 @@ import pathlib
 import threading
 import time
 import subprocess
+import traceback
 from typing import Any, Dict, List, Optional
 
 from longtest_common import (
@@ -278,6 +279,37 @@ def run_shm_janitor(
         return result
 
 
+def safe_run_shm_janitor(
+    *,
+    repo_root: pathlib.Path,
+    matrix_root: pathlib.Path,
+    env: Dict[str, str],
+    phase: str,
+    prefixes: List[str],
+    age_sec: int,
+) -> Dict[str, Any]:
+    try:
+        return run_shm_janitor(
+            repo_root=repo_root,
+            matrix_root=matrix_root,
+            env=env,
+            phase=phase,
+            prefixes=prefixes,
+            age_sec=age_sec,
+        )
+    except Exception as exc:
+        result = make_shm_janitor_result(matrix_root, phase, status='exception')
+        stdout_log = pathlib.Path(result['stdout_log'])
+        stderr_log = pathlib.Path(result['stderr_log'])
+        stdout_log.write_text('', encoding='utf-8')
+        stderr_log.write_text(traceback.format_exc(), encoding='utf-8')
+        result.update({
+            'returncode': 70,
+            'blocked_reason': f'janitor_exception:{type(exc).__name__}:{exc}',
+        })
+        return result
+
+
 def apply_shm_janitor_payload(
     payload: Dict[str, Any],
     *,
@@ -315,6 +347,107 @@ def append_shm_janitor_env(mapping: Dict[str, Any], payload: Dict[str, Any], pre
         f'{prefix}_SHM_JANITOR_POST_REPORT': payload.get('shm_janitor_post_report'),
         f'{prefix}_SHM_JANITOR_POST_REASON': payload.get('shm_janitor_post_blocked_reason'),
     })
+
+
+def make_base_payload(
+    *,
+    run_id: str,
+    output_dir: pathlib.Path,
+    profile_target_sec: int,
+    mixed_read_pcts: str,
+    bp_wait_timeout_ms: int,
+) -> Dict[str, Any]:
+    return {
+        'run_id': run_id,
+        'output_dir': str(output_dir),
+        'profile_target_sec': profile_target_sec,
+        'mixed_read_pcts': mixed_read_pcts,
+        'bp_wait_timeout_ms': bp_wait_timeout_ms,
+        'matrix_rc': None,
+        'profile_count': 0,
+        'successful_profiles': 0,
+        'all_profile_rc_zero': 0,
+        'all_profile_recommendations_ready': 0,
+        'all_correctness_clean': 0,
+        'max_read_miss_total': None,
+        'max_range_get_requests': None,
+        'max_queue_depth_peak': None,
+        'min_free_pages': None,
+        'max_dirty_pages': None,
+        'max_pinned_pages': None,
+        'max_oldest_dirty_age_proxy_sec': None,
+        'max_worker_rss_kib': None,
+        'max_worker_fd_count': None,
+    }
+
+
+def write_lt2_outputs(
+    *,
+    matrix_root: pathlib.Path,
+    payload: Dict[str, Any],
+    profile_rows: List[Dict[str, Any]],
+    include_matrix_artifacts: bool,
+) -> None:
+    write_json(matrix_root / 'summary.json', payload)
+
+    status_payload = {
+        'LT2_RUN_ID': payload['run_id'],
+        'LT2_STATUS': payload['final_status'],
+        'LT2_DECISION': payload['decision'],
+    }
+    if include_matrix_artifacts or payload.get('matrix_rc') is not None:
+        status_payload.update({
+            'LT2_MATRIX_RC': payload.get('matrix_rc'),
+            'LT2_PROFILE_COUNT': payload.get('profile_count'),
+            'LT2_SUCCESSFUL_PROFILES': payload.get('successful_profiles'),
+            'LT2_MAX_READ_MISS_TOTAL': payload.get('max_read_miss_total'),
+            'LT2_MAX_RANGE_GET_REQUESTS': payload.get('max_range_get_requests'),
+            'LT2_MAX_QUEUE_DEPTH_PEAK': payload.get('max_queue_depth_peak'),
+            'LT2_MAX_OLDEST_DIRTY_AGE_PROXY_SEC': payload.get('max_oldest_dirty_age_proxy_sec'),
+            'LT2_MAX_WORKER_RSS_KIB': payload.get('max_worker_rss_kib'),
+            'LT2_MAX_WORKER_FD_COUNT': payload.get('max_worker_fd_count'),
+        })
+    if payload.get('seaweed_guard_status') is not None:
+        status_payload.update({
+            'LT2_SEAWEED_GUARD_STATUS': payload.get('seaweed_guard_status'),
+            'LT2_SEAWEED_GUARD_REASON': payload.get('seaweed_guard_blocked_reason', ''),
+            'LT2_SEAWEED_GUARD_REPORT': payload.get('seaweed_guard_report', ''),
+        })
+    if payload.get('failure_stage'):
+        status_payload.update({
+            'LT2_FAILURE_STAGE': payload.get('failure_stage'),
+            'LT2_FAILURE_REASON': payload.get('failure_reason', ''),
+            'LT2_FAILURE_TRACEBACK_LOG': payload.get('failure_traceback_log', ''),
+        })
+    if payload.get('matrix_timeout_sec') is not None:
+        status_payload['LT2_MATRIX_TIMEOUT_SEC'] = payload.get('matrix_timeout_sec')
+    append_shm_janitor_env(status_payload, payload, 'LT2')
+    write_env_file(matrix_root / 'status.env', status_payload)
+
+    decision_payload = {
+        'recommendation': payload['decision'],
+        'status': payload['final_status'],
+    }
+    if include_matrix_artifacts:
+        decision_payload.update({
+            'matrix_summary_tsv': matrix_root / 'matrix_summary.tsv',
+            'stability_summary_csv': matrix_root / 'stability_summary.csv',
+            'system_timeseries_csv': matrix_root / 'system_timeseries.csv',
+        })
+    if payload.get('seaweed_guard_report'):
+        decision_payload['seaweed_guard_report'] = payload.get('seaweed_guard_report')
+    if payload.get('failure_stage'):
+        decision_payload.update({
+            'failure_stage': payload.get('failure_stage'),
+            'failure_reason': payload.get('failure_reason', ''),
+            'failure_traceback_log': payload.get('failure_traceback_log', ''),
+        })
+    if payload.get('matrix_timeout_sec') is not None:
+        decision_payload['matrix_timeout_sec'] = payload.get('matrix_timeout_sec')
+    append_shm_janitor_env(decision_payload, payload, 'LT2')
+    write_env_file(matrix_root / 'decision.out', decision_payload)
+
+    render_report(matrix_root / 'report.md', payload, profile_rows)
 
 
 def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: List[Dict[str, Any]]) -> None:
@@ -416,34 +549,30 @@ def main() -> int:
         object_prefixes=['tachyon/lt1_', 'tachyon/h6b2_single_bench_'],
         required_free_bytes=max(estimated_active_bytes * 4, 24 * 1024 * 1024 * 1024),
     )
+    base_payload = make_base_payload(
+        run_id=run_id,
+        output_dir=matrix_root,
+        profile_target_sec=args.profile_target_sec,
+        mixed_read_pcts=args.mixed_read_pcts,
+        bp_wait_timeout_ms=args.bp_wait_timeout_ms,
+    )
     if guard.get('guard_status') != 'ok':
-        payload = {
-            'run_id': run_id,
-            'output_dir': str(matrix_root),
-            'profile_target_sec': args.profile_target_sec,
-            'mixed_read_pcts': args.mixed_read_pcts,
-            'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
-            'matrix_rc': None,
-            'profile_count': 0,
-            'successful_profiles': 0,
-            'all_profile_rc_zero': 0,
-            'all_profile_recommendations_ready': 0,
-            'all_correctness_clean': 0,
-            'max_read_miss_total': None,
-            'max_range_get_requests': None,
-            'max_queue_depth_peak': None,
-            'min_free_pages': None,
-            'max_dirty_pages': None,
-            'max_pinned_pages': None,
-            'max_oldest_dirty_age_proxy_sec': None,
-            'max_worker_rss_kib': None,
-            'max_worker_fd_count': None,
+        shm_janitor_post = safe_run_shm_janitor(
+            repo_root=repo_root,
+            matrix_root=matrix_root,
+            env=env,
+            phase='post',
+            prefixes=shm_janitor_prefixes,
+            age_sec=shm_janitor_age_sec,
+        )
+        payload = dict(base_payload)
+        payload.update({
             'final_status': 'BLOCKED_ENV',
             'decision': 'FAIL',
             'seaweed_guard_status': guard.get('guard_status'),
             'seaweed_guard_blocked_reason': guard.get('blocked_reason', ''),
             'seaweed_guard_report': str(matrix_root / 'seaweed_s3_guard.json'),
-        }
+        })
         apply_shm_janitor_payload(
             payload,
             age_sec=shm_janitor_age_sec,
@@ -451,25 +580,7 @@ def main() -> int:
             pre_result=shm_janitor_pre,
             post_result=shm_janitor_post,
         )
-        write_json(matrix_root / 'summary.json', payload)
-        status_payload = {
-            'LT2_RUN_ID': run_id,
-            'LT2_STATUS': payload['final_status'],
-            'LT2_DECISION': payload['decision'],
-            'LT2_SEAWEED_GUARD_STATUS': payload['seaweed_guard_status'],
-            'LT2_SEAWEED_GUARD_REASON': payload['seaweed_guard_blocked_reason'],
-            'LT2_SEAWEED_GUARD_REPORT': payload['seaweed_guard_report'],
-        }
-        append_shm_janitor_env(status_payload, payload, 'LT2')
-        write_env_file(matrix_root / 'status.env', status_payload)
-        decision_payload = {
-            'recommendation': payload['decision'],
-            'status': payload['final_status'],
-            'seaweed_guard_report': payload['seaweed_guard_report'],
-        }
-        append_shm_janitor_env(decision_payload, payload, 'LT2')
-        write_env_file(matrix_root / 'decision.out', decision_payload)
-        render_report(matrix_root / 'report.md', payload, [])
+        write_lt2_outputs(matrix_root=matrix_root, payload=payload, profile_rows=[], include_matrix_artifacts=False)
         print(json_dumps(payload))
         return 2
 
@@ -486,7 +597,7 @@ def main() -> int:
         'H6B2_EXEC_MODEL': 'single_session_soak',
         'H6B2_SINGLE_SESSION_BENCH_WORKLOAD': 'mixed',
     })
-    shm_janitor_pre = run_shm_janitor(
+    shm_janitor_pre = safe_run_shm_janitor(
         repo_root=repo_root,
         matrix_root=matrix_root,
         env=env,
@@ -495,33 +606,22 @@ def main() -> int:
         age_sec=shm_janitor_age_sec,
     )
     if shm_janitor_pre.get('returncode') != 0:
-        payload = {
-            'run_id': run_id,
-            'output_dir': str(matrix_root),
-            'profile_target_sec': args.profile_target_sec,
-            'mixed_read_pcts': args.mixed_read_pcts,
-            'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
-            'matrix_rc': None,
-            'profile_count': 0,
-            'successful_profiles': 0,
-            'all_profile_rc_zero': 0,
-            'all_profile_recommendations_ready': 0,
-            'all_correctness_clean': 0,
-            'max_read_miss_total': None,
-            'max_range_get_requests': None,
-            'max_queue_depth_peak': None,
-            'min_free_pages': None,
-            'max_dirty_pages': None,
-            'max_pinned_pages': None,
-            'max_oldest_dirty_age_proxy_sec': None,
-            'max_worker_rss_kib': None,
-            'max_worker_fd_count': None,
+        shm_janitor_post = safe_run_shm_janitor(
+            repo_root=repo_root,
+            matrix_root=matrix_root,
+            env=env,
+            phase='post',
+            prefixes=shm_janitor_prefixes,
+            age_sec=shm_janitor_age_sec,
+        )
+        payload = dict(base_payload)
+        payload.update({
             'final_status': 'BLOCKED_ENV',
             'decision': 'FAIL',
             'seaweed_guard_status': guard.get('guard_status'),
             'seaweed_guard_blocked_reason': guard.get('blocked_reason', ''),
             'seaweed_guard_report': str(matrix_root / 'seaweed_s3_guard.json'),
-        }
+        })
         apply_shm_janitor_payload(
             payload,
             age_sec=shm_janitor_age_sec,
@@ -529,96 +629,9 @@ def main() -> int:
             pre_result=shm_janitor_pre,
             post_result=shm_janitor_post,
         )
-        write_json(matrix_root / 'summary.json', payload)
-        status_payload = {
-            'LT2_RUN_ID': run_id,
-            'LT2_STATUS': payload['final_status'],
-            'LT2_DECISION': payload['decision'],
-            'LT2_SEAWEED_GUARD_STATUS': payload['seaweed_guard_status'],
-            'LT2_SEAWEED_GUARD_REASON': payload['seaweed_guard_blocked_reason'],
-            'LT2_SEAWEED_GUARD_REPORT': payload['seaweed_guard_report'],
-        }
-        append_shm_janitor_env(status_payload, payload, 'LT2')
-        write_env_file(matrix_root / 'status.env', status_payload)
-        decision_payload = {
-            'recommendation': payload['decision'],
-            'status': payload['final_status'],
-            'seaweed_guard_report': payload['seaweed_guard_report'],
-        }
-        append_shm_janitor_env(decision_payload, payload, 'LT2')
-        write_env_file(matrix_root / 'decision.out', decision_payload)
-        render_report(matrix_root / 'report.md', payload, [])
+        write_lt2_outputs(matrix_root=matrix_root, payload=payload, profile_rows=[], include_matrix_artifacts=False)
         print(json_dumps(payload))
         return 2
-
-    sampler = LT2SystemSampler(matrix_root=matrix_root, sample_interval_sec=args.sample_interval_sec, fd_interval_sec=args.fd_interval_sec)
-    sampler.start()
-    cmd = ['bash', str(repo_root / 'tests' / 'scripts' / 'run_w5_ke7_matrix.sh')]
-    stdout_log = matrix_root / 'matrix_runner.stdout.log'
-    stderr_log = matrix_root / 'matrix_runner.stderr.log'
-    with stdout_log.open('w', encoding='utf-8') as out_fp, stderr_log.open('w', encoding='utf-8') as err_fp:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(repo_root),
-            env=env,
-            stdout=out_fp,
-            stderr=err_fp,
-            text=True,
-            check=False,
-            timeout=(args.profile_target_sec * 4) + 3600,
-        )
-    sampler.stop()
-    sampler.join(timeout=max(10, args.sample_interval_sec + 2))
-    shm_janitor_post = run_shm_janitor(
-        repo_root=repo_root,
-        matrix_root=matrix_root,
-        env=env,
-        phase='post',
-        prefixes=shm_janitor_prefixes,
-        age_sec=shm_janitor_age_sec,
-    )
-
-    profile_rows_input = load_csv_rows(matrix_root / 'matrix_summary.tsv', delimiter='\t')
-    stability_summary_path = matrix_root / 'stability_summary.csv'
-    profile_rows: List[Dict[str, Any]] = []
-    with stability_summary_path.open('w', newline='', encoding='utf-8') as fp:
-        writer = csv.writer(fp)
-        writer.writerow([
-            'profile', 'ws_scope', 'run_dir', 'run_rc', 'recommendation', 'bench_correctness_summary',
-            'read_miss_max', 'range_get_requests_max', 'range_get_bytes_max', 'queue_depth_peak_max',
-            'pool_min_free_pages', 'pool_max_dirty_pages', 'pool_max_pinned_pages',
-            'oldest_dirty_age_proxy_sec_max', 'oldest_dirty_age_proxy_sec_last', 'dirty_active_span_count', 'final_quiesced',
-            'worker_rss_kib_max', 'worker_rss_kib_last', 'worker_fd_count_max', 'worker_fd_count_last',
-        ])
-        for row in profile_rows_input:
-            run_dir = pathlib.Path(row['run_dir'])
-            derived = derive_oldest_dirty_age(run_dir / 'pool_timeseries.csv', run_dir / 'derived_stability_timeseries.csv')
-            external = summarize_external_samples(matrix_root / 'system_timeseries.csv', run_dir.name)
-            summary_row = {
-                'profile': row.get('profile', run_dir.name),
-                'ws_scope': row.get('ws_scope', ''),
-                'run_dir': str(run_dir),
-                'run_rc': parse_optional_int(row.get('run_rc')),
-                'recommendation': row.get('recommendation', ''),
-                'bench_correctness_summary': row.get('bench_correctness_summary', ''),
-                'read_miss_max': parse_optional_int(row.get('read_miss_max')),
-                'range_get_requests_max': parse_optional_int(row.get('range_get_requests_max')),
-                'range_get_bytes_max': parse_optional_int(row.get('range_get_bytes_max')),
-                'queue_depth_peak_max': parse_optional_int(row.get('queue_depth_peak_max')),
-                'pool_min_free_pages': parse_optional_int(row.get('pool_min_free_pages')),
-                'pool_max_dirty_pages': parse_optional_int(row.get('pool_max_dirty_pages')),
-                'pool_max_pinned_pages': parse_optional_int(row.get('pool_max_pinned_pages')),
-                **derived,
-                **external,
-            }
-            profile_rows.append(summary_row)
-            writer.writerow([
-                summary_row['profile'], summary_row['ws_scope'], summary_row['run_dir'], maybe_int_text(summary_row['run_rc']), summary_row['recommendation'], summary_row['bench_correctness_summary'],
-                maybe_int_text(summary_row['read_miss_max']), maybe_int_text(summary_row['range_get_requests_max']), maybe_int_text(summary_row['range_get_bytes_max']), maybe_int_text(summary_row['queue_depth_peak_max']),
-                maybe_int_text(summary_row['pool_min_free_pages']), maybe_int_text(summary_row['pool_max_dirty_pages']), maybe_int_text(summary_row['pool_max_pinned_pages']),
-                maybe_float_text(summary_row['oldest_dirty_age_proxy_sec_max'], 3), maybe_float_text(summary_row['oldest_dirty_age_proxy_sec_last'], 3), maybe_int_text(summary_row['dirty_active_span_count']), maybe_int_text(summary_row['final_quiesced']),
-                maybe_int_text(summary_row['worker_rss_kib_max']), maybe_int_text(summary_row['worker_rss_kib_last']), maybe_int_text(summary_row['worker_fd_count_max']), maybe_int_text(summary_row['worker_fd_count_last']),
-            ])
 
     def rc_is_zero(row: Dict[str, Any]) -> bool:
         rc = row.get('run_rc')
@@ -641,33 +654,146 @@ def main() -> int:
     def profile_ready(row: Dict[str, Any]) -> bool:
         return rc_is_zero(row) and recommendation_ready(row) and correctness_clean(row)
 
-    all_profile_rc_zero = all(rc_is_zero(row) for row in profile_rows)
-    all_profile_recommendations_ready = all(recommendation_ready(row) for row in profile_rows)
-    all_correctness_clean = all(correctness_clean(row) for row in profile_rows)
-    payload = {
-        'run_id': run_id,
-        'output_dir': str(matrix_root),
-        'profile_target_sec': args.profile_target_sec,
-        'mixed_read_pcts': args.mixed_read_pcts,
-        'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
-        'matrix_rc': proc.returncode,
-        'profile_count': len(profile_rows),
-        'successful_profiles': sum(1 for row in profile_rows if profile_ready(row)),
-        'all_profile_rc_zero': int(all_profile_rc_zero),
-        'all_profile_recommendations_ready': int(all_profile_recommendations_ready),
-        'all_correctness_clean': int(all_correctness_clean),
-        'max_read_miss_total': max((row.get('read_miss_max') or 0) for row in profile_rows) if profile_rows else None,
-        'max_range_get_requests': max((row.get('range_get_requests_max') or 0) for row in profile_rows) if profile_rows else None,
-        'max_queue_depth_peak': max((row.get('queue_depth_peak_max') or 0) for row in profile_rows) if profile_rows else None,
-        'min_free_pages': min((row.get('pool_min_free_pages') for row in profile_rows if row.get('pool_min_free_pages') is not None), default=None),
-        'max_dirty_pages': max((row.get('pool_max_dirty_pages') or 0) for row in profile_rows) if profile_rows else None,
-        'max_pinned_pages': max((row.get('pool_max_pinned_pages') or 0) for row in profile_rows) if profile_rows else None,
-        'max_oldest_dirty_age_proxy_sec': max((row.get('oldest_dirty_age_proxy_sec_max') or 0.0) for row in profile_rows) if profile_rows else None,
-        'max_worker_rss_kib': max((row.get('worker_rss_kib_max') or 0) for row in profile_rows) if profile_rows else None,
-        'max_worker_fd_count': max((row.get('worker_fd_count_max') or 0) for row in profile_rows) if profile_rows else None,
-    }
-    payload['final_status'] = 'SUCCESS' if (proc.returncode == 0 and all(profile_ready(row) for row in profile_rows)) else 'FAILED'
-    payload['decision'] = 'PASS' if payload['final_status'] == 'SUCCESS' else 'FAIL'
+    cmd = ['bash', str(repo_root / 'tests' / 'scripts' / 'run_w5_ke7_matrix.sh')]
+    stdout_log = matrix_root / 'matrix_runner.stdout.log'
+    stderr_log = matrix_root / 'matrix_runner.stderr.log'
+    failure_traceback_path = matrix_root / 'failure_traceback.log'
+    failure_stage = ''
+    failure_reason = ''
+    matrix_timeout_sec = (args.profile_target_sec * 4) + 3600
+    matrix_rc: Optional[int] = None
+    profile_rows: List[Dict[str, Any]] = []
+    sampler: Optional[LT2SystemSampler] = None
+    try:
+        sampler = LT2SystemSampler(matrix_root=matrix_root, sample_interval_sec=args.sample_interval_sec, fd_interval_sec=args.fd_interval_sec)
+        sampler.start()
+        try:
+            with stdout_log.open('w', encoding='utf-8') as out_fp, stderr_log.open('w', encoding='utf-8') as err_fp:
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(repo_root),
+                        env=env,
+                        stdout=out_fp,
+                        stderr=err_fp,
+                        text=True,
+                        check=False,
+                        timeout=matrix_timeout_sec,
+                    )
+                    matrix_rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    matrix_rc = 124
+                    failure_stage = 'matrix_timeout'
+                    failure_reason = f'run_w5_ke7_matrix.sh timed out after {matrix_timeout_sec}s'
+                    err_fp.write(failure_reason + '\n')
+                    err_fp.flush()
+        except Exception as exc:
+            failure_stage = failure_stage or 'matrix_exception'
+            failure_reason = failure_reason or f'run_w5_ke7_matrix.sh raised {type(exc).__name__}: {exc}'
+            failure_traceback_path.write_text(traceback.format_exc(), encoding='utf-8')
+            with stderr_log.open('a', encoding='utf-8') as err_fp:
+                err_fp.write(failure_reason + '\n')
+
+        profile_rows_input = load_csv_rows(matrix_root / 'matrix_summary.tsv', delimiter='\t')
+        stability_summary_path = matrix_root / 'stability_summary.csv'
+        with stability_summary_path.open('w', newline='', encoding='utf-8') as fp:
+            writer = csv.writer(fp)
+            writer.writerow([
+                'profile', 'ws_scope', 'run_dir', 'run_rc', 'recommendation', 'bench_correctness_summary',
+                'read_miss_max', 'range_get_requests_max', 'range_get_bytes_max', 'queue_depth_peak_max',
+                'pool_min_free_pages', 'pool_max_dirty_pages', 'pool_max_pinned_pages',
+                'oldest_dirty_age_proxy_sec_max', 'oldest_dirty_age_proxy_sec_last', 'dirty_active_span_count', 'final_quiesced',
+                'worker_rss_kib_max', 'worker_rss_kib_last', 'worker_fd_count_max', 'worker_fd_count_last',
+            ])
+            for row in profile_rows_input:
+                run_dir = pathlib.Path(row['run_dir'])
+                derived = derive_oldest_dirty_age(run_dir / 'pool_timeseries.csv', run_dir / 'derived_stability_timeseries.csv')
+                external = summarize_external_samples(matrix_root / 'system_timeseries.csv', run_dir.name)
+                summary_row = {
+                    'profile': row.get('profile', run_dir.name),
+                    'ws_scope': row.get('ws_scope', ''),
+                    'run_dir': str(run_dir),
+                    'run_rc': parse_optional_int(row.get('run_rc')),
+                    'recommendation': row.get('recommendation', ''),
+                    'bench_correctness_summary': row.get('bench_correctness_summary', ''),
+                    'read_miss_max': parse_optional_int(row.get('read_miss_max')),
+                    'range_get_requests_max': parse_optional_int(row.get('range_get_requests_max')),
+                    'range_get_bytes_max': parse_optional_int(row.get('range_get_bytes_max')),
+                    'queue_depth_peak_max': parse_optional_int(row.get('queue_depth_peak_max')),
+                    'pool_min_free_pages': parse_optional_int(row.get('pool_min_free_pages')),
+                    'pool_max_dirty_pages': parse_optional_int(row.get('pool_max_dirty_pages')),
+                    'pool_max_pinned_pages': parse_optional_int(row.get('pool_max_pinned_pages')),
+                    **derived,
+                    **external,
+                }
+                profile_rows.append(summary_row)
+                writer.writerow([
+                    summary_row['profile'], summary_row['ws_scope'], summary_row['run_dir'], maybe_int_text(summary_row['run_rc']), summary_row['recommendation'], summary_row['bench_correctness_summary'],
+                    maybe_int_text(summary_row['read_miss_max']), maybe_int_text(summary_row['range_get_requests_max']), maybe_int_text(summary_row['range_get_bytes_max']), maybe_int_text(summary_row['queue_depth_peak_max']),
+                    maybe_int_text(summary_row['pool_min_free_pages']), maybe_int_text(summary_row['pool_max_dirty_pages']), maybe_int_text(summary_row['pool_max_pinned_pages']),
+                    maybe_float_text(summary_row['oldest_dirty_age_proxy_sec_max'], 3), maybe_float_text(summary_row['oldest_dirty_age_proxy_sec_last'], 3), maybe_int_text(summary_row['dirty_active_span_count']), maybe_int_text(summary_row['final_quiesced']),
+                    maybe_int_text(summary_row['worker_rss_kib_max']), maybe_int_text(summary_row['worker_rss_kib_last']), maybe_int_text(summary_row['worker_fd_count_max']), maybe_int_text(summary_row['worker_fd_count_last']),
+                ])
+
+        all_profile_rc_zero = all(rc_is_zero(row) for row in profile_rows)
+        all_profile_recommendations_ready = all(recommendation_ready(row) for row in profile_rows)
+        all_correctness_clean = all(correctness_clean(row) for row in profile_rows)
+        payload = dict(base_payload)
+        payload.update({
+            'matrix_rc': matrix_rc,
+            'profile_count': len(profile_rows),
+            'successful_profiles': sum(1 for row in profile_rows if profile_ready(row)),
+            'all_profile_rc_zero': int(all_profile_rc_zero),
+            'all_profile_recommendations_ready': int(all_profile_recommendations_ready),
+            'all_correctness_clean': int(all_correctness_clean),
+            'max_read_miss_total': max((row.get('read_miss_max') or 0) for row in profile_rows) if profile_rows else None,
+            'max_range_get_requests': max((row.get('range_get_requests_max') or 0) for row in profile_rows) if profile_rows else None,
+            'max_queue_depth_peak': max((row.get('queue_depth_peak_max') or 0) for row in profile_rows) if profile_rows else None,
+            'min_free_pages': min((row.get('pool_min_free_pages') for row in profile_rows if row.get('pool_min_free_pages') is not None), default=None),
+            'max_dirty_pages': max((row.get('pool_max_dirty_pages') or 0) for row in profile_rows) if profile_rows else None,
+            'max_pinned_pages': max((row.get('pool_max_pinned_pages') or 0) for row in profile_rows) if profile_rows else None,
+            'max_oldest_dirty_age_proxy_sec': max((row.get('oldest_dirty_age_proxy_sec_max') or 0.0) for row in profile_rows) if profile_rows else None,
+            'max_worker_rss_kib': max((row.get('worker_rss_kib_max') or 0) for row in profile_rows) if profile_rows else None,
+            'max_worker_fd_count': max((row.get('worker_fd_count_max') or 0) for row in profile_rows) if profile_rows else None,
+        })
+        payload['final_status'] = 'SUCCESS' if (matrix_rc == 0 and not failure_stage and all(profile_ready(row) for row in profile_rows)) else 'FAILED'
+        payload['decision'] = 'PASS' if payload['final_status'] == 'SUCCESS' else 'FAIL'
+    except Exception as exc:
+        if not failure_stage:
+            failure_stage = 'matrix_pipeline_exception'
+            failure_reason = f'LT2 matrix pipeline raised {type(exc).__name__}: {exc}'
+        failure_traceback_path.write_text(traceback.format_exc(), encoding='utf-8')
+        payload = dict(base_payload)
+        payload.update({
+            'matrix_rc': matrix_rc,
+            'profile_count': len(profile_rows),
+            'successful_profiles': sum(1 for row in profile_rows if profile_ready(row)),
+            'all_profile_rc_zero': int(all(rc_is_zero(row) for row in profile_rows)),
+            'all_profile_recommendations_ready': int(all(recommendation_ready(row) for row in profile_rows)),
+            'all_correctness_clean': int(all(correctness_clean(row) for row in profile_rows)),
+            'final_status': 'FAILED',
+            'decision': 'FAIL',
+        })
+    finally:
+        if sampler is not None:
+            sampler.stop()
+            sampler.join(timeout=max(10, args.sample_interval_sec + 2))
+        shm_janitor_post = safe_run_shm_janitor(
+            repo_root=repo_root,
+            matrix_root=matrix_root,
+            env=env,
+            phase='post',
+            prefixes=shm_janitor_prefixes,
+            age_sec=shm_janitor_age_sec,
+        )
+
+    if failure_stage:
+        payload['failure_stage'] = failure_stage
+        payload['failure_reason'] = failure_reason
+        if failure_traceback_path.exists():
+            payload['failure_traceback_log'] = str(failure_traceback_path)
+        if failure_stage == 'matrix_timeout':
+            payload['matrix_timeout_sec'] = matrix_timeout_sec
     apply_shm_janitor_payload(
         payload,
         age_sec=shm_janitor_age_sec,
@@ -675,34 +801,7 @@ def main() -> int:
         pre_result=shm_janitor_pre,
         post_result=shm_janitor_post,
     )
-
-    write_json(matrix_root / 'summary.json', payload)
-    status_payload = {
-        'LT2_RUN_ID': run_id,
-        'LT2_STATUS': payload['final_status'],
-        'LT2_DECISION': payload['decision'],
-        'LT2_MATRIX_RC': proc.returncode,
-        'LT2_PROFILE_COUNT': payload['profile_count'],
-        'LT2_SUCCESSFUL_PROFILES': payload['successful_profiles'],
-        'LT2_MAX_READ_MISS_TOTAL': payload['max_read_miss_total'],
-        'LT2_MAX_RANGE_GET_REQUESTS': payload['max_range_get_requests'],
-        'LT2_MAX_QUEUE_DEPTH_PEAK': payload['max_queue_depth_peak'],
-        'LT2_MAX_OLDEST_DIRTY_AGE_PROXY_SEC': payload['max_oldest_dirty_age_proxy_sec'],
-        'LT2_MAX_WORKER_RSS_KIB': payload['max_worker_rss_kib'],
-        'LT2_MAX_WORKER_FD_COUNT': payload['max_worker_fd_count'],
-    }
-    append_shm_janitor_env(status_payload, payload, 'LT2')
-    write_env_file(matrix_root / 'status.env', status_payload)
-    decision_payload = {
-        'recommendation': payload['decision'],
-        'status': payload['final_status'],
-        'matrix_summary_tsv': matrix_root / 'matrix_summary.tsv',
-        'stability_summary_csv': matrix_root / 'stability_summary.csv',
-        'system_timeseries_csv': matrix_root / 'system_timeseries.csv',
-    }
-    append_shm_janitor_env(decision_payload, payload, 'LT2')
-    write_env_file(matrix_root / 'decision.out', decision_payload)
-    render_report(matrix_root / 'report.md', payload, profile_rows)
+    write_lt2_outputs(matrix_root=matrix_root, payload=payload, profile_rows=profile_rows, include_matrix_artifacts=True)
     print(json_dumps(payload))
     return 0 if payload['final_status'] == 'SUCCESS' else 1
 
