@@ -83,6 +83,10 @@ void format_shared_memory(void* base_ptr) {
     sb->backpressure_low_watermark_pages.store(sb->total_pages, std::memory_order_relaxed);
     sb->backpressure_gate_state.store(BackpressureGateState::DISABLED, std::memory_order_relaxed);
     sb->backpressure_wakeup_seq.store(0, std::memory_order_relaxed);
+    sb->owner_pid.store(0, std::memory_order_relaxed);
+    sb->owner_metadata_reserved = 0;
+    sb->owner_start_time_ticks.store(0, std::memory_order_relaxed);
+    sb->owner_start_time_ns.store(0, std::memory_order_relaxed);
     sb->file_index_offset = offset_index_start;
     sb->file_index_capacity = index_capacity;
 

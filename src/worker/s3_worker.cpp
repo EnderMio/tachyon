@@ -3,6 +3,8 @@
 #include <chrono>
 #include <atomic>
 #include <csignal>
+#include <fstream>
+#include <signal.h>
 #include <sstream>
 #include <streambuf>
 #include <random>
@@ -27,6 +29,7 @@
 #include <vector>
 #include <memory>
 #include <limits>
+#include <unistd.h>
 
 // AWS SDK Headers
 #include <aws/core/Aws.h>
@@ -108,6 +111,7 @@ constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
 // Security boundary: owner tag domains lock ownership semantics; runtime override is forbidden.
 constexpr uint64_t kWorkerPerFileOwnerTag = 0x574F524B45520000ULL; // "WORKER"
 constexpr uint64_t kUnknownRemoteFileSize = std::numeric_limits<uint64_t>::max();
+constexpr uint64_t kSharedMemoryOwnerTakeoverThresholdNs = 5ULL * 1000ULL * 1000ULL * 1000ULL;
 
 thread_local uint32_t g_worker_allocator_lock_depth = 0;
 
@@ -1149,6 +1153,233 @@ namespace {
                                                              const SuperBlock* sb,
                                                              FileMeta* meta,
                                                              BackgroundFlushPool* mpu_part_pool);
+
+struct SharedMemoryOwnerSnapshot {
+    uint32_t pid = 0;
+    uint64_t start_time_ticks = 0;
+    uint64_t start_time_ns = 0;
+};
+
+enum class SharedMemoryOwnerStatus : uint8_t {
+    Unowned = 0,
+    Alive = 1,
+    Dead = 2,
+    ReusedPid = 3,
+    Unknown = 4,
+};
+
+const char* shared_memory_owner_status_to_cstr(SharedMemoryOwnerStatus status) {
+    switch (status) {
+        case SharedMemoryOwnerStatus::Unowned: return "unowned";
+        case SharedMemoryOwnerStatus::Alive: return "alive";
+        case SharedMemoryOwnerStatus::Dead: return "dead";
+        case SharedMemoryOwnerStatus::ReusedPid: return "reused_pid";
+        case SharedMemoryOwnerStatus::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+uint64_t worker_realtime_now_ns() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+bool read_proc_start_time_ticks(uint32_t pid, uint64_t* out_ticks) {
+    if (pid == 0 || !out_ticks) {
+        return false;
+    }
+
+    std::ifstream stat_file("/proc/" + std::to_string(pid) + "/stat");
+    if (!stat_file.is_open()) {
+        return false;
+    }
+
+    std::string line;
+    std::getline(stat_file, line);
+    if (line.empty()) {
+        return false;
+    }
+
+    const size_t rparen = line.rfind(')');
+    if (rparen == std::string::npos || rparen + 2 >= line.size()) {
+        return false;
+    }
+
+    std::istringstream iss(line.substr(rparen + 2));
+    std::string token;
+    for (size_t idx = 0; iss >> token; ++idx) {
+        if (idx == 19) {
+            try {
+                *out_ticks = static_cast<uint64_t>(std::stoull(token));
+                return true;
+            } catch (const std::exception&) {
+                return false;
+            }
+        }
+    }
+
+    return false;
+}
+
+SharedMemoryOwnerSnapshot read_shared_memory_owner_snapshot(const SuperBlock* sb) {
+    SharedMemoryOwnerSnapshot snapshot;
+    if (!sb) {
+        return snapshot;
+    }
+
+    snapshot.pid = sb->owner_pid.load(std::memory_order_acquire);
+    snapshot.start_time_ticks = sb->owner_start_time_ticks.load(std::memory_order_acquire);
+    snapshot.start_time_ns = sb->owner_start_time_ns.load(std::memory_order_acquire);
+    return snapshot;
+}
+
+void publish_shared_memory_owner_snapshot(SuperBlock* sb,
+                                          uint32_t pid,
+                                          uint64_t start_time_ticks,
+                                          uint64_t start_time_ns) {
+    if (!sb) {
+        return;
+    }
+
+    sb->owner_start_time_ticks.store(start_time_ticks, std::memory_order_relaxed);
+    sb->owner_start_time_ns.store(start_time_ns, std::memory_order_relaxed);
+    sb->owner_pid.store(pid, std::memory_order_release);
+}
+
+SharedMemoryOwnerStatus inspect_shared_memory_owner(const SharedMemoryOwnerSnapshot& snapshot,
+                                                    uint64_t* live_start_time_ticks) {
+    if (live_start_time_ticks) {
+        *live_start_time_ticks = 0;
+    }
+    if (snapshot.pid == 0) {
+        return SharedMemoryOwnerStatus::Unowned;
+    }
+
+    errno = 0;
+    const int kill_rc = ::kill(static_cast<pid_t>(snapshot.pid), 0);
+    if (kill_rc != 0 && errno != EPERM) {
+        return (errno == ESRCH) ? SharedMemoryOwnerStatus::Dead : SharedMemoryOwnerStatus::Unknown;
+    }
+
+    if (snapshot.start_time_ticks == 0) {
+        return SharedMemoryOwnerStatus::Unknown;
+    }
+
+    uint64_t observed_start_time_ticks = 0;
+    if (!read_proc_start_time_ticks(snapshot.pid, &observed_start_time_ticks)) {
+        return SharedMemoryOwnerStatus::Unknown;
+    }
+    if (live_start_time_ticks) {
+        *live_start_time_ticks = observed_start_time_ticks;
+    }
+
+    return (observed_start_time_ticks == snapshot.start_time_ticks)
+        ? SharedMemoryOwnerStatus::Alive
+        : SharedMemoryOwnerStatus::ReusedPid;
+}
+
+bool claim_shared_memory_owner(SuperBlock* sb,
+                               bool is_creator,
+                               uint32_t self_pid,
+                               uint64_t self_start_time_ticks,
+                               uint64_t self_start_time_ns) {
+    if (!sb || self_pid == 0) {
+        errno = EINVAL;
+        return false;
+    }
+
+    if (is_creator) {
+        publish_shared_memory_owner_snapshot(sb, self_pid, self_start_time_ticks, self_start_time_ns);
+        std::cout << "[Worker][Owner] Initialized new shared memory owner"
+                  << " owner_pid=" << self_pid
+                  << " owner_start_time_ticks=" << self_start_time_ticks
+                  << " owner_start_time_ns=" << self_start_time_ns
+                  << std::endl;
+        return true;
+    }
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const SharedMemoryOwnerSnapshot snapshot = read_shared_memory_owner_snapshot(sb);
+        uint64_t live_start_time_ticks = 0;
+        const SharedMemoryOwnerStatus status =
+            inspect_shared_memory_owner(snapshot, &live_start_time_ticks);
+
+        if (status == SharedMemoryOwnerStatus::Alive) {
+            errno = EBUSY;
+            std::cerr << "[Worker][Owner] Refusing startup: shared memory owner is still alive"
+                      << " owner_pid=" << snapshot.pid
+                      << " owner_start_time_ticks=" << snapshot.start_time_ticks
+                      << " owner_start_time_ns=" << snapshot.start_time_ns
+                      << " observed_start_time_ticks=" << live_start_time_ticks
+                      << std::endl;
+            return false;
+        }
+
+        const uint64_t now_ns = worker_realtime_now_ns();
+        const bool owner_age_known =
+            (snapshot.start_time_ns != 0 && snapshot.start_time_ns <= now_ns);
+        const uint64_t owner_age_ns =
+            owner_age_known ? (now_ns - snapshot.start_time_ns) : 0;
+
+        if (status == SharedMemoryOwnerStatus::Unknown || !owner_age_known) {
+            errno = EAGAIN;
+            std::cerr << "[Worker][Owner] Refusing startup: owner takeover age is unavailable"
+                      << " owner_status=" << shared_memory_owner_status_to_cstr(status)
+                      << " owner_pid=" << snapshot.pid
+                      << " owner_start_time_ticks=" << snapshot.start_time_ticks
+                      << " owner_start_time_ns=" << snapshot.start_time_ns
+                      << " takeover_threshold_ms="
+                      << (kSharedMemoryOwnerTakeoverThresholdNs / 1000000ULL)
+                      << " age_ms=NA"
+                      << std::endl;
+            return false;
+        }
+
+        if (owner_age_ns < kSharedMemoryOwnerTakeoverThresholdNs) {
+            errno = EAGAIN;
+            std::cerr << "[Worker][Owner] Refusing startup: previous owner is stale but below takeover threshold"
+                      << " owner_status=" << shared_memory_owner_status_to_cstr(status)
+                      << " owner_pid=" << snapshot.pid
+                      << " owner_start_time_ticks=" << snapshot.start_time_ticks
+                      << " owner_start_time_ns=" << snapshot.start_time_ns
+                      << " age_ms=" << (owner_age_ns / 1000000ULL)
+                      << " takeover_threshold_ms="
+                      << (kSharedMemoryOwnerTakeoverThresholdNs / 1000000ULL)
+                      << std::endl;
+            return false;
+        }
+
+        uint32_t expected_pid = snapshot.pid;
+        if (!sb->owner_pid.compare_exchange_strong(
+                expected_pid,
+                self_pid,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            continue;
+        }
+
+        publish_shared_memory_owner_snapshot(sb, self_pid, self_start_time_ticks, self_start_time_ns);
+        std::cout << "[Worker][Owner] Took over existing shared memory ownership"
+                  << " previous_owner_pid=" << snapshot.pid
+                  << " previous_owner_status=" << shared_memory_owner_status_to_cstr(status)
+                  << " previous_owner_start_time_ticks=" << snapshot.start_time_ticks
+                  << " previous_owner_start_time_ns=" << snapshot.start_time_ns
+                  << " previous_owner_age_ms=" << (owner_age_ns / 1000000ULL)
+                  << " takeover_threshold_ms="
+                  << (kSharedMemoryOwnerTakeoverThresholdNs / 1000000ULL)
+                  << " owner_pid=" << self_pid
+                  << " owner_start_time_ticks=" << self_start_time_ticks
+                  << " owner_start_time_ns=" << self_start_time_ns
+                  << std::endl;
+        return true;
+    }
+
+    errno = EBUSY;
+    std::cerr << "[Worker][Owner] Refusing startup: owner metadata changed during takeover attempt."
+              << std::endl;
+    return false;
+}
 
 uint32_t page_desc_area_start(const SuperBlock* sb) {
     return sb->file_index_offset + sb->file_index_capacity * sizeof(uint32_t);
@@ -4602,6 +4833,37 @@ int main() {
         SharedMemoryManager shm(config.shm_name, config.pool_size);
 
         auto* sb = static_cast<SuperBlock*>(shm.get_base());
+        const uint32_t self_pid = static_cast<uint32_t>(::getpid());
+        const uint64_t self_start_time_ns = worker_realtime_now_ns();
+        uint64_t self_start_time_ticks = 0;
+        if (!read_proc_start_time_ticks(self_pid, &self_start_time_ticks)) {
+            std::cerr << "[Worker][Owner] FATAL: failed to read self start token from /proc."
+                      << " owner_pid=" << self_pid << std::endl;
+            Aws::ShutdownAPI(options);
+            return 1;
+        }
+
+        if (shm.is_creator()) {
+            std::cout << "[Worker] Initializing Shared Memory Layout..." << std::endl;
+            format_shared_memory(shm.get_base());
+            sb = static_cast<SuperBlock*>(shm.get_base());
+        }
+
+        if (sb->magic != TACHYON_MAGIC) {
+            std::cerr << "[Worker] Error: Invalid Magic Number!" << std::endl;
+            Aws::ShutdownAPI(options);
+            return 1;
+        }
+
+        if (!claim_shared_memory_owner(
+                sb,
+                shm.is_creator(),
+                self_pid,
+                self_start_time_ticks,
+                self_start_time_ns)) {
+            Aws::ShutdownAPI(options);
+            return 1;
+        }
 
         // =========================================================
         // 1. 生成新的 Session ID (Epoch)
@@ -4614,15 +4876,7 @@ int main() {
         // =========================================================
         // 2. 状态与锁的强制重置 (Crash Recovery Logic)
         // =========================================================
-        if (shm.is_creator()) {
-            std::cout << "[Worker] Initializing Shared Memory Layout..." << std::endl;
-            format_shared_memory(shm.get_base());
-
-            // // 格式化完成，进入同步阶段
-            // sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
-        } 
-        else {
-            // 重启恢复逻辑
+        if (!shm.is_creator()) {
             std::cout << "[Worker] Restart detected. Performing Crash Recovery..." << std::endl;
 
             // 强制解锁 allocator_lock
@@ -4658,12 +4912,6 @@ int main() {
         // 重置状态机
         sb->last_error.store(static_cast<uint32_t>(TachyonError::NONE), std::memory_order_release);
         sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
-
-        if (sb->magic != TACHYON_MAGIC) {
-            std::cerr << "[Worker] Error: Invalid Magic Number!" << std::endl;
-            Aws::ShutdownAPI(options);
-            return 1;
-        }
 
         // 实例化 Allocator 用于回收内存
         PageAllocator allocator(shm.get_base());

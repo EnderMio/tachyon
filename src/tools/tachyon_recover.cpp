@@ -5,10 +5,13 @@
 #include <cstdint>
 #include <cstring>
 #include <cctype>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <signal.h>
+#include <sstream>
 #include <streambuf>
 #include <string>
 #include <thread>
@@ -35,8 +38,121 @@
 constexpr uint64_t kRecoverPerFileOwnerTag = 0x5245434F56455200ULL; // "RECOVER"
 constexpr int kRecoverOrphansCommitRetryMax = 2;
 constexpr uint64_t kRecoverOrphansCommitBackoffBaseMs = 25ULL;
+constexpr uint64_t kSharedMemoryOwnerTakeoverThresholdNs = 5ULL * 1000ULL * 1000ULL * 1000ULL;
 
 thread_local uint32_t g_recover_allocator_lock_depth = 0;
+
+struct SharedMemoryOwnerSnapshot {
+    uint32_t pid = 0;
+    uint64_t start_time_ticks = 0;
+    uint64_t start_time_ns = 0;
+};
+
+enum class SharedMemoryOwnerStatus : uint8_t {
+    Unowned = 0,
+    Alive = 1,
+    Dead = 2,
+    ReusedPid = 3,
+    Unknown = 4,
+};
+
+const char* shared_memory_owner_status_to_cstr(SharedMemoryOwnerStatus status) {
+    switch (status) {
+        case SharedMemoryOwnerStatus::Unowned: return "unowned";
+        case SharedMemoryOwnerStatus::Alive: return "alive";
+        case SharedMemoryOwnerStatus::Dead: return "dead";
+        case SharedMemoryOwnerStatus::ReusedPid: return "reused_pid";
+        case SharedMemoryOwnerStatus::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+uint64_t recover_realtime_now_ns() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+bool read_proc_start_time_ticks(uint32_t pid, uint64_t* out_ticks) {
+    if (pid == 0 || !out_ticks) {
+        return false;
+    }
+
+    std::ifstream stat_file("/proc/" + std::to_string(pid) + "/stat");
+    if (!stat_file.is_open()) {
+        return false;
+    }
+
+    std::string line;
+    std::getline(stat_file, line);
+    if (line.empty()) {
+        return false;
+    }
+
+    const size_t rparen = line.rfind(')');
+    if (rparen == std::string::npos || rparen + 2 >= line.size()) {
+        return false;
+    }
+
+    std::istringstream iss(line.substr(rparen + 2));
+    std::string token;
+    for (size_t idx = 0; iss >> token; ++idx) {
+        if (idx == 19) {
+            try {
+                *out_ticks = static_cast<uint64_t>(std::stoull(token));
+                return true;
+            } catch (const std::exception&) {
+                return false;
+            }
+        }
+    }
+
+    return false;
+}
+
+SharedMemoryOwnerSnapshot read_shared_memory_owner_snapshot(const SuperBlock* sb) {
+    SharedMemoryOwnerSnapshot snapshot;
+    if (!sb) {
+        return snapshot;
+    }
+
+    snapshot.pid = sb->owner_pid.load(std::memory_order_acquire);
+    snapshot.start_time_ticks = sb->owner_start_time_ticks.load(std::memory_order_acquire);
+    snapshot.start_time_ns = sb->owner_start_time_ns.load(std::memory_order_acquire);
+    return snapshot;
+}
+
+SharedMemoryOwnerStatus inspect_shared_memory_owner(const SharedMemoryOwnerSnapshot& snapshot,
+                                                    uint64_t* live_start_time_ticks) {
+    if (live_start_time_ticks) {
+        *live_start_time_ticks = 0;
+    }
+    if (snapshot.pid == 0) {
+        return SharedMemoryOwnerStatus::Unowned;
+    }
+
+    errno = 0;
+    const int kill_rc = ::kill(static_cast<pid_t>(snapshot.pid), 0);
+    if (kill_rc != 0 && errno != EPERM) {
+        return (errno == ESRCH) ? SharedMemoryOwnerStatus::Dead : SharedMemoryOwnerStatus::Unknown;
+    }
+
+    if (snapshot.start_time_ticks == 0) {
+        return SharedMemoryOwnerStatus::Unknown;
+    }
+
+    uint64_t observed_start_time_ticks = 0;
+    if (!read_proc_start_time_ticks(snapshot.pid, &observed_start_time_ticks)) {
+        return SharedMemoryOwnerStatus::Unknown;
+    }
+    if (live_start_time_ticks) {
+        *live_start_time_ticks = observed_start_time_ticks;
+    }
+
+    return (observed_start_time_ticks == snapshot.start_time_ticks)
+        ? SharedMemoryOwnerStatus::Alive
+        : SharedMemoryOwnerStatus::ReusedPid;
+}
 
 bool parse_obs_env_flag(const char* value) {
     if (!value || value[0] == '\0') {
@@ -726,6 +842,19 @@ bool trigger_recovery(SuperBlock* sb, FileMeta* metas, uint32_t target_id) {
 void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
     const PoolGlobalStats pool_stats = collect_pool_global_stats(shm, sb, metas);
     const std::string state_str = get_state_string(pool_stats.state);
+    const SharedMemoryOwnerSnapshot owner = read_shared_memory_owner_snapshot(sb);
+    uint64_t live_start_time_ticks = 0;
+    const SharedMemoryOwnerStatus owner_status =
+        inspect_shared_memory_owner(owner, &live_start_time_ticks);
+    const uint64_t now_ns = recover_realtime_now_ns();
+    const bool owner_age_known = (owner.start_time_ns != 0 && owner.start_time_ns <= now_ns);
+    const std::string owner_age_ms =
+        owner_age_known
+            ? std::to_string((now_ns - owner.start_time_ns) / 1000000ULL)
+            : std::string("NA");
+    const bool owner_takeover_eligible =
+        owner_age_known &&
+        (now_ns - owner.start_time_ns) >= kSharedMemoryOwnerTakeoverThresholdNs;
 
     std::string color_code = "\033[0m";
     if (pool_stats.state == SharedMemoryState::READY) color_code = "\033[1;32m";
@@ -738,6 +867,11 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
     std::cout << "[Stats] Ring Buffer: "
               << (pool_stats.ring_has_data ? "Has Data" : "Empty") << std::endl;
     std::cout << "[Stats] Dirty Orphan Files: " << pool_stats.dirty_orphan_files << std::endl;
+    std::cout << "[Stats] Owner: pid=" << owner.pid
+              << " status=" << shared_memory_owner_status_to_cstr(owner_status)
+              << " start_time_ticks=" << owner.start_time_ticks
+              << " start_time_ns=" << owner.start_time_ns
+              << std::endl;
     std::cout << "[Stats][PoolGlobal] state=" << state_str
               << " state_code=" << static_cast<uint32_t>(pool_stats.state)
               << " ring_has_data=" << (pool_stats.ring_has_data ? 1 : 0)
@@ -761,6 +895,17 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
               << " gate_state_code=" << static_cast<uint32_t>(pool_stats.backpressure.gate_state)
               << " no_op="
               << (pool_stats.backpressure.gate_state == BackpressureGateState::DISABLED ? 1 : 0)
+              << std::endl;
+    std::cout << "[Stats][Owner] pid=" << owner.pid
+              << " status=" << shared_memory_owner_status_to_cstr(owner_status)
+              << " start_time_ticks=" << owner.start_time_ticks
+              << " observed_start_time_ticks=" << live_start_time_ticks
+              << " start_time_ns=" << owner.start_time_ns
+              << " age_ms=" << owner_age_ms
+              << " takeover_threshold_ms="
+              << (kSharedMemoryOwnerTakeoverThresholdNs / 1000000ULL)
+              << " takeover_eligible=" << (owner_takeover_eligible ? 1 : 0)
+              << " session_id=" << sb->session_id.load(std::memory_order_acquire)
               << std::endl;
 }
 

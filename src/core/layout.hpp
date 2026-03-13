@@ -143,9 +143,11 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
     std::atomic<BackpressureGateState> backpressure_gate_state;
     std::atomic<uint32_t> backpressure_wakeup_seq;
 
-    // 手动填充确保 128 字节对齐
-    // 注意：锁表与背压字段占用原预留区，不改变 ring_buffer 的相对位置语义。
-    uint8_t _padding_final[24];
+    // SHM owner 元数据（用于保守接管判定与排障）
+    std::atomic<uint32_t> owner_pid;
+    uint32_t owner_metadata_reserved;
+    std::atomic<uint64_t> owner_start_time_ticks;
+    std::atomic<uint64_t> owner_start_time_ns;
 
     SharedRingBuffer<4096> ring_buffer;
     
@@ -156,3 +158,4 @@ static_assert(sizeof(SuperBlock) % TACHYON_CACHE_LINE_SIZE == 0, "SuperBlock des
 static_assert(sizeof(std::atomic<SharedMemoryState>) == 4, "Atomic SharedMemoryState must be 4 bytes");
 static_assert(sizeof(std::atomic<BackpressureGateState>) == 4, "Atomic BackpressureGateState must be 4 bytes");
 static_assert(sizeof(std::atomic<uint32_t>) == 4, "Atomic uint32_t must be 4 bytes");
+static_assert(sizeof(std::atomic<uint64_t>) == 8, "Atomic uint64_t must be 8 bytes");
