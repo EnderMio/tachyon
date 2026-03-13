@@ -44,20 +44,19 @@ build/
 
 .cache/
 __pycache__/
+.pytest_cache/
 
 Testing/
-
-*.csv
 
 WORKER.md
 
 SUPERVISOR.md
 
-archive
-
 docs/slides
 
 .centaur/
+
+.centaur_prompts/
 
 .centaur_prompts_backup/
 
@@ -69,4 +68,14 @@ docs/slides
 
 .DS_Store
 
-archive/
+# Local scratch / experiment spill
+tmp/
+
+# Generated benchmark / protocol run artifacts
+tests/benchmarks/runs/
+tests/benchmarks/*_report.csv
+tests/benchmarks/*_results.csv
+tests/benchmarks/_smoke_*.csv
+
+# Generated dated review reports
+docs/review/*_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].md
