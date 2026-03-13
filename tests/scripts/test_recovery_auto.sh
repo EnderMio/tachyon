@@ -1137,10 +1137,10 @@ if fault_active_for_stage recover; then
   exit 1
 fi
 expected_source_len="$(printf '%s
-' "${recover_output}" | sed -n 's/.*expected_size=\([0-9][0-9]*\).*//p' | tail -n1)"
+' "${recover_output}" | sed -n 's/.*expected_size=\([0-9][0-9]*\).*/\1/p' | tail -n1)"
 if [[ ! "${expected_source_len}" =~ ^[0-9]+$ ]] || (( expected_source_len <= 0 )); then
   expected_source_len="$(printf '%s
-' "${recover_output}" | sed -n 's/.*Recovered orphan file: .* (\([0-9][0-9]*\) bytes).*//p' | tail -n1)"
+' "${recover_output}" | sed -n 's/.*Recovered orphan file: .* (\([0-9][0-9]*\) bytes).*/\1/p' | tail -n1)"
 fi
 if [[ ! "${expected_source_len}" =~ ^[0-9]+$ ]] || (( expected_source_len <= 0 )); then
   echo "[Recovery-Auto] ERROR: unable to derive expected source length from recover-orphans output." >&2
