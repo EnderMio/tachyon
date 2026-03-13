@@ -33,6 +33,13 @@ from longtest_common import (
 )
 
 DEFAULT_OUTPUT_ROOT = pathlib.Path('/Users/ender/Workspace/.tachyon-validation/longtests')
+SHM_JANITOR_PREFIXES = (
+    'tachyon_h6b2_single_',
+    'tachyon_shm_pool_',
+    'h6b2_probe_',
+    'h6b2_single_probe_',
+    'tachyon_read_miss_probe_',
+)
 
 
 class LT2SystemSampler(threading.Thread):
@@ -117,6 +124,16 @@ def make_run_dir(repo_root: pathlib.Path, args: argparse.Namespace) -> pathlib.P
     return (root / run_id).resolve()
 
 
+def estimate_profile_count(mixed_read_pcts: str) -> int:
+    tokens: List[str] = []
+    for chunk in mixed_read_pcts.split(','):
+        for token in chunk.split():
+            normalized = token.strip()
+            if normalized:
+                tokens.append(normalized)
+    return max(1, len(tokens)) * 2
+
+
 def derive_oldest_dirty_age(pool_csv: pathlib.Path, out_csv: pathlib.Path) -> Dict[str, Any]:
     rows = load_csv_rows(pool_csv)
     current_dirty_since: Optional[float] = None
@@ -180,6 +197,126 @@ def summarize_external_samples(system_csv: pathlib.Path, run_dir_name: str) -> D
     }
 
 
+def derive_shm_janitor_age_sec(profile_target_sec: int, mixed_read_pcts: str) -> int:
+    estimated_total_sec = max(1, profile_target_sec) * estimate_profile_count(mixed_read_pcts)
+    return max(12 * 60 * 60, estimated_total_sec + 60 * 60)
+
+
+def make_shm_janitor_result(matrix_root: pathlib.Path, phase: str, *, status: str) -> Dict[str, Any]:
+    return {
+        'phase': phase,
+        'status': status,
+        'returncode': None,
+        'blocked_reason': '',
+        'report_path': str(matrix_root / f'shm_janitor_{phase}.env'),
+        'stdout_log': str(matrix_root / f'shm_janitor_{phase}.stdout.log'),
+        'stderr_log': str(matrix_root / f'shm_janitor_{phase}.stderr.log'),
+    }
+
+
+def run_shm_janitor(
+    *,
+    repo_root: pathlib.Path,
+    matrix_root: pathlib.Path,
+    env: Dict[str, str],
+    phase: str,
+    prefixes: List[str],
+    age_sec: int,
+) -> Dict[str, Any]:
+    result = make_shm_janitor_result(matrix_root, phase, status='pending')
+    report_path = pathlib.Path(result['report_path'])
+    stdout_log = pathlib.Path(result['stdout_log'])
+    stderr_log = pathlib.Path(result['stderr_log'])
+    janitor_script = repo_root / 'tests' / 'scripts' / 'cleanup_stale_shm.sh'
+    if not janitor_script.is_file():
+        reason = f'janitor_script_missing:{janitor_script}'
+        stdout_log.write_text('', encoding='utf-8')
+        stderr_log.write_text(reason + '\n', encoding='utf-8')
+        result.update({
+            'status': 'missing_script',
+            'returncode': 127,
+            'blocked_reason': reason,
+        })
+        return result
+
+    cmd = ['bash', str(janitor_script)]
+    for prefix in prefixes:
+        cmd.extend(['--prefix', prefix])
+    cmd.extend(['--age-sec', str(age_sec), '--report', str(report_path)])
+
+    timeout_sec = max(300, min(1800, age_sec))
+    try:
+        proc = run_capture(cmd, cwd=repo_root, env=env, timeout=timeout_sec)
+        stdout_log.write_text(proc.stdout or '', encoding='utf-8')
+        stderr_log.write_text(proc.stderr or '', encoding='utf-8')
+        report_data = read_env_file(report_path)
+        blocked_reason = (
+            report_data.get('SHM_JANITOR_REASON')
+            or report_data.get('JANITOR_REASON')
+            or report_data.get('BLOCKED_REASON')
+            or (proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else '')
+            or f'janitor_rc={proc.returncode}'
+        )
+        result.update({
+            'status': 'ok' if proc.returncode == 0 else 'failed',
+            'returncode': proc.returncode,
+            'blocked_reason': '' if proc.returncode == 0 else blocked_reason,
+        })
+        return result
+    except subprocess.TimeoutExpired as exc:
+        stdout_log.write_text(exc.stdout or '', encoding='utf-8')
+        stderr_lines: List[str] = []
+        if exc.stderr:
+            stderr_lines.append(exc.stderr.rstrip('\n'))
+        stderr_lines.append(f'cleanup_stale_shm.sh timed out after {timeout_sec}s')
+        stderr_log.write_text('\n'.join(stderr_lines) + '\n', encoding='utf-8')
+        result.update({
+            'status': 'timeout',
+            'returncode': 124,
+            'blocked_reason': f'janitor_timeout:{timeout_sec}s',
+        })
+        return result
+
+
+def apply_shm_janitor_payload(
+    payload: Dict[str, Any],
+    *,
+    age_sec: int,
+    prefixes: List[str],
+    pre_result: Dict[str, Any],
+    post_result: Dict[str, Any],
+) -> None:
+    payload.update({
+        'shm_janitor_age_sec': age_sec,
+        'shm_janitor_prefixes': list(prefixes),
+        'shm_janitor_pre_status': pre_result.get('status'),
+        'shm_janitor_pre_report': pre_result.get('report_path'),
+        'shm_janitor_pre_stdout_log': pre_result.get('stdout_log'),
+        'shm_janitor_pre_stderr_log': pre_result.get('stderr_log'),
+        'shm_janitor_pre_returncode': pre_result.get('returncode'),
+        'shm_janitor_pre_blocked_reason': pre_result.get('blocked_reason', ''),
+        'shm_janitor_post_status': post_result.get('status'),
+        'shm_janitor_post_report': post_result.get('report_path'),
+        'shm_janitor_post_stdout_log': post_result.get('stdout_log'),
+        'shm_janitor_post_stderr_log': post_result.get('stderr_log'),
+        'shm_janitor_post_returncode': post_result.get('returncode'),
+        'shm_janitor_post_blocked_reason': post_result.get('blocked_reason', ''),
+    })
+
+
+def append_shm_janitor_env(mapping: Dict[str, Any], payload: Dict[str, Any], prefix: str) -> None:
+    mapping.update({
+        f'{prefix}_SHM_JANITOR_AGE_SEC': payload.get('shm_janitor_age_sec'),
+        f'{prefix}_SHM_JANITOR_PREFIXES': ','.join(payload.get('shm_janitor_prefixes', [])),
+        f'{prefix}_SHM_JANITOR_PRE_STATUS': payload.get('shm_janitor_pre_status'),
+        f'{prefix}_SHM_JANITOR_PRE_REPORT': payload.get('shm_janitor_pre_report'),
+        f'{prefix}_SHM_JANITOR_PRE_REASON': payload.get('shm_janitor_pre_blocked_reason'),
+        f'{prefix}_SHM_JANITOR_POST_STATUS': payload.get('shm_janitor_post_status'),
+        f'{prefix}_SHM_JANITOR_POST_REPORT': payload.get('shm_janitor_post_report'),
+        f'{prefix}_SHM_JANITOR_POST_REASON': payload.get('shm_janitor_post_blocked_reason'),
+    })
+
+
 def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: List[Dict[str, Any]]) -> None:
     lines = [
         '# LT2 W5 稳态混合读写长测报告',
@@ -191,6 +328,14 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- total_profiles: `{payload['profile_count']}`",
         f"- mixed_read_pcts: `{payload['mixed_read_pcts']}`",
         f"- bp_wait_timeout_ms: `{payload['bp_wait_timeout_ms']}`",
+        '',
+        '## /dev/shm janitor',
+        f"- age_sec: `{payload.get('shm_janitor_age_sec')}`",
+        f"- prefixes: `{','.join(payload.get('shm_janitor_prefixes', []))}`",
+        f"- pre_status: `{payload.get('shm_janitor_pre_status', 'not_run')}`",
+        f"- pre_report: `{payload.get('shm_janitor_pre_report', '')}`",
+        f"- post_status: `{payload.get('shm_janitor_post_status', 'not_run')}`",
+        f"- post_report: `{payload.get('shm_janitor_post_report', '')}`",
         '',
         '## Correctness',
         f"- matrix_rc: `{payload['matrix_rc']}`",
@@ -228,6 +373,7 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         '- `runs/*/pool_timeseries.csv` / `mechanism_timeseries.csv` / `tail_latency_timeseries.csv`',
         '- `runs/*/derived_stability_timeseries.csv`',
         '- `stability_summary.csv`',
+        '- `shm_janitor_*.env` / `shm_janitor_*.stdout.log` / `shm_janitor_*.stderr.log`',
     ])
     path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
@@ -251,6 +397,10 @@ def main() -> int:
         'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
     }
     write_json(matrix_root / 'manifest.json', manifest)
+    shm_janitor_prefixes = list(SHM_JANITOR_PREFIXES)
+    shm_janitor_age_sec = derive_shm_janitor_age_sec(args.profile_target_sec, args.mixed_read_pcts)
+    shm_janitor_pre = make_shm_janitor_result(matrix_root, 'pre', status='not_run')
+    shm_janitor_post = make_shm_janitor_result(matrix_root, 'post', status='not_run')
 
     env = os.environ.copy()
     pool_size_bytes = parse_optional_int(env.get('TACHYON_POOL_SIZE')) or 0
@@ -277,6 +427,7 @@ def main() -> int:
             'profile_count': 0,
             'successful_profiles': 0,
             'all_profile_rc_zero': 0,
+            'all_profile_recommendations_ready': 0,
             'all_correctness_clean': 0,
             'max_read_miss_total': None,
             'max_range_get_requests': None,
@@ -293,20 +444,31 @@ def main() -> int:
             'seaweed_guard_blocked_reason': guard.get('blocked_reason', ''),
             'seaweed_guard_report': str(matrix_root / 'seaweed_s3_guard.json'),
         }
+        apply_shm_janitor_payload(
+            payload,
+            age_sec=shm_janitor_age_sec,
+            prefixes=shm_janitor_prefixes,
+            pre_result=shm_janitor_pre,
+            post_result=shm_janitor_post,
+        )
         write_json(matrix_root / 'summary.json', payload)
-        write_env_file(matrix_root / 'status.env', {
+        status_payload = {
             'LT2_RUN_ID': run_id,
             'LT2_STATUS': payload['final_status'],
             'LT2_DECISION': payload['decision'],
             'LT2_SEAWEED_GUARD_STATUS': payload['seaweed_guard_status'],
             'LT2_SEAWEED_GUARD_REASON': payload['seaweed_guard_blocked_reason'],
             'LT2_SEAWEED_GUARD_REPORT': payload['seaweed_guard_report'],
-        })
-        write_env_file(matrix_root / 'decision.out', {
+        }
+        append_shm_janitor_env(status_payload, payload, 'LT2')
+        write_env_file(matrix_root / 'status.env', status_payload)
+        decision_payload = {
             'recommendation': payload['decision'],
             'status': payload['final_status'],
             'seaweed_guard_report': payload['seaweed_guard_report'],
-        })
+        }
+        append_shm_janitor_env(decision_payload, payload, 'LT2')
+        write_env_file(matrix_root / 'decision.out', decision_payload)
         render_report(matrix_root / 'report.md', payload, [])
         print(json_dumps(payload))
         return 2
@@ -324,6 +486,70 @@ def main() -> int:
         'H6B2_EXEC_MODEL': 'single_session_soak',
         'H6B2_SINGLE_SESSION_BENCH_WORKLOAD': 'mixed',
     })
+    shm_janitor_pre = run_shm_janitor(
+        repo_root=repo_root,
+        matrix_root=matrix_root,
+        env=env,
+        phase='pre',
+        prefixes=shm_janitor_prefixes,
+        age_sec=shm_janitor_age_sec,
+    )
+    if shm_janitor_pre.get('returncode') != 0:
+        payload = {
+            'run_id': run_id,
+            'output_dir': str(matrix_root),
+            'profile_target_sec': args.profile_target_sec,
+            'mixed_read_pcts': args.mixed_read_pcts,
+            'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
+            'matrix_rc': None,
+            'profile_count': 0,
+            'successful_profiles': 0,
+            'all_profile_rc_zero': 0,
+            'all_profile_recommendations_ready': 0,
+            'all_correctness_clean': 0,
+            'max_read_miss_total': None,
+            'max_range_get_requests': None,
+            'max_queue_depth_peak': None,
+            'min_free_pages': None,
+            'max_dirty_pages': None,
+            'max_pinned_pages': None,
+            'max_oldest_dirty_age_proxy_sec': None,
+            'max_worker_rss_kib': None,
+            'max_worker_fd_count': None,
+            'final_status': 'BLOCKED_ENV',
+            'decision': 'FAIL',
+            'seaweed_guard_status': guard.get('guard_status'),
+            'seaweed_guard_blocked_reason': guard.get('blocked_reason', ''),
+            'seaweed_guard_report': str(matrix_root / 'seaweed_s3_guard.json'),
+        }
+        apply_shm_janitor_payload(
+            payload,
+            age_sec=shm_janitor_age_sec,
+            prefixes=shm_janitor_prefixes,
+            pre_result=shm_janitor_pre,
+            post_result=shm_janitor_post,
+        )
+        write_json(matrix_root / 'summary.json', payload)
+        status_payload = {
+            'LT2_RUN_ID': run_id,
+            'LT2_STATUS': payload['final_status'],
+            'LT2_DECISION': payload['decision'],
+            'LT2_SEAWEED_GUARD_STATUS': payload['seaweed_guard_status'],
+            'LT2_SEAWEED_GUARD_REASON': payload['seaweed_guard_blocked_reason'],
+            'LT2_SEAWEED_GUARD_REPORT': payload['seaweed_guard_report'],
+        }
+        append_shm_janitor_env(status_payload, payload, 'LT2')
+        write_env_file(matrix_root / 'status.env', status_payload)
+        decision_payload = {
+            'recommendation': payload['decision'],
+            'status': payload['final_status'],
+            'seaweed_guard_report': payload['seaweed_guard_report'],
+        }
+        append_shm_janitor_env(decision_payload, payload, 'LT2')
+        write_env_file(matrix_root / 'decision.out', decision_payload)
+        render_report(matrix_root / 'report.md', payload, [])
+        print(json_dumps(payload))
+        return 2
 
     sampler = LT2SystemSampler(matrix_root=matrix_root, sample_interval_sec=args.sample_interval_sec, fd_interval_sec=args.fd_interval_sec)
     sampler.start()
@@ -343,6 +569,14 @@ def main() -> int:
         )
     sampler.stop()
     sampler.join(timeout=max(10, args.sample_interval_sec + 2))
+    shm_janitor_post = run_shm_janitor(
+        repo_root=repo_root,
+        matrix_root=matrix_root,
+        env=env,
+        phase='post',
+        prefixes=shm_janitor_prefixes,
+        age_sec=shm_janitor_age_sec,
+    )
 
     profile_rows_input = load_csv_rows(matrix_root / 'matrix_summary.tsv', delimiter='\t')
     stability_summary_path = matrix_root / 'stability_summary.csv'
@@ -434,9 +668,16 @@ def main() -> int:
     }
     payload['final_status'] = 'SUCCESS' if (proc.returncode == 0 and all(profile_ready(row) for row in profile_rows)) else 'FAILED'
     payload['decision'] = 'PASS' if payload['final_status'] == 'SUCCESS' else 'FAIL'
+    apply_shm_janitor_payload(
+        payload,
+        age_sec=shm_janitor_age_sec,
+        prefixes=shm_janitor_prefixes,
+        pre_result=shm_janitor_pre,
+        post_result=shm_janitor_post,
+    )
 
     write_json(matrix_root / 'summary.json', payload)
-    write_env_file(matrix_root / 'status.env', {
+    status_payload = {
         'LT2_RUN_ID': run_id,
         'LT2_STATUS': payload['final_status'],
         'LT2_DECISION': payload['decision'],
@@ -449,14 +690,18 @@ def main() -> int:
         'LT2_MAX_OLDEST_DIRTY_AGE_PROXY_SEC': payload['max_oldest_dirty_age_proxy_sec'],
         'LT2_MAX_WORKER_RSS_KIB': payload['max_worker_rss_kib'],
         'LT2_MAX_WORKER_FD_COUNT': payload['max_worker_fd_count'],
-    })
-    write_env_file(matrix_root / 'decision.out', {
+    }
+    append_shm_janitor_env(status_payload, payload, 'LT2')
+    write_env_file(matrix_root / 'status.env', status_payload)
+    decision_payload = {
         'recommendation': payload['decision'],
         'status': payload['final_status'],
         'matrix_summary_tsv': matrix_root / 'matrix_summary.tsv',
         'stability_summary_csv': matrix_root / 'stability_summary.csv',
         'system_timeseries_csv': matrix_root / 'system_timeseries.csv',
-    })
+    }
+    append_shm_janitor_env(decision_payload, payload, 'LT2')
+    write_env_file(matrix_root / 'decision.out', decision_payload)
     render_report(matrix_root / 'report.md', payload, profile_rows)
     print(json_dumps(payload))
     return 0 if payload['final_status'] == 'SUCCESS' else 1
