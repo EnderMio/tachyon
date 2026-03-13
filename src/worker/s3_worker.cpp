@@ -1228,6 +1228,21 @@ SharedMemoryOwnerSnapshot read_shared_memory_owner_snapshot(const SuperBlock* sb
         return snapshot;
     }
 
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint32_t pid_before = sb->owner_pid.load(std::memory_order_acquire);
+        const uint64_t start_time_ticks =
+            sb->owner_start_time_ticks.load(std::memory_order_acquire);
+        const uint64_t heartbeat_ns =
+            sb->owner_heartbeat_ns.load(std::memory_order_acquire);
+        const uint32_t pid_after = sb->owner_pid.load(std::memory_order_acquire);
+        if (pid_before == pid_after) {
+            snapshot.pid = pid_after;
+            snapshot.start_time_ticks = start_time_ticks;
+            snapshot.heartbeat_ns = heartbeat_ns;
+            return snapshot;
+        }
+    }
+
     snapshot.pid = sb->owner_pid.load(std::memory_order_acquire);
     snapshot.start_time_ticks = sb->owner_start_time_ticks.load(std::memory_order_acquire);
     snapshot.heartbeat_ns = sb->owner_heartbeat_ns.load(std::memory_order_acquire);
@@ -1252,6 +1267,37 @@ void publish_shared_memory_owner_heartbeat(SuperBlock* sb, uint64_t heartbeat_ns
         return;
     }
     sb->owner_heartbeat_ns.store(heartbeat_ns, std::memory_order_release);
+}
+
+bool release_shared_memory_owner_if_owned(SuperBlock* sb,
+                                          uint32_t self_pid,
+                                          uint64_t self_start_time_ticks) {
+    if (!sb || self_pid == 0 || self_start_time_ticks == 0) {
+        return false;
+    }
+
+    const SharedMemoryOwnerSnapshot snapshot = read_shared_memory_owner_snapshot(sb);
+    if (snapshot.pid != self_pid || snapshot.start_time_ticks != self_start_time_ticks) {
+        return false;
+    }
+
+    sb->owner_start_time_ticks.store(0, std::memory_order_relaxed);
+    sb->owner_heartbeat_ns.store(0, std::memory_order_relaxed);
+
+    uint32_t expected_pid = self_pid;
+    if (!sb->owner_pid.compare_exchange_strong(
+            expected_pid,
+            0,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        return false;
+    }
+
+    std::cout << "[Worker][Owner] Cleared shared memory owner metadata on shutdown"
+              << " owner_pid=" << self_pid
+              << " owner_start_time_ticks=" << self_start_time_ticks
+              << std::endl;
+    return true;
 }
 
 SharedMemoryOwnerStatus inspect_shared_memory_owner(const SharedMemoryOwnerSnapshot& snapshot,
@@ -1311,6 +1357,25 @@ bool claim_shared_memory_owner(SuperBlock* sb,
         uint64_t live_start_time_ticks = 0;
         const SharedMemoryOwnerStatus status =
             inspect_shared_memory_owner(snapshot, &live_start_time_ticks);
+
+        if (status == SharedMemoryOwnerStatus::Unowned) {
+            uint32_t expected_pid = 0;
+            if (!sb->owner_pid.compare_exchange_strong(
+                    expected_pid,
+                    self_pid,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                continue;
+            }
+
+            publish_shared_memory_owner_snapshot(sb, self_pid, self_start_time_ticks, self_heartbeat_ns);
+            std::cout << "[Worker][Owner] Claimed cleared shared memory ownership"
+                      << " owner_pid=" << self_pid
+                      << " owner_start_time_ticks=" << self_start_time_ticks
+                      << " owner_heartbeat_ns=" << self_heartbeat_ns
+                      << std::endl;
+            return true;
+        }
 
         if (status == SharedMemoryOwnerStatus::Alive) {
             errno = EBUSY;
@@ -1390,8 +1455,13 @@ bool claim_shared_memory_owner(SuperBlock* sb,
 
 class SharedMemoryOwnerHeartbeatLoop {
 public:
-    explicit SharedMemoryOwnerHeartbeatLoop(SuperBlock* sb)
-        : sb_(sb), running_(sb != nullptr) {
+    SharedMemoryOwnerHeartbeatLoop(SuperBlock* sb,
+                                   uint32_t self_pid,
+                                   uint64_t self_start_time_ticks)
+        : sb_(sb),
+          self_pid_(self_pid),
+          self_start_time_ticks_(self_start_time_ticks),
+          running_(sb != nullptr) {
         if (!running_) {
             return;
         }
@@ -1411,6 +1481,7 @@ public:
         if (thread_.joinable()) {
             thread_.join();
         }
+        release_shared_memory_owner_if_owned(sb_, self_pid_, self_start_time_ticks_);
     }
 
     SharedMemoryOwnerHeartbeatLoop(const SharedMemoryOwnerHeartbeatLoop&) = delete;
@@ -1418,6 +1489,8 @@ public:
 
 private:
     SuperBlock* sb_ = nullptr;
+    uint32_t self_pid_ = 0;
+    uint64_t self_start_time_ticks_ = 0;
     std::atomic<bool> running_{false};
     std::thread thread_;
 };
@@ -1873,6 +1946,42 @@ bool try_reclaim_clean_file_cache(SharedMemoryManager& shm,
     meta->first_page_offset = TachyonConfig::NULL_OFFSET;
     meta->last_page_offset = TachyonConfig::NULL_OFFSET;
     return true;
+}
+
+uint32_t count_file_resident_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
+    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return 0;
+    }
+
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    uint32_t resident_pages = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during resident-page count."
+                      << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return resident_pages;
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset during resident-page count: "
+                      << current << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return resident_pages;
+        }
+
+        resident_pages++;
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        current = page->next_offset;
+    }
+
+    return resident_pages;
 }
 
 uint32_t count_file_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
@@ -3680,6 +3789,15 @@ struct StartupDirtyOrphanRecoveryStats {
     uint32_t residual_dirty_orphan_files = 0;
 };
 
+struct StartupCleanCacheRecoveryStats {
+    uint32_t reclaimable_clean_files = 0;
+    uint32_t reclaimed_files = 0;
+    uint32_t reclaimed_pages = 0;
+    uint32_t blocked_clean_pinned_files = 0;
+    uint32_t blocked_clean_pinned_pages = 0;
+    uint32_t blocked_clean_pinned_resident_pages = 0;
+};
+
 StartupDirtyOrphanRecoveryStats recover_dirty_orphan_files_on_startup(
     Aws::S3::S3Client& s3_client,
     SharedMemoryManager& shm,
@@ -3745,6 +3863,54 @@ StartupDirtyOrphanRecoveryStats recover_dirty_orphan_files_on_startup(
         }
         if (file_has_dirty_pages(shm, sb, meta)) {
             stats.residual_dirty_orphan_files++;
+        }
+    }
+
+    return stats;
+}
+
+StartupCleanCacheRecoveryStats recover_clean_file_cache_on_startup(
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    PageAllocator& allocator) {
+    StartupCleanCacheRecoveryStats stats;
+    if (!sb) {
+        return stats;
+    }
+
+    auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+    for (uint32_t i = 0; i < sb->max_files; ++i) {
+        FileMeta* meta = &metas[i];
+        if (!meta->is_valid || meta->file_size == 0 ||
+            meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            continue;
+        }
+        if (file_has_dirty_pages(shm, sb, meta)) {
+            continue;
+        }
+
+        const uint32_t resident_pages = count_file_resident_pages(shm, sb, meta);
+        if (resident_pages == 0) {
+            continue;
+        }
+
+        const uint32_t pinned_pages = count_file_pinned_pages(shm, sb, meta);
+        if (pinned_pages != 0) {
+            stats.blocked_clean_pinned_files++;
+            stats.blocked_clean_pinned_pages += pinned_pages;
+            stats.blocked_clean_pinned_resident_pages += resident_pages;
+            std::cerr << "[Worker] Crash recovery detected clean-but-pinned cache residue"
+                      << " file=" << meta->filename
+                      << " resident_pages=" << resident_pages
+                      << " pinned_pages=" << pinned_pages
+                      << std::endl;
+            continue;
+        }
+
+        stats.reclaimable_clean_files++;
+        if (try_reclaim_clean_file_cache(shm, sb, allocator, meta)) {
+            stats.reclaimed_files++;
+            stats.reclaimed_pages += resident_pages;
         }
     }
 
@@ -4905,7 +5071,7 @@ int main() {
             Aws::ShutdownAPI(options);
             return 1;
         }
-        SharedMemoryOwnerHeartbeatLoop owner_heartbeat_loop(sb);
+        SharedMemoryOwnerHeartbeatLoop owner_heartbeat_loop(sb, self_pid, self_start_time_ticks);
 
         // =========================================================
         // 1. 生成新的 Session ID (Epoch)
@@ -5069,6 +5235,34 @@ int main() {
                           << " failed_files=" << orphan_recovery.failed_files
                           << " residual_dirty_orphan_files="
                           << orphan_recovery.residual_dirty_orphan_files << std::endl;
+                sb->last_error.store(static_cast<uint32_t>(TachyonError::WORKER_CRASHED),
+                                     std::memory_order_release);
+                sb->state.store(SharedMemoryState::CORRUPTED, std::memory_order_release);
+                Aws::ShutdownAPI(options);
+                return 1;
+            }
+
+            const StartupCleanCacheRecoveryStats clean_cache_recovery =
+                recover_clean_file_cache_on_startup(shm, sb, allocator);
+            std::cout << "[Worker] Crash recovery clean cache sweep: reclaimable_clean_files="
+                      << clean_cache_recovery.reclaimable_clean_files
+                      << " reclaimed_files=" << clean_cache_recovery.reclaimed_files
+                      << " reclaimed_pages=" << clean_cache_recovery.reclaimed_pages
+                      << " blocked_clean_pinned_files="
+                      << clean_cache_recovery.blocked_clean_pinned_files
+                      << " blocked_clean_pinned_pages="
+                      << clean_cache_recovery.blocked_clean_pinned_pages
+                      << " blocked_clean_pinned_resident_pages="
+                      << clean_cache_recovery.blocked_clean_pinned_resident_pages
+                      << std::endl;
+            if (clean_cache_recovery.blocked_clean_pinned_files > 0) {
+                std::cerr << "[Worker] Crash recovery clean cache sweep blocked; refusing READY transition."
+                          << " blocked_clean_pinned_files="
+                          << clean_cache_recovery.blocked_clean_pinned_files
+                          << " blocked_clean_pinned_pages="
+                          << clean_cache_recovery.blocked_clean_pinned_pages
+                          << " blocked_clean_pinned_resident_pages="
+                          << clean_cache_recovery.blocked_clean_pinned_resident_pages << std::endl;
                 sb->last_error.store(static_cast<uint32_t>(TachyonError::WORKER_CRASHED),
                                      std::memory_order_release);
                 sb->state.store(SharedMemoryState::CORRUPTED, std::memory_order_release);
