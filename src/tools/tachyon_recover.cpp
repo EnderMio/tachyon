@@ -693,6 +693,33 @@ bool file_has_unflushed_writes(SharedMemoryManager& shm, const SuperBlock* sb, c
     return false;
 }
 
+bool file_has_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, const FileMeta* meta) {
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Recover] CRITICAL: Page chain loop detected while scanning pinned pages." << std::endl;
+            std::abort();
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Recover] CRITICAL: Invalid page offset while scanning pinned pages: "
+                      << current << std::endl;
+            std::abort();
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page->pin_count.load(std::memory_order_acquire) != 0) {
+            return true;
+        }
+
+        current = page->next_offset;
+    }
+
+    return false;
+}
+
 void mark_file_pages_clean(SharedMemoryManager& shm, const SuperBlock* sb, const FileMeta* meta) {
     uint32_t current = meta->first_page_offset;
     size_t hop_count = 0;
@@ -714,6 +741,23 @@ void mark_file_pages_clean(SharedMemoryManager& shm, const SuperBlock* sb, const
         page->committed_epoch.store(write_epoch, std::memory_order_release);
         current = page->next_offset;
     }
+}
+
+bool try_reclaim_clean_file_cache(SharedMemoryManager& shm,
+                                  const SuperBlock* sb,
+                                  PageAllocator* allocator,
+                                  FileMeta* meta) {
+    if (!allocator || !meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+    if (file_has_unflushed_writes(shm, sb, meta) || file_has_pinned_pages(shm, sb, meta)) {
+        return false;
+    }
+
+    allocator->deallocate_chain(meta->first_page_offset);
+    meta->first_page_offset = TachyonConfig::NULL_OFFSET;
+    meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+    return true;
 }
 
 uint32_t count_dirty_orphan_files(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
@@ -909,6 +953,33 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
               << std::endl;
 }
 
+bool recover_orphans_owner_gate(const SuperBlock* sb) {
+    if (!sb) {
+        errno = EIO;
+        return false;
+    }
+
+    const SharedMemoryOwnerSnapshot owner = read_shared_memory_owner_snapshot(sb);
+    uint64_t live_start_time_ticks = 0;
+    const SharedMemoryOwnerStatus owner_status =
+        inspect_shared_memory_owner(owner, &live_start_time_ticks);
+
+    if (owner_status != SharedMemoryOwnerStatus::Alive &&
+        owner_status != SharedMemoryOwnerStatus::Unknown) {
+        return true;
+    }
+
+    errno = (owner_status == SharedMemoryOwnerStatus::Alive) ? EBUSY : EAGAIN;
+    std::cerr << "[Recover][Owner] Refusing recover-orphans: owner gate blocked"
+              << " owner_status=" << shared_memory_owner_status_to_cstr(owner_status)
+              << " owner_pid=" << owner.pid
+              << " owner_start_time_ticks=" << owner.start_time_ticks
+              << " owner_heartbeat_ns=" << owner.heartbeat_ns
+              << " observed_start_time_ticks=" << live_start_time_ticks
+              << std::endl;
+    return false;
+}
+
 Aws::S3::S3Client make_s3_client_from_config(const TachyonConfig& config) {
     Aws::S3::S3ClientConfiguration client_config;
     client_config.endpointOverride = config.s3_endpoint.c_str();
@@ -986,10 +1057,11 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
                         SharedMemoryManager& shm,
                         const SuperBlock* sb,
                         const std::string& bucket,
+                        PageAllocator* allocator,
                         PerFileRWLockTable* lock_table,
                         uint32_t meta_offset,
                         FileMeta* meta) {
-    if (!lock_table || !meta) {
+    if (!allocator || !lock_table || !meta) {
         errno = EIO;
         return false;
     }
@@ -1131,6 +1203,7 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
     }
 
     mark_file_pages_clean(shm, sb, meta);
+    (void)try_reclaim_clean_file_cache(shm, sb, allocator, meta);
     std::cout << "[Recover] Recovered orphan file: " << filename
               << " (" << file_size << " bytes)" << std::endl;
     return true;
@@ -1141,9 +1214,14 @@ bool recover_orphans(Aws::S3::S3Client& s3_client,
                      SuperBlock* sb,
                      FileMeta* metas,
                      const std::string& bucket) {
+    if (!recover_orphans_owner_gate(sb)) {
+        return false;
+    }
+
     bool all_ok = true;
     uint32_t recovered = 0;
     uint32_t failed = 0;
+    PageAllocator allocator(shm.get_base());
     PerFileRWLockTable lock_table(shm.get_base());
 
     for (uint32_t i = 0; i < sb->max_files; ++i) {
@@ -1172,7 +1250,15 @@ bool recover_orphans(Aws::S3::S3Client& s3_client,
             continue;
         }
 
-        if (upload_orphan_file(s3_client, shm, sb, bucket, &lock_table, meta_offset, meta)) {
+        if (upload_orphan_file(
+                s3_client,
+                shm,
+                sb,
+                bucket,
+                &allocator,
+                &lock_table,
+                meta_offset,
+                meta)) {
             ++recovered;
         } else {
             ++failed;
@@ -1202,10 +1288,12 @@ int main(int argc, char** argv) {
         print_recover_runtime_settings();
 
         SharedMemoryManager::OpenOptions shm_options;
-        if (cmd == "stats") {
+        if (cmd == "stats" || cmd == "recover-orphans") {
             shm_options.create_if_missing = false;
-            shm_options.writable = false;
             shm_options.resize_if_needed = false;
+            if (cmd == "stats") {
+                shm_options.writable = false;
+            }
         }
 
         std::unique_ptr<SharedMemoryManager> shm_holder;
@@ -1223,12 +1311,24 @@ int main(int argc, char** argv) {
                           << std::endl;
                 return 1;
             }
+            if (cmd == "recover-orphans") {
+                std::cerr << "[Recover][recover-orphans] Failed to open existing shared memory: "
+                          << e.what()
+                          << ". Refusing to create or format shared memory for recover-orphans."
+                          << std::endl;
+                return 1;
+            }
             throw;
         }
 
         SharedMemoryManager& shm = *shm_holder;
         auto* sb = static_cast<SuperBlock*>(shm.get_base());
         if (shm.is_creator()) {
+            if (cmd == "recover-orphans") {
+                std::cerr << "[Recover][recover-orphans] Shared memory missing; refusing to create or format shared memory."
+                          << std::endl;
+                return 1;
+            }
             std::cerr << "[Recover] Shared memory missing; formatting fresh layout before command."
                       << std::endl;
             format_shared_memory(shm.get_base());
