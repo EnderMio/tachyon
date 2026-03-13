@@ -196,6 +196,7 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- matrix_rc: `{payload['matrix_rc']}`",
         f"- successful_profiles: `{payload['successful_profiles']}` / `{payload['profile_count']}`",
         f"- all_profile_rc_zero: `{payload['all_profile_rc_zero']}`",
+        f"- all_profile_recommendations_ready: `{payload['all_profile_recommendations_ready']}`",
         f"- all_correctness_clean: `{payload['all_correctness_clean']}`",
         '',
         '## 稳态',
@@ -213,7 +214,7 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
     ]
     for row in profile_rows:
         lines.append(
-            f"- `{row['profile']}`: ws_scope=`{row['ws_scope']}` run_rc=`{row['run_rc']}` read_miss_max=`{row['read_miss_max']}` range_get_requests_max=`{row['range_get_requests_max']}` queue_depth_peak_max=`{row['queue_depth_peak_max']}` oldest_dirty_age_proxy_sec_max=`{row['oldest_dirty_age_proxy_sec_max']}` rss_max_kib=`{row['worker_rss_kib_max']}` fd_max=`{row['worker_fd_count_max']}` correctness=`{row['bench_correctness_summary']}`"
+            f"- `{row['profile']}`: ws_scope=`{row['ws_scope']}` run_rc=`{row['run_rc']}` recommendation=`{row['recommendation']}` read_miss_max=`{row['read_miss_max']}` range_get_requests_max=`{row['range_get_requests_max']}` queue_depth_peak_max=`{row['queue_depth_peak_max']}` oldest_dirty_age_proxy_sec_max=`{row['oldest_dirty_age_proxy_sec_max']}` rss_max_kib=`{row['worker_rss_kib_max']}` fd_max=`{row['worker_fd_count_max']}` correctness=`{row['bench_correctness_summary']}`"
         )
     lines.extend([
         '',
@@ -389,6 +390,10 @@ def main() -> int:
         rc = row.get('run_rc')
         return rc is not None and int(rc) == 0
 
+    def recommendation_ready(row: Dict[str, Any]) -> bool:
+        recommendation = str(row.get('recommendation') or '').strip().upper()
+        return recommendation in {'COMPLETED', 'READY', 'PASS'}
+
     def correctness_clean(row: Dict[str, Any]) -> bool:
         summary = (row.get('bench_correctness_summary') or '').lower()
         if 'mismatch' not in summary:
@@ -399,7 +404,11 @@ def main() -> int:
                     return False
         return True
 
+    def profile_ready(row: Dict[str, Any]) -> bool:
+        return rc_is_zero(row) and recommendation_ready(row) and correctness_clean(row)
+
     all_profile_rc_zero = all(rc_is_zero(row) for row in profile_rows)
+    all_profile_recommendations_ready = all(recommendation_ready(row) for row in profile_rows)
     all_correctness_clean = all(correctness_clean(row) for row in profile_rows)
     payload = {
         'run_id': run_id,
@@ -409,8 +418,9 @@ def main() -> int:
         'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
         'matrix_rc': proc.returncode,
         'profile_count': len(profile_rows),
-        'successful_profiles': sum(1 for row in profile_rows if rc_is_zero(row)),
+        'successful_profiles': sum(1 for row in profile_rows if profile_ready(row)),
         'all_profile_rc_zero': int(all_profile_rc_zero),
+        'all_profile_recommendations_ready': int(all_profile_recommendations_ready),
         'all_correctness_clean': int(all_correctness_clean),
         'max_read_miss_total': max((row.get('read_miss_max') or 0) for row in profile_rows) if profile_rows else None,
         'max_range_get_requests': max((row.get('range_get_requests_max') or 0) for row in profile_rows) if profile_rows else None,
@@ -422,7 +432,7 @@ def main() -> int:
         'max_worker_rss_kib': max((row.get('worker_rss_kib_max') or 0) for row in profile_rows) if profile_rows else None,
         'max_worker_fd_count': max((row.get('worker_fd_count_max') or 0) for row in profile_rows) if profile_rows else None,
     }
-    payload['final_status'] = 'SUCCESS' if (proc.returncode == 0 and all_profile_rc_zero and all_correctness_clean) else 'FAILED'
+    payload['final_status'] = 'SUCCESS' if (proc.returncode == 0 and all(profile_ready(row) for row in profile_rows)) else 'FAILED'
     payload['decision'] = 'PASS' if payload['final_status'] == 'SUCCESS' else 'FAIL'
 
     write_json(matrix_root / 'summary.json', payload)

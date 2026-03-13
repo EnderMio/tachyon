@@ -2908,11 +2908,6 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         return false;
     }
 
-    const bool is_background_upload = reason_tag && std::strcmp(reason_tag, "BACKGROUND") == 0;
-    if (is_background_upload && !finalize_upload) {
-        return true;
-    }
-
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
     if (!resolve_meta_offset(shm, sb, meta, &meta_offset)) {
         std::cerr << "[Upload][" << reason_tag << "] Invalid meta offset for file "
@@ -4972,10 +4967,14 @@ int main() {
                 }
                 else if (type == EventType::FILE_CLOSE) {
                     const uint32_t meta_offset = evt.arg1;
+                    const uint32_t req_seq = evt.arg2;
                     FileMeta* meta = meta_from_offset(shm, sb, meta_offset);
-                    if (!meta) {
+                    if (!meta || !meta->is_valid) {
                         std::cerr << "[Worker] Warning: FILE_CLOSE received invalid meta offset: "
                                   << meta_offset << std::endl;
+                        if (meta) {
+                            acknowledge_sync_request(meta, req_seq, ENOENT);
+                        }
                         continue;
                     }
 
@@ -5003,10 +5002,12 @@ int main() {
                                 file_close_obs_path,
                                 kFileClosePrecheckRetryMax,
                                 kFileClosePrecheckRetryBackoffMs,
-                                &close_guard)) {
+                                    &close_guard)) {
+                            const int close_errno = (errno != 0) ? errno : EIO;
                             std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for precheck: "
-                                      << std::strerror(errno)
+                                      << std::strerror(close_errno)
                                       << " (meta_offset=" << meta_offset << ")" << std::endl;
+                            acknowledge_sync_request(meta, req_seq, close_errno);
                             continue;
                         }
 
@@ -5042,6 +5043,7 @@ int main() {
                                           << " errno=" << upload_errno
                                           << std::endl;
                                 // 上传失败时保持链表不回收，防止数据丢失。
+                                acknowledge_sync_request(meta, req_seq, upload_errno);
                                 continue;
                             }
                         } else {
@@ -5066,9 +5068,11 @@ int main() {
                                     0,
                                     0,
                                     &reclaim_guard)) {
+                                const int reclaim_errno = (errno != 0) ? errno : EIO;
                                 std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for reclaim: "
-                                          << std::strerror(errno)
+                                          << std::strerror(reclaim_errno)
                                           << " (meta_offset=" << meta_offset << ")" << std::endl;
+                                acknowledge_sync_request(meta, req_seq, reclaim_errno);
                                 continue;
                             }
 
@@ -5085,6 +5089,7 @@ int main() {
                                           << " (dirty=" << still_dirty
                                           << ", active_upload=" << still_active_upload
                                           << ", pinned=" << still_pinned << ")." << std::endl;
+                                acknowledge_sync_request(meta, req_seq, EBUSY);
                                 continue;
                             }
 
@@ -5104,6 +5109,8 @@ int main() {
                                   << "/" << allocator.get_total_count()
                                   << " pages free." << std::endl;
                     }
+
+                    acknowledge_sync_request(meta, req_seq, 0);
                 }
                 else if (type == EventType::READ_MISS) {
                     PageFlushTask read_miss_task;

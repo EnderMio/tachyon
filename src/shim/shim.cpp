@@ -1434,10 +1434,11 @@ int shim_fseek(void* cookie, off64_t *offset, int whence) {
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
-static int shim_queue_fsync_request_locked(TachyonHandle* handle,
-                                           TachyonShimContext& ctx,
-                                           uint32_t meta_offset,
-                                           uint32_t* out_req_seq) {
+static int shim_queue_sync_request_locked(TachyonHandle* handle,
+                                          TachyonShimContext& ctx,
+                                          EventType event_type,
+                                          uint32_t meta_offset,
+                                          uint32_t* out_req_seq) {
     if (!out_req_seq) {
         errno = EINVAL;
         return -1;
@@ -1447,7 +1448,7 @@ static int shim_queue_fsync_request_locked(TachyonHandle* handle,
         handle->meta->sync_request_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
 
     int retries = 0;
-    while (!ctx.sb->ring_buffer.push(EventType::FSYNC, meta_offset, req_seq)) {
+    while (!ctx.sb->ring_buffer.push(event_type, meta_offset, req_seq)) {
         if (++retries % 100 == 0) {
             std::this_thread::yield();
         }
@@ -1479,10 +1480,11 @@ static int shim_wait_no_fsync_inflight(TachyonHandle* handle,
     return 0;
 }
 
-static int shim_queue_fsync_request_serialized(TachyonHandle* handle,
-                                               TachyonShimContext& ctx,
-                                               uint32_t meta_offset,
-                                               uint32_t* out_req_seq) {
+static int shim_queue_sync_request_serialized(TachyonHandle* handle,
+                                              TachyonShimContext& ctx,
+                                              EventType event_type,
+                                              uint32_t meta_offset,
+                                              uint32_t* out_req_seq) {
     if (!out_req_seq) {
         errno = EINVAL;
         return -1;
@@ -1506,7 +1508,7 @@ static int shim_queue_fsync_request_serialized(TachyonHandle* handle,
             continue;
         }
 
-        return shim_queue_fsync_request_locked(handle, ctx, meta_offset, out_req_seq);
+        return shim_queue_sync_request_locked(handle, ctx, event_type, meta_offset, out_req_seq);
     }
 }
 
@@ -1562,7 +1564,7 @@ int shim_fsync_handle(TachyonHandle* handle) {
     }
 
     uint32_t req_seq = 0;
-    if (shim_queue_fsync_request_serialized(handle, ctx, meta_offset, &req_seq) != 0) {
+    if (shim_queue_sync_request_serialized(handle, ctx, EventType::FSYNC, meta_offset, &req_seq) != 0) {
         return -1;
     }
 
@@ -1596,36 +1598,24 @@ int shim_fclose(void* cookie) {
                 } else {
                     uint32_t req_seq = 0;
                     bool fsync_queued = false;
-                    trace_shim_close("before_queue_fsync", handle, meta_offset, req_seq);
-                    if (shim_queue_fsync_request_serialized(handle, ctx, meta_offset, &req_seq) != 0) {
-                        trace_shim_close("queue_fsync_failed", handle, meta_offset, req_seq);
+                    trace_shim_close("before_queue_file_close", handle, meta_offset, req_seq);
+                    if (shim_queue_sync_request_serialized(
+                            handle,
+                            ctx,
+                            EventType::FILE_CLOSE,
+                            meta_offset,
+                            &req_seq) != 0) {
+                        trace_shim_close("queue_file_close_failed", handle, meta_offset, req_seq);
                         sync_rc = -1;
                     } else {
                         fsync_queued = true;
-                        trace_shim_close("after_queue_fsync", handle, meta_offset, req_seq);
+                        trace_shim_close("after_queue_file_close", handle, meta_offset, req_seq);
                     }
 
                     if (fsync_queued) {
-                        trace_shim_close("before_wait_fsync_ack", handle, meta_offset, req_seq);
+                        trace_shim_close("before_wait_file_close_ack", handle, meta_offset, req_seq);
                         sync_rc = shim_wait_fsync_ack(handle, ctx, req_seq);
-                        trace_shim_close("after_wait_fsync_ack", handle, meta_offset, req_seq);
-
-                        if (sync_rc == 0) {
-                            // 2. 推送 FILE_CLOSE 事件到 Ring Buffer
-                            // 这是一个“同步屏障”事件，绝不能丢失。
-                            // 如果队列满，必须自旋等待 (Backpressure)，直到推入成功。
-                            int retries = 0;
-                            trace_shim_close("before_file_close_push", handle, meta_offset, req_seq);
-                            while (!ctx.sb->ring_buffer.push(EventType::FILE_CLOSE, meta_offset)) {
-                                // 简单的指数退避或让出 CPU，避免死锁整个核心
-                                if (++retries % 100 == 0) {
-                                    std::this_thread::yield();
-                                }
-                            }
-                            trace_shim_close("after_file_close_push", handle, meta_offset, req_seq);
-                        } else {
-                            trace_shim_close("skip_file_close_push_due_sync_error", handle, meta_offset, req_seq);
-                        }
+                        trace_shim_close("after_wait_file_close_ack", handle, meta_offset, req_seq);
                     }
                 }
             }
