@@ -35,6 +35,7 @@ from longtest_common import (
 )
 
 DEFAULT_OUTPUT_ROOT = pathlib.Path('/Users/ender/Workspace/.tachyon-validation/longtests')
+DEFAULT_SHIM_SYNC_WAIT_TIMEOUT_MS = 30_000
 SHM_JANITOR_PREFIXES = (
     'tachyon_h6b2_single_',
     'tachyon_shm_pool_',
@@ -583,13 +584,17 @@ def main() -> int:
         'gt_shm_ratio_pct': args.gt_shm_ratio_pct,
         'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
     }
-    write_json(matrix_root / 'manifest.json', manifest)
     shm_janitor_prefixes = list(SHM_JANITOR_PREFIXES)
     shm_janitor_age_sec = derive_shm_janitor_age_sec(args.profile_target_sec, args.mixed_read_pcts)
     shm_janitor_pre = make_shm_janitor_result(matrix_root, 'pre', status='not_run')
     shm_janitor_post = make_shm_janitor_result(matrix_root, 'post', status='not_run')
 
     env = os.environ.copy()
+    env.setdefault('TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS', str(DEFAULT_SHIM_SYNC_WAIT_TIMEOUT_MS))
+    manifest['shim_sync_wait_timeout_ms'] = parse_optional_int(
+        env.get('TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS')
+    ) or DEFAULT_SHIM_SYNC_WAIT_TIMEOUT_MS
+    write_json(matrix_root / 'manifest.json', manifest)
     pool_size_bytes = parse_optional_int(env.get('TACHYON_POOL_SIZE')) or 0
     estimated_active_bytes = 0
     if pool_size_bytes > 0:
