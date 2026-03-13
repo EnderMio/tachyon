@@ -211,6 +211,9 @@ FAULT_INJECTION_REASON='not_requested'
 FINAL_RECOMMENDATION='UNSET'
 ACTIVE_SINGLE_SESSION_SHM_NAME=''
 SINGLE_SESSION_SHM_CLEANUP_DONE=0
+HEARTBEAT_PID='UNSET'
+FINALIZE_DONE=0
+EXIT_CLEANUP_DONE=0
 
 if [[ "${FAULT_INJECT_MODE}" == 'kill_worker' ]]; then
   FAULT_INJECTION_REQUESTED=1
@@ -474,6 +477,78 @@ read_kv_file() {
   printf '%s\n' "${value}"
 }
 
+pid_file_value() {
+  local file="$1"
+  local fallback="${2:-}"
+  local value
+
+  value="$(tr -d '[:space:]' < "${file}" 2>/dev/null || true)"
+  if [[ -z "${value}" ]]; then
+    value="${fallback}"
+  fi
+  printf '%s\n' "${value}"
+}
+
+terminate_pid_and_children() {
+  local pid="$1"
+  local label="$2"
+  local grace_sec="${3:-5}"
+  local status elapsed_tenths
+
+  if [[ -z "${pid}" ]] || ! [[ "${pid}" =~ ^[0-9]+$ ]]; then
+    return 0
+  fi
+  if ! kill -0 "${pid}" >/dev/null 2>&1; then
+    log "cleanup_process target=${label} pid=${pid} result=already_stopped"
+    return 0
+  fi
+
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -P "${pid}" >/dev/null 2>&1 || true
+  fi
+  kill -TERM "${pid}" >/dev/null 2>&1 || true
+
+  status='terminated'
+  elapsed_tenths=0
+  while kill -0 "${pid}" >/dev/null 2>&1; do
+    if (( elapsed_tenths >= grace_sec * 10 )); then
+      status='killed'
+      if command -v pkill >/dev/null 2>&1; then
+        pkill -KILL -P "${pid}" >/dev/null 2>&1 || true
+      fi
+      kill -KILL "${pid}" >/dev/null 2>&1 || true
+      break
+    fi
+    sleep 0.1
+    elapsed_tenths=$((elapsed_tenths + 1))
+  done
+
+  wait "${pid}" 2>/dev/null || true
+  log "cleanup_process target=${label} pid=${pid} result=${status}"
+}
+
+cleanup_runtime_processes() {
+  local source_tag="${1:-EXIT}"
+  local worker_pid_cleanup watchdog_pid_cleanup fault_injector_pid_cleanup
+
+  if (( EXIT_CLEANUP_DONE == 1 )); then
+    return 0
+  fi
+  EXIT_CLEANUP_DONE=1
+
+  log "cleanup_begin source=${source_tag}"
+  fault_injector_pid_cleanup="$(pid_file_value "${FAULT_INJECTOR_PID_FILE}" '')"
+  terminate_pid_and_children "${fault_injector_pid_cleanup}" 'fault_injector' 2
+  stop_pool_timeseries_sidecar
+  watchdog_pid_cleanup="$(pid_file_value "${WATCHDOG_PID_FILE}" '')"
+  terminate_pid_and_children "${watchdog_pid_cleanup}" 'watchdog' 2
+  worker_pid_cleanup="$(pid_file_value "${WORKER_PID_FILE}" "${WORKER_PID:-}")"
+  terminate_pid_and_children "${worker_pid_cleanup}" 'worker' 3
+  terminate_pid_and_children "${HEARTBEAT_PID:-}" 'heartbeat' 1
+  cleanup_single_session_shm_on_exit
+  log "cleanup_complete source=${source_tag}"
+}
+
 sync_fault_injection_state() {
   FAULT_INJECTION_PHASE="$(read_kv_file "${FAULT_INJECTION_STATUS_FILE}" 'PHASE' "${FAULT_INJECTION_PHASE}")"
   FAULT_INJECTION_RESULT="$(read_kv_file "${FAULT_INJECTION_STATUS_FILE}" 'RESULT' "${FAULT_INJECTION_RESULT}")"
@@ -606,6 +681,8 @@ heartbeat_loop() {
 
 start_heartbeat_sidecar() {
   heartbeat_loop "$$" "${HEARTBEAT_INTERVAL_SEC}" &
+  HEARTBEAT_PID="$!"
+  log "heartbeat_sidecar_started pid=${HEARTBEAT_PID} interval_sec=${HEARTBEAT_INTERVAL_SEC}"
 }
 
 kv_line_metric() {
@@ -793,12 +870,10 @@ start_pool_timeseries_sidecar() {
 stop_pool_timeseries_sidecar() {
   local sampler_pid
 
-  sampler_pid="$(cat "${POOL_TIMESERIES_PID_FILE}" 2>/dev/null || true)"
-  if [[ "${sampler_pid}" =~ ^[0-9]+$ ]]; then
-    kill "${sampler_pid}" >/dev/null 2>&1 || true
-    wait "${sampler_pid}" 2>/dev/null || true
-  fi
+  sampler_pid="$(pid_file_value "${POOL_TIMESERIES_PID_FILE}" "${POOL_TIMESERIES_PID:-}")"
+  terminate_pid_and_children "${sampler_pid}" 'pool_timeseries' 2
   POOL_TIMESERIES_ACTIVE=0
+  POOL_TIMESERIES_PID='UNSET'
 }
 
 record_pool_timeseries_summary() {
@@ -2268,8 +2343,16 @@ finalize_and_exit() {
   local bench_mixed_read_verify_mismatches_total bench_mixed_read_verify_sample_stride_max
   local bench_mixed_read_verify_expected_tag_bytes_max bench_correctness_summary bench_correctness_status
   local mechanism_dirty_pinned_summary mechanism_queue_backpressure_summary mechanism_consistency_summary
-  local wait_source bench_source effective_recommendation nonzero_gate_hit nonzero_gate_enforced
-  local tail_latency_count tail_latency_source tail_latency_nonzero_gate_hit tail_latency_drift_summary
+  local wait_source bench_source base_recommendation effective_recommendation recommendation_legacy
+  local nonzero_gate_hit nonzero_gate_enforced evidence_missing_hit evidence_missing_items evidence_status
+  local lock_wait_zero_sample_hit bench_zero_sample_hit
+  local tail_latency_count tail_latency_source tail_latency_nonzero_gate_hit tail_latency_zero_sample_hit tail_latency_drift_summary
+
+  if (( FINALIZE_DONE == 1 )); then
+    return 0
+  fi
+  FINALIZE_DONE=1
+
   sync_fault_injection_state
   if (( POOL_TIMESERIES_ACTIVE == 1 )); then
     append_pool_timeseries_sample
@@ -2321,16 +2404,47 @@ finalize_and_exit() {
   tail_latency_drift_summary="$(compute_tail_latency_drift_summary "${TAIL_LATENCY_TIMESERIES_FILE}")"
   nonzero_gate_enforced=1
   nonzero_gate_hit=0
+  evidence_missing_hit=0
+  evidence_missing_items='NONE'
+  evidence_status='COMPLETE'
+  lock_wait_zero_sample_hit=0
+  bench_zero_sample_hit=0
   tail_latency_nonzero_gate_hit=0
+  tail_latency_zero_sample_hit=0
+  if (( wait_count == 0 )); then
+    lock_wait_zero_sample_hit=1
+    evidence_missing_items='lock_wait'
+  fi
+  if (( bench_count == 0 )); then
+    bench_zero_sample_hit=1
+    if [[ "${evidence_missing_items}" == 'NONE' ]]; then
+      evidence_missing_items='bench'
+    else
+      evidence_missing_items="${evidence_missing_items},bench"
+    fi
+  fi
   if (( tail_latency_count == 0 )); then
     tail_latency_nonzero_gate_hit=1
+    tail_latency_zero_sample_hit=1
+    if [[ "${evidence_missing_items}" == 'NONE' ]]; then
+      evidence_missing_items='tail_latency'
+    else
+      evidence_missing_items="${evidence_missing_items},tail_latency"
+    fi
   fi
-  if (( wait_count == 0 || bench_count == 0 || tail_latency_count == 0 )); then
+  if [[ "${evidence_missing_items}" != 'NONE' ]]; then
     nonzero_gate_hit=1
+    evidence_missing_hit=1
+    evidence_status='MISSING'
   fi
+  base_recommendation="${recommendation}"
   effective_recommendation="${recommendation}"
-  if (( nonzero_gate_hit == 1 )) && [[ "${effective_recommendation}" != 'ABORTED' && "${effective_recommendation}" != 'BLOCKED_BUILD' ]]; then
-    effective_recommendation='KEEP_BLOCKED'
+  if (( evidence_missing_hit == 1 )) && [[ "${effective_recommendation}" != 'BLOCKED_ENV' && "${effective_recommendation}" != 'ABORTED' && "${effective_recommendation}" != 'BLOCKED_BUILD' ]]; then
+    effective_recommendation='INSUFFICIENT_EVIDENCE'
+  fi
+  recommendation_legacy="${effective_recommendation}"
+  if [[ "${effective_recommendation}" == 'INSUFFICIENT_EVIDENCE' ]]; then
+    recommendation_legacy='KEEP_BLOCKED'
   fi
   FINAL_RECOMMENDATION="${effective_recommendation}"
 
@@ -2392,8 +2506,14 @@ H6B2_TAIL_LATENCY_SOURCE=${tail_latency_source}
 H6B2_TAIL_LATENCY_DRIFT_SUMMARY=${tail_latency_drift_summary}
 H6B2_TAIL_LATENCY_NONZERO_GATE_ENFORCED=${nonzero_gate_enforced}
 H6B2_TAIL_LATENCY_NONZERO_GATE_HIT=${tail_latency_nonzero_gate_hit}
+H6B2_LOCK_WAIT_ZERO_SAMPLE_HIT=${lock_wait_zero_sample_hit}
+H6B2_BENCH_ZERO_SAMPLE_HIT=${bench_zero_sample_hit}
+H6B2_TAIL_LATENCY_ZERO_SAMPLE_HIT=${tail_latency_zero_sample_hit}
 H6B2_NONZERO_GATE_ENFORCED=${nonzero_gate_enforced}
 H6B2_NONZERO_GATE_HIT=${nonzero_gate_hit}
+H6B2_EVIDENCE_STATUS=${evidence_status}
+H6B2_EVIDENCE_MISSING=${evidence_missing_hit}
+H6B2_EVIDENCE_MISSING_ITEMS=${evidence_missing_items}
 H6B2_WORKER_PID_FILE=${WORKER_PID_FILE}
 H6B2_WORKER_EXIT_REASON=${WORKER_EXIT_REASON}
 H6B2_FAULT_INJECTION_MODE=${FAULT_INJECT_MODE}
@@ -2442,6 +2562,8 @@ H6B2_MECHANISM_QUEUE_BACKPRESSURE_SUMMARY=${mechanism_queue_backpressure_summary
 H6B2_MECHANISM_CONSISTENCY_SUMMARY=${mechanism_consistency_summary}
 H6B2_LAST_CLASS=${LAST_CLASS}
 H6B2_LAST_CLASS_LEGACY=$(failure_class_legacy "${LAST_CLASS}")
+H6B2_BASE_RECOMMENDATION=${base_recommendation}
+H6B2_RECOMMENDATION_LEGACY=${recommendation_legacy}
 lock_wait_sample_count=${wait_count}
 lock_wait_sample_source=${wait_source}
 lock_wait_p50_ms=${wait_p50}
@@ -2475,6 +2597,12 @@ tail_latency_sample_source=${tail_latency_source}
 tail_latency_drift_summary=${tail_latency_drift_summary}
 tail_latency_nonzero_gate_enforced=${nonzero_gate_enforced}
 tail_latency_nonzero_gate_hit=${tail_latency_nonzero_gate_hit}
+lock_wait_zero_sample_hit=${lock_wait_zero_sample_hit}
+bench_zero_sample_hit=${bench_zero_sample_hit}
+tail_latency_zero_sample_hit=${tail_latency_zero_sample_hit}
+evidence_status=${evidence_status}
+evidence_missing=${evidence_missing_hit}
+evidence_missing_items=${evidence_missing_items}
 pool_timeseries_file=${POOL_TIMESERIES_FILE}
 pool_timeseries_sample_count=${POOL_TIMESERIES_SAMPLE_COUNT}
 pool_timeseries_sample_error_count=${POOL_TIMESERIES_SAMPLE_ERROR_COUNT}
@@ -2514,6 +2642,8 @@ mechanism_timeseries_last_gate_state=${MECHANISM_TIMESERIES_LAST_GATE_STATE}
 mechanism_dirty_pinned_summary=${mechanism_dirty_pinned_summary}
 mechanism_queue_backpressure_summary=${mechanism_queue_backpressure_summary}
 mechanism_consistency_summary=${mechanism_consistency_summary}
+base_recommendation=${base_recommendation}
+recommendation_legacy=${recommendation_legacy}
 last_class=${LAST_CLASS}
 last_class_legacy=$(failure_class_legacy "${LAST_CLASS}")
 H6B2_FINAL_SUCCESS_ROUND=${FINAL_SUCCESS_ROUND}
@@ -2526,12 +2656,15 @@ EOF_DECISION
   printf 'MECHANISM_QUEUE_BACKPRESSURE summary=%s\n' "${mechanism_queue_backpressure_summary}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_CONSISTENCY summary=%s\n' "${mechanism_consistency_summary}" >> "${SUMMARY_LOG}"
   printf 'TAIL_LATENCY_DRIFT summary=%s\n' "${tail_latency_drift_summary}" >> "${SUMMARY_LOG}"
+  printf 'EVIDENCE_GATE summary=status=%s;missing=%s;base_recommendation=%s;recommendation=%s;recommendation_legacy=%s\n' \
+    "${evidence_status}" "${evidence_missing_items}" "${base_recommendation}" "${effective_recommendation}" "${recommendation_legacy}" >> "${SUMMARY_LOG}"
 
   LAST_CLASS='DONE'
   LAST_EVENT="finalized:${effective_recommendation}"
   write_fault_injection_status
   write_status 'COMPLETED' "${LAST_EVENT}"
   log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} tail_latency_source=${tail_latency_source} tail_latency_count=${tail_latency_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
+  log "final_gate_evidence status=${evidence_status} missing=${evidence_missing_items} base_recommendation=${base_recommendation} recommendation=${effective_recommendation} recommendation_legacy=${recommendation_legacy}"
   log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"
   log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE} mechanism=${MECHANISM_TIMESERIES_FILE}"
 }
@@ -2539,12 +2672,20 @@ EOF_DECISION
 abort_handler() {
   trap - INT TERM
   log 'received termination signal, marking run as aborted'
-  finalize_and_exit 'ABORTED'
-  cleanup_single_session_shm_on_exit
+  if (( FINALIZE_DONE == 0 )); then
+    finalize_and_exit 'ABORTED'
+  fi
   exit 130
 }
+
+exit_cleanup_handler() {
+  local exit_code=$?
+  trap - EXIT
+  cleanup_runtime_processes "EXIT:${exit_code}"
+}
+
 trap abort_handler INT TERM
-trap cleanup_single_session_shm_on_exit EXIT
+trap exit_cleanup_handler EXIT
 
 require_cmd() {
   local name="$1"
