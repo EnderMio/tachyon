@@ -4,6 +4,13 @@ set +e
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${ROOT_DIR}"
+SHM_JANITOR_SCRIPT="${ROOT_DIR}/tests/scripts/cleanup_stale_shm.sh"
+SHM_JANITOR_PRE_REPORT_NAME='cleanup_stale_shm_pre_matrix.env'
+SHM_JANITOR_POST_REPORT_NAME='cleanup_stale_shm_post_profile.env'
+SHM_JANITOR_PREFIXES=(
+  'tachyon_h6b2_single_'
+  'tachyon_shm_pool_thesis_suite_'
+)
 
 if [[ ! -f "tachyon.env" ]]; then
   echo "[W5KE7] ERROR: tachyon.env not found at project root." >&2
@@ -319,6 +326,34 @@ append_index_row() {
   printf '\n' >> "${INDEX_FILE}"
 }
 
+run_shm_janitor() {
+  local phase="$1"
+  local report_file="$2"
+  local prefix
+  local janitor_rc
+  local -a janitor_cmd
+
+  if [[ ! -f "${SHM_JANITOR_SCRIPT}" ]]; then
+    echo "[W5KE7] ERROR: shm janitor script not found: ${SHM_JANITOR_SCRIPT}" >&2
+    return 1
+  fi
+
+  mkdir -p "$(dirname "${report_file}")"
+  janitor_cmd=(bash "${SHM_JANITOR_SCRIPT}")
+  for prefix in "${SHM_JANITOR_PREFIXES[@]}"; do
+    janitor_cmd+=(--prefix "${prefix}")
+  done
+  janitor_cmd+=(--report "${report_file}")
+
+  log "shm_janitor phase=${phase} report=${report_file}"
+  "${janitor_cmd[@]}"
+  janitor_rc=$?
+  if (( janitor_rc != 0 )); then
+    echo "[W5KE7] ERROR: shm janitor failed (phase=${phase}; report=${report_file}; rc=${janitor_rc})." >&2
+  fi
+  return "${janitor_rc}"
+}
+
 run_profile() {
   local ws_scope="$1"
   local profile_slug="$2"
@@ -351,6 +386,8 @@ run_profile() {
   local mechanism_dirty_pinned_summary mechanism_queue_backpressure_summary mechanism_consistency_summary
   local -a run_env
 
+  LAST_RUN_DIR="${run_dir}"
+  LAST_PROFILE_LABEL="${profile_label}"
   log "profile=${profile_label} target_bytes=${target_bytes} io_size_bytes=${IO_SIZE_BYTES} read_pct=${read_pct} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} run_id=${run_id}"
   run_env=(
     "H6B2_LOG_ROOT=${RUNS_ROOT}"
@@ -587,6 +624,32 @@ run_profile() {
   return "${run_rc}"
 }
 
+execute_profile() {
+  local ws_scope="$1"
+  local profile_slug="$2"
+  local target_bytes="$3"
+  local read_pct="$4"
+  local profile_rc
+  local janitor_report
+
+  run_profile "${ws_scope}" "${profile_slug}" "${target_bytes}" "${read_pct}"
+  profile_rc=$?
+  EXECUTED_PROFILES=$((EXECUTED_PROFILES + 1))
+  if (( profile_rc == 0 )); then
+    SUCCESSFUL_PROFILES=$((SUCCESSFUL_PROFILES + 1))
+  else
+    OVERALL_RC=1
+  fi
+
+  janitor_report="${LAST_RUN_DIR}/${SHM_JANITOR_POST_REPORT_NAME}"
+  if ! run_shm_janitor "post_profile:${LAST_PROFILE_LABEL}" "${janitor_report}"; then
+    OVERALL_RC=1
+    return 1
+  fi
+
+  return 0
+}
+
 require_cmd bash
 require_cmd awk
 require_cmd date
@@ -752,26 +815,28 @@ if (( DRY_RUN == 1 )); then
   exit 0
 fi
 
+if ! run_shm_janitor 'pre_matrix' "${MATRIX_ROOT}/${SHM_JANITOR_PRE_REPORT_NAME}"; then
+  MATRIX_STATUS='FAILED'
+  OVERALL_RC=1
+  write_matrix_summary_json "${MATRIX_STATUS}"
+  write_matrix_status "${MATRIX_STATUS}" 'pre_matrix_shm_janitor_failed'
+  write_matrix_decision "${MATRIX_STATUS}"
+  log "matrix_root=${MATRIX_ROOT}"
+  log "index_file=${INDEX_FILE}"
+  log "planned_profiles=${PLANNED_PROFILES} executed_profiles=${EXECUTED_PROFILES} successful_profiles=${SUCCESSFUL_PROFILES}"
+  exit "${OVERALL_RC}"
+fi
+
 for read_pct in "${READ_PCTS[@]}"; do
   ensure_ratio_pct 'W5_KE7_MIXED_READ_PCT' "${read_pct}"
   write_pct=$((100 - read_pct))
 
-  run_profile '<SHM' "lt_shm_read${read_pct}_write${write_pct}" "${LT_SHM_TARGET_BYTES}" "${read_pct}"
-  profile_rc=$?
-  EXECUTED_PROFILES=$((EXECUTED_PROFILES + 1))
-  if (( profile_rc == 0 )); then
-    SUCCESSFUL_PROFILES=$((SUCCESSFUL_PROFILES + 1))
-  else
-    OVERALL_RC=1
+  if ! execute_profile '<SHM' "lt_shm_read${read_pct}_write${write_pct}" "${LT_SHM_TARGET_BYTES}" "${read_pct}"; then
+    break
   fi
 
-  run_profile '>SHM' "gt_shm_read${read_pct}_write${write_pct}" "${GT_SHM_TARGET_BYTES}" "${read_pct}"
-  profile_rc=$?
-  EXECUTED_PROFILES=$((EXECUTED_PROFILES + 1))
-  if (( profile_rc == 0 )); then
-    SUCCESSFUL_PROFILES=$((SUCCESSFUL_PROFILES + 1))
-  else
-    OVERALL_RC=1
+  if ! execute_profile '>SHM' "gt_shm_read${read_pct}_write${write_pct}" "${GT_SHM_TARGET_BYTES}" "${read_pct}"; then
+    break
   fi
 done
 
