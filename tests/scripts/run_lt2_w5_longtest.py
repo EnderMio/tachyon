@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import pathlib
+import signal
 import threading
 import time
 import subprocess
@@ -41,6 +42,8 @@ SHM_JANITOR_PREFIXES = (
     'h6b2_single_probe_',
     'tachyon_read_miss_probe_',
 )
+SEAWEED_GUARD_NON_BLOCKING_STATUSES = {'ok', 'disabled'}
+SHM_JANITOR_OWNER_AWARE = True
 
 
 class LT2SystemSampler(threading.Thread):
@@ -203,6 +206,52 @@ def derive_shm_janitor_age_sec(profile_target_sec: int, mixed_read_pcts: str) ->
     return max(12 * 60 * 60, estimated_total_sec + 60 * 60)
 
 
+def make_seaweed_guard_payload(matrix_root: pathlib.Path, guard: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        'seaweed_guard_status': guard.get('guard_status'),
+        'seaweed_guard_blocked_reason': guard.get('blocked_reason', ''),
+        'seaweed_guard_report': str(matrix_root / 'seaweed_s3_guard.json'),
+    }
+
+
+def seaweed_guard_blocks_run(guard: Dict[str, Any]) -> bool:
+    status = str(guard.get('guard_status') or '').strip().lower()
+    return status not in SEAWEED_GUARD_NON_BLOCKING_STATUSES
+
+
+def terminate_process_group(proc: Any, *, stderr_fp: Any, reason: str, term_timeout_sec: int = 15) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        stderr_fp.write(f'LT2 failed to inspect matrix process group pid={proc.pid}: {exc}\n')
+        stderr_fp.flush()
+        return
+
+    stderr_fp.write(f'LT2 terminating matrix process group pgid={pgid} pid={proc.pid} reason={reason}\n')
+    stderr_fp.flush()
+    for sig, wait_timeout_sec in ((signal.SIGTERM, term_timeout_sec), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            stderr_fp.write(f'LT2 failed to signal matrix process group pgid={pgid} signal={sig.name}: {exc}\n')
+            stderr_fp.flush()
+            return
+        try:
+            proc.wait(timeout=wait_timeout_sec)
+            return
+        except subprocess.TimeoutExpired:
+            stderr_fp.write(
+                f'LT2 matrix process group pgid={pgid} still alive after {sig.name} wait_timeout_sec={wait_timeout_sec}\n'
+            )
+            stderr_fp.flush()
+
+
 def make_shm_janitor_result(matrix_root: pathlib.Path, phase: str, *, status: str) -> Dict[str, Any]:
     return {
         'phase': phase,
@@ -223,6 +272,7 @@ def run_shm_janitor(
     phase: str,
     prefixes: List[str],
     age_sec: int,
+    owner_aware: bool,
 ) -> Dict[str, Any]:
     result = make_shm_janitor_result(matrix_root, phase, status='pending')
     report_path = pathlib.Path(result['report_path'])
@@ -243,6 +293,8 @@ def run_shm_janitor(
     cmd = ['bash', str(janitor_script)]
     for prefix in prefixes:
         cmd.extend(['--prefix', prefix])
+    if owner_aware:
+        cmd.append('--owner-aware')
     cmd.extend(['--age-sec', str(age_sec), '--report', str(report_path)])
 
     timeout_sec = max(300, min(1800, age_sec))
@@ -287,6 +339,7 @@ def safe_run_shm_janitor(
     phase: str,
     prefixes: List[str],
     age_sec: int,
+    owner_aware: bool,
 ) -> Dict[str, Any]:
     try:
         return run_shm_janitor(
@@ -296,6 +349,7 @@ def safe_run_shm_janitor(
             phase=phase,
             prefixes=prefixes,
             age_sec=age_sec,
+            owner_aware=owner_aware,
         )
     except Exception as exc:
         result = make_shm_janitor_result(matrix_root, phase, status='exception')
@@ -549,6 +603,7 @@ def main() -> int:
         object_prefixes=['tachyon/lt1_', 'tachyon/h6b2_single_bench_'],
         required_free_bytes=max(estimated_active_bytes * 4, 24 * 1024 * 1024 * 1024),
     )
+    seaweed_guard_payload = make_seaweed_guard_payload(matrix_root, guard)
     base_payload = make_base_payload(
         run_id=run_id,
         output_dir=matrix_root,
@@ -556,7 +611,7 @@ def main() -> int:
         mixed_read_pcts=args.mixed_read_pcts,
         bp_wait_timeout_ms=args.bp_wait_timeout_ms,
     )
-    if guard.get('guard_status') != 'ok':
+    if seaweed_guard_blocks_run(guard):
         shm_janitor_post = safe_run_shm_janitor(
             repo_root=repo_root,
             matrix_root=matrix_root,
@@ -564,15 +619,14 @@ def main() -> int:
             phase='post',
             prefixes=shm_janitor_prefixes,
             age_sec=shm_janitor_age_sec,
+            owner_aware=SHM_JANITOR_OWNER_AWARE,
         )
         payload = dict(base_payload)
         payload.update({
             'final_status': 'BLOCKED_ENV',
             'decision': 'FAIL',
-            'seaweed_guard_status': guard.get('guard_status'),
-            'seaweed_guard_blocked_reason': guard.get('blocked_reason', ''),
-            'seaweed_guard_report': str(matrix_root / 'seaweed_s3_guard.json'),
         })
+        payload.update(seaweed_guard_payload)
         apply_shm_janitor_payload(
             payload,
             age_sec=shm_janitor_age_sec,
@@ -604,6 +658,7 @@ def main() -> int:
         phase='pre',
         prefixes=shm_janitor_prefixes,
         age_sec=shm_janitor_age_sec,
+        owner_aware=SHM_JANITOR_OWNER_AWARE,
     )
     if shm_janitor_pre.get('returncode') != 0:
         shm_janitor_post = safe_run_shm_janitor(
@@ -613,15 +668,14 @@ def main() -> int:
             phase='post',
             prefixes=shm_janitor_prefixes,
             age_sec=shm_janitor_age_sec,
+            owner_aware=SHM_JANITOR_OWNER_AWARE,
         )
         payload = dict(base_payload)
         payload.update({
             'final_status': 'BLOCKED_ENV',
             'decision': 'FAIL',
-            'seaweed_guard_status': guard.get('guard_status'),
-            'seaweed_guard_blocked_reason': guard.get('blocked_reason', ''),
-            'seaweed_guard_report': str(matrix_root / 'seaweed_s3_guard.json'),
         })
+        payload.update(seaweed_guard_payload)
         apply_shm_janitor_payload(
             payload,
             age_sec=shm_janitor_age_sec,
@@ -669,24 +723,32 @@ def main() -> int:
         sampler.start()
         try:
             with stdout_log.open('w', encoding='utf-8') as out_fp, stderr_log.open('w', encoding='utf-8') as err_fp:
+                matrix_proc: Optional[subprocess.Popen[str]] = None
                 try:
-                    proc = subprocess.run(
+                    matrix_proc = subprocess.Popen(
                         cmd,
                         cwd=str(repo_root),
                         env=env,
                         stdout=out_fp,
                         stderr=err_fp,
                         text=True,
-                        check=False,
-                        timeout=matrix_timeout_sec,
+                        start_new_session=True,
                     )
-                    matrix_rc = proc.returncode
+                    matrix_rc = matrix_proc.wait(timeout=matrix_timeout_sec)
                 except subprocess.TimeoutExpired:
                     matrix_rc = 124
                     failure_stage = 'matrix_timeout'
                     failure_reason = f'run_w5_ke7_matrix.sh timed out after {matrix_timeout_sec}s'
                     err_fp.write(failure_reason + '\n')
                     err_fp.flush()
+                    terminate_process_group(matrix_proc, stderr_fp=err_fp, reason=failure_reason)
+                except Exception as exc:
+                    terminate_process_group(
+                        matrix_proc,
+                        stderr_fp=err_fp,
+                        reason=f'run_w5_ke7_matrix.sh raised {type(exc).__name__}: {exc}',
+                    )
+                    raise
         except Exception as exc:
             failure_stage = failure_stage or 'matrix_exception'
             failure_reason = failure_reason or f'run_w5_ke7_matrix.sh raised {type(exc).__name__}: {exc}'
@@ -756,6 +818,8 @@ def main() -> int:
             'max_worker_rss_kib': max((row.get('worker_rss_kib_max') or 0) for row in profile_rows) if profile_rows else None,
             'max_worker_fd_count': max((row.get('worker_fd_count_max') or 0) for row in profile_rows) if profile_rows else None,
         })
+        if seaweed_guard_payload.get('seaweed_guard_status') not in (None, 'ok'):
+            payload.update(seaweed_guard_payload)
         payload['final_status'] = 'SUCCESS' if (matrix_rc == 0 and not failure_stage and all(profile_ready(row) for row in profile_rows)) else 'FAILED'
         payload['decision'] = 'PASS' if payload['final_status'] == 'SUCCESS' else 'FAIL'
     except Exception as exc:
@@ -774,6 +838,8 @@ def main() -> int:
             'final_status': 'FAILED',
             'decision': 'FAIL',
         })
+        if seaweed_guard_payload.get('seaweed_guard_status') not in (None, 'ok'):
+            payload.update(seaweed_guard_payload)
     finally:
         if sampler is not None:
             sampler.stop()
@@ -785,6 +851,7 @@ def main() -> int:
             phase='post',
             prefixes=shm_janitor_prefixes,
             age_sec=shm_janitor_age_sec,
+            owner_aware=SHM_JANITOR_OWNER_AWARE,
         )
 
     if failure_stage:
