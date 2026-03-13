@@ -593,7 +593,7 @@ bool prefill_blocks(int fd,
     const uint64_t blocks_per_write =
         std::max<uint64_t>(1, resolved_prefill_io_size_bytes / static_cast<uint64_t>(logical_block_size));
     std::vector<char> prefill_buf(static_cast<size_t>(resolved_prefill_io_size_bytes), 0);
-    uint64_t blocks_since_fsync = 0;
+    uint64_t writes_since_fsync = 0;
 
     for (uint64_t block = 0; block < block_count;) {
         const uint64_t blocks_this_write = std::min<uint64_t>(blocks_per_write, block_count - block);
@@ -605,18 +605,18 @@ bool prefill_blocks(int fd,
             return false;
         }
         block += blocks_this_write;
-        blocks_since_fsync += blocks_this_write;
-        if (prefill_fsync_interval_ops > 0 && blocks_since_fsync >= prefill_fsync_interval_ops) {
+        writes_since_fsync += 1;
+        if (prefill_fsync_interval_ops > 0 && writes_since_fsync >= prefill_fsync_interval_ops) {
             if (::fsync(fd) != 0) {
                 return false;
             }
-            blocks_since_fsync = 0;
+            writes_since_fsync = 0;
         }
     }
     if (!prefill_final_fsync_enabled) {
         return true;
     }
-    if (prefill_fsync_interval_ops > 0 && blocks_since_fsync == 0) {
+    if (prefill_fsync_interval_ops > 0 && writes_since_fsync == 0) {
         return true;
     }
     return ::fsync(fd) == 0;
