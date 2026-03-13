@@ -263,11 +263,134 @@ private:
 
 namespace {
 constexpr uint64_t kDefaultBackpressureWaitTimeoutMs = 3000ULL;
+constexpr uint64_t kDefaultShimReadMissWaitTimeoutMs = 5000ULL;
+constexpr uint64_t kDefaultShimSyncWaitTimeoutMs = 15000ULL;
 constexpr uint64_t kUnknownRemoteFileSize = std::numeric_limits<uint64_t>::max();
 thread_local uint32_t g_allocator_lock_depth = 0;
 
 inline bool is_unknown_remote_file_size(uint64_t size) {
     return size == kUnknownRemoteFileSize;
+}
+
+const char* page_state_to_cstr(PageState state) {
+    switch (state) {
+        case PageState::FREE:
+            return "FREE";
+        case PageState::ALLOCATED:
+            return "ALLOCATED";
+        case PageState::FETCHING:
+            return "FETCHING";
+        case PageState::READY:
+            return "READY";
+    }
+    return "UNKNOWN";
+}
+
+const char* shared_memory_state_to_cstr(SharedMemoryState state) {
+    switch (state) {
+        case SharedMemoryState::UNKNOWN:
+            return "UNKNOWN";
+        case SharedMemoryState::FORMATTING:
+            return "FORMATTING";
+        case SharedMemoryState::SYNCING:
+            return "SYNCING";
+        case SharedMemoryState::READY:
+            return "READY";
+        case SharedMemoryState::DRAINING:
+            return "DRAINING";
+        case SharedMemoryState::CORRUPTED:
+            return "CORRUPTED";
+    }
+    return "INVALID";
+}
+
+const char* shim_handle_path_for_log(const TachyonHandle* handle) {
+    if (!handle || !handle->meta || handle->meta->filename[0] == '\0') {
+        return "<null>";
+    }
+    return handle->meta->filename;
+}
+
+uint64_t shim_elapsed_ms(const std::chrono::steady_clock::time_point& start,
+                         const std::chrono::steady_clock::time_point& end) {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count());
+}
+
+bool shim_wait_detect_connection_reset(TachyonHandle* handle,
+                                       TachyonShimContext& ctx,
+                                       SharedMemoryState* out_state,
+                                       uint64_t* out_session_id) {
+    SharedMemoryState shm_state = SharedMemoryState::UNKNOWN;
+    uint64_t current_session_id = 0;
+    if (ctx.sb) {
+        shm_state = ctx.sb->state.load(std::memory_order_acquire);
+        current_session_id = ctx.sb->session_id.load(std::memory_order_acquire);
+    }
+    if (out_state) {
+        *out_state = shm_state;
+    }
+    if (out_session_id) {
+        *out_session_id = current_session_id;
+    }
+    return ctx.sb &&
+           (shm_state == SharedMemoryState::CORRUPTED ||
+            (handle && current_session_id != handle->session_id));
+}
+
+void log_read_miss_wait_timeout(const char* phase,
+                                TachyonHandle* handle,
+                                Page* page,
+                                uint64_t timeout_ms,
+                                uint64_t waited_ms,
+                                uint32_t page_offset,
+                                uint32_t meta_offset,
+                                SharedMemoryState shm_state,
+                                uint64_t current_session_id,
+                                uint32_t queue_retries) {
+    const PageState page_state = page ? page->state.load(std::memory_order_acquire) : PageState::FREE;
+    const uint64_t file_offset = page ? static_cast<uint64_t>(page->file_offset) : 0;
+    std::fprintf(
+        stderr,
+        "[Shim][ReadMissWait] event=timeout phase=%s timeout_ms=%llu waited_ms=%llu "
+        "page_offset=%u meta_offset=%u page_state=%s shm_state=%s handle_session_id=%llu "
+        "shm_session_id=%llu cursor=%zu file_offset=%llu queue_retries=%u path=%s\n",
+        phase ? phase : "<null>",
+        static_cast<unsigned long long>(timeout_ms),
+        static_cast<unsigned long long>(waited_ms),
+        page_offset,
+        meta_offset,
+        page_state_to_cstr(page_state),
+        shared_memory_state_to_cstr(shm_state),
+        static_cast<unsigned long long>(handle ? handle->session_id : 0),
+        static_cast<unsigned long long>(current_session_id),
+        static_cast<size_t>(handle ? handle->cursor : 0),
+        static_cast<unsigned long long>(file_offset),
+        queue_retries,
+        shim_handle_path_for_log(handle));
+}
+
+void log_sync_wait_timeout(const char* wait_name,
+                           TachyonHandle* handle,
+                           uint64_t timeout_ms,
+                           uint64_t waited_ms,
+                           uint32_t req_seq,
+                           uint32_t ack_seq,
+                           SharedMemoryState shm_state,
+                           uint64_t current_session_id) {
+    std::fprintf(stderr,
+                 "[Shim][SyncWait] event=timeout wait=%s timeout_ms=%llu waited_ms=%llu "
+                 "req_seq=%u ack_seq=%u shm_state=%s handle_session_id=%llu "
+                 "shm_session_id=%llu path=%s\n",
+                 wait_name ? wait_name : "<null>",
+                 static_cast<unsigned long long>(timeout_ms),
+                 static_cast<unsigned long long>(waited_ms),
+                 req_seq,
+                 ack_seq,
+                 shared_memory_state_to_cstr(shm_state),
+                 static_cast<unsigned long long>(handle ? handle->session_id : 0),
+                 static_cast<unsigned long long>(current_session_id),
+                 shim_handle_path_for_log(handle));
 }
 
 const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timing() {
@@ -565,6 +688,53 @@ uint64_t parse_env_u64_or_default(const char* env_name, uint64_t default_value) 
         return default_value;
     }
     return static_cast<uint64_t>(parsed);
+}
+
+uint64_t parse_shim_wait_timeout_ms_or_default(const char* env_name, uint64_t default_value) {
+    if (!env_name) {
+        return default_value;
+    }
+
+    const char* raw = std::getenv(env_name);
+    if (!raw || raw[0] == '\0') {
+        return default_value;
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(raw, &end, 10);
+    if (errno != 0 || !end || *end != '\0') {
+        std::fprintf(stderr,
+                     "[Shim][Wait] event=invalid_config key=%s raw=%s using_default=%llu\n",
+                     env_name,
+                     raw,
+                     static_cast<unsigned long long>(default_value));
+        return default_value;
+    }
+    return static_cast<uint64_t>(parsed);
+}
+
+struct ShimWaitEnvConfig {
+    uint64_t read_miss_timeout_ms = kDefaultShimReadMissWaitTimeoutMs;
+    uint64_t sync_wait_timeout_ms = kDefaultShimSyncWaitTimeoutMs;
+};
+
+const ShimWaitEnvConfig& get_shim_wait_env_config() {
+    static const ShimWaitEnvConfig config = []() {
+        ShimWaitEnvConfig cfg;
+        cfg.read_miss_timeout_ms = parse_shim_wait_timeout_ms_or_default(
+            "TACHYON_SHIM_READ_MISS_TIMEOUT_MS",
+            kDefaultShimReadMissWaitTimeoutMs);
+        cfg.sync_wait_timeout_ms = parse_shim_wait_timeout_ms_or_default(
+            "TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS",
+            kDefaultShimSyncWaitTimeoutMs);
+        std::fprintf(stderr,
+                     "[Shim][Wait] event=config read_miss_timeout_ms=%llu sync_wait_timeout_ms=%llu\n",
+                     static_cast<unsigned long long>(cfg.read_miss_timeout_ms),
+                     static_cast<unsigned long long>(cfg.sync_wait_timeout_ms));
+        return cfg;
+    }();
+    return config;
 }
 
 struct ShimBackpressureEnvConfig {
@@ -1021,6 +1191,11 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
                                 uint32_t page_offset,
                                 uint32_t meta_offset) {
     auto& ctx = TachyonShimContext::Get();
+    const auto& wait_cfg = get_shim_wait_env_config();
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline =
+        start + std::chrono::milliseconds(wait_cfg.read_miss_timeout_ms);
+    uint32_t queue_retries = 0;
     
     // 1. 设置 Page 元数据 (对齐到页边界)
     page->file_offset = (handle->cursor / TachyonConfig::Get().page_size) * TachyonConfig::Get().page_size;
@@ -1030,9 +1205,43 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
     if (page->state.compare_exchange_strong(expected, PageState::FETCHING, std::memory_order_acquire)) {
         // 推送事件: arg1=page, arg2=meta
         while (!ctx.sb->ring_buffer.push(EventType::READ_MISS, page_offset, meta_offset)) {
-             std::this_thread::yield(); // MPSC Full Check
+            SharedMemoryState shm_state = SharedMemoryState::UNKNOWN;
+            uint64_t current_session_id = 0;
+            if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
+                errno = ECONNRESET;
+                return false;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
+                    errno = ECONNRESET;
+                    return false;
+                }
+                log_read_miss_wait_timeout("queue_read_miss",
+                                           handle,
+                                           page,
+                                           wait_cfg.read_miss_timeout_ms,
+                                           shim_elapsed_ms(start, now),
+                                           page_offset,
+                                           meta_offset,
+                                           shm_state,
+                                           current_session_id,
+                                           queue_retries);
+                errno = ETIMEDOUT;
+                return false;
+            }
+            queue_retries += 1;
+            std::this_thread::yield();
         }
-        fprintf(stderr, "[Shim] Event READ_MISS pushed to RingBuffer\n");
+        std::fprintf(stderr,
+                     "[Shim][ReadMissWait] event=queue_read_miss timeout_ms=%llu page_offset=%u "
+                     "meta_offset=%u cursor=%zu file_offset=%llu path=%s\n",
+                     static_cast<unsigned long long>(wait_cfg.read_miss_timeout_ms),
+                     page_offset,
+                     meta_offset,
+                     static_cast<size_t>(handle ? handle->cursor : 0),
+                     static_cast<unsigned long long>(page->file_offset),
+                     shim_handle_path_for_log(handle));
     }
     
     // 3. 自旋等待
@@ -1046,6 +1255,32 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
         if (ctx.sb->state.load(std::memory_order_relaxed) == SharedMemoryState::CORRUPTED ||
             ctx.sb->session_id.load(std::memory_order_relaxed) != handle->session_id) {
             errno = ECONNRESET; return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            s = page->state.load(std::memory_order_acquire);
+            if (s == PageState::READY) return true;
+            if (s == PageState::FREE) { errno = EIO; return false; }
+            if (s == PageState::ALLOCATED) { errno = EAGAIN; return false; }
+
+            SharedMemoryState shm_state = SharedMemoryState::UNKNOWN;
+            uint64_t current_session_id = 0;
+            if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
+                errno = ECONNRESET;
+                return false;
+            }
+            log_read_miss_wait_timeout("wait_page_ready",
+                                       handle,
+                                       page,
+                                       wait_cfg.read_miss_timeout_ms,
+                                       shim_elapsed_ms(start, now),
+                                       page_offset,
+                                       meta_offset,
+                                       shm_state,
+                                       current_session_id,
+                                       queue_retries);
+            errno = ETIMEDOUT;
+            return false;
         }
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
@@ -1469,15 +1704,50 @@ static bool shim_has_fsync_inflight(TachyonHandle* handle) {
 
 static int shim_wait_no_fsync_inflight(TachyonHandle* handle,
                                        TachyonShimContext& ctx) {
-    while (shim_has_fsync_inflight(handle)) {
-        if (ctx.sb->state.load(std::memory_order_acquire) == SharedMemoryState::CORRUPTED ||
-            ctx.sb->session_id.load(std::memory_order_acquire) != handle->session_id) {
+    const auto& wait_cfg = get_shim_wait_env_config();
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline =
+        start + std::chrono::milliseconds(wait_cfg.sync_wait_timeout_ms);
+    while (true) {
+        const uint32_t req_seq = handle->meta->sync_request_seq.load(std::memory_order_acquire);
+        const uint32_t ack_seq = handle->meta->sync_ack_seq.load(std::memory_order_acquire);
+        if (ack_seq >= req_seq) {
+            return 0;
+        }
+
+        SharedMemoryState shm_state = SharedMemoryState::UNKNOWN;
+        uint64_t current_session_id = 0;
+        if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
             errno = ECONNRESET;
+            return -1;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            const uint32_t latest_req_seq =
+                handle->meta->sync_request_seq.load(std::memory_order_acquire);
+            const uint32_t latest_ack_seq =
+                handle->meta->sync_ack_seq.load(std::memory_order_acquire);
+            if (latest_ack_seq >= latest_req_seq) {
+                return 0;
+            }
+            if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
+                errno = ECONNRESET;
+                return -1;
+            }
+            log_sync_wait_timeout("no_fsync_inflight",
+                                  handle,
+                                  wait_cfg.sync_wait_timeout_ms,
+                                  shim_elapsed_ms(start, now),
+                                  latest_req_seq,
+                                  latest_ack_seq,
+                                  shm_state,
+                                  current_session_id);
+            errno = ETIMEDOUT;
             return -1;
         }
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
-    return 0;
 }
 
 static int shim_queue_sync_request_serialized(TachyonHandle* handle,
@@ -1515,18 +1785,44 @@ static int shim_queue_sync_request_serialized(TachyonHandle* handle,
 static int shim_wait_fsync_ack(TachyonHandle* handle,
                                TachyonShimContext& ctx,
                                uint32_t req_seq) {
+    const auto& wait_cfg = get_shim_wait_env_config();
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline =
+        start + std::chrono::milliseconds(wait_cfg.sync_wait_timeout_ms);
     while (true) {
         const uint32_t ack_seq = handle->meta->sync_ack_seq.load(std::memory_order_acquire);
         if (ack_seq >= req_seq) {
             break;
         }
 
-        if (ctx.sb->state.load(std::memory_order_acquire) == SharedMemoryState::CORRUPTED ||
-            ctx.sb->session_id.load(std::memory_order_acquire) != handle->session_id) {
+        SharedMemoryState shm_state = SharedMemoryState::UNKNOWN;
+        uint64_t current_session_id = 0;
+        if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
             errno = ECONNRESET;
             return -1;
         }
 
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            const uint32_t latest_ack_seq = handle->meta->sync_ack_seq.load(std::memory_order_acquire);
+            if (latest_ack_seq >= req_seq) {
+                break;
+            }
+            if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
+                errno = ECONNRESET;
+                return -1;
+            }
+            log_sync_wait_timeout("fsync_ack",
+                                  handle,
+                                  wait_cfg.sync_wait_timeout_ms,
+                                  shim_elapsed_ms(start, now),
+                                  req_seq,
+                                  latest_ack_seq,
+                                  shm_state,
+                                  current_session_id);
+            errno = ETIMEDOUT;
+            return -1;
+        }
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
 
