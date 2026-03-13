@@ -118,6 +118,7 @@ SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT="${H6B2_SINGLE_SESSION_BENCH_MIXED_SEQ_R
 SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT="${H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT:-}"
 SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES="${H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES:-}"
 FAULT_INJECT_MODE="${H6B2_FAULT_INJECT_MODE:-none}" # none|kill_worker
+SHM_PREFLIGHT_HEADROOM_PCT="${H6B2_SHM_PREFLIGHT_HEADROOM_PCT:-125}"
 
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 RUN_ID="${H6B2_RUN_ID:-h6b2_${RUN_TS}_$$_${RANDOM}}"
@@ -172,6 +173,8 @@ WATCHDOG_STDERR_LOG="${RUN_DIR}/watchdog.stderr.log"
 FAULT_INJECTION_LOG="${RUN_DIR}/fault_injection.log"
 FAULT_INJECTION_STATUS_FILE="${RUN_DIR}/fault_injection.status.env"
 FAULT_INJECTOR_PID_FILE="${RUN_DIR}/fault_injector.pid"
+SHM_JANITOR_REPORT_FILE="${RUN_DIR}/shm_janitor.env"
+SHM_JANITOR_LOG="${RUN_DIR}/shm_janitor.log"
 POOL_SAMPLE_INTERVAL_SEC="${H6B2_POOL_SAMPLE_INTERVAL_SEC:-5}"
 POOL_SAMPLE_TIMEOUT_SEC="${H6B2_POOL_SAMPLE_TIMEOUT_SEC:-15}"
 
@@ -326,7 +329,7 @@ cleanup_single_session_shm_on_exit() {
 
 single_session_shm_preflight() {
   local shm_name="$1"
-  local shm_path probe_path avail_kb pool_size_bytes required_kb
+  local shm_path probe_path avail_kb pool_size_bytes required_kb required_kb_raw headroom_pct
 
   shm_path="$(single_session_shm_path "${shm_name}")" || return 1
   pool_size_bytes="${TACHYON_POOL_SIZE:-}"
@@ -337,6 +340,15 @@ single_session_shm_preflight() {
     log '__H6B2_SHM_PREFLIGHT_OK=0'
     log '__H6B2_SHM_PREFLIGHT_REASON=invalid_pool_size'
     log "__H6B2_SHM_PREFLIGHT_TACHYON_POOL_SIZE=${TACHYON_POOL_SIZE:-UNSET}"
+    log '__SKIP_STEP=shm_capacity_preflight'
+    return 1
+  fi
+
+  headroom_pct="${SHM_PREFLIGHT_HEADROOM_PCT:-}"
+  if [[ -z "${headroom_pct}" ]] || ! [[ "${headroom_pct}" =~ ^[1-9][0-9]*$ ]]; then
+    log '__H6B2_SHM_PREFLIGHT_OK=0'
+    log '__H6B2_SHM_PREFLIGHT_REASON=invalid_headroom_pct'
+    log "__H6B2_SHM_PREFLIGHT_HEADROOM_PCT_RAW=${SHM_PREFLIGHT_HEADROOM_PCT:-UNSET}"
     log '__SKIP_STEP=shm_capacity_preflight'
     return 1
   fi
@@ -357,22 +369,81 @@ single_session_shm_preflight() {
     return 1
   fi
 
-  required_kb=$(((pool_size_bytes + 1023) / 1024))
+  required_kb_raw=$(((pool_size_bytes + 1023) / 1024))
+  required_kb=$(((required_kb_raw * headroom_pct + 99) / 100))
   log "__H6B2_SHM_PREFLIGHT_SHM_NAME=${shm_name}"
   log "__H6B2_SHM_PREFLIGHT_SHM_PATH=${shm_path}"
   log "__H6B2_SHM_PREFLIGHT_AVAILABLE_KB=${avail_kb}"
+  log "__H6B2_SHM_PREFLIGHT_REQUIRED_RAW_KB=${required_kb_raw}"
+  log "__H6B2_SHM_PREFLIGHT_HEADROOM_PCT=${headroom_pct}"
   log "__H6B2_SHM_PREFLIGHT_REQUIRED_KB=${required_kb}"
   if (( avail_kb < required_kb )); then
     ENOSPC_BLOCKED_ENV_HIT=1
     log '__H6B2_SHM_PREFLIGHT_OK=0'
     log '__H6B2_SHM_PREFLIGHT_REASON=insufficient_dev_shm_space'
     log '__SKIP_STEP=shm_capacity_preflight'
-    log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=single_session_preflight shm_name=${shm_name} available_kb=${avail_kb} required_kb=${required_kb}"
+    log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=single_session_preflight shm_name=${shm_name} available_kb=${avail_kb} required_kb=${required_kb} required_raw_kb=${required_kb_raw} headroom_pct=${headroom_pct}"
     return 1
   fi
 
   log '__H6B2_SHM_PREFLIGHT_OK=1'
   log '__H6B2_SHM_PREFLIGHT_REASON=OK'
+  return 0
+}
+
+run_single_session_shm_janitor() {
+  local janitor_script='./tests/scripts/cleanup_stale_shm.sh'
+  local janitor_rc age_sec janitor_status
+
+  age_sec="${H6B2_SHM_JANITOR_AGE_SEC:-900}"
+  : > "${SHM_JANITOR_LOG}"
+  rm -f "${SHM_JANITOR_REPORT_FILE}" >/dev/null 2>&1 || true
+  log "__H6B2_SHM_JANITOR_SCRIPT=${janitor_script}"
+  log "__H6B2_SHM_JANITOR_REPORT=${SHM_JANITOR_REPORT_FILE}"
+  log "__H6B2_SHM_JANITOR_LOG=${SHM_JANITOR_LOG}"
+  log "__H6B2_SHM_JANITOR_AGE_SEC=${age_sec}"
+  log '__H6B2_SHM_JANITOR_PREFIXES=tachyon_h6b2_single_,tachyon_shm_pool_thesis_suite_'
+
+  if [[ ! -f "${janitor_script}" ]]; then
+    log '__H6B2_SHM_JANITOR_OK=0'
+    log '__H6B2_SHM_JANITOR_REASON=script_missing'
+    log '__SKIP_STEP=shm_janitor'
+    return 1
+  fi
+
+  timeout 120 bash "${janitor_script}" \
+    --prefix 'tachyon_h6b2_single_' \
+    --prefix 'tachyon_shm_pool_thesis_suite_' \
+    --age-sec "${age_sec}" \
+    --report "${SHM_JANITOR_REPORT_FILE}" \
+    >"${SHM_JANITOR_LOG}" 2>&1
+  janitor_rc=$?
+  log "__H6B2_SHM_JANITOR_RC=${janitor_rc}"
+  if [[ "${janitor_rc}" -ne 0 ]]; then
+    log '__H6B2_SHM_JANITOR_OK=0'
+    log '__H6B2_SHM_JANITOR_REASON=command_failed'
+    log '__SKIP_STEP=shm_janitor'
+    return 1
+  fi
+
+  if [[ ! -f "${SHM_JANITOR_REPORT_FILE}" ]]; then
+    log '__H6B2_SHM_JANITOR_OK=0'
+    log '__H6B2_SHM_JANITOR_REASON=report_missing'
+    log '__SKIP_STEP=shm_janitor'
+    return 1
+  fi
+
+  janitor_status="$(read_kv_file "${SHM_JANITOR_REPORT_FILE}" 'SHM_JANITOR_STATUS' '')"
+  if [[ -z "${janitor_status}" ]]; then
+    log '__H6B2_SHM_JANITOR_OK=0'
+    log '__H6B2_SHM_JANITOR_REASON=status_missing'
+    log '__SKIP_STEP=shm_janitor'
+    return 1
+  fi
+
+  log "__H6B2_SHM_JANITOR_STATUS=${janitor_status}"
+  log '__H6B2_SHM_JANITOR_OK=1'
+  log '__H6B2_SHM_JANITOR_REASON=OK'
   return 0
 }
 
@@ -1981,6 +2052,16 @@ run_single_session_soak() {
   fi
 
   single_shm_name="${H6B2_SINGLE_SESSION_SHM_NAME:-tachyon_h6b2_single_${RUN_ID}}"
+  if ! run_single_session_shm_janitor; then
+    LAST_CLASS='BLOCKED_ENV'
+    LAST_CASE='single_session_shm_janitor'
+    LAST_RC=77
+    LAST_LOG="${SHM_JANITOR_LOG}"
+    WORKER_EXIT_REASON='SHM_JANITOR_FAILED'
+    write_fault_injection_status
+    write_status 'RUNNING' 'single_session:shm_janitor_failed'
+    return 1
+  fi
   ACTIVE_SINGLE_SESSION_SHM_NAME="${single_shm_name}"
   SINGLE_SESSION_SHM_CLEANUP_DONE=0
   export TACHYON_SHM_NAME="${single_shm_name}"
@@ -2451,8 +2532,10 @@ EOF_DECISION
 }
 
 abort_handler() {
+  trap - INT TERM
   log 'received termination signal, marking run as aborted'
   finalize_and_exit 'ABORTED'
+  cleanup_single_session_shm_on_exit
   exit 130
 }
 trap abort_handler INT TERM
