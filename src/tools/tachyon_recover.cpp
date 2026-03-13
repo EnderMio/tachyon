@@ -45,7 +45,7 @@ thread_local uint32_t g_recover_allocator_lock_depth = 0;
 struct SharedMemoryOwnerSnapshot {
     uint32_t pid = 0;
     uint64_t start_time_ticks = 0;
-    uint64_t start_time_ns = 0;
+    uint64_t heartbeat_ns = 0;
 };
 
 enum class SharedMemoryOwnerStatus : uint8_t {
@@ -118,7 +118,7 @@ SharedMemoryOwnerSnapshot read_shared_memory_owner_snapshot(const SuperBlock* sb
 
     snapshot.pid = sb->owner_pid.load(std::memory_order_acquire);
     snapshot.start_time_ticks = sb->owner_start_time_ticks.load(std::memory_order_acquire);
-    snapshot.start_time_ns = sb->owner_start_time_ns.load(std::memory_order_acquire);
+    snapshot.heartbeat_ns = sb->owner_heartbeat_ns.load(std::memory_order_acquire);
     return snapshot;
 }
 
@@ -847,14 +847,14 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
     const SharedMemoryOwnerStatus owner_status =
         inspect_shared_memory_owner(owner, &live_start_time_ticks);
     const uint64_t now_ns = recover_realtime_now_ns();
-    const bool owner_age_known = (owner.start_time_ns != 0 && owner.start_time_ns <= now_ns);
-    const std::string owner_age_ms =
+    const bool owner_age_known = (owner.heartbeat_ns != 0 && owner.heartbeat_ns <= now_ns);
+    const std::string owner_heartbeat_age_ms =
         owner_age_known
-            ? std::to_string((now_ns - owner.start_time_ns) / 1000000ULL)
+            ? std::to_string((now_ns - owner.heartbeat_ns) / 1000000ULL)
             : std::string("NA");
     const bool owner_takeover_eligible =
         owner_age_known &&
-        (now_ns - owner.start_time_ns) >= kSharedMemoryOwnerTakeoverThresholdNs;
+        (now_ns - owner.heartbeat_ns) >= kSharedMemoryOwnerTakeoverThresholdNs;
 
     std::string color_code = "\033[0m";
     if (pool_stats.state == SharedMemoryState::READY) color_code = "\033[1;32m";
@@ -870,7 +870,7 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
     std::cout << "[Stats] Owner: pid=" << owner.pid
               << " status=" << shared_memory_owner_status_to_cstr(owner_status)
               << " start_time_ticks=" << owner.start_time_ticks
-              << " start_time_ns=" << owner.start_time_ns
+              << " heartbeat_ns=" << owner.heartbeat_ns
               << std::endl;
     std::cout << "[Stats][PoolGlobal] state=" << state_str
               << " state_code=" << static_cast<uint32_t>(pool_stats.state)
@@ -900,8 +900,8 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
               << " status=" << shared_memory_owner_status_to_cstr(owner_status)
               << " start_time_ticks=" << owner.start_time_ticks
               << " observed_start_time_ticks=" << live_start_time_ticks
-              << " start_time_ns=" << owner.start_time_ns
-              << " age_ms=" << owner_age_ms
+              << " heartbeat_ns=" << owner.heartbeat_ns
+              << " heartbeat_age_ms=" << owner_heartbeat_age_ms
               << " takeover_threshold_ms="
               << (kSharedMemoryOwnerTakeoverThresholdNs / 1000000ULL)
               << " takeover_eligible=" << (owner_takeover_eligible ? 1 : 0)

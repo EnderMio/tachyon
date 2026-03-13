@@ -147,7 +147,7 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
     std::atomic<uint32_t> owner_pid;
     uint32_t owner_metadata_reserved;
     std::atomic<uint64_t> owner_start_time_ticks;
-    std::atomic<uint64_t> owner_start_time_ns;
+    std::atomic<uint64_t> owner_heartbeat_ns;
 
     SharedRingBuffer<4096> ring_buffer;
     

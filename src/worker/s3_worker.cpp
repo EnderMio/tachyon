@@ -1157,7 +1157,7 @@ namespace {
 struct SharedMemoryOwnerSnapshot {
     uint32_t pid = 0;
     uint64_t start_time_ticks = 0;
-    uint64_t start_time_ns = 0;
+    uint64_t heartbeat_ns = 0;
 };
 
 enum class SharedMemoryOwnerStatus : uint8_t {
@@ -1230,21 +1230,28 @@ SharedMemoryOwnerSnapshot read_shared_memory_owner_snapshot(const SuperBlock* sb
 
     snapshot.pid = sb->owner_pid.load(std::memory_order_acquire);
     snapshot.start_time_ticks = sb->owner_start_time_ticks.load(std::memory_order_acquire);
-    snapshot.start_time_ns = sb->owner_start_time_ns.load(std::memory_order_acquire);
+    snapshot.heartbeat_ns = sb->owner_heartbeat_ns.load(std::memory_order_acquire);
     return snapshot;
 }
 
 void publish_shared_memory_owner_snapshot(SuperBlock* sb,
                                           uint32_t pid,
                                           uint64_t start_time_ticks,
-                                          uint64_t start_time_ns) {
+                                          uint64_t heartbeat_ns) {
     if (!sb) {
         return;
     }
 
     sb->owner_start_time_ticks.store(start_time_ticks, std::memory_order_relaxed);
-    sb->owner_start_time_ns.store(start_time_ns, std::memory_order_relaxed);
+    sb->owner_heartbeat_ns.store(heartbeat_ns, std::memory_order_relaxed);
     sb->owner_pid.store(pid, std::memory_order_release);
+}
+
+void publish_shared_memory_owner_heartbeat(SuperBlock* sb, uint64_t heartbeat_ns) {
+    if (!sb) {
+        return;
+    }
+    sb->owner_heartbeat_ns.store(heartbeat_ns, std::memory_order_release);
 }
 
 SharedMemoryOwnerStatus inspect_shared_memory_owner(const SharedMemoryOwnerSnapshot& snapshot,
@@ -1283,18 +1290,18 @@ bool claim_shared_memory_owner(SuperBlock* sb,
                                bool is_creator,
                                uint32_t self_pid,
                                uint64_t self_start_time_ticks,
-                               uint64_t self_start_time_ns) {
+                               uint64_t self_heartbeat_ns) {
     if (!sb || self_pid == 0) {
         errno = EINVAL;
         return false;
     }
 
     if (is_creator) {
-        publish_shared_memory_owner_snapshot(sb, self_pid, self_start_time_ticks, self_start_time_ns);
+        publish_shared_memory_owner_snapshot(sb, self_pid, self_start_time_ticks, self_heartbeat_ns);
         std::cout << "[Worker][Owner] Initialized new shared memory owner"
                   << " owner_pid=" << self_pid
                   << " owner_start_time_ticks=" << self_start_time_ticks
-                  << " owner_start_time_ns=" << self_start_time_ns
+                  << " owner_heartbeat_ns=" << self_heartbeat_ns
                   << std::endl;
         return true;
     }
@@ -1310,7 +1317,7 @@ bool claim_shared_memory_owner(SuperBlock* sb,
             std::cerr << "[Worker][Owner] Refusing startup: shared memory owner is still alive"
                       << " owner_pid=" << snapshot.pid
                       << " owner_start_time_ticks=" << snapshot.start_time_ticks
-                      << " owner_start_time_ns=" << snapshot.start_time_ns
+                      << " owner_heartbeat_ns=" << snapshot.heartbeat_ns
                       << " observed_start_time_ticks=" << live_start_time_ticks
                       << std::endl;
             return false;
@@ -1318,17 +1325,17 @@ bool claim_shared_memory_owner(SuperBlock* sb,
 
         const uint64_t now_ns = worker_realtime_now_ns();
         const bool owner_age_known =
-            (snapshot.start_time_ns != 0 && snapshot.start_time_ns <= now_ns);
+            (snapshot.heartbeat_ns != 0 && snapshot.heartbeat_ns <= now_ns);
         const uint64_t owner_age_ns =
-            owner_age_known ? (now_ns - snapshot.start_time_ns) : 0;
+            owner_age_known ? (now_ns - snapshot.heartbeat_ns) : 0;
 
         if (status == SharedMemoryOwnerStatus::Unknown || !owner_age_known) {
             errno = EAGAIN;
-            std::cerr << "[Worker][Owner] Refusing startup: owner takeover age is unavailable"
+            std::cerr << "[Worker][Owner] Refusing startup: owner heartbeat age is unavailable"
                       << " owner_status=" << shared_memory_owner_status_to_cstr(status)
                       << " owner_pid=" << snapshot.pid
                       << " owner_start_time_ticks=" << snapshot.start_time_ticks
-                      << " owner_start_time_ns=" << snapshot.start_time_ns
+                      << " owner_heartbeat_ns=" << snapshot.heartbeat_ns
                       << " takeover_threshold_ms="
                       << (kSharedMemoryOwnerTakeoverThresholdNs / 1000000ULL)
                       << " age_ms=NA"
@@ -1342,7 +1349,7 @@ bool claim_shared_memory_owner(SuperBlock* sb,
                       << " owner_status=" << shared_memory_owner_status_to_cstr(status)
                       << " owner_pid=" << snapshot.pid
                       << " owner_start_time_ticks=" << snapshot.start_time_ticks
-                      << " owner_start_time_ns=" << snapshot.start_time_ns
+                      << " owner_heartbeat_ns=" << snapshot.heartbeat_ns
                       << " age_ms=" << (owner_age_ns / 1000000ULL)
                       << " takeover_threshold_ms="
                       << (kSharedMemoryOwnerTakeoverThresholdNs / 1000000ULL)
@@ -1359,18 +1366,18 @@ bool claim_shared_memory_owner(SuperBlock* sb,
             continue;
         }
 
-        publish_shared_memory_owner_snapshot(sb, self_pid, self_start_time_ticks, self_start_time_ns);
+        publish_shared_memory_owner_snapshot(sb, self_pid, self_start_time_ticks, self_heartbeat_ns);
         std::cout << "[Worker][Owner] Took over existing shared memory ownership"
                   << " previous_owner_pid=" << snapshot.pid
                   << " previous_owner_status=" << shared_memory_owner_status_to_cstr(status)
                   << " previous_owner_start_time_ticks=" << snapshot.start_time_ticks
-                  << " previous_owner_start_time_ns=" << snapshot.start_time_ns
+                  << " previous_owner_heartbeat_ns=" << snapshot.heartbeat_ns
                   << " previous_owner_age_ms=" << (owner_age_ns / 1000000ULL)
                   << " takeover_threshold_ms="
                   << (kSharedMemoryOwnerTakeoverThresholdNs / 1000000ULL)
                   << " owner_pid=" << self_pid
                   << " owner_start_time_ticks=" << self_start_time_ticks
-                  << " owner_start_time_ns=" << self_start_time_ns
+                  << " owner_heartbeat_ns=" << self_heartbeat_ns
                   << std::endl;
         return true;
     }
@@ -1380,6 +1387,40 @@ bool claim_shared_memory_owner(SuperBlock* sb,
               << std::endl;
     return false;
 }
+
+class SharedMemoryOwnerHeartbeatLoop {
+public:
+    explicit SharedMemoryOwnerHeartbeatLoop(SuperBlock* sb)
+        : sb_(sb), running_(sb != nullptr) {
+        if (!running_) {
+            return;
+        }
+        publish_shared_memory_owner_heartbeat(sb_, worker_realtime_now_ns());
+        thread_ = std::thread([this]() {
+            while (running_.load(std::memory_order_relaxed)) {
+                publish_shared_memory_owner_heartbeat(sb_, worker_realtime_now_ns());
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        });
+    }
+
+    ~SharedMemoryOwnerHeartbeatLoop() {
+        if (!running_.exchange(false, std::memory_order_relaxed)) {
+            return;
+        }
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    SharedMemoryOwnerHeartbeatLoop(const SharedMemoryOwnerHeartbeatLoop&) = delete;
+    SharedMemoryOwnerHeartbeatLoop& operator=(const SharedMemoryOwnerHeartbeatLoop&) = delete;
+
+private:
+    SuperBlock* sb_ = nullptr;
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+};
 
 uint32_t page_desc_area_start(const SuperBlock* sb) {
     return sb->file_index_offset + sb->file_index_capacity * sizeof(uint32_t);
@@ -4834,7 +4875,7 @@ int main() {
 
         auto* sb = static_cast<SuperBlock*>(shm.get_base());
         const uint32_t self_pid = static_cast<uint32_t>(::getpid());
-        const uint64_t self_start_time_ns = worker_realtime_now_ns();
+        const uint64_t self_heartbeat_ns = worker_realtime_now_ns();
         uint64_t self_start_time_ticks = 0;
         if (!read_proc_start_time_ticks(self_pid, &self_start_time_ticks)) {
             std::cerr << "[Worker][Owner] FATAL: failed to read self start token from /proc."
@@ -4860,10 +4901,11 @@ int main() {
                 shm.is_creator(),
                 self_pid,
                 self_start_time_ticks,
-                self_start_time_ns)) {
+                self_heartbeat_ns)) {
             Aws::ShutdownAPI(options);
             return 1;
         }
+        SharedMemoryOwnerHeartbeatLoop owner_heartbeat_loop(sb);
 
         // =========================================================
         // 1. 生成新的 Session ID (Epoch)
