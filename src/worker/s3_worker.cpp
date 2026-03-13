@@ -2590,9 +2590,13 @@ size_t enqueue_dirty_part_tasks(BackgroundFlushPool* mpu_part_pool,
             if (state->failed) {
                 break;
             }
-            if (plan.part_number == 0 || plan.part_number > state->inflight_parts.size()) {
+            std::string part_count_err;
+            if (plan.part_number == 0 ||
+                !ensure_part_trackers_unlocked(*state, plan.part_number, &part_count_err)) {
                 state->failed = true;
-                state->error_message = "invalid part number while scheduling dirty MPU plans";
+                state->error_message = part_count_err.empty()
+                    ? "invalid part number while scheduling dirty MPU plans"
+                    : part_count_err;
                 break;
             }
 
@@ -3150,9 +3154,13 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                     if (state->failed) {
                         return false;
                     }
-                    if (plan.part_number == 0 || plan.part_number > state->inflight_parts.size()) {
+                    std::string part_count_err;
+                    if (plan.part_number == 0 ||
+                        !ensure_part_trackers_unlocked(*state, plan.part_number, &part_count_err)) {
                         state->failed = true;
-                        state->error_message = "invalid part number while scheduling finalize MPU plans";
+                        state->error_message = part_count_err.empty()
+                            ? "invalid part number while scheduling finalize MPU plans"
+                            : part_count_err;
                         return false;
                     }
                     const size_t idx = static_cast<size_t>(plan.part_number - 1);
@@ -4028,10 +4036,14 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
             continue;
         }
 
+        if (mpu_part_pool) {
+            mpu_part_pool->wait_for_file(meta_offset);
+        }
+
         if (!active_mpu_requires_resident_baseline(find_active_mpu_state(mpu_ctx, meta_offset))) {
             continue;
         }
-        if (file_has_dirty_pages(shm, sb, meta) || file_has_pinned_pages(shm, sb, meta)) {
+        if (file_has_pinned_pages(shm, sb, meta)) {
             continue;
         }
 
