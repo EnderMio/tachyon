@@ -29,6 +29,8 @@ Environment overrides:
   W5_KE7_MATRIX_ROOT=<path>     Explicit matrix run root (overrides LOG_ROOT/RUN_ID composition).
   W5_KE7_RUN_ID=<id>            Stable matrix run identifier.
   W5_KE7_INDEX_FILE=<path>      Override matrix_summary.tsv path.
+  W5_KE7_LOCK_TIMEOUT_MS_SHIM   Override shim per-file lock timeout for W5/KE7 runs.
+  W5_KE7_LOCK_LEASE_MS_SHIM     Override shim per-file lock lease for W5/KE7 runs.
 EOF
 }
 
@@ -388,7 +390,7 @@ run_profile() {
 
   LAST_RUN_DIR="${run_dir}"
   LAST_PROFILE_LABEL="${profile_label}"
-  log "profile=${profile_label} target_bytes=${target_bytes} io_size_bytes=${IO_SIZE_BYTES} read_pct=${read_pct} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} run_id=${run_id}"
+  log "profile=${profile_label} target_bytes=${target_bytes} io_size_bytes=${IO_SIZE_BYTES} read_pct=${read_pct} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} shim_lock_timeout_ms=${LOCK_TIMEOUT_MS_SHIM} shim_lock_lease_ms=${LOCK_LEASE_MS_SHIM} run_id=${run_id}"
   run_env=(
     "H6B2_LOG_ROOT=${RUNS_ROOT}"
     "H6B2_RUN_ID=${run_id}"
@@ -406,6 +408,8 @@ run_profile() {
     "H6B2_SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT=${MIXED_SEQ_READ_PCT}"
     "H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT=${MIXED_HOT_WRITE_PCT}"
     "H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES=${MIXED_HOT_REGION_BYTES}"
+    "TACHYON_LOCK_TIMEOUT_MS_SHIM=${LOCK_TIMEOUT_MS_SHIM}"
+    "TACHYON_LOCK_LEASE_MS_SHIM=${LOCK_LEASE_MS_SHIM}"
   )
   if [[ -n "${BP_HIGH_PAGES}" ]]; then
     run_env+=(
@@ -712,6 +716,8 @@ SKIP_PREFILL_FINAL_FSYNC="${W5_KE7_SKIP_PREFILL_FINAL_FSYNC:-0}"
 BP_HIGH_PAGES="${W5_KE7_BP_HIGH_PAGES:-}"
 BP_LOW_PAGES="${W5_KE7_BP_LOW_PAGES:-}"
 BP_WAIT_TIMEOUT_MS="${W5_KE7_BP_WAIT_TIMEOUT_MS:-}"
+LOCK_TIMEOUT_MS_SHIM="${W5_KE7_LOCK_TIMEOUT_MS_SHIM:-1000}"
+LOCK_LEASE_MS_SHIM="${W5_KE7_LOCK_LEASE_MS_SHIM:-${LOCK_TIMEOUT_MS_SHIM}}"
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 MATRIX_RUN_ID="${W5_KE7_RUN_ID:-w5_ke7_${RUN_TS}_$$_${RANDOM}}"
 LOG_ROOT_BASE="${W5_KE7_LOG_ROOT:-${ROOT_DIR}/tmp/tachyon_w5_ke7_matrix}"
@@ -754,6 +760,12 @@ ensure_positive_uint 'W5_KE7_BENCH_TIMEOUT_SEC' "${BENCH_TIMEOUT_SEC}"
 ensure_positive_uint 'W5_KE7_IO_SIZE_BYTES' "${IO_SIZE_BYTES}"
 ensure_positive_uint 'W5_KE7_PREFILL_IO_SIZE_BYTES' "${PREFILL_IO_SIZE_BYTES}"
 ensure_positive_uint 'W5_KE7_PREFILL_BARRIER_BYTES' "${PREFILL_BARRIER_BYTES}"
+ensure_positive_uint 'W5_KE7_LOCK_TIMEOUT_MS_SHIM' "${LOCK_TIMEOUT_MS_SHIM}"
+ensure_positive_uint 'W5_KE7_LOCK_LEASE_MS_SHIM' "${LOCK_LEASE_MS_SHIM}"
+if (( LOCK_LEASE_MS_SHIM < LOCK_TIMEOUT_MS_SHIM )); then
+  echo "[W5KE7] ERROR: W5_KE7_LOCK_LEASE_MS_SHIM must be >= W5_KE7_LOCK_TIMEOUT_MS_SHIM (got lease=${LOCK_LEASE_MS_SHIM}, timeout=${LOCK_TIMEOUT_MS_SHIM})." >&2
+  exit 2
+fi
 if [[ -z "${PREFILL_FSYNC_INTERVAL_OPS}" ]]; then
   PREFILL_FSYNC_INTERVAL_OPS=$(((PREFILL_BARRIER_BYTES + PREFILL_IO_SIZE_BYTES - 1) / PREFILL_IO_SIZE_BYTES))
 fi
@@ -802,7 +814,7 @@ mkdir -p "${MATRIX_ROOT}" "${RUNS_ROOT}" "$(dirname "${INDEX_FILE}")"
 write_index_header
 write_matrix_manifest
 
-log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} matrix_mode=${MATRIX_MODE} matrix_root=${MATRIX_ROOT} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
+log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} matrix_mode=${MATRIX_MODE} matrix_root=${MATRIX_ROOT} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} shim_lock_timeout_ms=${LOCK_TIMEOUT_MS_SHIM} shim_lock_lease_ms=${LOCK_LEASE_MS_SHIM} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
 
 if (( DRY_RUN == 1 )); then
   MATRIX_STATUS='DRY_RUN_READY'
