@@ -973,6 +973,11 @@ public:
                get_count_unlocked(inflight_by_meta_, meta_offset) > 0;
     }
 
+    bool has_pending_or_inflight() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return pending_total_ > 0 || inflight_total_ > 0;
+    }
+
     void stop() {
         {
             std::lock_guard<std::mutex> guard(mutex_);
@@ -4398,17 +4403,14 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
         }
 
         const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
-        if (flush_pool) {
-            flush_pool->wait_for_file(meta_offset);
-        }
-        if (read_miss_pool) {
-            read_miss_pool->wait_for_file(meta_offset);
-        }
-        if (prefetch_pool) {
-            prefetch_pool->wait_for_file(meta_offset);
-        }
-        if (mpu_part_pool) {
-            mpu_part_pool->wait_for_file(meta_offset);
+        // Do not block the main event loop on emergency maintenance. If a file still
+        // has foreground/background worker activity, leave it for a later pass so
+        // READ_MISS events can keep draining instead of sitting in FETCHING.
+        if ((flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) ||
+            (read_miss_pool && read_miss_pool->has_pending_or_inflight(meta_offset)) ||
+            (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset)) ||
+            (mpu_part_pool && mpu_part_pool->has_pending_or_inflight(meta_offset))) {
+            continue;
         }
 
         std::vector<uint32_t> flushed_dirty_pages =
@@ -4482,6 +4484,10 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
     uint32_t finalized_files = 0;
 
     for (uint32_t i = 0; i < sb->max_files && allocator.get_free_count() < target_free_pages; ++i) {
+        if (!sb->ring_buffer.is_empty()) {
+            break;
+        }
+
         FileMeta* meta = &metas[i];
         if (!meta->is_valid || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
             continue;
@@ -4494,12 +4500,9 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
 
         if ((flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) ||
             (read_miss_pool && read_miss_pool->has_pending_or_inflight(meta_offset)) ||
-            (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset))) {
+            (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset)) ||
+            (mpu_part_pool && mpu_part_pool->has_pending_or_inflight(meta_offset))) {
             continue;
-        }
-
-        if (mpu_part_pool) {
-            mpu_part_pool->wait_for_file(meta_offset);
         }
 
         if (!active_mpu_requires_resident_baseline(find_active_mpu_state(mpu_ctx, meta_offset))) {
@@ -4610,6 +4613,15 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
     }
 
     if (allocator.get_free_count() >= target_free_pages) {
+        return;
+    }
+
+    // Do not let synchronous emergency remote reclaim monopolize the main dispatcher
+    // while demand read-miss work is still queued or running.
+    const bool demand_read_miss_active =
+        (read_miss_pool && read_miss_pool->has_pending_or_inflight());
+    const bool pending_dispatch_events = !sb->ring_buffer.is_empty();
+    if (demand_read_miss_active || pending_dispatch_events) {
         return;
     }
 
