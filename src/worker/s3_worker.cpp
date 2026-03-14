@@ -105,7 +105,7 @@ constexpr uint32_t kSpearKeepWindowPages = 8;
 constexpr uint32_t kFallbackKeepWindowPages = 2;
 constexpr int kEvictionTickMs = 100;
 constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
-// Protocol boundary: multipart sizing follows S3 contract and must not be runtime-overridden.
+// Protocol boundary: multipart sizing must continue to obey S3 min-part and part-count limits.
 constexpr uint64_t kS3MultipartMinPartSize = 5ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
 // Security boundary: owner tag domains lock ownership semantics; runtime override is forbidden.
@@ -117,11 +117,20 @@ thread_local uint32_t g_worker_allocator_lock_depth = 0;
 
 enum class WorkerEnvSource : uint8_t {
     DEFAULT = 0,
-    ENV = 1
+    ENV = 1,
+    DERIVED = 2
 };
 
 const char* worker_env_source_to_cstr(WorkerEnvSource source) {
-    return source == WorkerEnvSource::ENV ? "env" : "default";
+    switch (source) {
+        case WorkerEnvSource::DEFAULT:
+            return "default";
+        case WorkerEnvSource::ENV:
+            return "env";
+        case WorkerEnvSource::DERIVED:
+            return "derived";
+    }
+    return "unknown";
 }
 
 template <typename T>
@@ -136,8 +145,32 @@ struct WorkerRuntimeTuning {
     WorkerRuntimeSetting<size_t> background_flush_min_threads;
     WorkerRuntimeSetting<size_t> background_flush_max_threads;
     WorkerRuntimeSetting<int> background_flush_debounce_ms;
+    WorkerRuntimeSetting<size_t> upload_parallelism;
+    WorkerRuntimeSetting<uint64_t> s3_multipart_part_size_bytes;
     WorkerRuntimeSetting<unsigned> s3_max_connections;
 };
+
+uint64_t derive_default_mpu_part_size_bytes(size_t page_size) {
+    uint64_t part_size = std::max<uint64_t>(kS3MultipartMinPartSize, static_cast<uint64_t>(page_size));
+    if (part_size < kS3MultipartPreferredPartSize) {
+        const uint64_t aligned_preferred =
+            ((kS3MultipartPreferredPartSize + static_cast<uint64_t>(page_size) - 1) /
+             static_cast<uint64_t>(page_size)) *
+            static_cast<uint64_t>(page_size);
+        part_size = std::max(part_size, aligned_preferred);
+    }
+    return std::max<uint64_t>(part_size, kS3MultipartMinPartSize);
+}
+
+size_t derive_default_upload_parallelism(size_t hardware_threads,
+                                         size_t min_threads,
+                                         size_t max_threads) {
+    return std::clamp<size_t>(
+        (hardware_threads == 0 ? min_threads : hardware_threads / 2),
+        min_threads,
+        max_threads
+    );
+}
 
 struct WorkerCachePolicyReservedTuning {
     WorkerRuntimeSetting<uint32_t> spear_min_confidence;
@@ -157,6 +190,18 @@ WorkerRuntimeTuning make_default_worker_runtime_tuning() {
         {kDefaultBackgroundFlushMinThreads, WorkerEnvSource::DEFAULT},
         {kDefaultBackgroundFlushMaxThreads, WorkerEnvSource::DEFAULT},
         {kDefaultBackgroundFlushDebounceMs, WorkerEnvSource::DEFAULT},
+        {
+            derive_default_upload_parallelism(
+                static_cast<size_t>(std::thread::hardware_concurrency()),
+                kDefaultBackgroundFlushMinThreads,
+                kDefaultBackgroundFlushMaxThreads
+            ),
+            WorkerEnvSource::DERIVED
+        },
+        {
+            derive_default_mpu_part_size_bytes(TachyonConfig::DEFAULT_PAGE_SIZE),
+            WorkerEnvSource::DERIVED
+        },
         {kDefaultS3ClientMaxConnections, WorkerEnvSource::DEFAULT}
     };
 }
@@ -178,12 +223,15 @@ WorkerRuntimeTuning g_worker_runtime_tuning = make_default_worker_runtime_tuning
 WorkerCachePolicyReservedTuning g_worker_cache_policy_reserved_tuning =
     make_default_worker_cache_policy_reserved_tuning();
 
-void log_worker_env_warning(const char* key, const std::string& raw, const std::string& reason) {
+void log_worker_env_warning(const char* key,
+                            const std::string& raw,
+                            const std::string& reason,
+                            WorkerEnvSource fallback_source = WorkerEnvSource::DEFAULT) {
     std::cerr << "[Worker][Config] WARNING: invalid env override"
               << " key=" << (key ? key : "UNKNOWN")
               << " raw=" << (raw.empty() ? "<EMPTY>" : raw)
               << " reason=" << reason
-              << " fallback=default"
+              << " fallback=" << worker_env_source_to_cstr(fallback_source)
               << std::endl;
 }
 
@@ -287,31 +335,44 @@ bool parse_double_strict(const std::string& raw, double* value, std::string* rea
 }
 
 template <typename T>
-WorkerRuntimeSetting<T> resolve_worker_integral_env(const char* key,
-                                                    T default_value,
-                                                    int64_t min_value,
-                                                    int64_t max_value) {
+WorkerRuntimeSetting<T> resolve_worker_integral_env_with_fallback(const char* key,
+                                                                  const WorkerRuntimeSetting<T>& fallback,
+                                                                  int64_t min_value,
+                                                                  int64_t max_value) {
     const char* raw_env = std::getenv(key);
     if (!raw_env || raw_env[0] == '\0') {
-        return WorkerRuntimeSetting<T>{default_value, WorkerEnvSource::DEFAULT};
+        return fallback;
     }
 
     const std::string trimmed = trim_copy(raw_env);
     int64_t parsed = 0;
     std::string reason;
     if (!parse_int64_strict(trimmed, &parsed, &reason)) {
-        log_worker_env_warning(key, raw_env, reason);
-        return WorkerRuntimeSetting<T>{default_value, WorkerEnvSource::DEFAULT};
+        log_worker_env_warning(key, raw_env, reason, fallback.source);
+        return fallback;
     }
 
     if (parsed < min_value || parsed > max_value) {
         std::ostringstream oss;
         oss << "out_of_range[" << min_value << "," << max_value << "]";
-        log_worker_env_warning(key, raw_env, oss.str());
-        return WorkerRuntimeSetting<T>{default_value, WorkerEnvSource::DEFAULT};
+        log_worker_env_warning(key, raw_env, oss.str(), fallback.source);
+        return fallback;
     }
 
     return WorkerRuntimeSetting<T>{static_cast<T>(parsed), WorkerEnvSource::ENV};
+}
+
+template <typename T>
+WorkerRuntimeSetting<T> resolve_worker_integral_env(const char* key,
+                                                    T default_value,
+                                                    int64_t min_value,
+                                                    int64_t max_value) {
+    return resolve_worker_integral_env_with_fallback(
+        key,
+        WorkerRuntimeSetting<T>{default_value, WorkerEnvSource::DEFAULT},
+        min_value,
+        max_value
+    );
 }
 
 WorkerRuntimeSetting<double> resolve_worker_double_env(const char* key,
@@ -341,7 +402,7 @@ WorkerRuntimeSetting<double> resolve_worker_double_env(const char* key,
     return WorkerRuntimeSetting<double>{parsed, WorkerEnvSource::ENV};
 }
 
-WorkerRuntimeTuning resolve_worker_runtime_tuning() {
+WorkerRuntimeTuning resolve_worker_runtime_tuning(size_t page_size, size_t hardware_threads) {
     WorkerRuntimeTuning tuning = make_default_worker_runtime_tuning();
 
     tuning.upload_retry_count = resolve_worker_integral_env<int>(
@@ -396,6 +457,32 @@ WorkerRuntimeTuning resolve_worker_runtime_tuning() {
         tuning.background_flush_max_threads =
             WorkerRuntimeSetting<size_t>{kDefaultBackgroundFlushMaxThreads, WorkerEnvSource::DEFAULT};
     }
+
+    const WorkerRuntimeSetting<size_t> derived_upload_parallelism{
+        derive_default_upload_parallelism(
+            hardware_threads,
+            tuning.background_flush_min_threads.value,
+            tuning.background_flush_max_threads.value
+        ),
+        WorkerEnvSource::DERIVED
+    };
+    tuning.upload_parallelism = resolve_worker_integral_env_with_fallback<size_t>(
+        "TACHYON_UPLOAD_PARALLELISM",
+        derived_upload_parallelism,
+        1,
+        std::numeric_limits<int>::max()
+    );
+
+    const WorkerRuntimeSetting<uint64_t> derived_multipart_part_size{
+        derive_default_mpu_part_size_bytes(page_size),
+        WorkerEnvSource::DERIVED
+    };
+    tuning.s3_multipart_part_size_bytes = resolve_worker_integral_env_with_fallback<uint64_t>(
+        "TACHYON_S3_MULTIPART_PART_SIZE_BYTES",
+        derived_multipart_part_size,
+        static_cast<int64_t>(kS3MultipartMinPartSize),
+        std::numeric_limits<int64_t>::max()
+    );
 
     return tuning;
 }
@@ -464,12 +551,30 @@ void print_worker_runtime_setting(const char* key, const WorkerRuntimeSetting<T>
               << std::endl;
 }
 
-void print_worker_runtime_tuning(const WorkerRuntimeTuning& tuning) {
+void print_worker_runtime_tuning(const WorkerRuntimeTuning& tuning,
+                                 size_t page_size,
+                                 size_t hardware_threads) {
     print_worker_runtime_setting("TACHYON_UPLOAD_RETRY_COUNT", tuning.upload_retry_count);
     print_worker_runtime_setting("TACHYON_UPLOAD_RETRY_BASE_DELAY_MS", tuning.upload_retry_base_delay_ms);
     print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_MIN_THREADS", tuning.background_flush_min_threads);
     print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_MAX_THREADS", tuning.background_flush_max_threads);
     print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_DEBOUNCE_MS", tuning.background_flush_debounce_ms);
+    std::cout << "[Worker][Config] component=worker"
+              << " key=TACHYON_UPLOAD_PARALLELISM"
+              << " value=" << tuning.upload_parallelism.value
+              << " source=" << worker_env_source_to_cstr(tuning.upload_parallelism.source)
+              << " hardware_threads=" << hardware_threads
+              << " background_flush_min_threads=" << tuning.background_flush_min_threads.value
+              << " background_flush_max_threads=" << tuning.background_flush_max_threads.value
+              << std::endl;
+    std::cout << "[Worker][Config] component=worker"
+              << " key=TACHYON_S3_MULTIPART_PART_SIZE_BYTES"
+              << " value=" << tuning.s3_multipart_part_size_bytes.value
+              << " source=" << worker_env_source_to_cstr(tuning.s3_multipart_part_size_bytes.source)
+              << " page_size=" << page_size
+              << " s3_min_part_size=" << kS3MultipartMinPartSize
+              << " s3_preferred_part_size=" << kS3MultipartPreferredPartSize
+              << std::endl;
     print_worker_runtime_setting("TACHYON_S3_MAX_CONNECTIONS", tuning.s3_max_connections);
 }
 
@@ -612,6 +717,8 @@ struct BenchQ3UploadCounters {
 };
 
 struct BenchQ3MechanismSnapshot {
+    uint64_t multipart_part_size_bytes = 0;
+    uint64_t upload_parallelism = 0;
     uint32_t pool_total_pages = 0;
     uint32_t pool_used_pages = 0;
     uint32_t pool_free_pages = 0;
@@ -753,6 +860,8 @@ void emit_bench_q3_v1(std::ostream& os,
        << " key=" << sanitize_obs_value(key_name.c_str())
        << " meta_offset=" << meta_offset
        << " finalize_upload=" << (finalize_upload ? 1 : 0)
+       << " multipart_part_size_bytes=" << mechanism.multipart_part_size_bytes
+       << " upload_parallelism=" << mechanism.upload_parallelism
        << " put_object_requests=" << counters.put_object_requests
        << " create_multipart_upload_requests=" << counters.create_multipart_upload_requests
        << " upload_part_requests=" << counters.upload_part_requests
@@ -2137,16 +2246,8 @@ bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
     return true;
 }
 
-uint64_t compute_mpu_part_size_bytes(size_t page_size) {
-    uint64_t part_size = std::max<uint64_t>(kS3MultipartMinPartSize, static_cast<uint64_t>(page_size));
-    if (part_size < kS3MultipartPreferredPartSize) {
-        const uint64_t aligned_preferred =
-            ((kS3MultipartPreferredPartSize + static_cast<uint64_t>(page_size) - 1) /
-             static_cast<uint64_t>(page_size)) *
-            static_cast<uint64_t>(page_size);
-        part_size = std::max(part_size, aligned_preferred);
-    }
-    return std::max<uint64_t>(part_size, kS3MultipartMinPartSize);
+uint64_t compute_mpu_part_size_bytes() {
+    return g_worker_runtime_tuning.s3_multipart_part_size_bytes.value;
 }
 
 std::shared_ptr<std::mutex> get_or_create_upload_lock(MPURuntimeContext& mpu_ctx, uint32_t meta_offset) {
@@ -3463,7 +3564,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         return false;
     }
 
-    const uint64_t part_size = compute_mpu_part_size_bytes(TachyonConfig::Get().page_size);
+    const uint64_t part_size = compute_mpu_part_size_bytes();
     std::shared_ptr<MPUState> state;
     std::string ensure_state_err;
     if (!ensure_active_mpu_state(
@@ -4144,6 +4245,8 @@ uint32_t read_used_pages_with_allocator_lock(const SuperBlock* sb) {
                                                              FileMeta* meta,
                                                              BackgroundFlushPool* mpu_part_pool) {
     BenchQ3MechanismSnapshot snapshot;
+    snapshot.multipart_part_size_bytes = g_worker_runtime_tuning.s3_multipart_part_size_bytes.value;
+    snapshot.upload_parallelism = static_cast<uint64_t>(g_worker_runtime_tuning.upload_parallelism.value);
     if (!sb) {
         return snapshot;
     }
@@ -5072,9 +5175,10 @@ int main() {
 
     try {
         auto& config = TachyonConfig::Get(); 
+        const size_t hardware_threads = static_cast<size_t>(std::thread::hardware_concurrency());
         print_worker_lock_timing();
-        g_worker_runtime_tuning = resolve_worker_runtime_tuning();
-        print_worker_runtime_tuning(g_worker_runtime_tuning);
+        g_worker_runtime_tuning = resolve_worker_runtime_tuning(config.page_size, hardware_threads);
+        print_worker_runtime_tuning(g_worker_runtime_tuning, config.page_size, hardware_threads);
         g_worker_cache_policy_reserved_tuning = resolve_worker_cache_policy_reserved_tuning();
         print_worker_cache_policy_reserved_tuning(g_worker_cache_policy_reserved_tuning);
         
@@ -5216,12 +5320,19 @@ int main() {
              return 1;
         }
 
-        const size_t hw_threads = std::thread::hardware_concurrency();
-        const size_t background_threads = std::clamp<size_t>(
-            (hw_threads == 0 ? g_worker_runtime_tuning.background_flush_min_threads.value : hw_threads / 2),
+        const size_t upload_parallelism = g_worker_runtime_tuning.upload_parallelism.value;
+        const size_t background_threads = derive_default_upload_parallelism(
+            hardware_threads,
             g_worker_runtime_tuning.background_flush_min_threads.value,
             g_worker_runtime_tuning.background_flush_max_threads.value
         );
+        std::cout << "[Worker] Upload runtime knobs:"
+                  << " upload_parallelism=" << upload_parallelism
+                  << " background_threads_default=" << background_threads
+                  << " multipart_part_size_bytes="
+                  << g_worker_runtime_tuning.s3_multipart_part_size_bytes.value
+                  << " s3_max_connections=" << g_worker_runtime_tuning.s3_max_connections.value
+                  << std::endl;
 
         MPURuntimeContext mpu_ctx;
         PerFileRWLockTable per_file_lock_table(shm.get_base());
@@ -5241,7 +5352,7 @@ int main() {
 
         BackgroundFlushPool* mpu_part_pool_ptr = nullptr;
         BackgroundFlushPool mpu_part_pool(
-            background_threads,
+            upload_parallelism,
             [&](const PageFlushTask& task) {
                 handle_mpu_upload_part(
                     s3_client,
@@ -5327,7 +5438,7 @@ int main() {
         initialize_bench_q3_backpressure_observer(sb);
 
         BackgroundFlushPool flush_pool(
-            background_threads,
+            upload_parallelism,
             [&](const PageFlushTask& task) {
                 if (!is_valid_page_offset(sb, task.page_offset)) {
                     return;
