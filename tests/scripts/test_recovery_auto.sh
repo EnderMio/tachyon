@@ -23,14 +23,15 @@ TARGET_FILE="${RECOVERY_AUTO_TARGET_FILE:-/tachyon/recovery_auto_${RUN_ID}.dat}"
 RECOVERY_AUTO_CLEANUP_S3="${RECOVERY_AUTO_CLEANUP_S3:-0}"
 RECOVERY_AUTO_LOCAL_ARTIFACT_CLEANUP="${RECOVERY_AUTO_LOCAL_ARTIFACT_CLEANUP:-1}"
 RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS="${RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS:-0}"
-RECOVERY_AUTO_KILL_PHASE="${RECOVERY_AUTO_KILL_PHASE:-write}"
+RECOVERY_AUTO_KILL_PHASE="${RECOVERY_AUTO_KILL_PHASE:-${SCENARIO_KILL_PHASE:-write}}"
 RECOVERY_AUTO_DD_COUNT_MB="${RECOVERY_AUTO_DD_COUNT_MB:-500}"
-RECOVERY_AUTO_FAULT_MODE="${RECOVERY_AUTO_FAULT_MODE:-none}"
+RECOVERY_AUTO_FAULT_MODE="${RECOVERY_AUTO_FAULT_MODE:-${SCENARIO_FAULT_MODE:-none}}"
 RECOVERY_AUTO_FAULT_ENDPOINT="${RECOVERY_AUTO_FAULT_ENDPOINT:-}"
 RECOVERY_AUTO_FAULT_BUCKET="${RECOVERY_AUTO_FAULT_BUCKET:-}"
 RECOVERY_AUTO_FAULT_ACCESS_KEY="${RECOVERY_AUTO_FAULT_ACCESS_KEY:-}"
 RECOVERY_AUTO_FAULT_SECRET_KEY="${RECOVERY_AUTO_FAULT_SECRET_KEY:-}"
 RECOVERY_AUTO_FAULT_OBJECT_KEY="${RECOVERY_AUTO_FAULT_OBJECT_KEY:-}"
+RECOVERY_AUTO_RUNTIME_NETEM_HOLD_SEC="${RECOVERY_AUTO_RUNTIME_NETEM_HOLD_SEC:-2}"
 LOG_DIR="/tmp/tachyon_recovery_auto/${RUN_ID}"
 mkdir -p "${LOG_DIR}"
 WORKER_LOG="${LOG_DIR}/tachyon_recovery_auto_worker.log"
@@ -47,7 +48,7 @@ WAIT_FOR_PID_LAST_RC="NA"
 KILL_PHASE_GATE_OK=0
 KILL_PHASE_MARKER="not_observed"
 KILL_PHASE_TRIGGERED="not_triggered"
-BARRIER_PHASE_LINE="NONE"
+KILL_PHASE_LINE="NONE"
 WORKER_RESULT="not_started"
 WORKER_WAIT_RC="NA"
 WORKER_KILL_SIGNAL_SENT=0
@@ -56,6 +57,7 @@ DD_RESULT="not_started"
 DD_WAIT_RC="NA"
 DD_BARRIER_APPLIED=0
 DD_ALIVE_BEFORE_RECOVER=0
+DD_ERROR_LINE="NONE"
 RECOVER_RESULT="not_started"
 RECOVER_RC="NA"
 OBJECT_EXISTS_OK=0
@@ -79,11 +81,18 @@ FAULT_TARGET_ENDPOINT="NONE"
 FAULT_TARGET_BUCKET="NONE"
 FAULT_TARGET_OBJECT_KEY="NONE"
 FAULT_CREDENTIALS_OVERRIDE=0
+RUNTIME_NETEM_ACTIVE=0
+RUNTIME_NETEM_BEHAVIOR="NONE"
+RUNTIME_NETEM_DEVICE="NONE"
+RUNTIME_NETEM_TARGET_HOST="NONE"
+RUNTIME_NETEM_TARGET_IP="NONE"
+RUNTIME_NETEM_TARGET_PORT="NONE"
+RUNTIME_NETEM_BASE_QDISC="NONE"
 
 case "${RECOVERY_AUTO_KILL_PHASE}" in
-  write|barrier) ;;
+  write|barrier|close) ;;
   *)
-    echo "[Recovery-Auto] ERROR: RECOVERY_AUTO_KILL_PHASE must be 'write' or 'barrier'." >&2
+    echo "[Recovery-Auto] ERROR: RECOVERY_AUTO_KILL_PHASE must be 'write', 'barrier', or 'close'." >&2
     exit 1
     ;;
 esac
@@ -124,6 +133,15 @@ case "${RECOVERY_AUTO_FAULT_MODE}" in
     RECOVERY_AUTO_FAULT_OBJECT_KEY="${RECOVERY_AUTO_FAULT_OBJECT_KEY:-${TARGET_FILE#/}.missing_probe}"
     FAULT_TARGET_OBJECT_KEY="${RECOVERY_AUTO_FAULT_OBJECT_KEY}"
     ;;
+  runtime_netem_blackhole|runtime_network_blackhole|netem_blackhole_runtime)
+    RECOVERY_AUTO_FAULT_MODE='runtime_netem_blackhole'
+    FAULT_ACTIVE=1
+    FAULT_CLASS='network'
+    FAULT_STAGE='runtime'
+    RUNTIME_NETEM_BEHAVIOR='blackhole'
+    RECOVERY_AUTO_FAULT_ENDPOINT="${RECOVERY_AUTO_FAULT_ENDPOINT:-${S3_ENDPOINT:-}}"
+    FAULT_TARGET_ENDPOINT="${RECOVERY_AUTO_FAULT_ENDPOINT:-NONE}"
+    ;;
   *)
     echo "[Recovery-Auto] ERROR: unsupported RECOVERY_AUTO_FAULT_MODE='${RECOVERY_AUTO_FAULT_MODE}'." >&2
     exit 1
@@ -132,6 +150,10 @@ esac
 
 if [[ ! "${RECOVERY_AUTO_DD_COUNT_MB}" =~ ^[0-9]+$ ]] || (( RECOVERY_AUTO_DD_COUNT_MB <= 0 )); then
   echo "[Recovery-Auto] ERROR: RECOVERY_AUTO_DD_COUNT_MB must be a positive integer." >&2
+  exit 1
+fi
+if [[ ! "${RECOVERY_AUTO_RUNTIME_NETEM_HOLD_SEC}" =~ ^[0-9]+$ ]] || (( RECOVERY_AUTO_RUNTIME_NETEM_HOLD_SEC <= 0 )); then
+  echo "[Recovery-Auto] ERROR: RECOVERY_AUTO_RUNTIME_NETEM_HOLD_SEC must be a positive integer." >&2
   exit 1
 fi
 
@@ -181,9 +203,194 @@ require_env() {
   fi
 }
 
+parse_endpoint_host_port() {
+  local endpoint="$1"
+  python3 - "${endpoint}" <<'PY'
+import sys
+from urllib.parse import urlparse
+
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(1)
+if "://" not in raw:
+    raw = "http://" + raw
+parsed = urlparse(raw)
+host = parsed.hostname or ""
+port = parsed.port
+if not host:
+    sys.exit(1)
+if port is None:
+    port = 443 if parsed.scheme == "https" else 80
+print(host)
+print(port)
+PY
+}
+
+resolve_loopback_ipv4() {
+  local host="$1"
+  local port="$2"
+  python3 - "${host}" "${port}" <<'PY'
+import ipaddress
+import socket
+import sys
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+
+try:
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+except socket.gaierror:
+    sys.exit(1)
+
+if not infos:
+    sys.exit(1)
+
+first_ip = infos[0][4][0]
+for info in infos:
+    ip = info[4][0]
+    try:
+        if ipaddress.ip_address(ip).is_loopback:
+            print(ip)
+            sys.exit(0)
+    except ValueError:
+        continue
+
+print(first_ip)
+sys.exit(2)
+PY
+}
+
+preflight_runtime_netem_fault() {
+  local endpoint parsed resolved_ip rc qdisc_state
+  if ! fault_active_for_stage runtime; then
+    return 0
+  fi
+  if ! command -v tc >/dev/null 2>&1; then
+    FAULT_DETAIL='runtime_netem_preflight_failed:tc_not_available'
+    return 77
+  fi
+
+  endpoint="$(effective_s3_endpoint runtime)"
+  if [[ -z "${endpoint}" ]]; then
+    FAULT_DETAIL='runtime_netem_preflight_failed:missing_runtime_endpoint'
+    return 77
+  fi
+  parsed="$(parse_endpoint_host_port "${endpoint}" 2>/dev/null)" || {
+    FAULT_DETAIL="runtime_netem_preflight_failed:invalid_endpoint:${endpoint}"
+    return 77
+  }
+  RUNTIME_NETEM_TARGET_HOST="$(printf '%s\n' "${parsed}" | sed -n '1p')"
+  RUNTIME_NETEM_TARGET_PORT="$(printf '%s\n' "${parsed}" | sed -n '2p')"
+  if [[ -z "${RUNTIME_NETEM_TARGET_HOST}" || ! "${RUNTIME_NETEM_TARGET_PORT}" =~ ^[0-9]+$ ]]; then
+    FAULT_DETAIL="runtime_netem_preflight_failed:invalid_endpoint:${endpoint}"
+    return 77
+  fi
+
+  resolved_ip="$(resolve_loopback_ipv4 "${RUNTIME_NETEM_TARGET_HOST}" "${RUNTIME_NETEM_TARGET_PORT}" 2>/dev/null)"
+  rc=$?
+  case "${rc}" in
+    0)
+      RUNTIME_NETEM_TARGET_IP="${resolved_ip}"
+      RUNTIME_NETEM_DEVICE='lo'
+      ;;
+    2)
+      RUNTIME_NETEM_TARGET_IP="${resolved_ip:-NONE}"
+      FAULT_DETAIL='runtime_netem_preflight_failed:requires_loopback_endpoint'
+      return 77
+      ;;
+    *)
+      FAULT_DETAIL="runtime_netem_preflight_failed:target_resolution_failed:${RUNTIME_NETEM_TARGET_HOST}:${RUNTIME_NETEM_TARGET_PORT}"
+      return 77
+      ;;
+  esac
+
+  qdisc_state="$(tc qdisc show dev "${RUNTIME_NETEM_DEVICE}" 2>&1 | tr '\n' ';' | sed 's/;*$//')"
+  if [[ -z "${qdisc_state}" ]]; then
+    FAULT_DETAIL="runtime_netem_preflight_failed:qdisc_query_empty:${RUNTIME_NETEM_DEVICE}"
+    return 77
+  fi
+  RUNTIME_NETEM_BASE_QDISC="${qdisc_state}"
+  if [[ "${qdisc_state}" != qdisc\ noqueue\ 0:\ root* ]]; then
+    FAULT_DETAIL="runtime_netem_preflight_failed:unsupported_qdisc:${qdisc_state}"
+    return 77
+  fi
+
+  echo "__RUNTIME_NETEM_DEVICE=${RUNTIME_NETEM_DEVICE}"
+  echo "__RUNTIME_NETEM_TARGET_HOST=${RUNTIME_NETEM_TARGET_HOST}"
+  echo "__RUNTIME_NETEM_TARGET_IP=${RUNTIME_NETEM_TARGET_IP}"
+  echo "__RUNTIME_NETEM_TARGET_PORT=${RUNTIME_NETEM_TARGET_PORT}"
+  echo "__RUNTIME_NETEM_BASE_QDISC=${RUNTIME_NETEM_BASE_QDISC}"
+  return 0
+}
+
+clear_runtime_netem_fault() {
+  local clear_rc=0
+  if (( RUNTIME_NETEM_ACTIVE == 0 )); then
+    return 0
+  fi
+  if ! tc qdisc del dev "${RUNTIME_NETEM_DEVICE}" root >/dev/null 2>&1; then
+    clear_rc=1
+  fi
+  RUNTIME_NETEM_ACTIVE=0
+  echo "__RUNTIME_NETEM_ACTIVE=0"
+  return "${clear_rc}"
+}
+
+apply_runtime_netem_fault() {
+  if ! fault_active_for_stage runtime; then
+    return 0
+  fi
+  if ! tc qdisc replace dev "${RUNTIME_NETEM_DEVICE}" root handle 1: prio bands 3 >/dev/null 2>&1; then
+    FAULT_DETAIL="runtime_netem_apply_failed:qdisc_replace:${RUNTIME_NETEM_DEVICE}"
+    return 77
+  fi
+  if ! tc qdisc replace dev "${RUNTIME_NETEM_DEVICE}" parent 1:3 handle 30: netem loss 100% >/dev/null 2>&1; then
+    tc qdisc del dev "${RUNTIME_NETEM_DEVICE}" root >/dev/null 2>&1 || true
+    FAULT_DETAIL="runtime_netem_apply_failed:netem_replace:${RUNTIME_NETEM_DEVICE}"
+    return 77
+  fi
+  if ! tc filter add dev "${RUNTIME_NETEM_DEVICE}" protocol ip parent 1:0 prio 3 u32 \
+      match ip dst "${RUNTIME_NETEM_TARGET_IP}/32" \
+      match ip dport "${RUNTIME_NETEM_TARGET_PORT}" 0xffff \
+      flowid 1:3 >/dev/null 2>&1; then
+    tc qdisc del dev "${RUNTIME_NETEM_DEVICE}" root >/dev/null 2>&1 || true
+    FAULT_DETAIL="runtime_netem_apply_failed:filter_add:${RUNTIME_NETEM_TARGET_IP}:${RUNTIME_NETEM_TARGET_PORT}"
+    return 77
+  fi
+
+  RUNTIME_NETEM_ACTIVE=1
+  record_fault_triggered runtime
+  echo "__RUNTIME_NETEM_ACTIVE=${RUNTIME_NETEM_ACTIVE}"
+  return 0
+}
+
+wait_for_runtime_fault_effect() {
+  local hold_s="${RECOVERY_AUTO_RUNTIME_NETEM_HOLD_SEC}"
+  local worker_error_line
+  if ! fault_active_for_stage runtime; then
+    return 0
+  fi
+
+  sleep "${hold_s}"
+  if [[ -n "${DD_PID}" ]] && kill -0 "${DD_PID}" >/dev/null 2>&1; then
+    record_fault_observation runtime "runtime_netem_${RUNTIME_NETEM_BEHAVIOR}_held_app_${RECOVERY_AUTO_KILL_PHASE}_gate target=${RUNTIME_NETEM_TARGET_IP}:${RUNTIME_NETEM_TARGET_PORT} hold_s=${hold_s}"
+    return 0
+  fi
+
+  worker_error_line="$(extract_worker_error_line)"
+  if [[ "${worker_error_line}" != "NONE" ]]; then
+    record_fault_observation runtime "runtime_netem_${RUNTIME_NETEM_BEHAVIOR}_worker_error=${worker_error_line}"
+    return 0
+  fi
+
+  FAULT_DETAIL="runtime_netem_${RUNTIME_NETEM_BEHAVIOR}_no_runtime_effect_observed"
+  return 1
+}
+
 cleanup() {
   local local_artifact_cleanup_executed=0
   local local_artifact_keep_reason="NONE"
+  clear_runtime_netem_fault >/dev/null 2>&1 || true
   if [[ -n "${DD_PID}" ]]; then
     kill -9 "${DD_PID}" >/dev/null 2>&1 || true
     set +e
@@ -238,6 +445,19 @@ extract_worker_error_line() {
   printf '%s\n' "${line}"
 }
 
+extract_dd_error_line() {
+  local line=""
+  if [[ -f "${DD_LOG}" ]]; then
+    line="$(grep -E 'dd:|ERROR:|failed|Invalid|phase=before_wait_file_close_ack|phase=after_wait_file_close_ack' "${DD_LOG}" 2>/dev/null | tail -n1 || true)"
+  fi
+  if [[ -z "${line}" ]]; then
+    line="NONE"
+  else
+    line="$(printf '%s\n' "${line}" | strip_ansi | tail -n1)"
+  fi
+  printf '%s\n' "${line}"
+}
+
 json_escape() {
   local value="$1"
   value="${value//\\/\\\\}"
@@ -268,6 +488,7 @@ write_structured_artifacts() {
   fi
 
   WORKER_ERROR_LINE="$(extract_worker_error_line)"
+  DD_ERROR_LINE="$(extract_dd_error_line)"
 
   cat > "${DECISION_FILE}.tmp" <<EOF
 RUN_ID=${RUN_ID}
@@ -277,7 +498,7 @@ KILL_PHASE_REQUESTED=${RECOVERY_AUTO_KILL_PHASE}
 KILL_PHASE_TRIGGERED=${KILL_PHASE_TRIGGERED}
 KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}
 KILL_PHASE_MARKER=${KILL_PHASE_MARKER}
-KILL_PHASE_LINE=${BARRIER_PHASE_LINE}
+KILL_PHASE_LINE=${KILL_PHASE_LINE}
 LOCK_OBS_FORCED=${RECOVERY_AUTO_LOCK_OBS_FORCED}
 FAULT_MODE=${RECOVERY_AUTO_FAULT_MODE}
 FAULT_ACTIVE=${FAULT_ACTIVE}
@@ -291,6 +512,11 @@ FAULT_TARGET_ENDPOINT=${FAULT_TARGET_ENDPOINT}
 FAULT_TARGET_BUCKET=${FAULT_TARGET_BUCKET}
 FAULT_TARGET_OBJECT_KEY=${FAULT_TARGET_OBJECT_KEY}
 FAULT_CREDENTIALS_OVERRIDE=${FAULT_CREDENTIALS_OVERRIDE}
+FAULT_RUNTIME_NETEM_BEHAVIOR=${RUNTIME_NETEM_BEHAVIOR}
+FAULT_RUNTIME_NETEM_DEVICE=${RUNTIME_NETEM_DEVICE}
+FAULT_RUNTIME_NETEM_TARGET_HOST=${RUNTIME_NETEM_TARGET_HOST}
+FAULT_RUNTIME_NETEM_TARGET_IP=${RUNTIME_NETEM_TARGET_IP}
+FAULT_RUNTIME_NETEM_TARGET_PORT=${RUNTIME_NETEM_TARGET_PORT}
 WORKER_RESULT=${WORKER_RESULT}
 WORKER_WAIT_RC=${WORKER_WAIT_RC}
 WORKER_KILL_SIGNAL_SENT=${WORKER_KILL_SIGNAL_SENT}
@@ -299,6 +525,7 @@ DD_RESULT=${DD_RESULT}
 DD_WAIT_RC=${DD_WAIT_RC}
 DD_BARRIER_APPLIED=${DD_BARRIER_APPLIED}
 DD_ALIVE_BEFORE_RECOVER=${DD_ALIVE_BEFORE_RECOVER}
+DD_ERROR=${DD_ERROR_LINE}
 RECOVER_RESULT=${RECOVER_RESULT}
 RECOVER_RC=${RECOVER_RC}
 OBJECT_EXISTS_OK=${OBJECT_EXISTS_OK}
@@ -324,7 +551,7 @@ EOF
     "triggered": "$(json_escape "${KILL_PHASE_TRIGGERED}")",
     "gate_ok": ${KILL_PHASE_GATE_OK},
     "marker": "$(json_escape "${KILL_PHASE_MARKER}")",
-    "line": "$(json_escape "${BARRIER_PHASE_LINE}")",
+    "line": "$(json_escape "${KILL_PHASE_LINE}")",
     "lock_obs_forced": ${RECOVERY_AUTO_LOCK_OBS_FORCED}
   },
   "fault": {
@@ -339,7 +566,12 @@ EOF
     "target_endpoint": "$(json_escape "${FAULT_TARGET_ENDPOINT}")",
     "target_bucket": "$(json_escape "${FAULT_TARGET_BUCKET}")",
     "target_object_key": "$(json_escape "${FAULT_TARGET_OBJECT_KEY}")",
-    "credentials_override": ${FAULT_CREDENTIALS_OVERRIDE}
+    "credentials_override": ${FAULT_CREDENTIALS_OVERRIDE},
+    "runtime_netem_behavior": "$(json_escape "${RUNTIME_NETEM_BEHAVIOR}")",
+    "runtime_netem_device": "$(json_escape "${RUNTIME_NETEM_DEVICE}")",
+    "runtime_netem_target_host": "$(json_escape "${RUNTIME_NETEM_TARGET_HOST}")",
+    "runtime_netem_target_ip": "$(json_escape "${RUNTIME_NETEM_TARGET_IP}")",
+    "runtime_netem_target_port": "$(json_escape "${RUNTIME_NETEM_TARGET_PORT}")"
   },
   "worker": {
     "result": "$(json_escape "${WORKER_RESULT}")",
@@ -351,7 +583,8 @@ EOF
     "result": "$(json_escape "${DD_RESULT}")",
     "wait_rc": $(json_int_or_null "${DD_WAIT_RC}"),
     "barrier_applied": ${DD_BARRIER_APPLIED},
-    "alive_before_recover": ${DD_ALIVE_BEFORE_RECOVER}
+    "alive_before_recover": ${DD_ALIVE_BEFORE_RECOVER},
+    "error": "$(json_escape "${DD_ERROR_LINE}")"
   },
   "recover": {
     "result": "$(json_escape "${RECOVER_RESULT}")",
@@ -636,6 +869,23 @@ extract_barrier_phase_observation() {
   fi
 }
 
+extract_close_phase_observation() {
+  local line=""
+  line="$(grep -F "${TARGET_FILE}" "${DD_LOG}" 2>/dev/null | grep -F 'phase=before_wait_file_close_ack' | tail -n1 || true)"
+  if [[ -n "${line}" ]]; then
+    printf 'shim_close_wait_ack|%s\n' "${line}"
+    return 0
+  fi
+
+  line="$(grep -F "${TARGET_FILE}" "${WORKER_LOG}" 2>/dev/null | grep -F '[Upload][FILE_CLOSE] Syncing' | tail -n1 || true)"
+  if [[ -n "${line}" ]]; then
+    printf 'file_close_syncing|%s\n' "${line}"
+    return 0
+  fi
+
+  return 1
+}
+
 wait_for_barrier_phase() {
   local timeout_s="${RECOVERY_AUTO_BARRIER_GATE_TIMEOUT_S:-30}"
   local start_ts now elapsed observed marker line
@@ -670,7 +920,7 @@ wait_for_barrier_phase() {
       line="${observed#*|}"
       KILL_PHASE_GATE_OK=1
       KILL_PHASE_MARKER="${marker}"
-      BARRIER_PHASE_LINE="${line}"
+      KILL_PHASE_LINE="${line}"
       echo "__KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}"
       echo "__KILL_PHASE_MARKER=${KILL_PHASE_MARKER}"
       echo "[Recovery-Auto] Barrier phase observed: ${KILL_PHASE_MARKER}"
@@ -681,6 +931,60 @@ wait_for_barrier_phase() {
     if (( elapsed >= timeout_s )); then
       KILL_PHASE_MARKER="barrier_timeout"
       echo "[Recovery-Auto] ERROR: barrier phase not observed within ${timeout_s}s." >&2
+      tail -n 120 "${WORKER_LOG}" >&2 || true
+      return 1
+    fi
+    sleep 0.1
+  done
+}
+
+wait_for_close_phase() {
+  local timeout_s="${RECOVERY_AUTO_CLOSE_GATE_TIMEOUT_S:-30}"
+  local start_ts now elapsed observed marker line
+  start_ts="$(date +%s)"
+  while true; do
+    observed="$(extract_close_phase_observation || true)"
+    if [[ -n "${observed}" ]]; then
+      marker="${observed%%|*}"
+      line="${observed#*|}"
+      KILL_PHASE_GATE_OK=1
+      KILL_PHASE_MARKER="${marker}"
+      KILL_PHASE_LINE="${line}"
+      echo "__KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}"
+      echo "__KILL_PHASE_MARKER=${KILL_PHASE_MARKER}"
+      echo "[Recovery-Auto] Close phase observed: ${KILL_PHASE_MARKER}"
+      return 0
+    fi
+    if [[ -n "${DD_PID}" ]] && ! kill -0 "${DD_PID}" >/dev/null 2>&1; then
+      set +e
+      wait "${DD_PID}" 2>/dev/null
+      DD_WAIT_RC=$?
+      set -e
+      DD_PID=""
+      DD_RESULT="exited_before_close"
+      KILL_PHASE_MARKER="dd_exited_before_close"
+      echo "[Recovery-Auto] ERROR: dd exited before close phase was observed." >&2
+      tail -n 120 "${DD_LOG}" >&2 || true
+      return 1
+    fi
+    if ! kill -0 "${WORKER_PID}" >/dev/null 2>&1; then
+      set +e
+      wait "${WORKER_PID}" 2>/dev/null
+      WORKER_WAIT_RC=$?
+      set -e
+      WORKER_PID=""
+      WORKER_RESULT="exited_before_close"
+      KILL_PHASE_MARKER="worker_exited_before_close"
+      echo "[Recovery-Auto] ERROR: worker exited before close phase was observed." >&2
+      tail -n 120 "${WORKER_LOG}" >&2 || true
+      return 1
+    fi
+    now="$(date +%s)"
+    elapsed=$((now - start_ts))
+    if (( elapsed >= timeout_s )); then
+      KILL_PHASE_MARKER="close_timeout"
+      echo "[Recovery-Auto] ERROR: close phase not observed within ${timeout_s}s." >&2
+      tail -n 120 "${DD_LOG}" >&2 || true
       tail -n 120 "${WORKER_LOG}" >&2 || true
       return 1
     fi
@@ -1019,6 +1323,17 @@ if ! ( : > "${SHM_PRECHECK_PROBE}" ) 2>/dev/null; then
 fi
 rm -f "${SHM_PRECHECK_PROBE}" >/dev/null 2>&1 || true
 
+if fault_active_for_stage runtime; then
+  if ! preflight_runtime_netem_fault; then
+    rc=$?
+    if [[ "${rc}" -eq 77 ]]; then
+      echo "__SKIP_EXTERNAL=1"
+      echo "__SKIP_STEP=runtime_netem_preflight"
+    fi
+    exit "${rc}"
+  fi
+fi
+
 echo "[Recovery-Auto] Step 1: reset SHM..."
 rm -f "${SHM_OBJECT_PATH}" || true
 
@@ -1036,22 +1351,50 @@ dd_args=(if=/dev/zero of="${TARGET_FILE}" bs=1M "count=${RECOVERY_AUTO_DD_COUNT_
 if [[ "${RECOVERY_AUTO_KILL_PHASE}" == "barrier" ]]; then
   dd_args+=(conv=fsync)
 fi
-LD_PRELOAD="${SHIM_LIB}" dd "${dd_args[@]}" >"${DD_LOG}" 2>&1 &
+dd_env=(LD_PRELOAD="${SHIM_LIB}")
+if [[ "${RECOVERY_AUTO_KILL_PHASE}" == "close" || "${FAULT_STAGE}" == "runtime" ]]; then
+  dd_env+=(TACHYON_SHIM_CLOSE_TRACE=1)
+fi
+env "${dd_env[@]}" dd "${dd_args[@]}" >"${DD_LOG}" 2>&1 &
 DD_PID="$!"
 DD_RESULT="running"
 
 echo "[Recovery-Auto] Step 5: wait for SHM usage then kill worker..."
 wait_for_pool_usage_gt_zero
-if [[ "${RECOVERY_AUTO_KILL_PHASE}" == "write" ]]; then
-  KILL_PHASE_GATE_OK=1
-  KILL_PHASE_MARKER="write_pool_usage_gt_zero"
-  echo "__KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}"
-  echo "__KILL_PHASE_MARKER=${KILL_PHASE_MARKER}"
-else
-  echo "[Recovery-Auto] Step 5b: wait for barrier phase..."
-  wait_for_barrier_phase
+case "${RECOVERY_AUTO_KILL_PHASE}" in
+  write)
+    KILL_PHASE_GATE_OK=1
+    KILL_PHASE_MARKER="write_pool_usage_gt_zero"
+    echo "__KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}"
+    echo "__KILL_PHASE_MARKER=${KILL_PHASE_MARKER}"
+    ;;
+  barrier)
+    echo "[Recovery-Auto] Step 5b: wait for barrier phase..."
+    wait_for_barrier_phase
+    ;;
+  close)
+    echo "[Recovery-Auto] Step 5b: wait for close phase..."
+    wait_for_close_phase
+    ;;
+esac
+if fault_active_for_stage runtime; then
+  echo "[Recovery-Auto] Step 5c: apply runtime netem fault..."
+  if ! apply_runtime_netem_fault; then
+    rc=$?
+    if [[ "${rc}" -eq 77 ]]; then
+      echo "__SKIP_EXTERNAL=1"
+      echo "__SKIP_STEP=runtime_netem_apply"
+    fi
+    exit "${rc}"
+  fi
+  if ! wait_for_runtime_fault_effect; then
+    clear_runtime_netem_fault >/dev/null 2>&1 || true
+    echo "[Recovery-Auto] ERROR: runtime netem fault did not produce an observable app-side effect." >&2
+    exit 1
+  fi
 fi
 kill_worker_for_phase "${RECOVERY_AUTO_KILL_PHASE}"
+clear_runtime_netem_fault >/dev/null 2>&1 || true
 
 dd_barrier_timeout_s="${RECOVERY_AUTO_DD_BARRIER_TIMEOUT_S:-10}"
 if [[ -n "${DD_PID}" ]]; then

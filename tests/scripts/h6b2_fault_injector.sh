@@ -15,7 +15,7 @@ WATCHDOG_STATUS_FILE="${RUN_DIR}/watchdog.status.env"
 FAULT_STATUS_FILE="${RUN_DIR}/fault_injection.status.env"
 TIMEOUT_SEC="${H6B2_FAULT_INJECT_TIMEOUT_SEC:-120}"
 POLL_SEC="${H6B2_FAULT_INJECT_POLL_SEC:-1}"
-MODE="${H6B2_FAULT_INJECT_MODE:-kill_worker}"
+MODE="${H6B2_FAULT_INJECT_MODE:-${SCENARIO_INJECTOR_MODE:-kill_worker}}"
 FAULT_CLASS='none'
 FAULT_STAGE='none'
 FAULT_HINT='NONE'
@@ -23,6 +23,12 @@ FAULT_TARGET_ENDPOINT='NONE'
 FAULT_TARGET_BUCKET='NONE'
 FAULT_TARGET_OBJECT_KEY='NONE'
 FAULT_CREDENTIALS_OVERRIDE=0
+NETEM_BEHAVIOR='NONE'
+NETEM_TARGET_HOST='NONE'
+NETEM_TARGET_IP='NONE'
+NETEM_TARGET_PORT='NONE'
+NETEM_DEVICE='NONE'
+NETEM_SUPPORTED=0
 
 read_kv_file() {
   local file="$1"
@@ -34,6 +40,111 @@ read_kv_file() {
     value="${fallback}"
   fi
   printf '%s\n' "${value}"
+}
+
+parse_endpoint_host_port() {
+  local endpoint="$1"
+  python3 - "${endpoint}" <<'PY'
+import sys
+from urllib.parse import urlparse
+
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(1)
+if "://" not in raw:
+    raw = "http://" + raw
+parsed = urlparse(raw)
+host = parsed.hostname or ""
+port = parsed.port
+if not host:
+    sys.exit(1)
+if port is None:
+    port = 443 if parsed.scheme == "https" else 80
+print(host)
+print(port)
+PY
+}
+
+resolve_loopback_ipv4() {
+  local host="$1"
+  local port="$2"
+  python3 - "${host}" "${port}" <<'PY'
+import ipaddress
+import socket
+import sys
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+
+try:
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+except socket.gaierror:
+    sys.exit(1)
+
+if not infos:
+    sys.exit(1)
+
+first_ip = infos[0][4][0]
+for info in infos:
+    ip = info[4][0]
+    try:
+        if ipaddress.ip_address(ip).is_loopback:
+            print(ip)
+            sys.exit(0)
+    except ValueError:
+        continue
+
+print(first_ip)
+sys.exit(2)
+PY
+}
+
+preflight_runtime_netem() {
+  local endpoint parsed host port resolved_ip rc
+
+  FAULT_CLASS='network'
+  FAULT_STAGE='runtime'
+  FAULT_HINT='tc_netem_runtime_blackhole'
+  NETEM_BEHAVIOR='blackhole'
+  FAULT_TARGET_ENDPOINT="${H6B2_FAULT_ENDPOINT:-${S3_ENDPOINT:-http://127.0.0.1:9000}}"
+  endpoint="${FAULT_TARGET_ENDPOINT}"
+
+  if ! command -v tc >/dev/null 2>&1; then
+    reason='tc_not_available'
+    return 77
+  fi
+
+  parsed="$(parse_endpoint_host_port "${endpoint}" 2>/dev/null)" || {
+    reason="invalid_fault_endpoint:${endpoint}"
+    return 77
+  }
+  NETEM_TARGET_HOST="$(printf '%s\n' "${parsed}" | sed -n '1p')"
+  NETEM_TARGET_PORT="$(printf '%s\n' "${parsed}" | sed -n '2p')"
+  if [[ -z "${NETEM_TARGET_HOST}" || ! "${NETEM_TARGET_PORT}" =~ ^[0-9]+$ ]]; then
+    reason="invalid_fault_endpoint:${endpoint}"
+    return 77
+  fi
+
+  resolved_ip="$(resolve_loopback_ipv4 "${NETEM_TARGET_HOST}" "${NETEM_TARGET_PORT}" 2>/dev/null)"
+  rc=$?
+  case "${rc}" in
+    0)
+      NETEM_TARGET_IP="${resolved_ip}"
+      NETEM_DEVICE='lo'
+      NETEM_SUPPORTED=1
+      reason='runtime_netem_ready_for_recovery_auto'
+      return 0
+      ;;
+    2)
+      NETEM_TARGET_IP="${resolved_ip:-NONE}"
+      reason='runtime_netem_requires_loopback_s3_endpoint'
+      return 77
+      ;;
+    *)
+      reason="runtime_netem_target_resolution_failed:${NETEM_TARGET_HOST}:${NETEM_TARGET_PORT}"
+      return 77
+      ;;
+  esac
 }
 
 write_fault_status() {
@@ -58,6 +169,12 @@ FAULT_TARGET_ENDPOINT=${FAULT_TARGET_ENDPOINT}
 FAULT_TARGET_BUCKET=${FAULT_TARGET_BUCKET}
 FAULT_TARGET_OBJECT_KEY=${FAULT_TARGET_OBJECT_KEY}
 FAULT_CREDENTIALS_OVERRIDE=${FAULT_CREDENTIALS_OVERRIDE}
+NETEM_BEHAVIOR=${NETEM_BEHAVIOR}
+NETEM_TARGET_HOST=${NETEM_TARGET_HOST}
+NETEM_TARGET_IP=${NETEM_TARGET_IP}
+NETEM_TARGET_PORT=${NETEM_TARGET_PORT}
+NETEM_DEVICE=${NETEM_DEVICE}
+NETEM_SUPPORTED=${NETEM_SUPPORTED}
 UPDATED_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 EOF_STATUS
   mv "${FAULT_STATUS_FILE}.tmp" "${FAULT_STATUS_FILE}"
@@ -65,6 +182,23 @@ EOF_STATUS
 
 case "${MODE}" in
   kill_worker)
+    ;;
+  kill_write|kill_barrier|kill_close)
+    triggered=1
+    phase='CONFIGURED'
+    result='CONFIGURED'
+    reason='recovery_auto_kill_phase_scenario'
+    worker_pid=''
+    worker_alive=0
+    last_event='not_applicable'
+    watchdog_state='NOT_APPLICABLE'
+    heartbeat_line_count=0
+    FAULT_CLASS='process'
+    FAULT_STAGE='runtime'
+    FAULT_HINT="recovery_auto_${MODE}"
+    write_fault_status
+    echo "[H6B2-FAULT] configured mode=${MODE} hint=${FAULT_HINT}"
+    exit 0
     ;;
   endpoint_unreachable|bad_endpoint)
     triggered=1
@@ -137,6 +271,27 @@ case "${MODE}" in
     write_fault_status
     echo "[H6B2-FAULT] configured mode=${MODE} object_key=${FAULT_TARGET_OBJECT_KEY}"
     exit 0
+    ;;
+  runtime_netem_blackhole|runtime_network_blackhole|netem_blackhole_runtime)
+    triggered=0
+    worker_pid=''
+    worker_alive=0
+    last_event='not_applicable'
+    watchdog_state='NOT_APPLICABLE'
+    heartbeat_line_count=0
+    if preflight_runtime_netem; then
+      phase='READY'
+      result='READY'
+      write_fault_status
+      echo "[H6B2-FAULT] runtime netem ready endpoint=${FAULT_TARGET_ENDPOINT} device=${NETEM_DEVICE} target=${NETEM_TARGET_IP}:${NETEM_TARGET_PORT}"
+      exit 0
+    fi
+    rc=$?
+    phase='UNSUPPORTED'
+    result='SKIPPED'
+    write_fault_status
+    echo "[H6B2-FAULT] runtime netem skipped reason=${reason}" >&2
+    exit "${rc}"
     ;;
   *)
   triggered=0
