@@ -36,6 +36,7 @@ from longtest_common import (
 )
 
 DEFAULT_OUTPUT_ROOT = pathlib.Path('/Users/ender/Workspace/.tachyon-validation/longtests')
+DEFAULT_SHIM_READ_MISS_TIMEOUT_MS = 5_000
 DEFAULT_SHIM_SYNC_WAIT_TIMEOUT_MS = 30_000
 SHIM_WAIT_CONFIG_REPORT_NAME = 'shim_wait_config.env'
 SHM_JANITOR_PREFIXES = (
@@ -216,27 +217,72 @@ def parse_timeout_ms(raw: Any) -> Optional[int]:
     return parsed
 
 
-def resolve_shim_wait_config(env: Dict[str, str]) -> Dict[str, Any]:
-    sync_wait_timeout_ms = parse_timeout_ms(env.get('TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS'))
-    sync_wait_timeout_source = 'env'
-    if sync_wait_timeout_ms is None:
-        sync_wait_timeout_ms = DEFAULT_SHIM_SYNC_WAIT_TIMEOUT_MS
-        sync_wait_timeout_source = 'default'
-    env['TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS'] = str(sync_wait_timeout_ms)
+def resolve_effective_timeout_ms(
+    env: Dict[str, str],
+    env_name: str,
+    *,
+    default_timeout_ms: int,
+    default_source: str,
+    export_default: bool,
+) -> tuple[int, str]:
+    raw = env.get(env_name)
+    parsed = parse_timeout_ms(raw)
+    if parsed is not None:
+        return parsed, 'env'
+    source = default_source
+    if raw is not None and str(raw).strip():
+        source = f'{default_source}_invalid_env'
+    if export_default:
+        env[env_name] = str(default_timeout_ms)
+    return default_timeout_ms, source
 
-    read_miss_timeout_ms = parse_timeout_ms(env.get('TACHYON_SHIM_READ_MISS_TIMEOUT_MS'))
-    read_miss_timeout_source = 'env'
-    if read_miss_timeout_ms is None:
-        read_miss_timeout_ms = sync_wait_timeout_ms
-        read_miss_timeout_source = 'sync_wait_default'
-    env['TACHYON_SHIM_READ_MISS_TIMEOUT_MS'] = str(read_miss_timeout_ms)
+
+def make_shim_wait_timeout_warning(
+    *,
+    sync_wait_timeout_ms: int,
+    sync_wait_timeout_source: str,
+    read_miss_timeout_ms: int,
+    read_miss_timeout_source: str,
+) -> str:
+    if sync_wait_timeout_ms == read_miss_timeout_ms:
+        return ''
+    return (
+        f'sync_wait_timeout_ms={sync_wait_timeout_ms} ({sync_wait_timeout_source}) '
+        f'!= read_miss_timeout_ms={read_miss_timeout_ms} ({read_miss_timeout_source}); '
+        'READ_MISS does not inherit the LT2 sync wait unless '
+        'TACHYON_SHIM_READ_MISS_TIMEOUT_MS is set explicitly.'
+    )
+
+
+def resolve_shim_wait_config(env: Dict[str, str]) -> Dict[str, Any]:
+    sync_wait_timeout_ms, sync_wait_timeout_source = resolve_effective_timeout_ms(
+        env,
+        'TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS',
+        default_timeout_ms=DEFAULT_SHIM_SYNC_WAIT_TIMEOUT_MS,
+        default_source='lt2_default',
+        export_default=True,
+    )
+    read_miss_timeout_ms, read_miss_timeout_source = resolve_effective_timeout_ms(
+        env,
+        'TACHYON_SHIM_READ_MISS_TIMEOUT_MS',
+        default_timeout_ms=DEFAULT_SHIM_READ_MISS_TIMEOUT_MS,
+        default_source='shim_default',
+        export_default=False,
+    )
+    wait_timeouts_match = 1 if sync_wait_timeout_ms == read_miss_timeout_ms else 0
 
     return {
         'shim_sync_wait_timeout_ms': sync_wait_timeout_ms,
         'shim_sync_wait_timeout_source': sync_wait_timeout_source,
         'shim_read_miss_timeout_ms': read_miss_timeout_ms,
         'shim_read_miss_timeout_source': read_miss_timeout_source,
-        'shim_wait_timeouts_match': 1 if sync_wait_timeout_ms == read_miss_timeout_ms else 0,
+        'shim_wait_timeouts_match': wait_timeouts_match,
+        'shim_wait_timeout_warning': make_shim_wait_timeout_warning(
+            sync_wait_timeout_ms=sync_wait_timeout_ms,
+            sync_wait_timeout_source=sync_wait_timeout_source,
+            read_miss_timeout_ms=read_miss_timeout_ms,
+            read_miss_timeout_source=read_miss_timeout_source,
+        ),
     }
 
 
@@ -248,6 +294,7 @@ def write_shim_wait_config(matrix_root: pathlib.Path, config: Dict[str, Any]) ->
         'TACHYON_SHIM_READ_MISS_TIMEOUT_MS': config.get('shim_read_miss_timeout_ms'),
         'TACHYON_SHIM_READ_MISS_TIMEOUT_SOURCE': config.get('shim_read_miss_timeout_source'),
         'TACHYON_SHIM_WAIT_TIMEOUTS_MATCH': config.get('shim_wait_timeouts_match'),
+        'TACHYON_SHIM_WAIT_TIMEOUT_WARNING': config.get('shim_wait_timeout_warning'),
     })
     return path
 
@@ -468,6 +515,7 @@ def make_base_payload(
         'shim_read_miss_timeout_ms': None,
         'shim_read_miss_timeout_source': '',
         'shim_wait_timeouts_match': 0,
+        'shim_wait_timeout_warning': '',
         'shim_wait_config_report': '',
         'matrix_rc': None,
         'profile_count': 0,
@@ -505,6 +553,7 @@ def write_lt2_outputs(
         'LT2_SHIM_READ_MISS_TIMEOUT_MS': payload.get('shim_read_miss_timeout_ms'),
         'LT2_SHIM_READ_MISS_TIMEOUT_SOURCE': payload.get('shim_read_miss_timeout_source'),
         'LT2_SHIM_WAIT_TIMEOUTS_MATCH': payload.get('shim_wait_timeouts_match'),
+        'LT2_SHIM_WAIT_TIMEOUT_WARNING': payload.get('shim_wait_timeout_warning'),
         'LT2_SHIM_WAIT_CONFIG_REPORT': payload.get('shim_wait_config_report'),
     }
     if include_matrix_artifacts or payload.get('matrix_rc') is not None:
@@ -544,6 +593,7 @@ def write_lt2_outputs(
         'shim_read_miss_timeout_ms': payload.get('shim_read_miss_timeout_ms'),
         'shim_read_miss_timeout_source': payload.get('shim_read_miss_timeout_source'),
         'shim_wait_timeouts_match': payload.get('shim_wait_timeouts_match'),
+        'shim_wait_timeout_warning': payload.get('shim_wait_timeout_warning'),
         'shim_wait_config_report': payload.get('shim_wait_config_report'),
     }
     if include_matrix_artifacts:
@@ -584,6 +634,7 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- sync_wait_timeout_ms: `{payload.get('shim_sync_wait_timeout_ms')}` source=`{payload.get('shim_sync_wait_timeout_source')}`",
         f"- read_miss_timeout_ms: `{payload.get('shim_read_miss_timeout_ms')}` source=`{payload.get('shim_read_miss_timeout_source')}`",
         f"- wait_timeouts_match: `{payload.get('shim_wait_timeouts_match')}`",
+        f"- warning: `{payload.get('shim_wait_timeout_warning') or 'none'}`",
         f"- report: `{payload.get('shim_wait_config_report', '')}`",
         '',
         '## /dev/shm janitor',
