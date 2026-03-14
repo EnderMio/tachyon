@@ -29,12 +29,37 @@ LOCK_LEASE_MS_RECOVER="${H6B2PRE_LOCK_LEASE_MS_RECOVER:-1500}"
 LOCK_TIMEOUT_MS_SHIM="${H6B2PRE_LOCK_TIMEOUT_MS_SHIM:-375}"
 LOCK_LEASE_MS_SHIM="${H6B2PRE_LOCK_LEASE_MS_SHIM:-750}"
 
-PAGE_SIZE_SENSITIVITY_BYTES="${H6B2PRE_PAGE_SIZE_BYTES:-2097152}"
+LEGACY_PAGE_SIZE_SENSITIVITY_BYTES=''
+if [[ -n "${H6B2PRE_PAGE_SIZE_BYTES+x}" ]]; then
+  LEGACY_PAGE_SIZE_SENSITIVITY_BYTES="${H6B2PRE_PAGE_SIZE_BYTES}"
+fi
+PAGE_SIZE_SWEEP_RAW="${H6B2PRE_PAGE_SIZE_SWEEP_BYTES:-}"
+if [[ -z "${PAGE_SIZE_SWEEP_RAW}" ]]; then
+  if [[ -n "${LEGACY_PAGE_SIZE_SENSITIVITY_BYTES}" ]]; then
+    PAGE_SIZE_SWEEP_RAW="${LEGACY_PAGE_SIZE_SENSITIVITY_BYTES}"
+  else
+    PAGE_SIZE_SWEEP_RAW="1048576,2097152"
+  fi
+fi
+PART_SIZE_SWEEP_RAW="${H6B2PRE_PART_SIZE_SWEEP_BYTES:-12582912,16777216}"
+UPLOAD_PARALLELISM_SWEEP_RAW="${H6B2PRE_UPLOAD_PARALLELISM_SWEEP:-4,16}"
 BP_HIGH_PAGES="${H6B2PRE_BP_HIGH_PAGES:-3}"
 BP_LOW_PAGES="${H6B2PRE_BP_LOW_PAGES:-2}"
 BP_WAIT_TIMEOUT_MS="${H6B2PRE_BP_WAIT_TIMEOUT_MS:-1200}"
 RETRY_MAX="${H6B2PRE_RETRY_MAX:-4}"
 RETRY_BACKOFF_BASE_MS="${H6B2PRE_RETRY_BACKOFF_BASE_MS:-10}"
+
+DEFAULT_PAGE_SIZE_BYTES="${TACHYON_PAGE_SIZE:-4194304}"
+DEFAULT_PART_SIZE_BYTES_RAW="${TACHYON_S3_MULTIPART_PART_SIZE_BYTES:-}"
+DEFAULT_UPLOAD_PARALLELISM_RAW="${TACHYON_UPLOAD_PARALLELISM:-}"
+DEFAULT_BACKGROUND_FLUSH_MIN_THREADS="${TACHYON_BACKGROUND_FLUSH_MIN_THREADS:-10}"
+DEFAULT_BACKGROUND_FLUSH_MAX_THREADS="${TACHYON_BACKGROUND_FLUSH_MAX_THREADS:-16}"
+S3_MULTIPART_MIN_PART_SIZE_BYTES=$((5 * 1024 * 1024))
+S3_MULTIPART_PREFERRED_PART_SIZE_BYTES=$((8 * 1024 * 1024))
+RUNTIME_KNOB_HELPER="tests/scripts/collect_h6b2_runtime_knobs.py"
+HOST_HARDWARE_THREADS=0
+DEFAULT_PART_SIZE_BYTES=0
+DEFAULT_UPLOAD_PARALLELISM=0
 
 PREFIX_BASE="${H6B2PRE_PREFIX_BASE:-/tmp/h6b2pre}"
 GIT_STATUS_PRE_OUT="${PREFIX_BASE}_git_status_pre.out"
@@ -52,6 +77,9 @@ GIT_STATUS_POST_OUT="${PREFIX_BASE}_git_status_post.out"
 DIFF_NAME_POST_OUT="${PREFIX_BASE}_diff_name_post.out"
 
 LANE_IDS=()
+PAGE_SIZE_SWEEP_VALUES=()
+PART_SIZE_SWEEP_VALUES=()
+UPLOAD_PARALLELISM_SWEEP_VALUES=()
 
 LANE_TARGETS=()
 LANE_RUN_IDS=()
@@ -60,6 +88,7 @@ LANE_WINDOW_OUTS=()
 LANE_DECISION_OUTS=()
 LANE_METRICS_OUTS=()
 LANE_STATUS_OUTS=()
+LANE_RUNTIME_KNOB_EVIDENCE_OUTS=()
 LANE_RUN_DIRS=()
 LANE_PIDS=()
 LANE_RCS=()
@@ -75,6 +104,24 @@ LANE_RETRY_RUNTIME_MARKER_COUNTS=()
 LANE_RETRY_RUNTIME_SOURCES=()
 LANE_RETRY_RUNTIME_RETRY_MAXS=()
 LANE_RETRY_RUNTIME_BACKOFF_BASE_MSS=()
+LANE_RUNTIME_KNOB_REQUIRED_FLAGS=()
+LANE_RUNTIME_KNOB_EVIDENCE_OKS=()
+LANE_RUNTIME_KNOB_EVIDENCE_SOURCES=()
+LANE_RUNTIME_KNOB_MARKER_COUNTS=()
+LANE_RUNTIME_KNOB_DECISIONS=()
+LANE_EXPECTED_PAGE_SIZE_BYTES=()
+LANE_EXPECTED_PART_SIZE_BYTES=()
+LANE_EXPECTED_UPLOAD_PARALLELISMS=()
+LANE_EFFECTIVE_PAGE_SIZE_BYTES=()
+LANE_EFFECTIVE_PAGE_SIZE_SOURCES=()
+LANE_EFFECTIVE_PAGE_SIZE_MARKER_COUNTS=()
+LANE_EFFECTIVE_PART_SIZE_BYTES=()
+LANE_EFFECTIVE_PART_SIZE_SOURCES=()
+LANE_EFFECTIVE_PART_SIZE_MARKER_COUNTS=()
+LANE_EFFECTIVE_UPLOAD_PARALLELISMS=()
+LANE_EFFECTIVE_UPLOAD_PARALLELISM_SOURCES=()
+LANE_EFFECTIVE_UPLOAD_PARALLELISM_MARKER_COUNTS=()
+LANE_RUNTIME_KNOB_OKS=()
 
 PREFLIGHT_ENV_BLOCKED=0
 PREFLIGHT_BLOCKER_COUNT=0
@@ -96,10 +143,16 @@ require_cmd cut
 require_cmd df
 require_cmd git
 require_cmd grep
+require_cmd python3
 require_cmd sed
 require_cmd sort
 require_cmd timeout
 require_cmd wc
+
+if [[ ! -r "${RUNTIME_KNOB_HELPER}" ]]; then
+  echo "[H6B2PRE] ERROR: runtime knob helper not readable: ${RUNTIME_KNOB_HELPER}" >&2
+  exit 1
+fi
 
 if ! [[ "${TARGET_SEC}" =~ ^[0-9]+$ ]] || (( TARGET_SEC <= 0 )); then
   echo "[H6B2PRE] ERROR: H6B2PRE_TARGET_SEC must be a positive integer." >&2
@@ -121,7 +174,19 @@ require_positive_integer "H6B2PRE_LOCK_TIMEOUT_MS_RECOVER" "${LOCK_TIMEOUT_MS_RE
 require_positive_integer "H6B2PRE_LOCK_LEASE_MS_RECOVER" "${LOCK_LEASE_MS_RECOVER}"
 require_positive_integer "H6B2PRE_LOCK_TIMEOUT_MS_SHIM" "${LOCK_TIMEOUT_MS_SHIM}"
 require_positive_integer "H6B2PRE_LOCK_LEASE_MS_SHIM" "${LOCK_LEASE_MS_SHIM}"
-require_positive_integer "H6B2PRE_PAGE_SIZE_BYTES" "${PAGE_SIZE_SENSITIVITY_BYTES}"
+require_positive_integer "TACHYON_PAGE_SIZE" "${DEFAULT_PAGE_SIZE_BYTES}"
+if [[ -n "${DEFAULT_PART_SIZE_BYTES_RAW}" ]]; then
+  require_positive_integer "TACHYON_S3_MULTIPART_PART_SIZE_BYTES" "${DEFAULT_PART_SIZE_BYTES_RAW}"
+  if (( DEFAULT_PART_SIZE_BYTES_RAW < S3_MULTIPART_MIN_PART_SIZE_BYTES )); then
+    echo "[H6B2PRE] ERROR: TACHYON_S3_MULTIPART_PART_SIZE_BYTES must be >= ${S3_MULTIPART_MIN_PART_SIZE_BYTES}." >&2
+    exit 1
+  fi
+fi
+if [[ -n "${DEFAULT_UPLOAD_PARALLELISM_RAW}" ]]; then
+  require_positive_integer "TACHYON_UPLOAD_PARALLELISM" "${DEFAULT_UPLOAD_PARALLELISM_RAW}"
+fi
+require_positive_integer "TACHYON_BACKGROUND_FLUSH_MIN_THREADS" "${DEFAULT_BACKGROUND_FLUSH_MIN_THREADS}"
+require_positive_integer "TACHYON_BACKGROUND_FLUSH_MAX_THREADS" "${DEFAULT_BACKGROUND_FLUSH_MAX_THREADS}"
 require_positive_integer "H6B2PRE_BP_HIGH_PAGES" "${BP_HIGH_PAGES}"
 require_positive_integer "H6B2PRE_BP_LOW_PAGES" "${BP_LOW_PAGES}"
 require_positive_integer "H6B2PRE_BP_WAIT_TIMEOUT_MS" "${BP_WAIT_TIMEOUT_MS}"
@@ -132,8 +197,212 @@ if (( BP_HIGH_PAGES <= BP_LOW_PAGES )); then
   echo "[H6B2PRE] ERROR: H6B2PRE_BP_HIGH_PAGES must be greater than H6B2PRE_BP_LOW_PAGES." >&2
   exit 1
 fi
+if (( DEFAULT_BACKGROUND_FLUSH_MAX_THREADS < DEFAULT_BACKGROUND_FLUSH_MIN_THREADS )); then
+  echo "[H6B2PRE] ERROR: TACHYON_BACKGROUND_FLUSH_MAX_THREADS must be >= TACHYON_BACKGROUND_FLUSH_MIN_THREADS." >&2
+  exit 1
+fi
+
+append_csv_positive_integers() {
+  local raw="$1"
+  local dest_name="$2"
+  local label="$3"
+  local cleaned token
+  local -a tokens=()
+  local IFS=','
+
+  if [[ -z "${raw//[[:space:],]/}" ]]; then
+    echo "[H6B2PRE] ERROR: ${label} must contain at least one positive integer." >&2
+    exit 1
+  fi
+
+  read -r -a tokens <<< "${raw}"
+  if (( ${#tokens[@]} == 0 )); then
+    echo "[H6B2PRE] ERROR: ${label} must contain at least one positive integer." >&2
+    exit 1
+  fi
+
+  for token in "${tokens[@]}"; do
+    cleaned="$(printf '%s' "${token}" | tr -d '[:space:]')"
+    require_positive_integer "${label}" "${cleaned}"
+    eval "${dest_name}+=(\"${cleaned}\")"
+  done
+}
+
+validate_min_part_size_values() {
+  local label="$1"
+  shift
+  local value
+  for value in "$@"; do
+    if (( value < S3_MULTIPART_MIN_PART_SIZE_BYTES )); then
+      echo "[H6B2PRE] ERROR: ${label} values must be >= ${S3_MULTIPART_MIN_PART_SIZE_BYTES}." >&2
+      exit 1
+    fi
+  done
+}
+
+detect_hardware_threads() {
+  local value
+  value="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 0)"
+  if [[ "${value}" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "${value}"
+  else
+    printf '0\n'
+  fi
+}
+
+compute_effective_part_size_bytes() {
+  local page_size="$1"
+  local part_size aligned_preferred
+  require_positive_integer "page_size" "${page_size}"
+  part_size="${page_size}"
+  if (( part_size < S3_MULTIPART_MIN_PART_SIZE_BYTES )); then
+    part_size="${S3_MULTIPART_MIN_PART_SIZE_BYTES}"
+  fi
+  if (( part_size < S3_MULTIPART_PREFERRED_PART_SIZE_BYTES )); then
+    aligned_preferred=$(( ((S3_MULTIPART_PREFERRED_PART_SIZE_BYTES + page_size - 1) / page_size) * page_size ))
+    if (( aligned_preferred > part_size )); then
+      part_size="${aligned_preferred}"
+    fi
+  fi
+  if (( part_size < S3_MULTIPART_MIN_PART_SIZE_BYTES )); then
+    part_size="${S3_MULTIPART_MIN_PART_SIZE_BYTES}"
+  fi
+  printf '%s\n' "${part_size}"
+}
+
+compute_default_upload_parallelism() {
+  local hardware_threads="$1"
+  local min_threads="$2"
+  local max_threads="$3"
+  local derived
+  require_positive_integer "background_flush_min_threads" "${min_threads}"
+  require_positive_integer "background_flush_max_threads" "${max_threads}"
+  if (( hardware_threads > 0 )); then
+    derived=$(( hardware_threads / 2 ))
+  else
+    derived="${min_threads}"
+  fi
+  if (( derived < min_threads )); then
+    derived="${min_threads}"
+  fi
+  if (( derived > max_threads )); then
+    derived="${max_threads}"
+  fi
+  printf '%s\n' "${derived}"
+}
+
+baseline_part_size_bytes() {
+  local page_size="$1"
+  if [[ -n "${DEFAULT_PART_SIZE_BYTES_RAW}" ]]; then
+    printf '%s\n' "${DEFAULT_PART_SIZE_BYTES_RAW}"
+  else
+    compute_effective_part_size_bytes "${page_size}"
+  fi
+}
+
+baseline_upload_parallelism() {
+  if [[ -n "${DEFAULT_UPLOAD_PARALLELISM_RAW}" ]]; then
+    printf '%s\n' "${DEFAULT_UPLOAD_PARALLELISM_RAW}"
+  else
+    compute_default_upload_parallelism "${HOST_HARDWARE_THREADS}" "${DEFAULT_BACKGROUND_FLUSH_MIN_THREADS}" "${DEFAULT_BACKGROUND_FLUSH_MAX_THREADS}"
+  fi
+}
+
+append_csv_positive_integers "${PAGE_SIZE_SWEEP_RAW}" PAGE_SIZE_SWEEP_VALUES "H6B2PRE_PAGE_SIZE_SWEEP_BYTES"
+append_csv_positive_integers "${PART_SIZE_SWEEP_RAW}" PART_SIZE_SWEEP_VALUES "H6B2PRE_PART_SIZE_SWEEP_BYTES"
+append_csv_positive_integers "${UPLOAD_PARALLELISM_SWEEP_RAW}" UPLOAD_PARALLELISM_SWEEP_VALUES "H6B2PRE_UPLOAD_PARALLELISM_SWEEP"
+validate_min_part_size_values "H6B2PRE_PART_SIZE_SWEEP_BYTES" "${PART_SIZE_SWEEP_VALUES[@]}"
+
+HOST_HARDWARE_THREADS="$(detect_hardware_threads)"
+DEFAULT_PART_SIZE_BYTES="$(baseline_part_size_bytes "${DEFAULT_PAGE_SIZE_BYTES}")"
+DEFAULT_UPLOAD_PARALLELISM="$(baseline_upload_parallelism)"
+
+lane_expected_page_size_bytes() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    page_size_*)
+      printf '%s\n' "${lane_id#page_size_}"
+      ;;
+    *)
+      printf '%s\n' "${DEFAULT_PAGE_SIZE_BYTES}"
+      ;;
+  esac
+}
+
+lane_expected_part_size_bytes() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    part_size_*)
+      printf '%s\n' "${lane_id#part_size_}"
+      ;;
+    *)
+      if [[ -n "${DEFAULT_PART_SIZE_BYTES_RAW}" ]]; then
+        printf '%s\n' "${DEFAULT_PART_SIZE_BYTES_RAW}"
+      else
+        compute_effective_part_size_bytes "$(lane_expected_page_size_bytes "${lane_id}")"
+      fi
+      ;;
+  esac
+}
+
+lane_expected_upload_parallelism() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    upload_parallelism_*)
+      printf '%s\n' "${lane_id#upload_parallelism_}"
+      ;;
+    *)
+      printf '%s\n' "${DEFAULT_UPLOAD_PARALLELISM}"
+      ;;
+  esac
+}
+
+lane_expected_part_size_source() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    part_size_*)
+      printf '%s\n' "env"
+      ;;
+    *)
+      if [[ -n "${DEFAULT_PART_SIZE_BYTES_RAW}" ]]; then
+        printf '%s\n' "env"
+      else
+        printf '%s\n' "derived"
+      fi
+      ;;
+  esac
+}
+
+lane_expected_upload_parallelism_source() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    upload_parallelism_*)
+      printf '%s\n' "env"
+      ;;
+    *)
+      if [[ -n "${DEFAULT_UPLOAD_PARALLELISM_RAW}" ]]; then
+        printf '%s\n' "env"
+      else
+        printf '%s\n' "derived"
+      fi
+      ;;
+  esac
+}
+
+lane_requires_runtime_knob_check() {
+  local lane_id="$1"
+  case "${lane_id}" in
+    baseline|page_size_*|part_size_*|upload_parallelism_*)
+      printf '1\n'
+      ;;
+    *)
+      printf '0\n'
+      ;;
+  esac
+}
 
 set_lane_ids() {
+  local value
   case "${LANE_SET}" in
     h6b2_pre_default)
       LANE_IDS=(
@@ -144,9 +413,17 @@ set_lane_ids() {
       )
       ;;
     v2_ch8)
-      LANE_IDS=(
-        "baseline"
-        "page_size_sensitivity"
+      LANE_IDS=("baseline")
+      for value in "${PAGE_SIZE_SWEEP_VALUES[@]}"; do
+        LANE_IDS+=("page_size_${value}")
+      done
+      for value in "${PART_SIZE_SWEEP_VALUES[@]}"; do
+        LANE_IDS+=("part_size_${value}")
+      done
+      for value in "${UPLOAD_PARALLELISM_SWEEP_VALUES[@]}"; do
+        LANE_IDS+=("upload_parallelism_${value}")
+      done
+      LANE_IDS+=(
         "backpressure_sensitivity"
         "retry_sensitivity"
       )
@@ -190,8 +467,14 @@ lane_overrides() {
     lock_sensitivity)
       printf '%s\n' "TACHYON_LOCK_TIMEOUT_MS_WORKER=${LOCK_TIMEOUT_MS_WORKER},TACHYON_LOCK_LEASE_MS_WORKER=${LOCK_LEASE_MS_WORKER},TACHYON_LOCK_TIMEOUT_MS_RECOVER=${LOCK_TIMEOUT_MS_RECOVER},TACHYON_LOCK_LEASE_MS_RECOVER=${LOCK_LEASE_MS_RECOVER},TACHYON_LOCK_TIMEOUT_MS_SHIM=${LOCK_TIMEOUT_MS_SHIM},TACHYON_LOCK_LEASE_MS_SHIM=${LOCK_LEASE_MS_SHIM}"
       ;;
-    page_size_sensitivity)
-      printf '%s\n' "TACHYON_PAGE_SIZE=${PAGE_SIZE_SENSITIVITY_BYTES}"
+    page_size_*)
+      printf '%s\n' "TACHYON_PAGE_SIZE=${lane_id#page_size_}"
+      ;;
+    part_size_*)
+      printf '%s\n' "TACHYON_S3_MULTIPART_PART_SIZE_BYTES=${lane_id#part_size_}"
+      ;;
+    upload_parallelism_*)
+      printf '%s\n' "TACHYON_UPLOAD_PARALLELISM=${lane_id#upload_parallelism_}"
       ;;
     backpressure_sensitivity)
       printf '%s\n' "TACHYON_BP_HIGH_PAGES=${BP_HIGH_PAGES},TACHYON_BP_LOW_PAGES=${BP_LOW_PAGES},TACHYON_BP_WAIT_TIMEOUT_MS=${BP_WAIT_TIMEOUT_MS}"
@@ -214,8 +497,14 @@ lane_dimension() {
     lock_sensitivity)
       printf '%s\n' "lock"
       ;;
-    page_size_sensitivity)
+    page_size_*)
       printf '%s\n' "page_size"
+      ;;
+    part_size_*)
+      printf '%s\n' "part_size"
+      ;;
+    upload_parallelism_*)
+      printf '%s\n' "upload_parallelism"
       ;;
     backpressure_sensitivity)
       printf '%s\n' "backpressure"
@@ -231,6 +520,7 @@ lane_dimension() {
 
 lane_variant() {
   local lane_id="$1"
+  local value
   case "${lane_id}" in
     baseline)
       printf '%s\n' "default"
@@ -238,8 +528,17 @@ lane_variant() {
     lock_sensitivity)
       printf '%s\n' "worker_timeout_ms=${LOCK_TIMEOUT_MS_WORKER};worker_lease_ms=${LOCK_LEASE_MS_WORKER};recover_timeout_ms=${LOCK_TIMEOUT_MS_RECOVER};recover_lease_ms=${LOCK_LEASE_MS_RECOVER};shim_timeout_ms=${LOCK_TIMEOUT_MS_SHIM};shim_lease_ms=${LOCK_LEASE_MS_SHIM}"
       ;;
-    page_size_sensitivity)
-      printf '%s\n' "page_size_bytes=${PAGE_SIZE_SENSITIVITY_BYTES}"
+    page_size_*)
+      value="${lane_id#page_size_}"
+      printf '%s\n' "page_size_bytes=${value};effective_part_size_bytes=$(compute_effective_part_size_bytes "${value}")"
+      ;;
+    part_size_*)
+      value="${lane_id#part_size_}"
+      printf '%s\n' "multipart_part_size_bytes=${value};page_size_bytes=${DEFAULT_PAGE_SIZE_BYTES}"
+      ;;
+    upload_parallelism_*)
+      value="${lane_id#upload_parallelism_}"
+      printf '%s\n' "upload_parallelism=${value}"
       ;;
     backpressure_sensitivity)
       printf '%s\n' "high_pages=${BP_HIGH_PAGES};low_pages=${BP_LOW_PAGES};wait_timeout_ms=${BP_WAIT_TIMEOUT_MS}"
@@ -262,8 +561,14 @@ lane_purpose() {
     lock_sensitivity)
       printf '%s\n' "exercise_lock_timeout_and_lease_env_surface"
       ;;
-    page_size_sensitivity)
-      printf '%s\n' "exercise_page_size_env_surface_for_chapter8"
+    page_size_*)
+      printf '%s\n' "sweep_page_size_with_runtime_page_and_part_evidence"
+      ;;
+    part_size_*)
+      printf '%s\n' "sweep_multipart_part_size_with_runtime_config_evidence"
+      ;;
+    upload_parallelism_*)
+      printf '%s\n' "sweep_worker_upload_parallelism_via_runtime_config_env"
       ;;
     backpressure_sensitivity)
       printf '%s\n' "exercise_shim_backpressure_env_surface"
@@ -317,7 +622,7 @@ lane_retry_expected_max() {
   local lane_id="$1"
   case "${lane_id}" in
     retry_sensitivity)
-      printf '%s\n' "4"
+      printf '%s\n' "${RETRY_MAX}"
       ;;
     *)
       printf '%s\n' "0"
@@ -329,7 +634,7 @@ lane_retry_expected_backoff_base_ms() {
   local lane_id="$1"
   case "${lane_id}" in
     retry_sensitivity)
-      printf '%s\n' "10"
+      printf '%s\n' "${RETRY_BACKOFF_BASE_MS}"
       ;;
     *)
       printf '%s\n' "0"
@@ -470,7 +775,8 @@ write_lane_plan() {
 }
 
 prepare_lane_metadata() {
-  local idx lane_id run_id shm_name prefix
+  local idx lane_id run_id shm_name prefix runtime_knob_required
+  local expected_page_size expected_part_size expected_upload_parallelism
   : > "${LANE_INVENTORY_OUT}"
   echo "matrix_run_id=${MATRIX_RUN_ID}" >> "${LANE_INVENTORY_OUT}"
   echo "lane_set=${LANE_SET}" >> "${LANE_INVENTORY_OUT}"
@@ -488,6 +794,7 @@ prepare_lane_metadata() {
     LANE_DECISION_OUTS[$idx]="${prefix}_decision.out"
     LANE_METRICS_OUTS[$idx]="${prefix}_metrics.out"
     LANE_STATUS_OUTS[$idx]="${prefix}_status.out"
+    LANE_RUNTIME_KNOB_EVIDENCE_OUTS[$idx]="${prefix}_runtime_knobs.out"
     LANE_RUN_DIRS[$idx]="${LOG_ROOT}/${run_id}"
     LANE_PIDS[$idx]=""
     LANE_RCS[$idx]="NA"
@@ -503,6 +810,34 @@ prepare_lane_metadata() {
     LANE_RETRY_RUNTIME_SOURCES[$idx]="N/A"
     LANE_RETRY_RUNTIME_RETRY_MAXS[$idx]="N/A"
     LANE_RETRY_RUNTIME_BACKOFF_BASE_MSS[$idx]="N/A"
+    runtime_knob_required="$(lane_requires_runtime_knob_check "${lane_id}")"
+    expected_page_size="$(lane_expected_page_size_bytes "${lane_id}")"
+    expected_part_size="$(lane_expected_part_size_bytes "${lane_id}")"
+    expected_upload_parallelism="$(lane_expected_upload_parallelism "${lane_id}")"
+    LANE_RUNTIME_KNOB_REQUIRED_FLAGS[$idx]="${runtime_knob_required}"
+    if [[ "${runtime_knob_required}" == "1" ]]; then
+      LANE_RUNTIME_KNOB_EVIDENCE_OKS[$idx]=0
+      LANE_RUNTIME_KNOB_DECISIONS[$idx]="PENDING"
+      LANE_RUNTIME_KNOB_OKS[$idx]=0
+    else
+      LANE_RUNTIME_KNOB_EVIDENCE_OKS[$idx]="N/A"
+      LANE_RUNTIME_KNOB_DECISIONS[$idx]="SKIPPED_NOT_REQUIRED"
+      LANE_RUNTIME_KNOB_OKS[$idx]="N/A"
+    fi
+    LANE_RUNTIME_KNOB_EVIDENCE_SOURCES[$idx]="N/A"
+    LANE_RUNTIME_KNOB_MARKER_COUNTS[$idx]=0
+    LANE_EXPECTED_PAGE_SIZE_BYTES[$idx]="${expected_page_size}"
+    LANE_EXPECTED_PART_SIZE_BYTES[$idx]="${expected_part_size}"
+    LANE_EXPECTED_UPLOAD_PARALLELISMS[$idx]="${expected_upload_parallelism}"
+    LANE_EFFECTIVE_PAGE_SIZE_BYTES[$idx]="N/A"
+    LANE_EFFECTIVE_PAGE_SIZE_SOURCES[$idx]="N/A"
+    LANE_EFFECTIVE_PAGE_SIZE_MARKER_COUNTS[$idx]=0
+    LANE_EFFECTIVE_PART_SIZE_BYTES[$idx]="N/A"
+    LANE_EFFECTIVE_PART_SIZE_SOURCES[$idx]="N/A"
+    LANE_EFFECTIVE_PART_SIZE_MARKER_COUNTS[$idx]=0
+    LANE_EFFECTIVE_UPLOAD_PARALLELISMS[$idx]="N/A"
+    LANE_EFFECTIVE_UPLOAD_PARALLELISM_SOURCES[$idx]="N/A"
+    LANE_EFFECTIVE_UPLOAD_PARALLELISM_MARKER_COUNTS[$idx]=0
 
     {
       echo "lane_id=${lane_id}"
@@ -518,6 +853,12 @@ prepare_lane_metadata() {
       echo "behavioral_probe_deferred_to=$(lane_behavioral_probe_deferred_to "${lane_id}")"
       echo "retry_expected_max=$(lane_retry_expected_max "${lane_id}")"
       echo "retry_expected_backoff_base_ms=$(lane_retry_expected_backoff_base_ms "${lane_id}")"
+      echo "runtime_knob_required=${runtime_knob_required}"
+      echo "expected_page_size_bytes=${expected_page_size}"
+      echo "expected_part_size_bytes=${expected_part_size}"
+      echo "expected_part_size_source=$(lane_expected_part_size_source "${lane_id}")"
+      echo "expected_upload_parallelism=${expected_upload_parallelism}"
+      echo "expected_upload_parallelism_source=$(lane_expected_upload_parallelism_source "${lane_id}")"
       echo "artifact_prefix=${prefix}"
       echo
     } >> "${LANE_INVENTORY_OUT}"
@@ -533,7 +874,7 @@ launch_lane() {
   window_out="${LANE_WINDOW_OUTS[$idx]}"
   overrides="$(lane_overrides "${lane_id}")"
 
-  rm -f "${window_out}" "${LANE_DECISION_OUTS[$idx]}" "${LANE_METRICS_OUTS[$idx]}" "${LANE_STATUS_OUTS[$idx]}"
+  rm -f "${window_out}" "${LANE_DECISION_OUTS[$idx]}" "${LANE_METRICS_OUTS[$idx]}" "${LANE_STATUS_OUTS[$idx]}" "${LANE_RUNTIME_KNOB_EVIDENCE_OUTS[$idx]}"
   if [[ "${overrides}" == "NONE" ]]; then
     env \
       H6B2_RUN_ID="${run_id}" \
@@ -561,9 +902,19 @@ launch_lane() {
 
 write_placeholder_lane_artifacts() {
   local idx="$1"
-  local lane_id reason
+  local lane_id reason runtime_knob_required runtime_knob_evidence_ok runtime_knob_decision runtime_knob_ok
   lane_id="${LANE_IDS[$idx]}"
   reason="$2"
+  runtime_knob_required="${LANE_RUNTIME_KNOB_REQUIRED_FLAGS[$idx]}"
+  if [[ "${runtime_knob_required}" == "1" ]]; then
+    runtime_knob_evidence_ok=0
+    runtime_knob_decision="BLOCKED_ENV"
+    runtime_knob_ok=0
+  else
+    runtime_knob_evidence_ok="N/A"
+    runtime_knob_decision="SKIPPED_NOT_REQUIRED"
+    runtime_knob_ok="N/A"
+  fi
   cat > "${LANE_DECISION_OUTS[$idx]}" <<EOF_DECISION
 lane=${lane_id}
 run_id=${LANE_RUN_IDS[$idx]}
@@ -600,7 +951,47 @@ retry_runtime_marker_count=0
 retry_runtime_source=N/A
 retry_runtime_retry_max=N/A
 retry_runtime_backoff_base_ms=N/A
+runtime_knob_required=${runtime_knob_required}
+runtime_knob_evidence_ok=${runtime_knob_evidence_ok}
+runtime_knob_evidence_source=N/A
+runtime_knob_evidence_marker_count=0
+runtime_knob_decision=${runtime_knob_decision}
+runtime_knob_ok=${runtime_knob_ok}
+expected_page_size_bytes=${LANE_EXPECTED_PAGE_SIZE_BYTES[$idx]}
+expected_part_size_bytes=${LANE_EXPECTED_PART_SIZE_BYTES[$idx]}
+expected_upload_parallelism=${LANE_EXPECTED_UPLOAD_PARALLELISMS[$idx]}
+effective_page_size_bytes=N/A
+effective_page_size_source=N/A
+effective_page_size_marker_count=0
+effective_part_size_bytes=N/A
+effective_part_size_source=N/A
+effective_part_size_marker_count=0
+effective_upload_parallelism=N/A
+effective_upload_parallelism_source=N/A
+effective_upload_parallelism_marker_count=0
 EOF_METRICS
+  cat > "${LANE_RUNTIME_KNOB_EVIDENCE_OUTS[$idx]}" <<EOF_RUNTIME
+lane=${lane_id}
+run_id=${LANE_RUN_IDS[$idx]}
+runtime_knob_required=${runtime_knob_required}
+runtime_knob_evidence_ok=${runtime_knob_evidence_ok}
+runtime_knob_evidence_source=N/A
+runtime_knob_evidence_marker_count=0
+runtime_knob_decision=${runtime_knob_decision}
+runtime_knob_ok=${runtime_knob_ok}
+expected_page_size_bytes=${LANE_EXPECTED_PAGE_SIZE_BYTES[$idx]}
+expected_part_size_bytes=${LANE_EXPECTED_PART_SIZE_BYTES[$idx]}
+expected_upload_parallelism=${LANE_EXPECTED_UPLOAD_PARALLELISMS[$idx]}
+effective_page_size_bytes=N/A
+effective_page_size_source=N/A
+effective_page_size_marker_count=0
+effective_part_size_bytes=N/A
+effective_part_size_source=N/A
+effective_part_size_marker_count=0
+effective_upload_parallelism=N/A
+effective_upload_parallelism_source=N/A
+effective_upload_parallelism_marker_count=0
+EOF_RUNTIME
   cat > "${LANE_WINDOW_OUTS[$idx]}" <<EOF_WINDOW
 [H6B2PRE] lane=${lane_id} skipped due to preflight BLOCKED_ENV reason=${reason}
 EOF_WINDOW
@@ -621,16 +1012,27 @@ EOF_WINDOW
   LANE_RETRY_RUNTIME_SOURCES[$idx]="N/A"
   LANE_RETRY_RUNTIME_RETRY_MAXS[$idx]="N/A"
   LANE_RETRY_RUNTIME_BACKOFF_BASE_MSS[$idx]="N/A"
+  LANE_RUNTIME_KNOB_EVIDENCE_OKS[$idx]="${runtime_knob_evidence_ok}"
+  LANE_RUNTIME_KNOB_EVIDENCE_SOURCES[$idx]="N/A"
+  LANE_RUNTIME_KNOB_MARKER_COUNTS[$idx]=0
+  LANE_RUNTIME_KNOB_DECISIONS[$idx]="${runtime_knob_decision}"
+  LANE_RUNTIME_KNOB_OKS[$idx]="${runtime_knob_ok}"
 }
 
 collect_lane_result() {
   local idx="$1"
   local lane_id decision_file status_file run_dir rc rec lock_count bench_count timeout_count blocker_count support_note validation_mode
   local lane_dimension_value lane_variant_value lane_env_overrides
-  local window_ok final_success nonzero_gate_hit common_lane_ok
+  local window_ok final_success nonzero_gate_hit common_lane_ok runtime_knob_gate_ok
   local retry_runtime_ok retry_marker_count retry_runtime_source retry_runtime_retry_max retry_runtime_backoff_base_ms
   local expected_retry_max expected_backoff_base_ms runtime_line
-  local -a health_logs
+  local runtime_knob_required runtime_knob_evidence_ok runtime_knob_evidence_source runtime_knob_marker_count runtime_knob_decision runtime_knob_ok
+  local expected_page_size expected_part_size expected_upload_parallelism
+  local effective_page_size effective_page_size_source effective_page_size_marker_count
+  local effective_part_size effective_part_size_source effective_part_size_marker_count
+  local effective_upload_parallelism effective_upload_parallelism_source effective_upload_parallelism_marker_count
+  local runtime_knob_helper_out worker_log shm_path
+  local -a health_logs runtime_knob_mismatches
 
   lane_id="${LANE_IDS[$idx]}"
   run_dir="${LANE_RUN_DIRS[$idx]}"
@@ -647,6 +1049,24 @@ collect_lane_result() {
   retry_runtime_source="N/A"
   retry_runtime_retry_max="N/A"
   retry_runtime_backoff_base_ms="N/A"
+  runtime_knob_required="${LANE_RUNTIME_KNOB_REQUIRED_FLAGS[$idx]}"
+  runtime_knob_evidence_ok="N/A"
+  runtime_knob_evidence_source="N/A"
+  runtime_knob_marker_count=0
+  runtime_knob_decision="SKIPPED_NOT_REQUIRED"
+  runtime_knob_ok="N/A"
+  expected_page_size="${LANE_EXPECTED_PAGE_SIZE_BYTES[$idx]}"
+  expected_part_size="${LANE_EXPECTED_PART_SIZE_BYTES[$idx]}"
+  expected_upload_parallelism="${LANE_EXPECTED_UPLOAD_PARALLELISMS[$idx]}"
+  effective_page_size="N/A"
+  effective_page_size_source="N/A"
+  effective_page_size_marker_count=0
+  effective_part_size="N/A"
+  effective_part_size_source="N/A"
+  effective_part_size_marker_count=0
+  effective_upload_parallelism="N/A"
+  effective_upload_parallelism_source="N/A"
+  effective_upload_parallelism_marker_count=0
 
   if [[ -r "${run_dir}/trace.log" ]]; then
     cp "${run_dir}/trace.log" "${LANE_WINDOW_OUTS[$idx]}"
@@ -685,6 +1105,76 @@ EOF_STATUS
   final_success="$(num_or_zero "$(read_val "${LANE_DECISION_OUTS[$idx]}" "H6B2_FINAL_SUCCESS_ROUND" "0")")"
   nonzero_gate_hit="$(num_or_zero "$(read_val "${LANE_DECISION_OUTS[$idx]}" "H6B2_NONZERO_GATE_HIT" "0")")"
 
+  if [[ "${runtime_knob_required}" == "1" ]]; then
+    runtime_knob_evidence_ok=0
+    runtime_knob_decision="BLOCKED_MISSING_EVIDENCE"
+    runtime_knob_ok=0
+    worker_log="${run_dir}/single_session_worker.log"
+    shm_path="/dev/shm/${LANE_SHM_NAMES[$idx]}"
+    runtime_knob_helper_out="${LANE_RUNTIME_KNOB_EVIDENCE_OUTS[$idx]}.tmp"
+    rm -f "${runtime_knob_helper_out}"
+    if python3 "${RUNTIME_KNOB_HELPER}" --worker-log "${worker_log}" --shm-path "${shm_path}" > "${runtime_knob_helper_out}" 2>/dev/null; then
+      runtime_knob_evidence_ok="$(read_val "${runtime_knob_helper_out}" "runtime_knob_evidence_ok" "0")"
+      runtime_knob_evidence_source="$(read_val "${runtime_knob_helper_out}" "runtime_knob_evidence_source" "N/A")"
+      runtime_knob_marker_count="$(num_or_zero "$(read_val "${runtime_knob_helper_out}" "runtime_knob_evidence_marker_count" "0")")"
+      effective_page_size="$(read_val "${runtime_knob_helper_out}" "effective_page_size_bytes" "N/A")"
+      effective_page_size_source="$(read_val "${runtime_knob_helper_out}" "effective_page_size_source" "N/A")"
+      effective_page_size_marker_count="$(num_or_zero "$(read_val "${runtime_knob_helper_out}" "effective_page_size_marker_count" "0")")"
+      effective_part_size="$(read_val "${runtime_knob_helper_out}" "effective_part_size_bytes" "N/A")"
+      effective_part_size_source="$(read_val "${runtime_knob_helper_out}" "effective_part_size_source" "N/A")"
+      effective_part_size_marker_count="$(num_or_zero "$(read_val "${runtime_knob_helper_out}" "effective_part_size_marker_count" "0")")"
+      effective_upload_parallelism="$(read_val "${runtime_knob_helper_out}" "effective_upload_parallelism" "N/A")"
+      effective_upload_parallelism_source="$(read_val "${runtime_knob_helper_out}" "effective_upload_parallelism_source" "N/A")"
+      effective_upload_parallelism_marker_count="$(num_or_zero "$(read_val "${runtime_knob_helper_out}" "effective_upload_parallelism_marker_count" "0")")"
+    fi
+    rm -f "${runtime_knob_helper_out}"
+
+    runtime_knob_mismatches=()
+    if [[ "${effective_page_size}" != "${expected_page_size}" ]]; then
+      runtime_knob_mismatches+=("page_size")
+    fi
+    if [[ "${effective_part_size}" != "${expected_part_size}" ]]; then
+      runtime_knob_mismatches+=("part_size")
+    fi
+    if [[ "${effective_upload_parallelism}" != "${expected_upload_parallelism}" ]]; then
+      runtime_knob_mismatches+=("upload_parallelism")
+    fi
+
+    if [[ "${runtime_knob_evidence_ok}" == "1" ]] && (( ${#runtime_knob_mismatches[@]} == 0 )); then
+      runtime_knob_ok=1
+      runtime_knob_decision="PASS"
+    elif [[ "${runtime_knob_evidence_ok}" != "1" ]]; then
+      runtime_knob_ok=0
+      runtime_knob_decision="BLOCKED_MISSING_EVIDENCE"
+    else
+      runtime_knob_ok=0
+      runtime_knob_decision="BLOCKED_MISMATCH:$(printf '%s' "${runtime_knob_mismatches[*]}" | tr ' ' ',')"
+    fi
+  fi
+
+  cat > "${LANE_RUNTIME_KNOB_EVIDENCE_OUTS[$idx]}" <<EOF_RUNTIME
+lane=${lane_id}
+run_id=${LANE_RUN_IDS[$idx]}
+runtime_knob_required=${runtime_knob_required}
+runtime_knob_evidence_ok=${runtime_knob_evidence_ok}
+runtime_knob_evidence_source=${runtime_knob_evidence_source}
+runtime_knob_evidence_marker_count=${runtime_knob_marker_count}
+runtime_knob_decision=${runtime_knob_decision}
+runtime_knob_ok=${runtime_knob_ok}
+expected_page_size_bytes=${expected_page_size}
+expected_part_size_bytes=${expected_part_size}
+expected_upload_parallelism=${expected_upload_parallelism}
+effective_page_size_bytes=${effective_page_size}
+effective_page_size_source=${effective_page_size_source}
+effective_page_size_marker_count=${effective_page_size_marker_count}
+effective_part_size_bytes=${effective_part_size}
+effective_part_size_source=${effective_part_size_source}
+effective_part_size_marker_count=${effective_part_size_marker_count}
+effective_upload_parallelism=${effective_upload_parallelism}
+effective_upload_parallelism_source=${effective_upload_parallelism_source}
+effective_upload_parallelism_marker_count=${effective_upload_parallelism_marker_count}
+EOF_RUNTIME
+
   if [[ "${lane_id}" == "retry_sensitivity" ]]; then
     retry_runtime_ok=0
     expected_retry_max="$(lane_retry_expected_max "${lane_id}")"
@@ -722,6 +1212,9 @@ EOF_STATUS
   if (( window_ok == 0 || final_success == 0 || lock_count == 0 || bench_count == 0 || nonzero_gate_hit != 0 )); then
     blocker_count=$((blocker_count + 1))
   fi
+  if [[ "${runtime_knob_required}" == "1" ]] && [[ "${runtime_knob_ok}" != "1" ]]; then
+    blocker_count=$((blocker_count + 1))
+  fi
   if [[ "${lane_id}" == "retry_sensitivity" ]] && (( retry_runtime_ok != 1 )); then
     blocker_count=$((blocker_count + 1))
   fi
@@ -730,15 +1223,19 @@ EOF_STATUS
   if [[ "${rec}" == "COMPLETED" ]] && [[ "${rc}" == "0" ]] && (( window_ok == 1 )) && (( final_success == 1 )) && (( lock_count > 0 )) && (( bench_count > 0 )) && (( nonzero_gate_hit == 0 )); then
     common_lane_ok=1
   fi
+  runtime_knob_gate_ok=1
+  if [[ "${runtime_knob_required}" == "1" ]] && [[ "${runtime_knob_ok}" != "1" ]]; then
+    runtime_knob_gate_ok=0
+  fi
 
   if [[ "${lane_id}" == "retry_sensitivity" ]]; then
-    if (( common_lane_ok == 1 )) && (( retry_runtime_ok == 1 )); then
+    if (( common_lane_ok == 1 )) && (( runtime_knob_gate_ok == 1 )) && (( retry_runtime_ok == 1 )); then
       LANE_PASS_FLAGS[$idx]=1
     else
       LANE_PASS_FLAGS[$idx]=0
     fi
   else
-    if (( common_lane_ok == 1 )); then
+    if (( common_lane_ok == 1 )) && (( runtime_knob_gate_ok == 1 )); then
       LANE_PASS_FLAGS[$idx]=1
     else
       LANE_PASS_FLAGS[$idx]=0
@@ -755,6 +1252,20 @@ EOF_STATUS
   LANE_RETRY_RUNTIME_SOURCES[$idx]="${retry_runtime_source}"
   LANE_RETRY_RUNTIME_RETRY_MAXS[$idx]="${retry_runtime_retry_max}"
   LANE_RETRY_RUNTIME_BACKOFF_BASE_MSS[$idx]="${retry_runtime_backoff_base_ms}"
+  LANE_RUNTIME_KNOB_EVIDENCE_OKS[$idx]="${runtime_knob_evidence_ok}"
+  LANE_RUNTIME_KNOB_EVIDENCE_SOURCES[$idx]="${runtime_knob_evidence_source}"
+  LANE_RUNTIME_KNOB_MARKER_COUNTS[$idx]="${runtime_knob_marker_count}"
+  LANE_RUNTIME_KNOB_DECISIONS[$idx]="${runtime_knob_decision}"
+  LANE_EFFECTIVE_PAGE_SIZE_BYTES[$idx]="${effective_page_size}"
+  LANE_EFFECTIVE_PAGE_SIZE_SOURCES[$idx]="${effective_page_size_source}"
+  LANE_EFFECTIVE_PAGE_SIZE_MARKER_COUNTS[$idx]="${effective_page_size_marker_count}"
+  LANE_EFFECTIVE_PART_SIZE_BYTES[$idx]="${effective_part_size}"
+  LANE_EFFECTIVE_PART_SIZE_SOURCES[$idx]="${effective_part_size_source}"
+  LANE_EFFECTIVE_PART_SIZE_MARKER_COUNTS[$idx]="${effective_part_size_marker_count}"
+  LANE_EFFECTIVE_UPLOAD_PARALLELISMS[$idx]="${effective_upload_parallelism}"
+  LANE_EFFECTIVE_UPLOAD_PARALLELISM_SOURCES[$idx]="${effective_upload_parallelism_source}"
+  LANE_EFFECTIVE_UPLOAD_PARALLELISM_MARKER_COUNTS[$idx]="${effective_upload_parallelism_marker_count}"
+  LANE_RUNTIME_KNOB_OKS[$idx]="${runtime_knob_ok}"
 
   cat > "${LANE_METRICS_OUTS[$idx]}" <<EOF_METRICS
 lane=${lane_id}
@@ -780,6 +1291,24 @@ retry_runtime_marker_count=${retry_marker_count}
 retry_runtime_source=${retry_runtime_source}
 retry_runtime_retry_max=${retry_runtime_retry_max}
 retry_runtime_backoff_base_ms=${retry_runtime_backoff_base_ms}
+runtime_knob_required=${runtime_knob_required}
+runtime_knob_evidence_ok=${runtime_knob_evidence_ok}
+runtime_knob_evidence_source=${runtime_knob_evidence_source}
+runtime_knob_evidence_marker_count=${runtime_knob_marker_count}
+runtime_knob_decision=${runtime_knob_decision}
+runtime_knob_ok=${runtime_knob_ok}
+expected_page_size_bytes=${expected_page_size}
+expected_part_size_bytes=${expected_part_size}
+expected_upload_parallelism=${expected_upload_parallelism}
+effective_page_size_bytes=${effective_page_size}
+effective_page_size_source=${effective_page_size_source}
+effective_page_size_marker_count=${effective_page_size_marker_count}
+effective_part_size_bytes=${effective_part_size}
+effective_part_size_source=${effective_part_size_source}
+effective_part_size_marker_count=${effective_part_size_marker_count}
+effective_upload_parallelism=${effective_upload_parallelism}
+effective_upload_parallelism_source=${effective_upload_parallelism_source}
+effective_upload_parallelism_marker_count=${effective_upload_parallelism_marker_count}
 lane_pass=${LANE_PASS_FLAGS[$idx]}
 lane_blocker_count=${blocker_count}
 artifact_prefix=${PREFIX_BASE}_lane_${lane_id}
