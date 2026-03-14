@@ -37,6 +37,7 @@ from longtest_common import (
     shell_join,
     start_process,
     stop_process_group,
+    tachyon_test_object_prefixes,
     utc_iso,
     write_env_file,
     write_json,
@@ -891,7 +892,7 @@ def main() -> int:
         output_dir=run_dir,
         env=runtime_env,
         current_run_tokens=[run_id],
-        object_prefixes=['tachyon/lt1_'],
+        object_prefixes=tachyon_test_object_prefixes(['tachyon/lt1_']),
         required_free_bytes=guard_required_free_bytes,
     )
     if guard.get('guard_status') != 'ok':

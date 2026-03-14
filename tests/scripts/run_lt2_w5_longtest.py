@@ -29,6 +29,7 @@ from longtest_common import (
     run_longtest_s3_capacity_guard,
     sample_pid_fd_count,
     sample_pid_rss_kib,
+    tachyon_test_object_prefixes,
     utc_iso,
     write_env_file,
     write_json,
@@ -605,7 +606,7 @@ def main() -> int:
         output_dir=matrix_root,
         env=env,
         current_run_tokens=[run_id],
-        object_prefixes=['tachyon/lt1_', 'tachyon/h6b2_single_bench_'],
+        object_prefixes=tachyon_test_object_prefixes(['tachyon/lt1_', 'tachyon/h6b2_single_bench_']),
         required_free_bytes=max(estimated_active_bytes * 4, 24 * 1024 * 1024 * 1024),
     )
     seaweed_guard_payload = make_seaweed_guard_payload(matrix_root, guard)

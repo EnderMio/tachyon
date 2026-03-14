@@ -11,15 +11,12 @@ from longtest_common import (
     ensure_dir,
     json_dumps,
     run_longtest_s3_capacity_guard,
+    tachyon_test_object_prefixes,
     write_env_file,
     write_json,
 )
 
 DEFAULT_OUTPUT_ROOT = pathlib.Path('/Users/ender/Workspace/.tachyon-validation/maintenance')
-DEFAULT_OBJECT_PREFIXES = (
-    'tachyon/lt1_',
-    'tachyon/h6b2_single_bench_',
-)
 GIB = 1024 ** 3
 
 
@@ -105,7 +102,7 @@ def main() -> int:
     run_id = args.run_id or output_dir.name
     ensure_dir(output_dir)
 
-    prefixes = list(args.prefixes or DEFAULT_OBJECT_PREFIXES)
+    prefixes = tachyon_test_object_prefixes(args.prefixes)
     keep_tokens = [token for token in args.keep_tokens if token]
     required_free_bytes = max(0, int(args.required_free_gib * GIB))
 

@@ -12,6 +12,8 @@ import signal
 import subprocess
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 
@@ -311,6 +313,23 @@ def monotonic_sleep(stop_time: float, step: float = 0.2) -> None:
 
 
 LONGTEST_GIB = 1024 * 1024 * 1024
+DEFAULT_TACHYON_TEST_OBJECT_PREFIXES = (
+    'tachyon/lt1_',
+    'tachyon/h6b2_single_bench_',
+    'tachyon/recovery_auto_',
+    'tachyon/regression_',
+    'tachyon/tachyon_thesis_',
+    'tachyon/manual_',
+    'tachyon/prefill_probe_',
+    'tachyon/read_miss_retry',
+)
+DEFAULT_SEAWEED_VACUUM_THRESHOLDS = (0.95, 0.90, 0.80, 0.70, 0.50, 0.40, 0.30, 0.20, 0.10, 0.00)
+DEFAULT_SEAWEED_VACUUM_POLL_ITERATIONS = 6
+DEFAULT_SEAWEED_VACUUM_POLL_INTERVAL_SEC = 10
+DEFAULT_SEAWEED_MASTER_URL_CANDIDATES = (
+    'http://host.docker.internal:9333',
+    'http://127.0.0.1:9333',
+)
 
 
 def stat_path_free_bytes(path: Optional[pathlib.Path]) -> Optional[int]:
@@ -321,6 +340,14 @@ def stat_path_free_bytes(path: Optional[pathlib.Path]) -> Optional[int]:
     except OSError:
         return None
     return int(stats.f_bavail * stats.f_frsize)
+
+
+def tachyon_test_object_prefixes(extra_prefixes: Optional[Sequence[str]] = None) -> List[str]:
+    merged = list(DEFAULT_TACHYON_TEST_OBJECT_PREFIXES)
+    for prefix in extra_prefixes or ():
+        if prefix and prefix not in merged:
+            merged.append(prefix)
+    return merged
 
 
 def detect_seaweed_volume_dir(repo_root: pathlib.Path, env: Optional[Dict[str, str]] = None) -> Optional[pathlib.Path]:
@@ -350,6 +377,105 @@ def detect_seaweed_volume_dir(repo_root: pathlib.Path, env: Optional[Dict[str, s
         except OSError:
             continue
     return None
+
+
+def parse_seaweed_vacuum_thresholds(env: Dict[str, str]) -> List[float]:
+    raw = str(env.get('LONGTEST_SEAWEED_VACUUM_THRESHOLDS', '') or env.get('TACHYON_SEAWEED_VACUUM_THRESHOLDS', '') or '').strip()
+    if not raw:
+        return list(DEFAULT_SEAWEED_VACUUM_THRESHOLDS)
+    thresholds: List[float] = []
+    for chunk in raw.replace(',', ' ').split():
+        try:
+            value = float(chunk)
+        except ValueError:
+            continue
+        if 0.0 <= value <= 1.0:
+            thresholds.append(value)
+    return thresholds or list(DEFAULT_SEAWEED_VACUUM_THRESHOLDS)
+
+
+def _http_get_json(url: str, *, timeout: int = 10) -> Dict[str, Any]:
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        payload = response.read().decode('utf-8', errors='replace').strip()
+    return json.loads(payload) if payload else {}
+
+
+def detect_seaweed_master_url(env: Dict[str, str]) -> Optional[str]:
+    candidates: List[str] = []
+    for key in ('LONGTEST_SEAWEED_MASTER_URL', 'TACHYON_SEAWEED_MASTER_URL'):
+        raw = str(env.get(key, '') or '').strip()
+        if raw:
+            candidates.append(raw.rstrip('/'))
+    s3_endpoint = str(env.get('S3_ENDPOINT', '') or '').strip()
+    if s3_endpoint:
+        parsed = urllib.parse.urlparse(s3_endpoint)
+        if parsed.scheme and parsed.hostname:
+            candidates.append(f'{parsed.scheme}://{parsed.hostname}:9333')
+    candidates.extend(DEFAULT_SEAWEED_MASTER_URL_CANDIDATES)
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            payload = _http_get_json(f'{candidate}/cluster/status', timeout=5)
+        except Exception:
+            continue
+        if payload:
+            return candidate
+    return None
+
+
+def maybe_vacuum_seaweed_volumes(
+    *,
+    env: Dict[str, str],
+    floor_bytes: int,
+    volume_dir: Optional[pathlib.Path],
+    free_before_vacuum: Optional[int],
+) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        'vacuum_master_url': '',
+        'vacuum_thresholds': [],
+        'vacuum_trigger_count': 0,
+        'vacuum_reached_target': 0,
+        'vacuum_last_error': '',
+        'vacuum_free_bytes_before': free_before_vacuum,
+        'vacuum_free_bytes_after': free_before_vacuum,
+    }
+    if volume_dir is None or floor_bytes <= 0 or free_before_vacuum is None or free_before_vacuum >= floor_bytes:
+        return result
+
+    master_url = detect_seaweed_master_url(env)
+    result['vacuum_master_url'] = master_url or ''
+    thresholds = parse_seaweed_vacuum_thresholds(env)
+    result['vacuum_thresholds'] = thresholds
+    if not master_url:
+        result['vacuum_last_error'] = 'master_unreachable'
+        return result
+
+    poll_iterations = parse_optional_int(env.get('LONGTEST_SEAWEED_VACUUM_POLL_ITERATIONS')) or DEFAULT_SEAWEED_VACUUM_POLL_ITERATIONS
+    poll_interval_sec = parse_optional_float(env.get('LONGTEST_SEAWEED_VACUUM_POLL_INTERVAL_SEC')) or DEFAULT_SEAWEED_VACUUM_POLL_INTERVAL_SEC
+    request_timeout = parse_optional_int(env.get('LONGTEST_SEAWEED_VACUUM_REQUEST_TIMEOUT_SEC')) or 240
+    current_free = free_before_vacuum
+
+    for threshold in thresholds:
+        result['vacuum_trigger_count'] = int(result['vacuum_trigger_count']) + 1
+        trigger_url = f'{master_url}/vol/vacuum?garbageThreshold={threshold:.2f}'
+        try:
+            with urllib.request.urlopen(trigger_url, timeout=request_timeout) as response:
+                response.read()
+        except Exception as exc:  # noqa: BLE001
+            result['vacuum_last_error'] = repr(exc)
+        for _ in range(max(1, poll_iterations)):
+            time.sleep(max(0.0, poll_interval_sec))
+            current_free = stat_path_free_bytes(volume_dir)
+            result['vacuum_free_bytes_after'] = current_free
+            if current_free is not None and current_free >= floor_bytes:
+                result['vacuum_reached_target'] = 1
+                return result
+    result['vacuum_free_bytes_after'] = current_free
+    return result
 
 
 def _aws_cli_env(base_env: Dict[str, str]) -> Dict[str, str]:
@@ -558,6 +684,13 @@ def run_longtest_s3_capacity_guard(
         'candidate_abort_count': 0,
         'aborted_multipart_upload_count': 0,
         'prefix_summaries': [],
+        'vacuum_master_url': '',
+        'vacuum_thresholds': [],
+        'vacuum_trigger_count': 0,
+        'vacuum_reached_target': 0,
+        'vacuum_last_error': '',
+        'vacuum_free_bytes_before': free_before,
+        'vacuum_free_bytes_after': free_before,
     }
     if str(base_env.get('LONGTEST_SEAWEED_GUARD_DISABLE', '') or '').strip().lower() in {'1', 'true', 'yes'}:
         report['guard_status'] = 'disabled'
@@ -629,6 +762,16 @@ def run_longtest_s3_capacity_guard(
         return report
     free_after = stat_path_free_bytes(volume_dir)
     report['volume_free_bytes_after'] = free_after
+    if free_after is not None and free_after < floor_bytes:
+        vacuum_report = maybe_vacuum_seaweed_volumes(
+            env=base_env,
+            floor_bytes=floor_bytes,
+            volume_dir=volume_dir,
+            free_before_vacuum=free_after,
+        )
+        report.update(vacuum_report)
+        free_after = vacuum_report.get('vacuum_free_bytes_after')
+        report['volume_free_bytes_after'] = free_after
     if free_after is not None and free_after < floor_bytes:
         report['guard_status'] = 'blocked'
         report['blocked_reason'] = 'insufficient_volume_free_bytes_after_cleanup'
