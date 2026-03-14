@@ -32,7 +32,7 @@ Options:
   --warmup <n>               Alias for --warmup-runs.
   --repeat <n>               Measured repeat count shared by thesis/real-world; wrapper suites remain single-shot.
   --dry-run                  Use each suite's dry-run mode.
-  --suites <csv>             Subset of suites: thesis,w4,real_world,w5,ke6,v2_sensitivity.
+  --suites <csv>             Subset of suites: thesis,w4,real_world,w5,ke6,v2_sensitivity,q1_evidence,longtest.
   --w4-matrix-profile <id>   W4 matrix profile: single,w4_create_v2,w4_update_v2,w4_smoke.
   --help                     Show this message.
 
@@ -273,7 +273,7 @@ import time
 from urllib.parse import urlsplit
 
 
-OBJECT_STORAGE_SUITES = {"thesis", "w4", "real_world", "w5", "ke6", "v2_sensitivity"}
+OBJECT_STORAGE_SUITES = {"thesis", "w4", "real_world", "w5", "ke6", "v2_sensitivity", "q1_evidence", "longtest"}
 PROBE_ATTEMPTS = 4
 CONNECT_TIMEOUT_SECONDS = 1.0
 INTER_ATTEMPT_DELAY_SECONDS = 0.1
@@ -795,9 +795,9 @@ run_invocation() {
     "${env_summary_path}" \
     "${result_csv}" \
     "${stdout_log}" \
-        "${stderr_log}" \
-        "${command_log}" \
-        "${rc}"
+    "${stderr_log}" \
+    "${command_log}" \
+    "${rc}"
 
   RUN_INVOCATION_LAST_RC="${rc}"
   RUN_INVOCATION_LAST_STDOUT_LOG="${stdout_log}"
@@ -810,7 +810,7 @@ OUTPUT_ROOT='tests/benchmarks/runs/v2_protocol'
 WARMUP_RUNS=0
 REPEAT=5
 DRY_RUN=0
-SUITES='thesis,w4,real_world,w5,ke6,v2_sensitivity'
+SUITES='thesis,w4,real_world,w5,ke6,v2_sensitivity,q1_evidence,longtest'
 W4_MATRIX_PROFILE='single'
 
 while [[ $# -gt 0 ]]; do
@@ -883,6 +883,8 @@ REAL_WORLD_RUNNER='tests/benchmarks/run_fits_real_world_suite.py'
 W5_RUNNER='tests/scripts/run_w5_ke7_matrix.sh'
 KE6_RUNNER='tests/scripts/test_ke6_fault_matrix.sh'
 V2_SENSITIVITY_RUNNER='tests/scripts/run_v2_sensitivity_suite.sh'
+Q1_EVIDENCE_RUNNER='tests/benchmarks/run_q1_evidence_suite.py'
+LONGTEST_RUNNER='tests/scripts/run_longtest_suite.py'
 CLEANUP_TARGETS_FLAG='--cleanup-targets'
 
 OUTPUT_ROOT="$(resolve_path "${OUTPUT_ROOT}")"
@@ -924,7 +926,7 @@ for raw_suite in "${REQUESTED_SUITES[@]}"; do
   suite="${raw_suite//[[:space:]]/}"
   [[ -n "${suite}" ]] || continue
   case "${suite}" in
-    thesis|w4|real_world|w5|ke6|v2_sensitivity)
+    thesis|w4|real_world|w5|ke6|v2_sensitivity|q1_evidence|longtest)
       for selected_suite in "${SELECTED_SUITES[@]}"; do
         if [[ "${selected_suite}" == "${suite}" ]]; then
           suite_seen=1
@@ -1252,6 +1254,150 @@ for suite in "${SELECTED_SUITES[@]}"; do
         'suite_contract' \
         "${v2_sensitivity_contract_path}"
       ;;
+    q1_evidence)
+      q1_evidence_output_dir="${SUITE_RUNS_DIR}/q1_evidence/${RUN_ID}"
+      mkdir -p "${q1_evidence_output_dir}"
+      q1_evidence_adapter_manifest_path="${q1_evidence_output_dir}/protocol_adapter_manifest.json"
+      q1_evidence_adapter_decision_path="${q1_evidence_output_dir}/protocol_adapter_decision.out"
+      q1_evidence_adapter_env_summary_path="${q1_evidence_output_dir}/protocol_adapter_env_summary.json"
+      q1_evidence_adapter_aggregate_summary_path="${q1_evidence_output_dir}/protocol_adapter_aggregate_summary.json"
+      q1_evidence_upstream_manifest_path="${q1_evidence_output_dir}/manifest.json"
+      q1_evidence_upstream_decision_path="${q1_evidence_output_dir}/decision.out"
+      q1_evidence_summary_csv_path="${q1_evidence_output_dir}/q1_evidence_summary.csv"
+      q1_evidence_summary_md_path="${q1_evidence_output_dir}/q1_evidence_summary.md"
+      q1_evidence_cmd=(
+        python3 "${Q1_EVIDENCE_RUNNER}"
+        --output-dir "${q1_evidence_output_dir}"
+        --run-id "${RUN_ID}"
+        --repeat "${REPEAT}"
+      )
+      if (( DRY_RUN == 1 )); then
+        q1_evidence_cmd+=(--dry-run)
+      fi
+      run_invocation \
+        'q1_evidence' \
+        'q1_bundle' \
+        'suite' \
+        '0' \
+        '0' \
+        'steady' \
+        'wrapper_nested_suite' \
+        "${q1_evidence_output_dir}" \
+        "${q1_evidence_adapter_aggregate_summary_path}" \
+        "${q1_evidence_adapter_manifest_path}" \
+        "${q1_evidence_adapter_decision_path}" \
+        "${q1_evidence_adapter_env_summary_path}" \
+        "${q1_evidence_summary_csv_path}" \
+        "${q1_evidence_cmd[@]}"
+      if (( DRY_RUN == 1 )); then
+        q1_evidence_suite_status='DRY_RUN_READY'
+      elif (( RUN_INVOCATION_LAST_RC == 0 )); then
+        q1_evidence_suite_status='SUCCESS'
+      elif (( RUN_INVOCATION_LAST_RC == 77 )); then
+        q1_evidence_suite_status='SKIPPED_ENV'
+      else
+        q1_evidence_suite_status='FAILED'
+      fi
+      write_protocol_adapter_artifacts \
+        'q1_evidence' \
+        "${q1_evidence_output_dir}" \
+        "${q1_evidence_adapter_aggregate_summary_path}" \
+        "${q1_evidence_adapter_manifest_path}" \
+        "${q1_evidence_adapter_decision_path}" \
+        "${q1_evidence_adapter_env_summary_path}" \
+        "${q1_evidence_summary_csv_path}" \
+        'wrapper_nested_suite' \
+        "${MODE}" \
+        "${q1_evidence_suite_status}" \
+        "${RUN_ID}" \
+        "${q1_evidence_upstream_decision_path}" \
+        "${q1_evidence_summary_csv_path}" \
+        "${RUN_INVOCATION_LAST_STDOUT_LOG}" \
+        "${RUN_INVOCATION_LAST_STDERR_LOG}" \
+        "${RUN_INVOCATION_LAST_COMMAND_LOG}" \
+        'upstream_summary_md' \
+        "${q1_evidence_summary_md_path}"
+      ;;
+    longtest)
+    longtest_output_dir="${SUITE_RUNS_DIR}/longtest/${RUN_ID}"
+      mkdir -p "${longtest_output_dir}"
+      longtest_adapter_manifest_path="${longtest_output_dir}/protocol_adapter_manifest.json"
+      longtest_adapter_decision_path="${longtest_output_dir}/protocol_adapter_decision.out"
+      longtest_adapter_env_summary_path="${longtest_output_dir}/protocol_adapter_env_summary.json"
+      longtest_adapter_aggregate_summary_path="${longtest_output_dir}/protocol_adapter_aggregate_summary.json"
+      longtest_adapter_result_path="${longtest_output_dir}/protocol_adapter_result.tsv"
+      longtest_upstream_manifest_path="${longtest_output_dir}/manifest.json"
+      longtest_upstream_decision_path="${longtest_output_dir}/decision.out"
+      longtest_upstream_summary_path="${longtest_output_dir}/summary.json"
+      longtest_upstream_report_path="${longtest_output_dir}/report.md"
+      longtest_cmd=(
+        python3 "${LONGTEST_RUNNER}"
+        --output-dir "${longtest_output_dir}"
+        --run-id "${RUN_ID}"
+      )
+      if (( DRY_RUN == 1 )); then
+        run_invocation \
+          'longtest' \
+          'lt_bundle' \
+          'suite' \
+          '0' \
+          '0' \
+          'steady' \
+          'wrapper_nested_suite' \
+          "${longtest_output_dir}" \
+          "${longtest_adapter_aggregate_summary_path}" \
+          "${longtest_adapter_manifest_path}" \
+          "${longtest_adapter_decision_path}" \
+          "${longtest_adapter_env_summary_path}" \
+          "${longtest_adapter_result_path}" \
+          "__VIRTUAL__" \
+          "$(shell_join "${longtest_cmd[@]}")"
+      else
+        run_invocation \
+          'longtest' \
+          'lt_bundle' \
+          'suite' \
+          '0' \
+          '0' \
+          'steady' \
+          'wrapper_nested_suite' \
+          "${longtest_output_dir}" \
+          "${longtest_adapter_aggregate_summary_path}" \
+          "${longtest_adapter_manifest_path}" \
+          "${longtest_adapter_decision_path}" \
+          "${longtest_adapter_env_summary_path}" \
+          "${longtest_adapter_result_path}" \
+          "${longtest_cmd[@]}"
+      fi
+      if (( DRY_RUN == 1 )); then
+        longtest_suite_status='DRY_RUN_READY'
+      elif (( RUN_INVOCATION_LAST_RC == 0 )); then
+        longtest_suite_status='SUCCESS'
+      elif (( RUN_INVOCATION_LAST_RC == 77 )); then
+        longtest_suite_status='SKIPPED_ENV'
+      else
+        longtest_suite_status='FAILED'
+      fi
+      write_protocol_adapter_artifacts \
+        'longtest' \
+        "${longtest_output_dir}" \
+        "${longtest_adapter_aggregate_summary_path}" \
+        "${longtest_adapter_manifest_path}" \
+        "${longtest_adapter_decision_path}" \
+        "${longtest_adapter_env_summary_path}" \
+        "${longtest_adapter_result_path}" \
+        'wrapper_nested_suite' \
+        "${MODE}" \
+        "${longtest_suite_status}" \
+        "${RUN_ID}" \
+        "${longtest_upstream_decision_path}" \
+        "${longtest_upstream_summary_path}" \
+        "${RUN_INVOCATION_LAST_STDOUT_LOG}" \
+        "${RUN_INVOCATION_LAST_STDERR_LOG}" \
+        "${RUN_INVOCATION_LAST_COMMAND_LOG}" \
+        'upstream_report' \
+        "${longtest_upstream_report_path}"
+      ;;
   esac
 done
 
@@ -1493,7 +1639,7 @@ for suite in requested_suites:
     suite_output_dirs_ok = True
 
     expected_invocation_count = 1
-    expected_aggregate = suite in {'thesis', 'real_world', 'w5'}
+    expected_aggregate = suite in {'thesis', 'real_world', 'w5', 'ke6', 'v2_sensitivity', 'q1_evidence', 'longtest'}
     if suite == 'w4':
         expected_invocation_count = warmup_runs + repeat
         w4_sample_count_ok = len(invocations) == expected_invocation_count
@@ -1568,6 +1714,8 @@ for suite in requested_suites:
         protocol_adapter = 'runner_native_protocol'
     elif suite in {'w5', 'ke6', 'v2_sensitivity'}:
         protocol_adapter = 'wrapper_matrix_runner'
+    elif suite in {'q1_evidence', 'longtest'}:
+        protocol_adapter = 'wrapper_nested_suite'
     else:
         protocol_adapter = 'wrapper_sample_loop'
     suite_rollups.append(
