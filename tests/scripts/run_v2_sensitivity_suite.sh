@@ -18,16 +18,14 @@ BUILD_JOBS="${V2_SENSITIVITY_BUILD_JOBS:-4}"
 LOG_ROOT="${V2_SENSITIVITY_LOG_ROOT:-/tmp/tachyon_v2_sensitivity}"
 REUSE_EXISTING="${V2_SENSITIVITY_REUSE_EXISTING:-0}"
 PREFIX_BASE="${V2_SENSITIVITY_PREFIX_BASE:-/tmp/v2_sensitivity_suite}"
-
-LEGACY_PAGE_SIZE_SWEEP=''
+LEGACY_PAGE_SIZE_BYTES=''
 if [[ -n "${V2_SENSITIVITY_PAGE_SIZE_BYTES+x}" ]]; then
-  LEGACY_PAGE_SIZE_SWEEP="${V2_SENSITIVITY_PAGE_SIZE_BYTES}"
+  LEGACY_PAGE_SIZE_BYTES="${V2_SENSITIVITY_PAGE_SIZE_BYTES}"
 fi
-
 PAGE_SIZE_SWEEP_RAW="${V2_SENSITIVITY_PAGE_SIZE_SWEEP_BYTES:-}"
 if [[ -z "${PAGE_SIZE_SWEEP_RAW}" ]]; then
-  if [[ -n "${LEGACY_PAGE_SIZE_SWEEP}" ]]; then
-    PAGE_SIZE_SWEEP_RAW="${LEGACY_PAGE_SIZE_SWEEP}"
+  if [[ -n "${LEGACY_PAGE_SIZE_BYTES}" ]]; then
+    PAGE_SIZE_SWEEP_RAW="${LEGACY_PAGE_SIZE_BYTES}"
   else
     PAGE_SIZE_SWEEP_RAW="1048576,2097152"
   fi
@@ -40,6 +38,9 @@ BP_WAIT_TIMEOUT_MS="${V2_SENSITIVITY_BP_WAIT_TIMEOUT_MS:-1200}"
 RETRY_MAX="${V2_SENSITIVITY_RETRY_MAX:-4}"
 RETRY_BACKOFF_BASE_MS="${V2_SENSITIVITY_RETRY_BACKOFF_BASE_MS:-10}"
 
+S3_MULTIPART_MIN_PART_SIZE_BYTES=$((5 * 1024 * 1024))
+S3_MULTIPART_PREFERRED_PART_SIZE_BYTES=$((8 * 1024 * 1024))
+
 DECISION_OUT="${PREFIX_BASE}_decision.out"
 INVENTORY_OUT="${PREFIX_BASE}_lane_inventory.out"
 MATRIX_OUT="${PREFIX_BASE}_lane_matrix.tsv"
@@ -47,8 +48,6 @@ METRICS_OUT="${PREFIX_BASE}_metrics_aggregate.out"
 SCHEMA_OUT="${PREFIX_BASE}_schema_check.out"
 CONTRACT_OUT="${PREFIX_BASE}_contract.env"
 MANIFEST_OUT="${PREFIX_BASE}_dimension_manifest.tsv"
-
-S3_MULTIPART_MIN_PART_SIZE_BYTES=$((5 * 1024 * 1024))
 
 PAGE_SIZE_SWEEP_VALUES=()
 PART_SIZE_SWEEP_VALUES=()
@@ -90,13 +89,35 @@ append_csv_positive_integers() {
 }
 
 validate_min_part_size_values() {
+  local label="$1"
+  shift
   local value
   for value in "$@"; do
     if (( value < S3_MULTIPART_MIN_PART_SIZE_BYTES )); then
-      echo "[V2SENS] ERROR: V2_SENSITIVITY_PART_SIZE_SWEEP_BYTES values must be >= ${S3_MULTIPART_MIN_PART_SIZE_BYTES}." >&2
+      echo "[V2SENS] ERROR: ${label} values must be >= ${S3_MULTIPART_MIN_PART_SIZE_BYTES}." >&2
       exit 1
     fi
   done
+}
+
+compute_effective_part_size_bytes() {
+  local page_size="$1"
+  local part_size aligned_preferred
+  require_positive_integer "page_size" "${page_size}"
+  part_size="${page_size}"
+  if (( part_size < S3_MULTIPART_MIN_PART_SIZE_BYTES )); then
+    part_size="${S3_MULTIPART_MIN_PART_SIZE_BYTES}"
+  fi
+  if (( part_size < S3_MULTIPART_PREFERRED_PART_SIZE_BYTES )); then
+    aligned_preferred=$(( ((S3_MULTIPART_PREFERRED_PART_SIZE_BYTES + page_size - 1) / page_size) * page_size ))
+    if (( aligned_preferred > part_size )); then
+      part_size="${aligned_preferred}"
+    fi
+  fi
+  if (( part_size < S3_MULTIPART_MIN_PART_SIZE_BYTES )); then
+    part_size="${S3_MULTIPART_MIN_PART_SIZE_BYTES}"
+  fi
+  printf '%s\n' "${part_size}"
 }
 
 join_by_comma() {
@@ -123,6 +144,26 @@ read_val() {
   printf '%s\n' "${value}"
 }
 
+emit_manifest_lane() {
+  local lane_id="$1"
+  local dimension="$2"
+  local variant="$3"
+  local env_overrides="$4"
+  local support_status="$5"
+  local validation_mode="$6"
+  local deferred_probe="$7"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "${lane_id}" \
+    "${dimension}" \
+    "${variant}" \
+    "${TARGET_SEC}" \
+    "${env_overrides}" \
+    "${support_status}" \
+    "${validation_mode}" \
+    "${deferred_probe}" \
+    "${PREFIX_BASE}_lane_${lane_id}"
+}
+
 require_positive_integer "V2_SENSITIVITY_TARGET_SEC" "${TARGET_SEC}"
 require_positive_integer "V2_SENSITIVITY_BP_HIGH_PAGES" "${BP_HIGH_PAGES}"
 require_positive_integer "V2_SENSITIVITY_BP_LOW_PAGES" "${BP_LOW_PAGES}"
@@ -133,7 +174,7 @@ require_positive_integer "V2_SENSITIVITY_RETRY_BACKOFF_BASE_MS" "${RETRY_BACKOFF
 append_csv_positive_integers "${PAGE_SIZE_SWEEP_RAW}" PAGE_SIZE_SWEEP_VALUES "V2_SENSITIVITY_PAGE_SIZE_SWEEP_BYTES"
 append_csv_positive_integers "${PART_SIZE_SWEEP_RAW}" PART_SIZE_SWEEP_VALUES "V2_SENSITIVITY_PART_SIZE_SWEEP_BYTES"
 append_csv_positive_integers "${UPLOAD_PARALLELISM_SWEEP_RAW}" UPLOAD_PARALLELISM_SWEEP_VALUES "V2_SENSITIVITY_UPLOAD_PARALLELISM_SWEEP"
-validate_min_part_size_values "${PART_SIZE_SWEEP_VALUES[@]}"
+validate_min_part_size_values "V2_SENSITIVITY_PART_SIZE_SWEEP_BYTES" "${PART_SIZE_SWEEP_VALUES[@]}"
 
 PAGE_SIZE_SWEEP_NORMALIZED="$(join_by_comma "${PAGE_SIZE_SWEEP_VALUES[@]}")"
 PART_SIZE_SWEEP_NORMALIZED="$(join_by_comma "${PART_SIZE_SWEEP_VALUES[@]}")"
@@ -146,27 +187,53 @@ fi
 
 {
   printf 'lane_id\tdimension\tvariant\ttarget_sec\tenv_overrides\tsupport_status\tvalidation_mode\tbehavioral_probe_deferred_to\tartifact_prefix\n'
-  printf 'baseline\tbaseline\tdefault\t%s\tNONE\tSUPPORTED\tsteady_state_soak\tNONE\t%s_lane_baseline\n' "${TARGET_SEC}" "${PREFIX_BASE}"
-
+  emit_manifest_lane "baseline" "baseline" "default" "NONE" "SUPPORTED" "steady_state_soak" "NONE"
   for value in "${PAGE_SIZE_SWEEP_VALUES[@]}"; do
-    printf 'page_size_%s\tpage_size\tpage_size_bytes=%s\t%s\tTACHYON_PAGE_SIZE=%s\tSUPPORTED\tsteady_state_soak\tNONE\t%s_lane_page_size_%s\n' \
-      "${value}" "${value}" "${TARGET_SEC}" "${value}" "${PREFIX_BASE}" "${value}"
+    emit_manifest_lane \
+      "page_size_${value}" \
+      "page_size" \
+      "page_size_bytes=${value};effective_part_size_bytes=$(compute_effective_part_size_bytes "${value}")" \
+      "TACHYON_PAGE_SIZE=${value}" \
+      "SUPPORTED" \
+      "steady_state_soak" \
+      "NONE"
   done
-
   for value in "${PART_SIZE_SWEEP_VALUES[@]}"; do
-    printf 'part_size_%s\tpart_size\tmultipart_part_size_bytes=%s\t%s\tTACHYON_S3_MULTIPART_PART_SIZE_BYTES=%s\tSUPPORTED\tsteady_state_soak\tNONE\t%s_lane_part_size_%s\n' \
-      "${value}" "${value}" "${TARGET_SEC}" "${value}" "${PREFIX_BASE}" "${value}"
+    emit_manifest_lane \
+      "part_size_${value}" \
+      "part_size" \
+      "multipart_part_size_bytes=${value}" \
+      "TACHYON_S3_MULTIPART_PART_SIZE_BYTES=${value}" \
+      "SUPPORTED" \
+      "steady_state_soak" \
+      "NONE"
   done
-
   for value in "${UPLOAD_PARALLELISM_SWEEP_VALUES[@]}"; do
-    printf 'upload_parallelism_%s\tupload_parallelism\tupload_parallelism=%s\t%s\tTACHYON_UPLOAD_PARALLELISM=%s\tSUPPORTED\tsteady_state_soak\tNONE\t%s_lane_upload_parallelism_%s\n' \
-      "${value}" "${value}" "${TARGET_SEC}" "${value}" "${PREFIX_BASE}" "${value}"
+    emit_manifest_lane \
+      "upload_parallelism_${value}" \
+      "upload_parallelism" \
+      "upload_parallelism=${value}" \
+      "TACHYON_UPLOAD_PARALLELISM=${value}" \
+      "SUPPORTED" \
+      "steady_state_soak" \
+      "NONE"
   done
-
-  printf 'backpressure_sensitivity\tbackpressure\thigh_pages=%s;low_pages=%s;wait_timeout_ms=%s\t%s\tTACHYON_BP_HIGH_PAGES=%s,TACHYON_BP_LOW_PAGES=%s,TACHYON_BP_WAIT_TIMEOUT_MS=%s\tSUPPORTED\tsteady_state_soak\tNONE\t%s_lane_backpressure_sensitivity\n' \
-    "${BP_HIGH_PAGES}" "${BP_LOW_PAGES}" "${BP_WAIT_TIMEOUT_MS}" "${TARGET_SEC}" "${BP_HIGH_PAGES}" "${BP_LOW_PAGES}" "${BP_WAIT_TIMEOUT_MS}" "${PREFIX_BASE}"
-  printf 'retry_sensitivity\tretry\tretry_max=%s;backoff_base_ms=%s\t%s\tTACHYON_RECOVER_COMMIT_RETRY_MAX=%s,TACHYON_RECOVER_COMMIT_BACKOFF_BASE_MS=%s\tRUNTIME_SURFACE_ONLY:commit_retry_config_observed_via_stats\truntime_surface_only\tH6.b.2.c\t%s_lane_retry_sensitivity\n' \
-    "${RETRY_MAX}" "${RETRY_BACKOFF_BASE_MS}" "${TARGET_SEC}" "${RETRY_MAX}" "${RETRY_BACKOFF_BASE_MS}" "${PREFIX_BASE}"
+  emit_manifest_lane \
+    "backpressure_sensitivity" \
+    "backpressure" \
+    "high_pages=${BP_HIGH_PAGES};low_pages=${BP_LOW_PAGES};wait_timeout_ms=${BP_WAIT_TIMEOUT_MS}" \
+    "TACHYON_BP_HIGH_PAGES=${BP_HIGH_PAGES},TACHYON_BP_LOW_PAGES=${BP_LOW_PAGES},TACHYON_BP_WAIT_TIMEOUT_MS=${BP_WAIT_TIMEOUT_MS}" \
+    "SUPPORTED" \
+    "steady_state_soak" \
+    "NONE"
+  emit_manifest_lane \
+    "retry_sensitivity" \
+    "retry" \
+    "retry_max=${RETRY_MAX};backoff_base_ms=${RETRY_BACKOFF_BASE_MS}" \
+    "TACHYON_RECOVER_COMMIT_RETRY_MAX=${RETRY_MAX},TACHYON_RECOVER_COMMIT_BACKOFF_BASE_MS=${RETRY_BACKOFF_BASE_MS}" \
+    "RUNTIME_SURFACE_ONLY:commit_retry_config_observed_via_stats" \
+    "runtime_surface_only" \
+    "H6.b.2.c"
 } > "${MANIFEST_OUT}"
 
 env \
@@ -206,6 +273,7 @@ V2SENS_DIMENSIONS=baseline,page_size,part_size,upload_parallelism,backpressure,r
 V2SENS_PAGE_SIZE_SWEEP_BYTES=${PAGE_SIZE_SWEEP_NORMALIZED}
 V2SENS_PART_SIZE_SWEEP_BYTES=${PART_SIZE_SWEEP_NORMALIZED}
 V2SENS_UPLOAD_PARALLELISM_SWEEP=${UPLOAD_PARALLELISM_SWEEP_NORMALIZED}
+V2SENS_PAGE_SIZE_BYTES=${LEGACY_PAGE_SIZE_BYTES:-N/A}
 V2SENS_BP_HIGH_PAGES=${BP_HIGH_PAGES}
 V2SENS_BP_LOW_PAGES=${BP_LOW_PAGES}
 V2SENS_BP_WAIT_TIMEOUT_MS=${BP_WAIT_TIMEOUT_MS}
