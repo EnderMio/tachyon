@@ -28,11 +28,11 @@ Usage: bash tests/scripts/run_v2_protocol_suite.sh [options]
 Options:
   --run-id <id>              Stable protocol run identifier.
   --output-root <path>       Root directory for unified protocol outputs; tmpfs/RAM disks are rejected.
-  --warmup-runs <n>          Warmup count shared by thesis/real-world; W4 is wrapped externally.
+  --warmup-runs <n>          Warmup count shared by thesis/real-world; wrapper suites remain single-shot.
   --warmup <n>               Alias for --warmup-runs.
-  --repeat <n>               Measured repeat count shared by thesis/real-world; W4 is wrapped externally.
+  --repeat <n>               Measured repeat count shared by thesis/real-world; wrapper suites remain single-shot.
   --dry-run                  Use each suite's dry-run mode.
-  --suites <csv>             Subset of suites: thesis,w4,real_world,w5.
+  --suites <csv>             Subset of suites: thesis,w4,real_world,w5,ke6,v2_sensitivity.
   --w4-matrix-profile <id>   W4 matrix profile: single,w4_create_v2,w4_update_v2,w4_smoke.
   --help                     Show this message.
 
@@ -273,7 +273,7 @@ import time
 from urllib.parse import urlsplit
 
 
-OBJECT_STORAGE_SUITES = {"thesis", "w4", "real_world", "w5"}
+OBJECT_STORAGE_SUITES = {"thesis", "w4", "real_world", "w5", "ke6", "v2_sensitivity"}
 PROBE_ATTEMPTS = 4
 CONNECT_TIMEOUT_SECONDS = 1.0
 INTER_ATTEMPT_DELAY_SECONDS = 0.1
@@ -572,6 +572,162 @@ record_invocation() {
     "${exit_code}" >> "${INVOCATIONS_TSV}"
 }
 
+write_protocol_adapter_artifacts() {
+  local suite="$1"
+  local output_dir="$2"
+  local aggregate_summary_path="$3"
+  local manifest_path="$4"
+  local decision_path="$5"
+  local env_summary_path="$6"
+  local result_path="$7"
+  local protocol_adapter="$8"
+  local suite_mode="$9"
+  local suite_status="${10}"
+  local suite_run_id="${11}"
+  local upstream_decision_path="${12}"
+  local upstream_result_path="${13}"
+  local stdout_log="${14}"
+  local stderr_log="${15}"
+  local command_log="${16}"
+  local extra_ref_name="${17:-}"
+  local extra_ref_path="${18:-}"
+
+  mkdir -p "${output_dir}"
+  mkdir -p "$(dirname "${aggregate_summary_path}")" "$(dirname "${manifest_path}")" "$(dirname "${decision_path}")" "$(dirname "${env_summary_path}")" "$(dirname "${result_path}")"
+
+  if [[ ! -e "${result_path}" ]]; then
+    printf 'suite\tstatus\tmode\n%s\t%s\t%s\n' "${suite}" "${suite_status}" "${suite_mode}" > "${result_path}"
+  fi
+
+  python3 - \
+    "${suite}" \
+    "${output_dir}" \
+    "${aggregate_summary_path}" \
+    "${manifest_path}" \
+    "${decision_path}" \
+    "${env_summary_path}" \
+    "${result_path}" \
+    "${protocol_adapter}" \
+    "${suite_mode}" \
+    "${suite_status}" \
+    "${suite_run_id}" \
+    "${upstream_decision_path}" \
+    "${upstream_result_path}" \
+    "${stdout_log}" \
+    "${stderr_log}" \
+    "${command_log}" \
+    "${extra_ref_name}" \
+    "${extra_ref_path}" <<'PY'
+import json
+import pathlib
+import sys
+import time
+
+(
+    suite,
+    output_dir,
+    aggregate_summary_path,
+    manifest_path,
+    decision_path,
+    env_summary_path,
+    result_path,
+    protocol_adapter,
+    suite_mode,
+    suite_status,
+    suite_run_id,
+    upstream_decision_path,
+    upstream_result_path,
+    stdout_log,
+    stderr_log,
+    command_log,
+    extra_ref_name,
+    extra_ref_path,
+) = sys.argv[1:19]
+
+
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def normalize_optional(value: str):
+    return value if value else None
+
+
+upstream_artifacts = {
+    "decision": normalize_optional(upstream_decision_path),
+    "result": normalize_optional(upstream_result_path),
+}
+if extra_ref_name and extra_ref_path:
+    upstream_artifacts[extra_ref_name] = extra_ref_path
+
+payload = {
+    "adapter_version": 1,
+    "suite": suite,
+    "run_id": suite_run_id,
+    "mode": suite_mode,
+    "status": suite_status,
+    "output_dir": output_dir,
+    "protocol_adapter": protocol_adapter,
+    "generated_at_utc": utc_now(),
+    "artifacts": {
+        "aggregate_summary": aggregate_summary_path,
+        "manifest": manifest_path,
+        "decision": decision_path,
+        "env_summary": env_summary_path,
+        "result": result_path,
+        "stdout_log": stdout_log,
+        "stderr_log": stderr_log,
+        "command_log": command_log,
+    },
+    "upstream_artifacts": upstream_artifacts,
+}
+
+aggregate_path = pathlib.Path(aggregate_summary_path)
+manifest_json_path = pathlib.Path(manifest_path)
+decision_env_path = pathlib.Path(decision_path)
+env_summary_json_path = pathlib.Path(env_summary_path)
+
+for path in (aggregate_path, manifest_json_path, decision_env_path, env_summary_json_path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+aggregate_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+manifest_json_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+env_summary_json_path.write_text(
+    json.dumps(
+        {
+            "suite": suite,
+            "run_id": suite_run_id,
+            "mode": suite_mode,
+            "status": suite_status,
+            "protocol_adapter": protocol_adapter,
+            "logs": payload["artifacts"],
+            "upstream_artifacts": upstream_artifacts,
+        },
+        indent=2,
+        sort_keys=True,
+    )
+    + "\n"
+)
+decision_env_path.write_text(
+    "\n".join(
+        [
+            f"SUITE={suite}",
+            f"RUN_ID={suite_run_id}",
+            f"MODE={suite_mode}",
+            f"STATUS={suite_status}",
+            f"PROTOCOL_ADAPTER={protocol_adapter}",
+            f"OUTPUT_DIR={output_dir}",
+            f"RESULT_PATH={result_path}",
+            f"UPSTREAM_DECISION={upstream_decision_path or 'N/A'}",
+            f"UPSTREAM_RESULT={upstream_result_path or 'N/A'}",
+            f"{extra_ref_name.upper()}={extra_ref_path}" if extra_ref_name and extra_ref_path else "EXTRA_REF=N/A",
+        ]
+    )
+    + "\n"
+)
+PY
+}
+
 run_invocation() {
   local suite="$1"
   local label="$2"
@@ -601,12 +757,21 @@ run_invocation() {
   local command_line
   local rc
 
-  command_line="$(shell_join "$@")"
-  printf '%s\n' "${command_line}" > "${command_log}"
+  if [[ "${1:-}" == "__VIRTUAL__" ]]; then
+    shift
+    command_line="$1"
+    printf '%s\n' "${command_line}" > "${command_log}"
+    printf '%s\n' "[V2PROTOCOL] dry-run virtual invocation" > "${stdout_log}"
+    : > "${stderr_log}"
+    rc=0
+  else
+    command_line="$(shell_join "$@")"
+    printf '%s\n' "${command_line}" > "${command_log}"
 
-  log "suite=${suite} label=${label:-native} output_dir=${output_dir}"
-  "$@" > "${stdout_log}" 2> "${stderr_log}"
-  rc=$?
+    log "suite=${suite} label=${label:-native} output_dir=${output_dir}"
+    "$@" > "${stdout_log}" 2> "${stderr_log}"
+    rc=$?
+  fi
 
   if (( rc == 0 )); then
     log "suite=${suite} label=${label:-native} rc=0"
@@ -630,9 +795,14 @@ run_invocation() {
     "${env_summary_path}" \
     "${result_csv}" \
     "${stdout_log}" \
-    "${stderr_log}" \
-    "${command_log}" \
-    "${rc}"
+        "${stderr_log}" \
+        "${command_log}" \
+        "${rc}"
+
+  RUN_INVOCATION_LAST_RC="${rc}"
+  RUN_INVOCATION_LAST_STDOUT_LOG="${stdout_log}"
+  RUN_INVOCATION_LAST_STDERR_LOG="${stderr_log}"
+  RUN_INVOCATION_LAST_COMMAND_LOG="${command_log}"
 }
 
 RUN_ID=''
@@ -640,7 +810,7 @@ OUTPUT_ROOT='tests/benchmarks/runs/v2_protocol'
 WARMUP_RUNS=0
 REPEAT=5
 DRY_RUN=0
-SUITES='thesis,w4,real_world,w5'
+SUITES='thesis,w4,real_world,w5,ke6,v2_sensitivity'
 W4_MATRIX_PROFILE='single'
 
 while [[ $# -gt 0 ]]; do
@@ -711,6 +881,8 @@ THESIS_RUNNER='tests/benchmarks/run_thesis_final_suite.py'
 W4_RUNNER='tests/benchmarks/run_cfitsio_suite.py'
 REAL_WORLD_RUNNER='tests/benchmarks/run_fits_real_world_suite.py'
 W5_RUNNER='tests/scripts/run_w5_ke7_matrix.sh'
+KE6_RUNNER='tests/scripts/test_ke6_fault_matrix.sh'
+V2_SENSITIVITY_RUNNER='tests/scripts/run_v2_sensitivity_suite.sh'
 CLEANUP_TARGETS_FLAG='--cleanup-targets'
 
 OUTPUT_ROOT="$(resolve_path "${OUTPUT_ROOT}")"
@@ -729,6 +901,10 @@ NETWORK_BASELINE_JSON="${RUN_ROOT}/protocol_network_baseline.json"
 STARTED_AT_UTC="$(utc_now)"
 MODE='EXECUTION'
 OVERALL_EXIT_CODE=0
+RUN_INVOCATION_LAST_RC=0
+RUN_INVOCATION_LAST_STDOUT_LOG=''
+RUN_INVOCATION_LAST_STDERR_LOG=''
+RUN_INVOCATION_LAST_COMMAND_LOG=''
 
 if (( DRY_RUN == 1 )); then
   MODE='DRY_RUN'
@@ -748,7 +924,7 @@ for raw_suite in "${REQUESTED_SUITES[@]}"; do
   suite="${raw_suite//[[:space:]]/}"
   [[ -n "${suite}" ]] || continue
   case "${suite}" in
-    thesis|w4|real_world|w5)
+    thesis|w4|real_world|w5|ke6|v2_sensitivity)
       for selected_suite in "${SELECTED_SUITES[@]}"; do
         if [[ "${selected_suite}" == "${suite}" ]]; then
           suite_seen=1
@@ -914,6 +1090,167 @@ for suite in "${SELECTED_SUITES[@]}"; do
         "${w5_output_dir}/status.env" \
         "${w5_output_dir}/matrix_summary.tsv" \
         "${w5_cmd[@]}"
+      ;;
+    ke6)
+      ke6_root="${SUITE_RUNS_DIR}/ke6"
+      ke6_output_dir="${ke6_root}/${RUN_ID}"
+      mkdir -p "${ke6_output_dir}"
+      ke6_manifest_path="${ke6_output_dir}/manifest.json"
+      ke6_adapter_decision_path="${ke6_output_dir}/protocol_adapter_decision.out"
+      ke6_env_summary_path="${ke6_output_dir}/env_summary.json"
+      ke6_result_path="${ke6_output_dir}/result.tsv"
+      ke6_aggregate_summary_path="${ke6_output_dir}/aggregate_summary.json"
+      ke6_upstream_decision_path="${ke6_output_dir}/decision.out"
+      ke6_upstream_result_json_path="${ke6_output_dir}/result.json"
+      ke6_cmd=(
+        env
+        "KE6_FAULT_MATRIX_RUN_ID=${RUN_ID}"
+        "KE6_FAULT_MATRIX_LOG_ROOT=${ke6_root}"
+        bash "${KE6_RUNNER}"
+      )
+      if (( DRY_RUN == 1 )); then
+        run_invocation \
+          'ke6' \
+          'fault_matrix' \
+          'suite' \
+          '0' \
+          '0' \
+          'steady' \
+          'wrapper_matrix_runner' \
+          "${ke6_output_dir}" \
+          "${ke6_aggregate_summary_path}" \
+          "${ke6_manifest_path}" \
+          "${ke6_adapter_decision_path}" \
+          "${ke6_env_summary_path}" \
+          "${ke6_result_path}" \
+          "__VIRTUAL__" \
+          "$(shell_join "${ke6_cmd[@]}")"
+      else
+        run_invocation \
+          'ke6' \
+          'fault_matrix' \
+          'suite' \
+          '0' \
+          '0' \
+          'steady' \
+          'wrapper_matrix_runner' \
+          "${ke6_output_dir}" \
+          "${ke6_aggregate_summary_path}" \
+          "${ke6_manifest_path}" \
+          "${ke6_adapter_decision_path}" \
+          "${ke6_env_summary_path}" \
+          "${ke6_result_path}" \
+          "${ke6_cmd[@]}"
+      fi
+      if (( DRY_RUN == 1 )); then
+        ke6_suite_status='DRY_RUN_READY'
+      elif (( RUN_INVOCATION_LAST_RC == 0 )); then
+        ke6_suite_status='SUCCESS'
+      elif (( RUN_INVOCATION_LAST_RC == 77 )); then
+        ke6_suite_status='SKIPPED_ENV'
+      else
+        ke6_suite_status='FAILED'
+      fi
+      write_protocol_adapter_artifacts \
+        'ke6' \
+        "${ke6_output_dir}" \
+        "${ke6_aggregate_summary_path}" \
+        "${ke6_manifest_path}" \
+        "${ke6_adapter_decision_path}" \
+        "${ke6_env_summary_path}" \
+        "${ke6_result_path}" \
+        'wrapper_matrix_runner' \
+        "${MODE}" \
+        "${ke6_suite_status}" \
+        "${RUN_ID}" \
+        "${ke6_upstream_decision_path}" \
+        "${ke6_result_path}" \
+        "${RUN_INVOCATION_LAST_STDOUT_LOG}" \
+        "${RUN_INVOCATION_LAST_STDERR_LOG}" \
+        "${RUN_INVOCATION_LAST_COMMAND_LOG}" \
+        'upstream_result_json' \
+        "${ke6_upstream_result_json_path}"
+      ;;
+    v2_sensitivity)
+      v2_sensitivity_output_dir="${SUITE_RUNS_DIR}/v2_sensitivity/${RUN_ID}"
+      v2_sensitivity_prefix="${v2_sensitivity_output_dir}/v2_sensitivity"
+      mkdir -p "${v2_sensitivity_output_dir}"
+      v2_sensitivity_manifest_path="${v2_sensitivity_output_dir}/manifest.json"
+      v2_sensitivity_adapter_decision_path="${v2_sensitivity_output_dir}/decision.out"
+      v2_sensitivity_env_summary_path="${v2_sensitivity_output_dir}/env_summary.json"
+      v2_sensitivity_result_path="${v2_sensitivity_prefix}_lane_matrix.tsv"
+      v2_sensitivity_aggregate_summary_path="${v2_sensitivity_output_dir}/aggregate_summary.json"
+      v2_sensitivity_upstream_decision_path="${v2_sensitivity_prefix}_decision.out"
+      v2_sensitivity_contract_path="${v2_sensitivity_prefix}_contract.env"
+      v2_sensitivity_cmd=(
+        env
+        "V2_SENSITIVITY_RUN_ID=${RUN_ID}"
+        "V2_SENSITIVITY_LOG_ROOT=${v2_sensitivity_output_dir}/logs"
+        "V2_SENSITIVITY_PREFIX_BASE=${v2_sensitivity_prefix}"
+        bash "${V2_SENSITIVITY_RUNNER}"
+      )
+      if (( DRY_RUN == 1 )); then
+        run_invocation \
+          'v2_sensitivity' \
+          'ch8_matrix' \
+          'suite' \
+          '0' \
+          '0' \
+          'steady' \
+          'wrapper_matrix_runner' \
+          "${v2_sensitivity_output_dir}" \
+          "${v2_sensitivity_aggregate_summary_path}" \
+          "${v2_sensitivity_manifest_path}" \
+          "${v2_sensitivity_adapter_decision_path}" \
+          "${v2_sensitivity_env_summary_path}" \
+          "${v2_sensitivity_result_path}" \
+          "__VIRTUAL__" \
+          "$(shell_join "${v2_sensitivity_cmd[@]}")"
+      else
+        run_invocation \
+          'v2_sensitivity' \
+          'ch8_matrix' \
+          'suite' \
+          '0' \
+          '0' \
+          'steady' \
+          'wrapper_matrix_runner' \
+          "${v2_sensitivity_output_dir}" \
+          "${v2_sensitivity_aggregate_summary_path}" \
+          "${v2_sensitivity_manifest_path}" \
+          "${v2_sensitivity_adapter_decision_path}" \
+          "${v2_sensitivity_env_summary_path}" \
+          "${v2_sensitivity_result_path}" \
+          "${v2_sensitivity_cmd[@]}"
+      fi
+      if (( DRY_RUN == 1 )); then
+        v2_sensitivity_suite_status='DRY_RUN_READY'
+      elif (( RUN_INVOCATION_LAST_RC == 0 )); then
+        v2_sensitivity_suite_status='SUCCESS'
+      elif (( RUN_INVOCATION_LAST_RC == 77 )); then
+        v2_sensitivity_suite_status='SKIPPED_ENV'
+      else
+        v2_sensitivity_suite_status='FAILED'
+      fi
+      write_protocol_adapter_artifacts \
+        'v2_sensitivity' \
+        "${v2_sensitivity_output_dir}" \
+        "${v2_sensitivity_aggregate_summary_path}" \
+        "${v2_sensitivity_manifest_path}" \
+        "${v2_sensitivity_adapter_decision_path}" \
+        "${v2_sensitivity_env_summary_path}" \
+        "${v2_sensitivity_result_path}" \
+        'wrapper_matrix_runner' \
+        "${MODE}" \
+        "${v2_sensitivity_suite_status}" \
+        "${RUN_ID}" \
+        "${v2_sensitivity_upstream_decision_path}" \
+        "${v2_sensitivity_result_path}" \
+        "${RUN_INVOCATION_LAST_STDOUT_LOG}" \
+        "${RUN_INVOCATION_LAST_STDERR_LOG}" \
+        "${RUN_INVOCATION_LAST_COMMAND_LOG}" \
+        'suite_contract' \
+        "${v2_sensitivity_contract_path}"
       ;;
   esac
 done
@@ -1227,7 +1564,12 @@ for suite in requested_suites:
     all_exit_codes_zero = all_exit_codes_zero and suite_exit_codes_ok
 
     native_protocol = suite in {'thesis', 'real_world'}
-    protocol_adapter = 'runner_native_protocol' if native_protocol else ('wrapper_matrix_runner' if suite == 'w5' else 'wrapper_sample_loop')
+    if native_protocol:
+        protocol_adapter = 'runner_native_protocol'
+    elif suite in {'w5', 'ke6', 'v2_sensitivity'}:
+        protocol_adapter = 'wrapper_matrix_runner'
+    else:
+        protocol_adapter = 'wrapper_sample_loop'
     suite_rollups.append(
         {
             'suite': suite,
