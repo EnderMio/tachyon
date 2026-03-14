@@ -868,6 +868,13 @@ enum class FlushTaskKind : uint8_t {
     MPU_UPLOAD_PART = 1
 };
 
+enum class FlushTaskSubmitResult : uint8_t {
+    ACCEPTED = 0,
+    DUPLICATE = 1,
+    STOPPING = 2,
+    INVALID = 3,
+};
+
 struct PageFlushTask {
     FlushTaskKind kind = FlushTaskKind::DEFAULT;
     uint32_t page_offset = TachyonConfig::NULL_OFFSET;
@@ -906,20 +913,20 @@ public:
         stop();
     }
 
-    bool submit(const PageFlushTask& task) {
+    FlushTaskSubmitResult submit(const PageFlushTask& task) {
         if (task.page_offset == TachyonConfig::NULL_OFFSET || task.meta_offset == TachyonConfig::NULL_OFFSET) {
-            return false;
+            return FlushTaskSubmitResult::INVALID;
         }
 
         std::lock_guard<std::mutex> guard(mutex_);
         if (stopping_) {
-            return false;
+            return FlushTaskSubmitResult::STOPPING;
         }
 
         const uint64_t dedupe_key =
             (static_cast<uint64_t>(task.meta_offset) << 32) | static_cast<uint64_t>(task.page_offset);
         if (dedupe_keys_.find(dedupe_key) != dedupe_keys_.end()) {
-            return false;
+            return FlushTaskSubmitResult::DUPLICATE;
         }
 
         queue_.push(task);
@@ -929,7 +936,7 @@ public:
         pending_peak_ = std::max<uint64_t>(pending_peak_, pending_total_);
         record_queue_depth_sample_unlocked();
         cv_.notify_one();
-        return true;
+        return FlushTaskSubmitResult::ACCEPTED;
     }
 
     BackgroundFlushPoolStats stats() {
@@ -3006,7 +3013,7 @@ size_t enqueue_dirty_part_tasks(BackgroundFlushPool* mpu_part_pool,
         task.part_size = plan.part_size;
         task.dirty_pages_for_commit = plan.dirty_pages;
 
-        if (!mpu_part_pool->submit(task)) {
+        if (mpu_part_pool->submit(task) != FlushTaskSubmitResult::ACCEPTED) {
             std::lock_guard<std::mutex> guard(state->mutex);
             const size_t idx = static_cast<size_t>(plan.part_number - 1);
             state->inflight_parts[idx] = false;
@@ -4065,7 +4072,18 @@ void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
         prefetch_task.page_offset = predicted_page_offset;
         prefetch_task.meta_offset = meta_offset;
         prefetch_task.is_speculative = true;
-        prefetch_pool->submit(prefetch_task);
+        const FlushTaskSubmitResult submit_result = prefetch_pool->submit(prefetch_task);
+        if (submit_result != FlushTaskSubmitResult::ACCEPTED) {
+            PageState rollback_expected = PageState::FETCHING;
+            if (predicted_page->state.compare_exchange_strong(
+                    rollback_expected,
+                    PageState::ALLOCATED,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                predicted_page->data_len = 0;
+            }
+            continue;
+        }
         issued++;
     }
 
@@ -4362,6 +4380,7 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
                                      const SuperBlock* sb,
                                      const std::string& bucket_name,
                                      BackgroundFlushPool* flush_pool,
+                                     BackgroundFlushPool* read_miss_pool,
                                      BackgroundFlushPool* prefetch_pool,
                                      BackgroundFlushPool* mpu_part_pool,
                                      MPURuntimeContext& mpu_ctx) {
@@ -4381,6 +4400,9 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
         const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
         if (flush_pool) {
             flush_pool->wait_for_file(meta_offset);
+        }
+        if (read_miss_pool) {
+            read_miss_pool->wait_for_file(meta_offset);
         }
         if (prefetch_pool) {
             prefetch_pool->wait_for_file(meta_offset);
@@ -4447,6 +4469,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
                                              PageAllocator& allocator,
                                              const std::string& bucket_name,
                                              BackgroundFlushPool* flush_pool,
+                                             BackgroundFlushPool* read_miss_pool,
                                              BackgroundFlushPool* prefetch_pool,
                                              BackgroundFlushPool* mpu_part_pool,
                                              MPURuntimeContext& mpu_ctx,
@@ -4470,6 +4493,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         }
 
         if ((flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) ||
+            (read_miss_pool && read_miss_pool->has_pending_or_inflight(meta_offset)) ||
             (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset))) {
             continue;
         }
@@ -4544,6 +4568,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                                  PageAllocator& allocator,
                                  const std::string& bucket_name,
                                  BackgroundFlushPool* flush_pool,
+                                 BackgroundFlushPool* read_miss_pool,
                                  BackgroundFlushPool* prefetch_pool,
                                  BackgroundFlushPool* mpu_part_pool,
                                  MPURuntimeContext& mpu_ctx) {
@@ -4594,6 +4619,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         sb,
         bucket_name,
         flush_pool,
+        read_miss_pool,
         prefetch_pool,
         mpu_part_pool,
         mpu_ctx
@@ -4608,6 +4634,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
             allocator,
             bucket_name,
             flush_pool,
+            read_miss_pool,
             prefetch_pool,
             mpu_part_pool,
             mpu_ctx,
@@ -4867,19 +4894,6 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
         return;
     }
 
-    // SPEAR: 线性步长预测 + 投机预取
-    if (enable_spear_prefetch) {
-        const uint32_t current_page_idx = static_cast<uint32_t>(page->file_offset / config.page_size);
-        maybe_issue_spear_prefetch(
-            shm,
-            allocator,
-            prefetch_pool,
-            meta,
-            meta_offset,
-            current_page_idx,
-            config.page_size
-        );
-    }
     const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
 
     auto rollback_fetching_page = [&]() {
@@ -4958,6 +4972,18 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
         
         // 标记为 READY，唤醒 Shim
         page->state.store(PageState::READY, std::memory_order_release);
+        if (enable_spear_prefetch) {
+            const uint32_t current_page_idx = static_cast<uint32_t>(page->file_offset / config.page_size);
+            maybe_issue_spear_prefetch(
+                shm,
+                allocator,
+                prefetch_pool,
+                meta,
+                meta_offset,
+                current_page_idx,
+                config.page_size
+            );
+        }
         // std::cout << "[Worker] Read miss resolved for " << key_name << " (" << bytes_read << " bytes)." << std::endl;
     } else {
         std::cerr << "[Worker] S3 GetObject Failed: " << outcome.GetError().GetMessage() << std::endl;
@@ -4983,6 +5009,10 @@ void rollback_shm_only_read_miss_page(SharedMemoryManager& shm, const SuperBlock
             std::memory_order_acquire)) {
         page->data_len = 0;
     }
+}
+
+void rollback_fetching_read_miss_page(SharedMemoryManager& shm, const SuperBlock* sb, uint32_t page_offset) {
+    rollback_shm_only_read_miss_page(shm, sb, page_offset);
 }
 
 void run_shm_only_event_loop(SharedMemoryManager& shm, SuperBlock* sb) {
@@ -5347,12 +5377,27 @@ int main() {
                     task.page_offset,
                     task.meta_offset,
                     allocator,
-                    prefetch_pool_ptr,
-                    !task.is_speculative
+                    nullptr,
+                    false
                 );
             }
         );
         prefetch_pool_ptr = &prefetch_pool;
+        BackgroundFlushPool read_miss_pool(
+            background_threads,
+            [&](const PageFlushTask& task) {
+                handle_read_miss(
+                    s3_client,
+                    shm,
+                    config.s3_bucket,
+                    task.page_offset,
+                    task.meta_offset,
+                    allocator,
+                    prefetch_pool_ptr,
+                    true
+                );
+            }
+        );
         auto last_eviction_tick = std::chrono::steady_clock::now();
         
         while (g_running.load(std::memory_order_relaxed)) {
@@ -5375,6 +5420,7 @@ int main() {
                     }
 
                     flush_pool.wait_for_file(meta_offset);
+                    read_miss_pool.wait_for_file(meta_offset);
                     prefetch_pool.wait_for_file(meta_offset);
                     mpu_part_pool.wait_for_file(meta_offset);
 
@@ -5476,6 +5522,7 @@ int main() {
 
                     // 确保不会在后台线程仍在读取页面时回收链表，避免 UAF。
                     flush_pool.wait_for_file(meta_offset);
+                    read_miss_pool.wait_for_file(meta_offset);
                     prefetch_pool.wait_for_file(meta_offset);
                     mpu_part_pool.wait_for_file(meta_offset);
 
@@ -5613,7 +5660,11 @@ int main() {
                     read_miss_task.page_offset = evt.arg1;
                     read_miss_task.meta_offset = evt.arg2;
                     read_miss_task.is_speculative = false;
-                    prefetch_pool.submit(read_miss_task);
+                    const FlushTaskSubmitResult submit_result = read_miss_pool.submit(read_miss_task);
+                    if (submit_result == FlushTaskSubmitResult::INVALID ||
+                        submit_result == FlushTaskSubmitResult::STOPPING) {
+                        rollback_fetching_read_miss_page(shm, sb, evt.arg1);
+                    }
                 }
                 else if (type == EventType::WRITE_PAGE) {
                     uint32_t resolved_meta_offset = evt.arg2;
@@ -5644,6 +5695,7 @@ int main() {
                     allocator,
                     config.s3_bucket,
                     &flush_pool,
+                    &read_miss_pool,
                     &prefetch_pool,
                     &mpu_part_pool,
                     mpu_ctx
@@ -5652,6 +5704,7 @@ int main() {
             }
         }
 
+        read_miss_pool.stop();
         prefetch_pool.stop();
         flush_pool.stop();
         mpu_part_pool.stop();

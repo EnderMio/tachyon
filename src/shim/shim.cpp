@@ -1200,9 +1200,17 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
     // 1. 设置 Page 元数据 (对齐到页边界)
     page->file_offset = (handle->cursor / TachyonConfig::Get().page_size) * TachyonConfig::Get().page_size;
 
+    bool queued_read_miss = false;
     // 2. CAS 修改状态: ALLOCATED -> FETCHING
     PageState expected = PageState::ALLOCATED;
     if (page->state.compare_exchange_strong(expected, PageState::FETCHING, std::memory_order_acquire)) {
+        queued_read_miss = true;
+    } else if (expected == PageState::FETCHING) {
+        // A speculative prefetch may already own FETCHING. Re-queue as an urgent demand miss so
+        // the worker can prioritize actual application reads.
+        queued_read_miss = true;
+    }
+    if (queued_read_miss) {
         // 推送事件: arg1=page, arg2=meta
         while (!ctx.sb->ring_buffer.push(EventType::READ_MISS, page_offset, meta_offset)) {
             SharedMemoryState shm_state = SharedMemoryState::UNKNOWN;
