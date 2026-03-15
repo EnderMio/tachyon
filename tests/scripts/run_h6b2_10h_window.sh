@@ -169,6 +169,7 @@ POOL_TIMESERIES_SHM_NAME_FILE="${RUN_DIR}/pool_timeseries_shm_name.env"
 RUNTIME_GUARD_FILE="${RUN_DIR}/runtime_guard.env"
 RUNTIME_GUARD_TIMESERIES_FILE="${RUN_DIR}/runtime_guard_timeseries.csv"
 RUNTIME_GUARD_PID_FILE="${RUN_DIR}/runtime_guard.pid"
+RUNTIME_GUARD_MECHANISM_SAMPLE_FILE="${RUN_DIR}/runtime_guard_mechanism_samples.out"
 PID_FILE="${RUN_DIR}/runner.pid"
 WORKER_PID_FILE="${RUN_DIR}/worker.pid"
 SINK_PREFLIGHT_FILE="${RUN_DIR}/sink_preflight.env"
@@ -638,6 +639,7 @@ append_runtime_guard_sample() {
   sample_epoch="$(date +%s)"
   sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   pool_line="$(last_csv_data_line "${POOL_TIMESERIES_FILE}")"
+  append_runtime_guard_live_mechanism_sample || true
   mechanism_line="$(last_csv_data_line "${MECHANISM_TIMESERIES_FILE}")"
   if [[ -z "${pool_line}" ]]; then
     RUNTIME_GUARD_STATUS='WAITING_FOR_INPUTS'
@@ -2143,9 +2145,11 @@ select_mechanism_sample_line() {
   ' "${sample_file}"
 }
 
-collect_mechanism_samples() {
-  local sample_file source_tag mechanism_line
-  local sample_count sample_epoch sample_utc worker_log total_lines start_line
+append_mechanism_timeseries_row_from_line() {
+  local mechanism_line="$1"
+  local source_tag="$2"
+  local sample_round="${3:-${ROUND}}"
+  local sample_epoch sample_utc
   local event_read_miss_total range_get_requests range_get_bytes range_get_avg_bytes
   local mpu_queue_depth_samples mpu_queue_depth_sum mpu_queue_depth_peak backpressure_gate_state
   local file_dirty_pages file_pinned_pages mpu_queue_pending mpu_queue_inflight
@@ -2156,9 +2160,110 @@ collect_mechanism_samples() {
   local backpressure_wait_wakeup_total backpressure_wait_timeout_total
   local event_write_total event_fsync_total event_close_total
   local upload_part_requests write_amplification emergency_finalize_total
+  local -a mechanism_fields
+
+  if [[ -z "${mechanism_line}" ]] || [[ -z "${source_tag}" ]]; then
+    return 1
+  fi
+
+  event_read_miss_total="$(kv_line_metric "${mechanism_line}" 'event_read_miss_total' '0')"
+  range_get_requests="$(kv_line_metric "${mechanism_line}" 'range_get_requests' '0')"
+  range_get_bytes="$(kv_line_metric "${mechanism_line}" 'range_get_bytes' '0')"
+  range_get_avg_bytes=0
+  mpu_queue_depth_samples="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_samples' '0')"
+  mpu_queue_depth_sum="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_sum' '0')"
+  mpu_queue_depth_peak="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_peak' '0')"
+  backpressure_gate_state="$(kv_line_metric "${mechanism_line}" 'backpressure_gate_state' 'NA')"
+  file_dirty_pages="$(kv_line_metric "${mechanism_line}" 'file_dirty_pages' '0')"
+  file_pinned_pages="$(kv_line_metric "${mechanism_line}" 'file_pinned_pages' '0')"
+  mpu_queue_pending="$(kv_line_metric "${mechanism_line}" 'mpu_queue_pending' '0')"
+  mpu_queue_inflight="$(kv_line_metric "${mechanism_line}" 'mpu_queue_inflight' '0')"
+  mpu_queue_pending_peak="$(kv_line_metric "${mechanism_line}" 'mpu_queue_pending_peak' '0')"
+  mpu_queue_inflight_peak="$(kv_line_metric "${mechanism_line}" 'mpu_queue_inflight_peak' '0')"
+  mpu_queue_depth_nonzero_samples="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_nonzero_samples' '0')"
+  mpu_queue_depth_ge_2_samples="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_ge_2_samples' '0')"
+  mpu_queue_depth_ge_4_samples="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_ge_4_samples' '0')"
+  backpressure_high_pages="$(kv_line_metric "${mechanism_line}" 'backpressure_high_pages' '0')"
+  backpressure_low_pages="$(kv_line_metric "${mechanism_line}" 'backpressure_low_pages' '0')"
+  backpressure_notify_open_total="$(kv_line_metric "${mechanism_line}" 'backpressure_notify_open_total' '0')"
+  backpressure_enter_throttled_total="$(kv_line_metric "${mechanism_line}" 'backpressure_enter_throttled_total' '0')"
+  backpressure_exit_throttled_total="$(kv_line_metric "${mechanism_line}" 'backpressure_exit_throttled_total' '0')"
+  backpressure_wait_wakeup_total="$(kv_line_metric "${mechanism_line}" 'backpressure_wait_wakeup_total' '0')"
+  backpressure_wait_timeout_total="$(kv_line_metric "${mechanism_line}" 'backpressure_wait_timeout_total' '0')"
+  event_write_total="$(kv_line_metric "${mechanism_line}" 'event_write_total' '0')"
+  event_fsync_total="$(kv_line_metric "${mechanism_line}" 'event_fsync_total' '0')"
+  event_close_total="$(kv_line_metric "${mechanism_line}" 'event_close_total' '0')"
+  upload_part_requests="$(kv_line_metric "${mechanism_line}" 'upload_part_requests' '0')"
+  write_amplification="$(kv_line_metric "${mechanism_line}" 'write_amplification' '0.000000')"
+  emergency_finalize_total="$(kv_line_metric "${mechanism_line}" 'emergency_finalize_total' '0')"
+
+  if [[ "${range_get_requests}" =~ ^[0-9]+$ ]] && (( range_get_requests > 0 )) && [[ "${range_get_bytes}" =~ ^[0-9]+$ ]]; then
+    range_get_avg_bytes="$(awk -v total_bytes="${range_get_bytes}" -v request_count="${range_get_requests}" 'BEGIN { printf "%.3f", total_bytes / request_count }')"
+  fi
+
+  sample_epoch="$(date +%s)"
+  sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  mechanism_fields=(
+    "${sample_round}" "${sample_epoch}" "${sample_utc}" "${source_tag}"
+    "${event_read_miss_total}" "${range_get_requests}" "${range_get_bytes}" "${range_get_avg_bytes}"
+    "${mpu_queue_depth_samples}" "${mpu_queue_depth_sum}" "${mpu_queue_depth_peak}" "${backpressure_gate_state}"
+    "${file_dirty_pages}" "${file_pinned_pages}" "${mpu_queue_pending}" "${mpu_queue_inflight}"
+    "${mpu_queue_pending_peak}" "${mpu_queue_inflight_peak}"
+    "${mpu_queue_depth_nonzero_samples}" "${mpu_queue_depth_ge_2_samples}" "${mpu_queue_depth_ge_4_samples}"
+    "${backpressure_high_pages}" "${backpressure_low_pages}" "${backpressure_notify_open_total}"
+    "${backpressure_enter_throttled_total}" "${backpressure_exit_throttled_total}"
+    "${backpressure_wait_wakeup_total}" "${backpressure_wait_timeout_total}"
+    "${event_write_total}" "${event_fsync_total}" "${event_close_total}"
+    "${upload_part_requests}" "${write_amplification}" "${emergency_finalize_total}"
+  )
+  printf '%s\n' "$(IFS=,; printf '%s' "${mechanism_fields[*]}")" >> "${MECHANISM_TIMESERIES_FILE}"
+}
+
+append_runtime_guard_live_mechanism_sample() {
+  local worker_log sample_count total_lines start_line mechanism_line
+
+  if [[ "${EXEC_MODEL}" != 'single_session_soak' ]]; then
+    return 0
+  fi
+  worker_log="${RUN_DIR}/single_session_worker.log"
+  if [[ ! -f "${worker_log}" ]]; then
+    return 0
+  fi
+
+  start_line=$((RUNTIME_GUARD_MECHANISM_WORKER_LOG_LAST_LINE + 1))
+  total_lines="$(wc -l < "${worker_log}" | tr -d ' ')"
+  if [[ -z "${total_lines}" ]]; then
+    total_lines=0
+  fi
+  if (( total_lines < start_line )); then
+    RUNTIME_GUARD_MECHANISM_WORKER_LOG_LAST_LINE="${total_lines}"
+    return 0
+  fi
+
+  : > "${RUNTIME_GUARD_MECHANISM_SAMPLE_FILE}"
+  if (( total_lines >= start_line )); then
+    sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null | grep 'bench_q3_v1' >> "${RUNTIME_GUARD_MECHANISM_SAMPLE_FILE}" || true
+  fi
+  RUNTIME_GUARD_MECHANISM_WORKER_LOG_LAST_LINE="${total_lines}"
+
+  sample_count="$(wc -l < "${RUNTIME_GUARD_MECHANISM_SAMPLE_FILE}" | tr -d ' ')"
+  if [[ -z "${sample_count}" ]] || (( sample_count == 0 )); then
+    return 0
+  fi
+
+  mechanism_line="$(select_mechanism_sample_line "${RUNTIME_GUARD_MECHANISM_SAMPLE_FILE}" 2>/dev/null || true)"
+  if [[ -z "${mechanism_line}" ]]; then
+    return 0
+  fi
+
+  append_mechanism_timeseries_row_from_line "${mechanism_line}" 'runtime_guard_worker_log' "${ROUND:-0}" || true
+}
+
+collect_mechanism_samples() {
+  local sample_file source_tag mechanism_line
+  local sample_count worker_log total_lines start_line
   local worker_log_wait_round
   local -a round_case_logs
-  local -a mechanism_fields
 
   sample_file="${RUN_DIR}/round_${ROUND}_mechanism_samples.out"
   source_tag='none'
@@ -2219,90 +2324,8 @@ collect_mechanism_samples() {
     mechanism_line="$(select_mechanism_sample_line "${sample_file}" 2>/dev/null || true)"
   fi
 
-  event_read_miss_total=0
-  range_get_requests=0
-  range_get_bytes=0
-  range_get_avg_bytes=0
-  mpu_queue_depth_samples=0
-  mpu_queue_depth_sum=0
-  mpu_queue_depth_peak=0
-  backpressure_gate_state='NA'
-  file_dirty_pages=0
-  file_pinned_pages=0
-  mpu_queue_pending=0
-  mpu_queue_inflight=0
-  mpu_queue_pending_peak=0
-  mpu_queue_inflight_peak=0
-  mpu_queue_depth_nonzero_samples=0
-  mpu_queue_depth_ge_2_samples=0
-  mpu_queue_depth_ge_4_samples=0
-  backpressure_high_pages=0
-  backpressure_low_pages=0
-  backpressure_notify_open_total=0
-  backpressure_enter_throttled_total=0
-  backpressure_exit_throttled_total=0
-  backpressure_wait_wakeup_total=0
-  backpressure_wait_timeout_total=0
-  event_write_total=0
-  event_fsync_total=0
-  event_close_total=0
-  upload_part_requests=0
-  write_amplification=0.000000
-  emergency_finalize_total=0
-  if [[ -n "${mechanism_line}" ]]; then
-    event_read_miss_total="$(kv_line_metric "${mechanism_line}" 'event_read_miss_total' '0')"
-    range_get_requests="$(kv_line_metric "${mechanism_line}" 'range_get_requests' '0')"
-    range_get_bytes="$(kv_line_metric "${mechanism_line}" 'range_get_bytes' '0')"
-    mpu_queue_depth_samples="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_samples' '0')"
-    mpu_queue_depth_sum="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_sum' '0')"
-    mpu_queue_depth_peak="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_peak' '0')"
-    backpressure_gate_state="$(kv_line_metric "${mechanism_line}" 'backpressure_gate_state' 'NA')"
-    file_dirty_pages="$(kv_line_metric "${mechanism_line}" 'file_dirty_pages' '0')"
-    file_pinned_pages="$(kv_line_metric "${mechanism_line}" 'file_pinned_pages' '0')"
-    mpu_queue_pending="$(kv_line_metric "${mechanism_line}" 'mpu_queue_pending' '0')"
-    mpu_queue_inflight="$(kv_line_metric "${mechanism_line}" 'mpu_queue_inflight' '0')"
-    mpu_queue_pending_peak="$(kv_line_metric "${mechanism_line}" 'mpu_queue_pending_peak' '0')"
-    mpu_queue_inflight_peak="$(kv_line_metric "${mechanism_line}" 'mpu_queue_inflight_peak' '0')"
-    mpu_queue_depth_nonzero_samples="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_nonzero_samples' '0')"
-    mpu_queue_depth_ge_2_samples="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_ge_2_samples' '0')"
-    mpu_queue_depth_ge_4_samples="$(kv_line_metric "${mechanism_line}" 'mpu_queue_depth_ge_4_samples' '0')"
-    backpressure_high_pages="$(kv_line_metric "${mechanism_line}" 'backpressure_high_pages' '0')"
-    backpressure_low_pages="$(kv_line_metric "${mechanism_line}" 'backpressure_low_pages' '0')"
-    backpressure_notify_open_total="$(kv_line_metric "${mechanism_line}" 'backpressure_notify_open_total' '0')"
-    backpressure_enter_throttled_total="$(kv_line_metric "${mechanism_line}" 'backpressure_enter_throttled_total' '0')"
-    backpressure_exit_throttled_total="$(kv_line_metric "${mechanism_line}" 'backpressure_exit_throttled_total' '0')"
-    backpressure_wait_wakeup_total="$(kv_line_metric "${mechanism_line}" 'backpressure_wait_wakeup_total' '0')"
-    backpressure_wait_timeout_total="$(kv_line_metric "${mechanism_line}" 'backpressure_wait_timeout_total' '0')"
-    event_write_total="$(kv_line_metric "${mechanism_line}" 'event_write_total' '0')"
-    event_fsync_total="$(kv_line_metric "${mechanism_line}" 'event_fsync_total' '0')"
-    event_close_total="$(kv_line_metric "${mechanism_line}" 'event_close_total' '0')"
-    upload_part_requests="$(kv_line_metric "${mechanism_line}" 'upload_part_requests' '0')"
-    write_amplification="$(kv_line_metric "${mechanism_line}" 'write_amplification' '0.000000')"
-    emergency_finalize_total="$(kv_line_metric "${mechanism_line}" 'emergency_finalize_total' '0')"
-  fi
-
-  if [[ "${range_get_requests}" =~ ^[0-9]+$ ]] && (( range_get_requests > 0 )) && [[ "${range_get_bytes}" =~ ^[0-9]+$ ]]; then
-    range_get_avg_bytes="$(awk -v total_bytes="${range_get_bytes}" -v request_count="${range_get_requests}" 'BEGIN { printf "%.3f", total_bytes / request_count }')"
-  fi
-
   sample_count=0
-  if [[ "${source_tag}" != 'none' ]]; then
-    sample_epoch="$(date +%s)"
-    sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    mechanism_fields=(
-      "${ROUND}" "${sample_epoch}" "${sample_utc}" "${source_tag}"
-      "${event_read_miss_total}" "${range_get_requests}" "${range_get_bytes}" "${range_get_avg_bytes}"
-      "${mpu_queue_depth_samples}" "${mpu_queue_depth_sum}" "${mpu_queue_depth_peak}" "${backpressure_gate_state}"
-      "${file_dirty_pages}" "${file_pinned_pages}" "${mpu_queue_pending}" "${mpu_queue_inflight}"
-      "${mpu_queue_pending_peak}" "${mpu_queue_inflight_peak}"
-      "${mpu_queue_depth_nonzero_samples}" "${mpu_queue_depth_ge_2_samples}" "${mpu_queue_depth_ge_4_samples}"
-      "${backpressure_high_pages}" "${backpressure_low_pages}" "${backpressure_notify_open_total}"
-      "${backpressure_enter_throttled_total}" "${backpressure_exit_throttled_total}"
-      "${backpressure_wait_wakeup_total}" "${backpressure_wait_timeout_total}"
-      "${event_write_total}" "${event_fsync_total}" "${event_close_total}"
-      "${upload_part_requests}" "${write_amplification}" "${emergency_finalize_total}"
-    )
-    printf '%s\n' "$(IFS=,; printf '%s' "${mechanism_fields[*]}")" >> "${MECHANISM_TIMESERIES_FILE}"
+  if [[ "${source_tag}" != 'none' ]] && append_mechanism_timeseries_row_from_line "${mechanism_line}" "${source_tag}" "${ROUND}"; then
     sample_count=1
   fi
 
@@ -3314,6 +3337,7 @@ MECHANISM_TIMESERIES_MAX_EMERGENCY_FINALIZE_TOTAL=0
 MECHANISM_TIMESERIES_LAST_GATE_STATE='NA'
 WAIT_WORKER_LOG_LAST_LINE=0
 MECHANISM_WORKER_LOG_LAST_LINE=0
+RUNTIME_GUARD_MECHANISM_WORKER_LOG_LAST_LINE=0
 LAST_CASE='NA'
 LAST_RC='NA'
 LAST_CLASS='INIT'
