@@ -4334,6 +4334,25 @@ struct AdaptiveEvictionEmergencyState {
     std::unordered_map<uint32_t, FinalizeMetaState> finalize_meta_state;
 };
 
+void snapshot_adaptive_eviction_state(AdaptiveEvictionEmergencyState& emergency_state,
+                                      uint32_t free_pages,
+                                      const BackgroundFlushPoolStats& pool_stats) {
+    emergency_state.last_free_pages = free_pages;
+    emergency_state.last_pending = pool_stats.pending;
+    emergency_state.last_inflight = pool_stats.inflight;
+}
+
+void reset_adaptive_eviction_episode(AdaptiveEvictionEmergencyState& emergency_state,
+                                     uint32_t free_pages,
+                                     const BackgroundFlushPoolStats& pool_stats) {
+    emergency_state.no_progress_streak = 0;
+    emergency_state.finalize_storm_streak = 0;
+    emergency_state.last_finalize_attempt = std::chrono::steady_clock::time_point::min();
+    emergency_state.last_contended_maintenance = std::chrono::steady_clock::time_point::min();
+    emergency_state.finalize_meta_state.clear();
+    snapshot_adaptive_eviction_state(emergency_state, free_pages, pool_stats);
+}
+
 void request_worker_forced_abort(SuperBlock* sb,
                                  int exit_code,
                                  const char* reason,
@@ -4788,7 +4807,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
             per_meta_state = &emergency_state->finalize_meta_state[meta_offset];
             const bool dirty_not_advanced_since_last =
                 (per_meta_state->last_logical_dirty_bytes != std::numeric_limits<uint64_t>::max()) &&
-                (logical_dirty_before >= per_meta_state->last_logical_dirty_bytes);
+                (logical_dirty_before <= per_meta_state->last_logical_dirty_bytes);
             if (per_meta_state->cooldown_until != std::chrono::steady_clock::time_point::min() &&
                 candidate_now < per_meta_state->cooldown_until &&
                 dirty_not_advanced_since_last) {
@@ -4831,7 +4850,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
             if (per_meta_state) {
                 const bool dirty_advanced_since_last =
                     (per_meta_state->last_logical_dirty_bytes == std::numeric_limits<uint64_t>::max()) ||
-                    (logical_dirty_before < per_meta_state->last_logical_dirty_bytes);
+                    (logical_dirty_before > per_meta_state->last_logical_dirty_bytes);
                 per_meta_state->no_progress_streak = dirty_advanced_since_last
                                                          ? 0
                                                          : (per_meta_state->no_progress_streak + 1);
@@ -4860,7 +4879,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         if (per_meta_state) {
             const bool dirty_advanced_since_last =
                 (per_meta_state->last_logical_dirty_bytes == std::numeric_limits<uint64_t>::max()) ||
-                (logical_dirty_before < per_meta_state->last_logical_dirty_bytes);
+                (logical_dirty_before > per_meta_state->last_logical_dirty_bytes);
             const bool attempt_reduced_dirty = logical_dirty_after < logical_dirty_before;
             if (dirty_advanced_since_last || attempt_reduced_dirty) {
                 per_meta_state->no_progress_streak = 0;
@@ -4946,28 +4965,18 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{};
     if (!emergency_state.initialized) {
         emergency_state.initialized = true;
-        emergency_state.last_free_pages = free_pages;
-        emergency_state.last_pending = pool_stats.pending;
-        emergency_state.last_inflight = pool_stats.inflight;
+        snapshot_adaptive_eviction_state(emergency_state, free_pages, pool_stats);
     }
     const double free_ratio = static_cast<double>(free_pages) / static_cast<double>(total_pages);
     if (free_ratio > worker_eviction_trigger_free_ratio()) {
-        emergency_state.no_progress_streak = 0;
-        emergency_state.finalize_storm_streak = 0;
-        emergency_state.last_free_pages = free_pages;
-        emergency_state.last_pending = pool_stats.pending;
-        emergency_state.last_inflight = pool_stats.inflight;
+        reset_adaptive_eviction_episode(emergency_state, free_pages, pool_stats);
         return;
     }
 
     const uint32_t target_free_pages = target_free_pages_for_adaptive_eviction(sb, total_pages);
     uint32_t need_reclaim = (free_pages < target_free_pages) ? (target_free_pages - free_pages) : 0;
     if (need_reclaim == 0) {
-        emergency_state.no_progress_streak = 0;
-        emergency_state.finalize_storm_streak = 0;
-        emergency_state.last_free_pages = free_pages;
-        emergency_state.last_pending = pool_stats.pending;
-        emergency_state.last_inflight = pool_stats.inflight;
+        reset_adaptive_eviction_episode(emergency_state, free_pages, pool_stats);
         return;
     }
     need_reclaim = std::min<uint32_t>(need_reclaim, worker_eviction_batch_pages());
@@ -4992,11 +5001,10 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
     }
 
     if (allocator.get_free_count() >= target_free_pages) {
-        emergency_state.no_progress_streak = 0;
-        emergency_state.finalize_storm_streak = 0;
-        emergency_state.last_free_pages = allocator.get_free_count();
-        emergency_state.last_pending = pool_stats.pending;
-        emergency_state.last_inflight = pool_stats.inflight;
+        reset_adaptive_eviction_episode(
+            emergency_state,
+            allocator.get_free_count(),
+            pool_stats);
         return;
     }
 
@@ -5013,9 +5021,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
             std::min<uint32_t>(target_free_pages, std::max<uint32_t>(1, worker_eviction_batch_pages() / 4)));
         const bool critical_pressure = free_now <= critical_free_floor;
         if (!critical_pressure) {
-            emergency_state.last_free_pages = free_now;
-            emergency_state.last_pending = pool_stats.pending;
-            emergency_state.last_inflight = pool_stats.inflight;
+            // Leaving the critical-pressure episode should drop finalize cooldown state so
+            // future pressure spikes can re-evaluate from fresh dirty-byte observations.
+            reset_adaptive_eviction_episode(emergency_state, free_now, pool_stats);
             return;
         }
 
@@ -5025,9 +5033,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         if (emergency_state.last_contended_maintenance != std::chrono::steady_clock::time_point::min() &&
             contended_interval.count() > 0 &&
             (now_contended - emergency_state.last_contended_maintenance) < contended_interval) {
-            emergency_state.last_free_pages = free_now;
-            emergency_state.last_pending = pool_stats.pending;
-            emergency_state.last_inflight = pool_stats.inflight;
+            snapshot_adaptive_eviction_state(emergency_state, free_now, pool_stats);
             return;
         }
         emergency_state.last_contended_maintenance = now_contended;
@@ -5070,11 +5076,10 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
             &emergency_state
         );
         if (allocator.get_free_count() >= target_free_pages) {
-            emergency_state.no_progress_streak = 0;
-            emergency_state.finalize_storm_streak = 0;
-            emergency_state.last_free_pages = allocator.get_free_count();
-            emergency_state.last_pending = pool_stats.pending;
-            emergency_state.last_inflight = pool_stats.inflight;
+            reset_adaptive_eviction_episode(
+                emergency_state,
+                allocator.get_free_count(),
+                pool_stats);
             return;
         }
     }
@@ -5101,9 +5106,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         }
         std::cout << "[SPEAR][Evict] Low-memory pressure persists; no dirty file could be flushed now."
                   << std::endl;
-        emergency_state.last_free_pages = allocator.get_free_count();
-        emergency_state.last_pending = pool_stats.pending;
-        emergency_state.last_inflight = pool_stats.inflight;
+        snapshot_adaptive_eviction_state(emergency_state, allocator.get_free_count(), pool_stats);
         return;
     }
 
@@ -5111,11 +5114,10 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
     uint32_t reclaim_after_flush =
         (free_after_flush < target_free_pages) ? (target_free_pages - free_after_flush) : 0;
     if (reclaim_after_flush == 0) {
-        emergency_state.no_progress_streak = 0;
-        emergency_state.finalize_storm_streak = 0;
-        emergency_state.last_free_pages = allocator.get_free_count();
-        emergency_state.last_pending = pool_stats.pending;
-        emergency_state.last_inflight = pool_stats.inflight;
+        reset_adaptive_eviction_episode(
+            emergency_state,
+            allocator.get_free_count(),
+            pool_stats);
         return;
     }
     reclaim_after_flush = std::min<uint32_t>(reclaim_after_flush, worker_eviction_batch_pages());
