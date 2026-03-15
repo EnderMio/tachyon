@@ -832,12 +832,12 @@ ResolvedShimBackpressureConfig resolve_shim_backpressure_config(TachyonShimConte
         low_pages = clamp_backpressure_watermark(total_pages, env_cfg.explicit_low_watermark_pages);
         resolved.watermarks_source = "explicit_env";
     } else if (TachyonConfig::Get().persistence_mode != "shm_only") {
-        const uint32_t high_free_pages =
-            std::min(std::max<uint32_t>(2U, total_pages / 20U), total_pages - 1U);
-        const uint32_t low_free_pages =
-            std::min(std::max<uint32_t>(high_free_pages + 2U, total_pages / 10U), total_pages - 1U);
-        high_pages = total_pages - high_free_pages;
-        low_pages = total_pages - low_free_pages;
+        // Align shim auto mode with the longtest >SHM defaults so persistence runs
+        // reserve enough headroom for read-miss refill instead of throttling at ~95% usage.
+        high_pages = (total_pages * 85U) / 100U;
+        low_pages = (total_pages * 70U) / 100U;
+        high_pages = clamp_backpressure_watermark(total_pages, high_pages);
+        low_pages = clamp_backpressure_watermark(total_pages, low_pages);
         resolved.watermarks_source = "auto_persistence";
     } else {
         resolved.watermarks_source = "auto_shm_only_disabled";
