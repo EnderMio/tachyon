@@ -39,6 +39,10 @@ DEFAULT_OUTPUT_ROOT = pathlib.Path('/Users/ender/Workspace/.tachyon-validation/l
 DEFAULT_SHIM_READ_MISS_TIMEOUT_MS = 5_000
 DEFAULT_SHIM_SYNC_WAIT_TIMEOUT_MS = 30_000
 SHIM_WAIT_CONFIG_REPORT_NAME = 'shim_wait_config.env'
+GIT_COMMIT_REPORT_NAME = 'git_commit.txt'
+GIT_STATUS_SHORT_REPORT_NAME = 'git_status_short.txt'
+SEAWEED_CLEANUP_PRE_REPORT_NAME = 'seaweed_s3_cleanup_pre.json'
+SEAWEED_CLEANUP_POST_REPORT_NAME = 'seaweed_s3_cleanup_post.json'
 SHM_JANITOR_PREFIXES = (
     'tachyon_h6b2_single_',
     'tachyon_shm_pool_',
@@ -46,7 +50,7 @@ SHM_JANITOR_PREFIXES = (
     'h6b2_single_probe_',
     'tachyon_read_miss_probe_',
 )
-SEAWEED_GUARD_NON_BLOCKING_STATUSES = {'ok', 'disabled'}
+SEAWEED_GUARD_NON_BLOCKING_STATUSES = {'ok'}
 SHM_JANITOR_OWNER_AWARE = True
 
 
@@ -124,11 +128,10 @@ def repo_root_from_script() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().parents[2]
 
 
-def make_run_dir(repo_root: pathlib.Path, args: argparse.Namespace) -> pathlib.Path:
+def make_run_dir(repo_root: pathlib.Path, args: argparse.Namespace, run_id: str) -> pathlib.Path:
     if args.output_dir:
         return resolve_path(repo_root, args.output_dir)
     root = pathlib.Path(args.output_root).expanduser()
-    run_id = args.run_id or default_run_id('lt2-w5-longtest')
     return (root / run_id).resolve()
 
 
@@ -299,16 +302,125 @@ def write_shim_wait_config(matrix_root: pathlib.Path, config: Dict[str, Any]) ->
     return path
 
 
-def make_seaweed_guard_payload(matrix_root: pathlib.Path, guard: Dict[str, Any]) -> Dict[str, Any]:
+def capture_git_snapshot(repo_root: pathlib.Path, matrix_root: pathlib.Path, env: Dict[str, str]) -> Dict[str, Any]:
+    commit_path = matrix_root / GIT_COMMIT_REPORT_NAME
+    status_path = matrix_root / GIT_STATUS_SHORT_REPORT_NAME
+    commit = 'UNKNOWN'
+    status_short = ''
+    commit_source = 'git_error'
+    status_source = 'git_error'
+    try:
+        commit_proc = run_capture(['git', 'rev-parse', 'HEAD'], cwd=repo_root, env=env, timeout=30)
+        if commit_proc.returncode == 0:
+            parsed = (commit_proc.stdout or '').strip()
+            if parsed:
+                commit = parsed
+                commit_source = 'git'
+    except Exception:
+        commit = 'UNKNOWN'
+    try:
+        status_proc = run_capture(['git', 'status', '--short'], cwd=repo_root, env=env, timeout=30)
+        if status_proc.returncode == 0:
+            status_short = (status_proc.stdout or '').strip()
+            status_source = 'git'
+    except Exception:
+        status_short = ''
+    commit_path.write_text(commit + '\n', encoding='utf-8')
+    status_payload = status_short + '\n' if status_short else ''
+    status_path.write_text(status_payload, encoding='utf-8')
     return {
-        'seaweed_guard_status': guard.get('guard_status'),
-        'seaweed_guard_blocked_reason': guard.get('blocked_reason', ''),
-        'seaweed_guard_report': str(matrix_root / 'seaweed_s3_guard.json'),
+        'git_commit': commit,
+        'git_commit_source': commit_source,
+        'git_status_short': status_short,
+        'git_status_short_source': status_source,
+        'git_commit_report': str(commit_path),
+        'git_status_short_report': str(status_path),
+        'git_status_short_nonempty': 1 if status_short else 0,
     }
 
 
-def seaweed_guard_blocks_run(guard: Dict[str, Any]) -> bool:
-    status = str(guard.get('guard_status') or '').strip().lower()
+def make_seaweed_cleanup_result(matrix_root: pathlib.Path, phase: str, *, status: str) -> Dict[str, Any]:
+    report_name = SEAWEED_CLEANUP_PRE_REPORT_NAME if phase == 'pre' else SEAWEED_CLEANUP_POST_REPORT_NAME
+    return {
+        'phase': phase,
+        'status': status,
+        'blocked_reason': '',
+        'cleanup_verified': 0,
+        'report_path': str(matrix_root / report_name),
+        'guard': {},
+    }
+
+
+def run_seaweed_cleanup(
+    *,
+    repo_root: pathlib.Path,
+    matrix_root: pathlib.Path,
+    env: Dict[str, str],
+    phase: str,
+    object_prefixes: List[str],
+    required_free_bytes: int,
+    current_run_tokens: List[str],
+) -> Dict[str, Any]:
+    result = make_seaweed_cleanup_result(matrix_root, phase, status='pending')
+    report_name = pathlib.Path(result['report_path']).name
+    guard = run_longtest_s3_capacity_guard(
+        repo_root=repo_root,
+        output_dir=matrix_root,
+        env=env,
+        current_run_tokens=current_run_tokens,
+        object_prefixes=object_prefixes,
+        required_free_bytes=required_free_bytes,
+        report_name=report_name,
+    )
+    result.update({
+        'status': str(guard.get('guard_status') or '').strip().lower() or 'error',
+        'blocked_reason': str(guard.get('blocked_reason') or ''),
+        'cleanup_verified': 1 if int(guard.get('cleanup_verified') or 0) != 0 else 0,
+        'guard': guard,
+    })
+    return result
+
+
+def safe_run_seaweed_cleanup(
+    *,
+    repo_root: pathlib.Path,
+    matrix_root: pathlib.Path,
+    env: Dict[str, str],
+    phase: str,
+    object_prefixes: List[str],
+    required_free_bytes: int,
+    current_run_tokens: List[str],
+) -> Dict[str, Any]:
+    try:
+        return run_seaweed_cleanup(
+            repo_root=repo_root,
+            matrix_root=matrix_root,
+            env=env,
+            phase=phase,
+            object_prefixes=object_prefixes,
+            required_free_bytes=required_free_bytes,
+            current_run_tokens=current_run_tokens,
+        )
+    except Exception as exc:
+        result = make_seaweed_cleanup_result(matrix_root, phase, status='exception')
+        traceback_path = pathlib.Path(result['report_path']).with_suffix('.traceback.log')
+        traceback_path.write_text(traceback.format_exc(), encoding='utf-8')
+        result.update({
+            'blocked_reason': f'seaweed_cleanup_exception:{type(exc).__name__}:{exc}',
+        })
+        return result
+
+
+def make_seaweed_guard_payload(pre_cleanup: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        'seaweed_guard_status': pre_cleanup.get('status'),
+        'seaweed_guard_blocked_reason': pre_cleanup.get('blocked_reason', ''),
+        'seaweed_guard_report': pre_cleanup.get('report_path', ''),
+    }
+
+
+def seaweed_guard_blocks_run(pre_cleanup: Dict[str, Any]) -> bool:
+    status = str(pre_cleanup.get('status') or '').strip().lower()
     return status not in SEAWEED_GUARD_NON_BLOCKING_STATUSES
 
 
@@ -535,6 +647,61 @@ def make_base_payload(
     }
 
 
+def apply_git_snapshot_payload(payload: Dict[str, Any], git_snapshot: Dict[str, Any]) -> None:
+    payload.update(git_snapshot)
+
+
+def apply_seaweed_cleanup_payload(
+    payload: Dict[str, Any],
+    *,
+    object_prefixes: List[str],
+    required_free_bytes: int,
+    pre_result: Dict[str, Any],
+    post_result: Dict[str, Any],
+) -> None:
+    payload.update({
+        'seaweed_object_prefixes': list(object_prefixes),
+        'seaweed_required_free_bytes': required_free_bytes,
+        'seaweed_pre_cleanup_status': pre_result.get('status'),
+        'seaweed_pre_cleanup_report': pre_result.get('report_path'),
+        'seaweed_pre_cleanup_blocked_reason': pre_result.get('blocked_reason', ''),
+        'seaweed_pre_cleanup_cleanup_verified': pre_result.get('cleanup_verified'),
+        'seaweed_post_cleanup_status': post_result.get('status'),
+        'seaweed_post_cleanup_report': post_result.get('report_path'),
+        'seaweed_post_cleanup_blocked_reason': post_result.get('blocked_reason', ''),
+        'seaweed_post_cleanup_cleanup_verified': post_result.get('cleanup_verified'),
+    })
+    payload.update(make_seaweed_guard_payload(pre_result))
+
+
+def append_git_snapshot_env(mapping: Dict[str, Any], payload: Dict[str, Any], prefix: str) -> None:
+    mapping.update({
+        f'{prefix}_GIT_COMMIT': payload.get('git_commit'),
+        f'{prefix}_GIT_COMMIT_SOURCE': payload.get('git_commit_source'),
+        f'{prefix}_GIT_COMMIT_REPORT': payload.get('git_commit_report'),
+        f'{prefix}_GIT_STATUS_SHORT_REPORT': payload.get('git_status_short_report'),
+        f'{prefix}_GIT_STATUS_SHORT_NONEMPTY': payload.get('git_status_short_nonempty'),
+    })
+
+
+def append_seaweed_cleanup_env(mapping: Dict[str, Any], payload: Dict[str, Any], prefix: str) -> None:
+    mapping.update({
+        f'{prefix}_SEAWEED_OBJECT_PREFIXES': ','.join(payload.get('seaweed_object_prefixes', [])),
+        f'{prefix}_SEAWEED_REQUIRED_FREE_BYTES': payload.get('seaweed_required_free_bytes'),
+        f'{prefix}_SEAWEED_GUARD_STATUS': payload.get('seaweed_guard_status'),
+        f'{prefix}_SEAWEED_GUARD_REASON': payload.get('seaweed_guard_blocked_reason', ''),
+        f'{prefix}_SEAWEED_GUARD_REPORT': payload.get('seaweed_guard_report', ''),
+        f'{prefix}_SEAWEED_PRE_CLEANUP_STATUS': payload.get('seaweed_pre_cleanup_status'),
+        f'{prefix}_SEAWEED_PRE_CLEANUP_REPORT': payload.get('seaweed_pre_cleanup_report'),
+        f'{prefix}_SEAWEED_PRE_CLEANUP_REASON': payload.get('seaweed_pre_cleanup_blocked_reason', ''),
+        f'{prefix}_SEAWEED_PRE_CLEANUP_VERIFIED': payload.get('seaweed_pre_cleanup_cleanup_verified'),
+        f'{prefix}_SEAWEED_POST_CLEANUP_STATUS': payload.get('seaweed_post_cleanup_status'),
+        f'{prefix}_SEAWEED_POST_CLEANUP_REPORT': payload.get('seaweed_post_cleanup_report'),
+        f'{prefix}_SEAWEED_POST_CLEANUP_REASON': payload.get('seaweed_post_cleanup_blocked_reason', ''),
+        f'{prefix}_SEAWEED_POST_CLEANUP_VERIFIED': payload.get('seaweed_post_cleanup_cleanup_verified'),
+    })
+
+
 def write_lt2_outputs(
     *,
     matrix_root: pathlib.Path,
@@ -574,6 +741,8 @@ def write_lt2_outputs(
             'LT2_SEAWEED_GUARD_REASON': payload.get('seaweed_guard_blocked_reason', ''),
             'LT2_SEAWEED_GUARD_REPORT': payload.get('seaweed_guard_report', ''),
         })
+    append_git_snapshot_env(status_payload, payload, 'LT2')
+    append_seaweed_cleanup_env(status_payload, payload, 'LT2')
     if payload.get('failure_stage'):
         status_payload.update({
             'LT2_FAILURE_STAGE': payload.get('failure_stage'),
@@ -604,6 +773,8 @@ def write_lt2_outputs(
         })
     if payload.get('seaweed_guard_report'):
         decision_payload['seaweed_guard_report'] = payload.get('seaweed_guard_report')
+    append_git_snapshot_env(decision_payload, payload, 'LT2')
+    append_seaweed_cleanup_env(decision_payload, payload, 'LT2')
     if payload.get('failure_stage'):
         decision_payload.update({
             'failure_stage': payload.get('failure_stage'),
@@ -630,12 +801,29 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- mixed_read_pcts: `{payload['mixed_read_pcts']}`",
         f"- bp_wait_timeout_ms: `{payload['bp_wait_timeout_ms']}`",
         '',
+        '## Git snapshot',
+        f"- git_commit: `{payload.get('git_commit', 'UNKNOWN')}`",
+        f"- git_commit_report: `{payload.get('git_commit_report', '')}`",
+        f"- git_status_short_nonempty: `{payload.get('git_status_short_nonempty', 0)}`",
+        f"- git_status_short_report: `{payload.get('git_status_short_report', '')}`",
+        '',
         '## Shim wait config',
         f"- sync_wait_timeout_ms: `{payload.get('shim_sync_wait_timeout_ms')}` source=`{payload.get('shim_sync_wait_timeout_source')}`",
         f"- read_miss_timeout_ms: `{payload.get('shim_read_miss_timeout_ms')}` source=`{payload.get('shim_read_miss_timeout_source')}`",
         f"- wait_timeouts_match: `{payload.get('shim_wait_timeouts_match')}`",
         f"- warning: `{payload.get('shim_wait_timeout_warning') or 'none'}`",
         f"- report: `{payload.get('shim_wait_config_report', '')}`",
+        '',
+        '## Seaweed object cleanup',
+        f"- object_prefixes: `{','.join(payload.get('seaweed_object_prefixes', []))}`",
+        f"- required_free_bytes: `{payload.get('seaweed_required_free_bytes')}`",
+        f"- guard_status: `{payload.get('seaweed_guard_status', 'not_run')}`",
+        f"- guard_reason: `{payload.get('seaweed_guard_blocked_reason', '') or 'none'}`",
+        f"- guard_report: `{payload.get('seaweed_guard_report', '')}`",
+        f"- pre_cleanup_status: `{payload.get('seaweed_pre_cleanup_status', 'not_run')}` verified=`{payload.get('seaweed_pre_cleanup_cleanup_verified', 0)}`",
+        f"- pre_cleanup_report: `{payload.get('seaweed_pre_cleanup_report', '')}`",
+        f"- post_cleanup_status: `{payload.get('seaweed_post_cleanup_status', 'not_run')}` verified=`{payload.get('seaweed_post_cleanup_cleanup_verified', 0)}`",
+        f"- post_cleanup_report: `{payload.get('seaweed_post_cleanup_report', '')}`",
         '',
         '## /dev/shm janitor',
         f"- age_sec: `{payload.get('shm_janitor_age_sec')}`",
@@ -689,9 +877,22 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
 def main() -> int:
     args = parse_args()
     repo_root = repo_root_from_script()
-    matrix_root = make_run_dir(repo_root, args)
     run_id = args.run_id or default_run_id('lt2-w5-longtest')
+    matrix_root = make_run_dir(repo_root, args, run_id)
     ensure_dir(matrix_root)
+
+    env = os.environ.copy()
+    shim_wait_config = resolve_shim_wait_config(env)
+    shim_wait_config_report = write_shim_wait_config(matrix_root, shim_wait_config)
+    git_snapshot = capture_git_snapshot(repo_root, matrix_root, env)
+
+    pool_size_bytes = parse_optional_int(env.get('TACHYON_POOL_SIZE')) or 0
+    estimated_active_bytes = 0
+    if pool_size_bytes > 0:
+        estimated_active_bytes += (pool_size_bytes * max(1, args.lt_shm_ratio_pct)) // 100
+        estimated_active_bytes += (pool_size_bytes * max(1, args.gt_shm_ratio_pct)) // 100
+    object_prefixes = tachyon_test_object_prefixes(['tachyon/lt1_', 'tachyon/h6b2_single_bench_'])
+    required_free_bytes = max(estimated_active_bytes * 4, 24 * 1024 * 1024 * 1024)
 
     manifest = {
         'run_id': run_id,
@@ -703,32 +904,37 @@ def main() -> int:
         'lt_shm_ratio_pct': args.lt_shm_ratio_pct,
         'gt_shm_ratio_pct': args.gt_shm_ratio_pct,
         'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
+        'seaweed_object_prefixes': object_prefixes,
+        'seaweed_required_free_bytes': required_free_bytes,
     }
     shm_janitor_prefixes = list(SHM_JANITOR_PREFIXES)
     shm_janitor_age_sec = derive_shm_janitor_age_sec(args.profile_target_sec, args.mixed_read_pcts)
     shm_janitor_pre = make_shm_janitor_result(matrix_root, 'pre', status='not_run')
     shm_janitor_post = make_shm_janitor_result(matrix_root, 'post', status='not_run')
-
-    env = os.environ.copy()
-    shim_wait_config = resolve_shim_wait_config(env)
-    shim_wait_config_report = write_shim_wait_config(matrix_root, shim_wait_config)
+    seaweed_pre_cleanup = make_seaweed_cleanup_result(matrix_root, 'pre', status='not_run')
+    seaweed_post_cleanup = make_seaweed_cleanup_result(matrix_root, 'post', status='not_run')
     manifest.update(shim_wait_config)
     manifest['shim_wait_config_report'] = str(shim_wait_config_report)
+    manifest.update(git_snapshot)
     write_json(matrix_root / 'manifest.json', manifest)
-    pool_size_bytes = parse_optional_int(env.get('TACHYON_POOL_SIZE')) or 0
-    estimated_active_bytes = 0
-    if pool_size_bytes > 0:
-        estimated_active_bytes += (pool_size_bytes * max(1, args.lt_shm_ratio_pct)) // 100
-        estimated_active_bytes += (pool_size_bytes * max(1, args.gt_shm_ratio_pct)) // 100
-    guard = run_longtest_s3_capacity_guard(
+
+    seaweed_pre_cleanup = safe_run_seaweed_cleanup(
         repo_root=repo_root,
-        output_dir=matrix_root,
         env=env,
-        current_run_tokens=[run_id],
-        object_prefixes=tachyon_test_object_prefixes(['tachyon/lt1_', 'tachyon/h6b2_single_bench_']),
-        required_free_bytes=max(estimated_active_bytes * 4, 24 * 1024 * 1024 * 1024),
+        matrix_root=matrix_root,
+        phase='pre',
+        object_prefixes=object_prefixes,
+        required_free_bytes=required_free_bytes,
+        current_run_tokens=[],
     )
-    seaweed_guard_payload = make_seaweed_guard_payload(matrix_root, guard)
+    manifest.update({
+        'seaweed_pre_cleanup_status': seaweed_pre_cleanup.get('status'),
+        'seaweed_pre_cleanup_report': seaweed_pre_cleanup.get('report_path'),
+        'seaweed_pre_cleanup_blocked_reason': seaweed_pre_cleanup.get('blocked_reason', ''),
+        'seaweed_pre_cleanup_cleanup_verified': seaweed_pre_cleanup.get('cleanup_verified'),
+    })
+    write_json(matrix_root / 'manifest.json', manifest)
+    seaweed_guard_payload = make_seaweed_guard_payload(seaweed_pre_cleanup)
     base_payload = make_base_payload(
         run_id=run_id,
         output_dir=matrix_root,
@@ -738,7 +944,8 @@ def main() -> int:
     )
     base_payload.update(shim_wait_config)
     base_payload['shim_wait_config_report'] = str(shim_wait_config_report)
-    if seaweed_guard_blocks_run(guard):
+    apply_git_snapshot_payload(base_payload, git_snapshot)
+    if seaweed_guard_blocks_run(seaweed_pre_cleanup):
         shm_janitor_post = safe_run_shm_janitor(
             repo_root=repo_root,
             matrix_root=matrix_root,
@@ -753,7 +960,13 @@ def main() -> int:
             'final_status': 'BLOCKED_ENV',
             'decision': 'FAIL',
         })
-        payload.update(seaweed_guard_payload)
+        apply_seaweed_cleanup_payload(
+            payload,
+            object_prefixes=object_prefixes,
+            required_free_bytes=required_free_bytes,
+            pre_result=seaweed_pre_cleanup,
+            post_result=seaweed_post_cleanup,
+        )
         apply_shm_janitor_payload(
             payload,
             age_sec=shm_janitor_age_sec,
@@ -761,6 +974,12 @@ def main() -> int:
             pre_result=shm_janitor_pre,
             post_result=shm_janitor_post,
         )
+        manifest.update({
+            'final_status': payload['final_status'],
+            'decision': payload['decision'],
+            'seaweed_guard_status': payload.get('seaweed_guard_status'),
+        })
+        write_json(matrix_root / 'manifest.json', manifest)
         write_lt2_outputs(matrix_root=matrix_root, payload=payload, profile_rows=[], include_matrix_artifacts=False)
         print(json_dumps(payload))
         return 2
@@ -802,7 +1021,13 @@ def main() -> int:
             'final_status': 'BLOCKED_ENV',
             'decision': 'FAIL',
         })
-        payload.update(seaweed_guard_payload)
+        apply_seaweed_cleanup_payload(
+            payload,
+            object_prefixes=object_prefixes,
+            required_free_bytes=required_free_bytes,
+            pre_result=seaweed_pre_cleanup,
+            post_result=seaweed_post_cleanup,
+        )
         apply_shm_janitor_payload(
             payload,
             age_sec=shm_janitor_age_sec,
@@ -810,6 +1035,12 @@ def main() -> int:
             pre_result=shm_janitor_pre,
             post_result=shm_janitor_post,
         )
+        manifest.update({
+            'final_status': payload['final_status'],
+            'decision': payload['decision'],
+            'seaweed_guard_status': payload.get('seaweed_guard_status'),
+        })
+        write_json(matrix_root / 'manifest.json', manifest)
         write_lt2_outputs(matrix_root=matrix_root, payload=payload, profile_rows=[], include_matrix_artifacts=False)
         print(json_dumps(payload))
         return 2
@@ -945,8 +1176,6 @@ def main() -> int:
             'max_worker_rss_kib': max((row.get('worker_rss_kib_max') or 0) for row in profile_rows) if profile_rows else None,
             'max_worker_fd_count': max((row.get('worker_fd_count_max') or 0) for row in profile_rows) if profile_rows else None,
         })
-        if seaweed_guard_payload.get('seaweed_guard_status') not in (None, 'ok'):
-            payload.update(seaweed_guard_payload)
         payload['final_status'] = 'SUCCESS' if (matrix_rc == 0 and not failure_stage and all(profile_ready(row) for row in profile_rows)) else 'FAILED'
         payload['decision'] = 'PASS' if payload['final_status'] == 'SUCCESS' else 'FAIL'
     except Exception as exc:
@@ -965,12 +1194,19 @@ def main() -> int:
             'final_status': 'FAILED',
             'decision': 'FAIL',
         })
-        if seaweed_guard_payload.get('seaweed_guard_status') not in (None, 'ok'):
-            payload.update(seaweed_guard_payload)
     finally:
         if sampler is not None:
             sampler.stop()
             sampler.join(timeout=max(10, args.sample_interval_sec + 2))
+        seaweed_post_cleanup = safe_run_seaweed_cleanup(
+            repo_root=repo_root,
+            matrix_root=matrix_root,
+            env=env,
+            phase='post',
+            object_prefixes=object_prefixes,
+            required_free_bytes=required_free_bytes,
+            current_run_tokens=[],
+        )
         shm_janitor_post = safe_run_shm_janitor(
             repo_root=repo_root,
             matrix_root=matrix_root,
@@ -995,6 +1231,27 @@ def main() -> int:
         pre_result=shm_janitor_pre,
         post_result=shm_janitor_post,
     )
+    apply_seaweed_cleanup_payload(
+        payload,
+        object_prefixes=object_prefixes,
+        required_free_bytes=required_free_bytes,
+        pre_result=seaweed_pre_cleanup,
+        post_result=seaweed_post_cleanup,
+    )
+    manifest.update({
+        'final_status': payload['final_status'],
+        'decision': payload['decision'],
+        'matrix_rc': payload.get('matrix_rc'),
+        'profile_count': payload.get('profile_count'),
+        'successful_profiles': payload.get('successful_profiles'),
+        'seaweed_guard_status': payload.get('seaweed_guard_status'),
+        'seaweed_guard_report': payload.get('seaweed_guard_report'),
+        'seaweed_post_cleanup_status': seaweed_post_cleanup.get('status'),
+        'seaweed_post_cleanup_report': seaweed_post_cleanup.get('report_path'),
+        'seaweed_post_cleanup_blocked_reason': seaweed_post_cleanup.get('blocked_reason', ''),
+        'seaweed_post_cleanup_cleanup_verified': seaweed_post_cleanup.get('cleanup_verified'),
+    })
+    write_json(matrix_root / 'manifest.json', manifest)
     write_lt2_outputs(matrix_root=matrix_root, payload=payload, profile_rows=profile_rows, include_matrix_artifacts=True)
     print(json_dumps(payload))
     return 0 if payload['final_status'] == 'SUCCESS' else 1
