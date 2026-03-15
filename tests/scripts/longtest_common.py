@@ -566,6 +566,38 @@ def list_s3_multipart_uploads(
     return uploads
 
 
+def collect_s3_prefix_inventory(
+    *,
+    repo_root: pathlib.Path,
+    env: Dict[str, str],
+    endpoint: str,
+    bucket: str,
+    prefixes: Sequence[str],
+) -> tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+    object_by_key: Dict[str, Dict[str, Any]] = {}
+    uploads_by_key: Dict[str, Dict[str, Any]] = {}
+    prefix_summaries: List[Dict[str, Any]] = []
+    for prefix in prefixes:
+        objects = list_s3_objects(repo_root=repo_root, env=env, endpoint=endpoint, bucket=bucket, prefix=prefix)
+        uploads = list_s3_multipart_uploads(repo_root=repo_root, env=env, endpoint=endpoint, bucket=bucket, prefix=prefix)
+        prefix_summaries.append({
+            'prefix': prefix,
+            'object_count': len(objects),
+            'object_bytes': sum(int(obj.get('Size', 0) or 0) for obj in objects),
+            'multipart_upload_count': len(uploads),
+        })
+        for obj in objects:
+            key = str(obj.get('Key', '') or '')
+            if key:
+                object_by_key[key] = obj
+        for upload in uploads:
+            key = str(upload.get('Key', '') or '')
+            upload_id = str(upload.get('UploadId', '') or '')
+            if key and upload_id:
+                uploads_by_key[f'{key}\x00{upload_id}'] = {'Key': key, 'UploadId': upload_id}
+    return object_by_key, uploads_by_key, prefix_summaries
+
+
 def delete_s3_objects(
     *,
     repo_root: pathlib.Path,
@@ -677,13 +709,18 @@ def run_longtest_s3_capacity_guard(
         'required_free_bytes': floor_bytes,
         'object_count_before': 0,
         'object_bytes_before': 0,
+        'object_count_after': 0,
+        'object_bytes_after': 0,
         'candidate_delete_count': 0,
         'candidate_delete_bytes': 0,
         'deleted_object_count': 0,
         'multipart_upload_count_before': 0,
+        'multipart_upload_count_after': 0,
         'candidate_abort_count': 0,
         'aborted_multipart_upload_count': 0,
+        'cleanup_verified': 0,
         'prefix_summaries': [],
+        'prefix_summaries_after_cleanup': [],
         'vacuum_master_url': '',
         'vacuum_thresholds': [],
         'vacuum_trigger_count': 0,
@@ -708,27 +745,15 @@ def run_longtest_s3_capacity_guard(
         report['blocked_reason'] = 's3_endpoint_or_bucket_missing'
         write_json(report_path, report)
         return report
-    object_by_key: Dict[str, Dict[str, Any]] = {}
-    uploads_by_key: Dict[str, Dict[str, Any]] = {}
     try:
-        for prefix in prefixes:
-            objects = list_s3_objects(repo_root=repo_root, env=base_env, endpoint=endpoint, bucket=bucket, prefix=prefix)
-            uploads = list_s3_multipart_uploads(repo_root=repo_root, env=base_env, endpoint=endpoint, bucket=bucket, prefix=prefix)
-            report['prefix_summaries'].append({
-                'prefix': prefix,
-                'object_count': len(objects),
-                'object_bytes': sum(int(obj.get('Size', 0) or 0) for obj in objects),
-                'multipart_upload_count': len(uploads),
-            })
-            for obj in objects:
-                key = str(obj.get('Key', '') or '')
-                if key:
-                    object_by_key[key] = obj
-            for upload in uploads:
-                key = str(upload.get('Key', '') or '')
-                upload_id = str(upload.get('UploadId', '') or '')
-                if key and upload_id:
-                    uploads_by_key[f'{key}\x00{upload_id}'] = {'Key': key, 'UploadId': upload_id}
+        object_by_key, uploads_by_key, prefix_summaries = collect_s3_prefix_inventory(
+            repo_root=repo_root,
+            env=base_env,
+            endpoint=endpoint,
+            bucket=bucket,
+            prefixes=prefixes,
+        )
+        report['prefix_summaries'] = prefix_summaries
         report['object_count_before'] = len(object_by_key)
         report['object_bytes_before'] = sum(int(obj.get('Size', 0) or 0) for obj in object_by_key.values())
         report['multipart_upload_count_before'] = len(uploads_by_key)
@@ -754,6 +779,29 @@ def run_longtest_s3_capacity_guard(
             report['aborted_multipart_upload_count'] = abort_s3_multipart_uploads(
                 repo_root=repo_root, env=base_env, endpoint=endpoint, bucket=bucket, uploads=abort_uploads
             )
+        object_after, uploads_after, prefix_summaries_after = collect_s3_prefix_inventory(
+            repo_root=repo_root,
+            env=base_env,
+            endpoint=endpoint,
+            bucket=bucket,
+            prefixes=prefixes,
+        )
+        report['prefix_summaries_after_cleanup'] = prefix_summaries_after
+        report['object_count_after'] = len(object_after)
+        report['object_bytes_after'] = sum(int(obj.get('Size', 0) or 0) for obj in object_after.values())
+        report['multipart_upload_count_after'] = len(uploads_after)
+        remaining_objects = 0
+        remaining_uploads = 0
+        for key in object_after:
+            if keep_tokens and any(token in key for token in keep_tokens):
+                continue
+            remaining_objects += 1
+        for upload in uploads_after.values():
+            key = str(upload.get('Key', '') or '')
+            if keep_tokens and any(token in key for token in keep_tokens):
+                continue
+            remaining_uploads += 1
+        report['cleanup_verified'] = 1 if (remaining_objects == 0 and remaining_uploads == 0) else 0
     except Exception as exc:  # noqa: BLE001
         report['guard_status'] = 'error'
         report['blocked_reason'] = 'aws_guard_failed'
