@@ -715,11 +715,11 @@ while [[ $# -gt 0 ]]; do
     --dry-run)
       DRY_RUN=1
       shift
-      ;;&
+      ;;
     --help|-h)
       usage
       exit 0
-      ;;&
+      ;;
     *)
       echo "[W5KE7] ERROR: unknown option: $1" >&2
       exit 2
@@ -899,7 +899,7 @@ mkdir -p "${MATRIX_ROOT}" "${RUNS_ROOT}" "$(dirname "${INDEX_FILE}")"
 write_index_header
 write_matrix_manifest
 
-log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} page_size=${TACHYON_PAGE_SIZE} pool_total_pages=${POOL_TOTAL_PAGES} matrix_mode=${MATRIX_MODE} matrix_root=${MATRIX_ROOT} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} gt_shm_bp_default_high_pages=${GT_SHM_BP_HIGH_PAGES_DEFAULT} gt_shm_bp_default_low_pages=${GT_SHM_BP_LOW_PAGES_DEFAULT} shim_lock_timeout_ms=${LOCK_TIMEOUT_MS_SHIM} shim_lock_lease_ms=${LOCK_LEASE_MS_SHIM} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
+log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} page_size=${TACHYON_PAGE_SIZE} pool_total_pages=${POOL_TOTAL_PAGES} matrix_mode=${MATRIX_MODE} matrix_root=${MATRIX_ROOT} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_mode=${BP_MODE_SUMMARY} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} gt_shm_bp_default_high_pages=${GT_SHM_BP_HIGH_PAGES_DEFAULT} gt_shm_bp_default_low_pages=${GT_SHM_BP_LOW_PAGES_DEFAULT} shim_lock_timeout_ms=${LOCK_TIMEOUT_MS_SHIM} shim_lock_lease_ms=${LOCK_LEASE_MS_SHIM} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
 
 if (( DRY_RUN == 1 )); then
   MATRIX_STATUS='DRY_RUN_READY'
