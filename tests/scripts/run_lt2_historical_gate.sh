@@ -25,6 +25,7 @@ usage() {
 Usage: bash tests/scripts/run_lt2_historical_gate.sh [options]
 
 Options:
+  --output-dir <path>          Exact output directory for single-run mode (`--repeat 1` only).
   --output-root <path>         Root directory for repeated LT2 historical-gate runs.
   --run-id-prefix <prefix>     Stable prefix used to derive per-run run_id values.
   --repeat <n>                 Number of consecutive runs required. Default: 5.
@@ -45,6 +46,7 @@ is_uint() {
 }
 
 RUNNER="tests/scripts/run_lt2_w5_longtest.py"
+OUTPUT_DIR=''
 OUTPUT_ROOT="${ROOT_DIR}/.tachyon-validation/longtests/lt2_historical_gate"
 RUN_ID_PREFIX='lt2_historical_gate'
 REPEAT=5
@@ -54,6 +56,11 @@ FD_INTERVAL_SEC=20
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --output-dir)
+      [[ $# -ge 2 ]] || fail "--output-dir requires a value"
+      OUTPUT_DIR="$2"
+      shift 2
+      ;;
     --output-root)
       [[ $# -ge 2 ]] || fail "--output-root requires a value"
       OUTPUT_ROOT="$2"
@@ -101,9 +108,17 @@ for value_name in REPEAT PROFILE_TARGET_SEC SAMPLE_INTERVAL_SEC FD_INTERVAL_SEC;
   fi
 done
 
-mkdir -p "${OUTPUT_ROOT}"
-SUMMARY_TSV="${OUTPUT_ROOT}/historical_gate_summary.tsv"
-SUMMARY_ENV="${OUTPUT_ROOT}/historical_gate.env"
+if [[ -n "${OUTPUT_DIR}" ]] && (( REPEAT != 1 )); then
+  fail "--output-dir only supports --repeat 1"
+fi
+
+SUMMARY_ROOT="${OUTPUT_ROOT}"
+if [[ -n "${OUTPUT_DIR}" ]]; then
+  SUMMARY_ROOT="${OUTPUT_DIR}"
+fi
+mkdir -p "${SUMMARY_ROOT}"
+SUMMARY_TSV="${SUMMARY_ROOT}/historical_gate_summary.tsv"
+SUMMARY_ENV="${SUMMARY_ROOT}/historical_gate.env"
 
 printf '%s\n' $'run_index\trun_id\trc\tround1_pass\twait_page_ready_timeout_absent\tconnection_timeout_absent\tduration_limit_present\tgate_pass\trun_dir' > "${SUMMARY_TSV}"
 
@@ -113,9 +128,14 @@ pass_count=0
 all_pass=1
 
 for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
-  printf -v run_suffix '%02d' "${run_index}"
-  run_id="${RUN_ID_PREFIX}_${run_suffix}"
-  run_dir="${OUTPUT_ROOT}/${run_id}"
+  if [[ -n "${OUTPUT_DIR}" ]]; then
+    run_id="${RUN_ID_PREFIX}"
+    run_dir="${OUTPUT_DIR}"
+  else
+    printf -v run_suffix '%02d' "${run_index}"
+    run_id="${RUN_ID_PREFIX}_${run_suffix}"
+    run_dir="${OUTPUT_ROOT}/${run_id}"
+  fi
   stdout_log="${run_dir}.wrapper.stdout.log"
   stderr_log="${run_dir}.wrapper.stderr.log"
   mkdir -p "${run_dir}"
@@ -171,6 +191,7 @@ done
 
 cat > "${SUMMARY_ENV}" <<EOF_SUMMARY
 RUNNER=${RUNNER}
+OUTPUT_DIR=${OUTPUT_DIR}
 OUTPUT_ROOT=${OUTPUT_ROOT}
 RUN_ID_PREFIX=${RUN_ID_PREFIX}
 REPEAT=${REPEAT}
