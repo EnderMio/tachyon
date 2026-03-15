@@ -64,6 +64,7 @@
 #include "core/backpressure.hpp"
 
 std::atomic<bool> g_running{true};
+std::atomic<int> g_worker_forced_exit_code{0};
 std::atomic<uint64_t> g_bench_q3_backpressure_notify_open_total{0};
 std::atomic<uint64_t> g_bench_q3_backpressure_enter_throttled_total{0};
 std::atomic<uint64_t> g_bench_q3_backpressure_exit_throttled_total{0};
@@ -75,6 +76,10 @@ std::atomic<uint64_t> g_bench_q3_range_get_requests{0};
 std::atomic<uint64_t> g_bench_q3_range_get_bytes{0};
 std::atomic<uint64_t> g_bench_q3_event_fsync_total{0};
 std::atomic<uint64_t> g_bench_q3_event_close_total{0};
+std::atomic<uint64_t> g_bench_q3_emergency_flush_total{0};
+std::atomic<uint64_t> g_bench_q3_emergency_finalize_total{0};
+std::atomic<uint64_t> g_bench_q3_emergency_no_progress_total{0};
+std::atomic<uint64_t> g_bench_q3_emergency_abort_total{0};
 
 struct BenchQ3BackpressureObserverState {
     std::mutex mutex;
@@ -105,6 +110,9 @@ constexpr uint32_t kSpearKeepWindowPages = 8;
 constexpr uint32_t kFallbackKeepWindowPages = 2;
 constexpr int kEvictionTickMs = 100;
 constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
+constexpr int kEmergencyFinalizeMinIntervalMs = 1000;
+constexpr uint32_t kEmergencyNoProgressAbortStreak = 20;
+constexpr uint32_t kEmergencyFinalizeStormAbortStreak = 6;
 // Protocol boundary: multipart sizing must continue to obey S3 min-part and part-count limits.
 constexpr uint64_t kS3MultipartMinPartSize = 5ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
@@ -181,6 +189,9 @@ struct WorkerCachePolicyReservedTuning {
     WorkerRuntimeSetting<uint32_t> eviction_batch_pages;
     WorkerRuntimeSetting<int> eviction_tick_ms;
     WorkerRuntimeSetting<uint32_t> emergency_flush_max_files_per_pass;
+    WorkerRuntimeSetting<int> emergency_finalize_min_interval_ms;
+    WorkerRuntimeSetting<uint32_t> emergency_no_progress_abort_streak;
+    WorkerRuntimeSetting<uint32_t> emergency_finalize_storm_abort_streak;
 };
 
 WorkerRuntimeTuning make_default_worker_runtime_tuning() {
@@ -215,7 +226,10 @@ WorkerCachePolicyReservedTuning make_default_worker_cache_policy_reserved_tuning
         {kEvictionTargetFreeRatio * 100.0, WorkerEnvSource::DEFAULT},
         {kEvictionBatchPages, WorkerEnvSource::DEFAULT},
         {kEvictionTickMs, WorkerEnvSource::DEFAULT},
-        {kEmergencyFlushMaxFilesPerPass, WorkerEnvSource::DEFAULT}
+        {kEmergencyFlushMaxFilesPerPass, WorkerEnvSource::DEFAULT},
+        {kEmergencyFinalizeMinIntervalMs, WorkerEnvSource::DEFAULT},
+        {kEmergencyNoProgressAbortStreak, WorkerEnvSource::DEFAULT},
+        {kEmergencyFinalizeStormAbortStreak, WorkerEnvSource::DEFAULT}
     };
 }
 
@@ -538,6 +552,24 @@ WorkerCachePolicyReservedTuning resolve_worker_cache_policy_reserved_tuning() {
         1,
         static_cast<int64_t>(std::numeric_limits<uint32_t>::max())
     );
+    tuning.emergency_finalize_min_interval_ms = resolve_worker_integral_env<int>(
+        "TACHYON_EMERGENCY_FINALIZE_MIN_INTERVAL_MS",
+        kEmergencyFinalizeMinIntervalMs,
+        0,
+        std::numeric_limits<int>::max()
+    );
+    tuning.emergency_no_progress_abort_streak = resolve_worker_integral_env<uint32_t>(
+        "TACHYON_EMERGENCY_NO_PROGRESS_ABORT_STREAK",
+        kEmergencyNoProgressAbortStreak,
+        1,
+        static_cast<int64_t>(std::numeric_limits<uint32_t>::max())
+    );
+    tuning.emergency_finalize_storm_abort_streak = resolve_worker_integral_env<uint32_t>(
+        "TACHYON_EMERGENCY_FINALIZE_STORM_ABORT_STREAK",
+        kEmergencyFinalizeStormAbortStreak,
+        1,
+        static_cast<int64_t>(std::numeric_limits<uint32_t>::max())
+    );
 
     return tuning;
 }
@@ -613,6 +645,15 @@ void print_worker_cache_policy_reserved_tuning(const WorkerCachePolicyReservedTu
     print_worker_cache_policy_reserved_setting(
         "TACHYON_EMERGENCY_FLUSH_MAX_FILES_PER_PASS",
         tuning.emergency_flush_max_files_per_pass);
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_EMERGENCY_FINALIZE_MIN_INTERVAL_MS",
+        tuning.emergency_finalize_min_interval_ms);
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_EMERGENCY_NO_PROGRESS_ABORT_STREAK",
+        tuning.emergency_no_progress_abort_streak);
+    print_worker_cache_policy_reserved_setting(
+        "TACHYON_EMERGENCY_FINALIZE_STORM_ABORT_STREAK",
+        tuning.emergency_finalize_storm_abort_streak);
 }
 
 bool parse_obs_env_flag(const char* value) {
@@ -748,6 +789,10 @@ struct BenchQ3MechanismSnapshot {
     uint64_t range_get_bytes = 0;
     uint64_t event_fsync_total = 0;
     uint64_t event_close_total = 0;
+    uint64_t emergency_flush_total = 0;
+    uint64_t emergency_finalize_total = 0;
+    uint64_t emergency_no_progress_total = 0;
+    uint64_t emergency_abort_total = 0;
 };
 
 struct BackgroundFlushPoolStats {
@@ -902,6 +947,10 @@ void emit_bench_q3_v1(std::ostream& os,
        << " range_get_bytes=" << mechanism.range_get_bytes
        << " event_fsync_total=" << mechanism.event_fsync_total
        << " event_close_total=" << mechanism.event_close_total
+       << " emergency_flush_total=" << mechanism.emergency_flush_total
+       << " emergency_finalize_total=" << mechanism.emergency_finalize_total
+       << " emergency_no_progress_total=" << mechanism.emergency_no_progress_total
+       << " emergency_abort_total=" << mechanism.emergency_abort_total
        << std::endl;
 }
 
@@ -4231,6 +4280,87 @@ bool is_low_value_page_for_eviction(const FileMeta* meta, uint32_t page_idx) {
     return abs_delta > kFallbackKeepWindowPages;
 }
 
+double worker_eviction_trigger_free_ratio() {
+    return std::clamp(
+        g_worker_cache_policy_reserved_tuning.eviction_trigger_free_ratio_pct.value / 100.0,
+        0.0,
+        1.0);
+}
+
+double worker_eviction_target_free_ratio() {
+    return std::clamp(
+        g_worker_cache_policy_reserved_tuning.eviction_target_free_ratio_pct.value / 100.0,
+        0.0,
+        1.0);
+}
+
+uint32_t worker_eviction_batch_pages() {
+    return std::max<uint32_t>(1, g_worker_cache_policy_reserved_tuning.eviction_batch_pages.value);
+}
+
+uint32_t worker_emergency_flush_max_files_per_pass() {
+    return std::max<uint32_t>(
+        1,
+        g_worker_cache_policy_reserved_tuning.emergency_flush_max_files_per_pass.value);
+}
+
+std::chrono::milliseconds worker_eviction_tick_interval() {
+    return std::chrono::milliseconds(
+        std::max(1, g_worker_cache_policy_reserved_tuning.eviction_tick_ms.value));
+}
+
+std::chrono::milliseconds worker_emergency_finalize_min_interval() {
+    return std::chrono::milliseconds(
+        std::max(0, g_worker_cache_policy_reserved_tuning.emergency_finalize_min_interval_ms.value));
+}
+
+struct AdaptiveEvictionEmergencyState {
+    bool initialized = false;
+    uint32_t no_progress_streak = 0;
+    uint32_t finalize_storm_streak = 0;
+    uint32_t last_free_pages = 0;
+    uint64_t last_pending = 0;
+    uint64_t last_inflight = 0;
+    std::chrono::steady_clock::time_point last_finalize_attempt = std::chrono::steady_clock::time_point::min();
+};
+
+void request_worker_forced_abort(SuperBlock* sb,
+                                 int exit_code,
+                                 const char* reason,
+                                 uint32_t no_progress_streak,
+                                 uint32_t finalize_storm_streak,
+                                 uint32_t free_pages,
+                                 uint32_t target_free_pages,
+                                 uint64_t pending_queue,
+                                 uint64_t inflight_queue) {
+    int expected = 0;
+    if (!g_worker_forced_exit_code.compare_exchange_strong(
+            expected,
+            exit_code,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        return;
+    }
+
+    g_bench_q3_emergency_abort_total.fetch_add(1, std::memory_order_acq_rel);
+    if (sb) {
+        sb->last_error.store(static_cast<uint32_t>(TachyonError::WORKER_CRASHED),
+                             std::memory_order_release);
+        sb->state.store(SharedMemoryState::CORRUPTED, std::memory_order_release);
+    }
+    std::cerr << "[SPEAR][Evict] Forced abort to stop sustained emergency reclaim loop"
+              << " reason=" << (reason ? reason : "unknown")
+              << " exit_code=" << exit_code
+              << " no_progress_streak=" << no_progress_streak
+              << " finalize_storm_streak=" << finalize_storm_streak
+              << " free_pages=" << free_pages
+              << " target_free_pages=" << target_free_pages
+              << " pending_queue=" << pending_queue
+              << " inflight_queue=" << inflight_queue
+              << std::endl;
+    g_running.store(false, std::memory_order_release);
+}
+
 uint32_t read_used_pages_with_allocator_lock(const SuperBlock* sb) {
     if (!sb) {
         return 0;
@@ -4298,6 +4428,11 @@ uint32_t read_used_pages_with_allocator_lock(const SuperBlock* sb) {
     snapshot.range_get_bytes = g_bench_q3_range_get_bytes.load(std::memory_order_acquire);
     snapshot.event_fsync_total = g_bench_q3_event_fsync_total.load(std::memory_order_acquire);
     snapshot.event_close_total = g_bench_q3_event_close_total.load(std::memory_order_acquire);
+    snapshot.emergency_flush_total = g_bench_q3_emergency_flush_total.load(std::memory_order_acquire);
+    snapshot.emergency_finalize_total = g_bench_q3_emergency_finalize_total.load(std::memory_order_acquire);
+    snapshot.emergency_no_progress_total =
+        g_bench_q3_emergency_no_progress_total.load(std::memory_order_acquire);
+    snapshot.emergency_abort_total = g_bench_q3_emergency_abort_total.load(std::memory_order_acquire);
     return snapshot;
 }
 
@@ -4494,8 +4629,9 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
                                      MPURuntimeContext& mpu_ctx) {
     auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
     uint32_t flushed_files = 0;
+    const uint32_t max_files_per_pass = worker_emergency_flush_max_files_per_pass();
 
-    for (uint32_t i = 0; i < sb->max_files && flushed_files < kEmergencyFlushMaxFilesPerPass; ++i) {
+    for (uint32_t i = 0; i < sb->max_files && flushed_files < max_files_per_pass; ++i) {
         FileMeta* meta = &metas[i];
         if (!meta->is_valid || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
             continue;
@@ -4524,6 +4660,8 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
 
         std::cout << "[SPEAR][Evict] Emergency flush for dirty file: "
                   << meta->filename << std::endl;
+        const uint64_t emergency_flush_total =
+            g_bench_q3_emergency_flush_total.fetch_add(1, std::memory_order_acq_rel) + 1;
 
         const bool success = upload_file_to_s3(
             s3_client,
@@ -4543,6 +4681,10 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
         }
 
         flushed_files++;
+        std::cout << "[SPEAR][Evict] Emergency flush completed"
+                  << " file=" << meta->filename
+                  << " emergency_flush_total=" << emergency_flush_total
+                  << std::endl;
     }
 
     return flushed_files;
@@ -4551,7 +4693,7 @@ uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
 uint32_t target_free_pages_for_adaptive_eviction(const SuperBlock* sb, uint32_t total_pages) {
     uint32_t target_free_pages = std::max<uint32_t>(
         1,
-        static_cast<uint32_t>(static_cast<double>(total_pages) * kEvictionTargetFreeRatio)
+        static_cast<uint32_t>(static_cast<double>(total_pages) * worker_eviction_target_free_ratio())
     );
 
     const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
@@ -4578,13 +4720,24 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
                                              BackgroundFlushPool* prefetch_pool,
                                              BackgroundFlushPool* mpu_part_pool,
                                              MPURuntimeContext& mpu_ctx,
-                                             uint32_t target_free_pages) {
+                                             uint32_t target_free_pages,
+                                             AdaptiveEvictionEmergencyState* emergency_state) {
     if (!sb || !mpu_part_pool || target_free_pages == 0) {
+        return 0;
+    }
+
+    const auto min_interval = worker_emergency_finalize_min_interval();
+    const auto now = std::chrono::steady_clock::now();
+    if (emergency_state &&
+        emergency_state->last_finalize_attempt != std::chrono::steady_clock::time_point::min() &&
+        min_interval.count() > 0 &&
+        (now - emergency_state->last_finalize_attempt) < min_interval) {
         return 0;
     }
 
     auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
     uint32_t finalized_files = 0;
+    bool finalize_attempted = false;
 
     for (uint32_t i = 0; i < sb->max_files && allocator.get_free_count() < target_free_pages; ++i) {
         if (!sb->ring_buffer.is_empty()) {
@@ -4617,6 +4770,12 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
 
         std::cout << "[SPEAR][Evict] Emergency finalize for active MPU file: "
                   << meta->filename << std::endl;
+        if (emergency_state && !finalize_attempted) {
+            emergency_state->last_finalize_attempt = now;
+        }
+        finalize_attempted = true;
+        const uint64_t emergency_finalize_total =
+            g_bench_q3_emergency_finalize_total.fetch_add(1, std::memory_order_acq_rel) + 1;
 
         const bool success = upload_file_to_s3(
             s3_client,
@@ -4636,12 +4795,17 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         }
 
         finalized_files++;
+        std::cout << "[SPEAR][Evict] Emergency finalize completed"
+                  << " file=" << meta->filename
+                  << " emergency_finalize_total=" << emergency_finalize_total
+                  << std::endl;
 
         const uint32_t free_after_finalize = allocator.get_free_count();
         uint32_t reclaim_after_finalize =
             (free_after_finalize < target_free_pages) ? (target_free_pages - free_after_finalize) : 0;
         if (reclaim_after_finalize > 0) {
-            reclaim_after_finalize = std::min<uint32_t>(reclaim_after_finalize, kEvictionBatchPages);
+            reclaim_after_finalize =
+                std::min<uint32_t>(reclaim_after_finalize, worker_eviction_batch_pages());
             const uint32_t reclaimed_after_finalize = evict_low_value_clean_pages(
                 shm,
                 sb,
@@ -4663,6 +4827,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         }
 
         maybe_notify_backpressure_gate_open(sb, "adaptive_emergency_finalize");
+        break;
     }
 
     return finalized_files;
@@ -4678,23 +4843,42 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                                  BackgroundFlushPool* prefetch_pool,
                                  BackgroundFlushPool* mpu_part_pool,
                                  MPURuntimeContext& mpu_ctx) {
+    static AdaptiveEvictionEmergencyState emergency_state;
     const uint32_t total_pages = allocator.get_total_count();
     if (total_pages == 0) {
         return;
     }
 
     const uint32_t free_pages = allocator.get_free_count();
+    const BackgroundFlushPoolStats pool_stats =
+        mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{};
+    if (!emergency_state.initialized) {
+        emergency_state.initialized = true;
+        emergency_state.last_free_pages = free_pages;
+        emergency_state.last_pending = pool_stats.pending;
+        emergency_state.last_inflight = pool_stats.inflight;
+    }
     const double free_ratio = static_cast<double>(free_pages) / static_cast<double>(total_pages);
-    if (free_ratio > kEvictionTriggerFreeRatio) {
+    if (free_ratio > worker_eviction_trigger_free_ratio()) {
+        emergency_state.no_progress_streak = 0;
+        emergency_state.finalize_storm_streak = 0;
+        emergency_state.last_free_pages = free_pages;
+        emergency_state.last_pending = pool_stats.pending;
+        emergency_state.last_inflight = pool_stats.inflight;
         return;
     }
 
     const uint32_t target_free_pages = target_free_pages_for_adaptive_eviction(sb, total_pages);
     uint32_t need_reclaim = (free_pages < target_free_pages) ? (target_free_pages - free_pages) : 0;
     if (need_reclaim == 0) {
+        emergency_state.no_progress_streak = 0;
+        emergency_state.finalize_storm_streak = 0;
+        emergency_state.last_free_pages = free_pages;
+        emergency_state.last_pending = pool_stats.pending;
+        emergency_state.last_inflight = pool_stats.inflight;
         return;
     }
-    need_reclaim = std::min<uint32_t>(need_reclaim, kEvictionBatchPages);
+    need_reclaim = std::min<uint32_t>(need_reclaim, worker_eviction_batch_pages());
 
     const uint32_t reclaimed_clean = evict_low_value_clean_pages(
         shm,
@@ -4716,6 +4900,11 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
     }
 
     if (allocator.get_free_count() >= target_free_pages) {
+        emergency_state.no_progress_streak = 0;
+        emergency_state.finalize_storm_streak = 0;
+        emergency_state.last_free_pages = allocator.get_free_count();
+        emergency_state.last_pending = pool_stats.pending;
+        emergency_state.last_inflight = pool_stats.inflight;
         return;
     }
 
@@ -4725,6 +4914,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         (read_miss_pool && read_miss_pool->has_pending_or_inflight());
     const bool pending_dispatch_events = !sb->ring_buffer.is_empty();
     if (demand_read_miss_active || pending_dispatch_events) {
+        emergency_state.last_free_pages = allocator.get_free_count();
+        emergency_state.last_pending = pool_stats.pending;
+        emergency_state.last_inflight = pool_stats.inflight;
         return;
     }
 
@@ -4753,9 +4945,15 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
             prefetch_pool,
             mpu_part_pool,
             mpu_ctx,
-            target_free_pages
+            target_free_pages,
+            &emergency_state
         );
         if (allocator.get_free_count() >= target_free_pages) {
+            emergency_state.no_progress_streak = 0;
+            emergency_state.finalize_storm_streak = 0;
+            emergency_state.last_free_pages = allocator.get_free_count();
+            emergency_state.last_pending = pool_stats.pending;
+            emergency_state.last_inflight = pool_stats.inflight;
             return;
         }
     }
@@ -4782,6 +4980,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         }
         std::cout << "[SPEAR][Evict] Low-memory pressure persists; no dirty file could be flushed now."
                   << std::endl;
+        emergency_state.last_free_pages = allocator.get_free_count();
+        emergency_state.last_pending = pool_stats.pending;
+        emergency_state.last_inflight = pool_stats.inflight;
         return;
     }
 
@@ -4789,9 +4990,14 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
     uint32_t reclaim_after_flush =
         (free_after_flush < target_free_pages) ? (target_free_pages - free_after_flush) : 0;
     if (reclaim_after_flush == 0) {
+        emergency_state.no_progress_streak = 0;
+        emergency_state.finalize_storm_streak = 0;
+        emergency_state.last_free_pages = allocator.get_free_count();
+        emergency_state.last_pending = pool_stats.pending;
+        emergency_state.last_inflight = pool_stats.inflight;
         return;
     }
-    reclaim_after_flush = std::min<uint32_t>(reclaim_after_flush, kEvictionBatchPages);
+    reclaim_after_flush = std::min<uint32_t>(reclaim_after_flush, worker_eviction_batch_pages());
 
     const uint32_t reclaimed_after_flush = evict_low_value_clean_pages(
         shm,
@@ -4810,6 +5016,65 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                   << " pages after emergency flush. Free pool: " << allocator.get_free_count()
                   << "/" << total_pages << std::endl;
         maybe_notify_backpressure_gate_open(sb, "adaptive_after_flush");
+    }
+
+    const BackgroundFlushPoolStats pool_stats_after =
+        mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{};
+    const uint32_t free_after = allocator.get_free_count();
+    const bool still_critical = free_after < target_free_pages;
+    const bool maintenance_attempted =
+        (reclaimed_clean > 0) || (flushed_files > 0) || (finalized_files > 0);
+    const bool made_progress =
+        (free_after > free_pages) ||
+        (pool_stats_after.pending < pool_stats.pending) ||
+        (pool_stats_after.inflight < pool_stats.inflight);
+
+    if (still_critical && maintenance_attempted && !made_progress) {
+        emergency_state.no_progress_streak++;
+        g_bench_q3_emergency_no_progress_total.fetch_add(1, std::memory_order_acq_rel);
+    } else {
+        emergency_state.no_progress_streak = 0;
+    }
+
+    if (still_critical && finalized_files > 0) {
+        emergency_state.finalize_storm_streak++;
+    } else if (made_progress || !still_critical || finalized_files == 0) {
+        emergency_state.finalize_storm_streak = 0;
+    }
+
+    emergency_state.last_free_pages = free_after;
+    emergency_state.last_pending = pool_stats_after.pending;
+    emergency_state.last_inflight = pool_stats_after.inflight;
+
+    if (still_critical &&
+        emergency_state.no_progress_streak >=
+            g_worker_cache_policy_reserved_tuning.emergency_no_progress_abort_streak.value) {
+        request_worker_forced_abort(
+            sb,
+            70,
+            "emergency_no_progress",
+            emergency_state.no_progress_streak,
+            emergency_state.finalize_storm_streak,
+            free_after,
+            target_free_pages,
+            pool_stats_after.pending,
+            pool_stats_after.inflight);
+        return;
+    }
+
+    if (still_critical &&
+        emergency_state.finalize_storm_streak >=
+            g_worker_cache_policy_reserved_tuning.emergency_finalize_storm_abort_streak.value) {
+        request_worker_forced_abort(
+            sb,
+            71,
+            "emergency_finalize_storm",
+            emergency_state.no_progress_streak,
+            emergency_state.finalize_storm_streak,
+            free_after,
+            target_free_pages,
+            pool_stats_after.pending,
+            pool_stats_after.inflight);
     }
 }
 
@@ -5810,7 +6075,7 @@ int main() {
 
             observe_bench_q3_backpressure(sb);
             const auto now = std::chrono::steady_clock::now();
-            if ((now - last_eviction_tick) >= std::chrono::milliseconds(kEvictionTickMs)) {
+            if ((now - last_eviction_tick) >= worker_eviction_tick_interval()) {
                 maybe_run_adaptive_eviction(
                     s3_client,
                     shm,
@@ -5839,5 +6104,6 @@ int main() {
     }
 
     Aws::ShutdownAPI(options);
-    return 0;
+    const int forced_exit_code = g_worker_forced_exit_code.load(std::memory_order_acquire);
+    return (forced_exit_code != 0) ? forced_exit_code : 0;
 }
