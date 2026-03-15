@@ -111,6 +111,9 @@ constexpr uint32_t kFallbackKeepWindowPages = 2;
 constexpr int kEvictionTickMs = 100;
 constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
 constexpr int kEmergencyFinalizeMinIntervalMs = 1000;
+constexpr int kEmergencyContendedMaintenanceMinIntervalMs = 250;
+constexpr uint32_t kEmergencyFinalizeNoProgressCooldownStreak = 2;
+constexpr int kEmergencyFinalizeNoProgressCooldownMs = 1500;
 constexpr uint32_t kEmergencyNoProgressAbortStreak = 20;
 constexpr uint32_t kEmergencyFinalizeStormAbortStreak = 6;
 // Protocol boundary: multipart sizing must continue to obey S3 min-part and part-count limits.
@@ -4322,6 +4325,13 @@ struct AdaptiveEvictionEmergencyState {
     uint64_t last_pending = 0;
     uint64_t last_inflight = 0;
     std::chrono::steady_clock::time_point last_finalize_attempt = std::chrono::steady_clock::time_point::min();
+    std::chrono::steady_clock::time_point last_contended_maintenance = std::chrono::steady_clock::time_point::min();
+    struct FinalizeMetaState {
+        uint64_t last_logical_dirty_bytes = std::numeric_limits<uint64_t>::max();
+        uint32_t no_progress_streak = 0;
+        std::chrono::steady_clock::time_point cooldown_until = std::chrono::steady_clock::time_point::min();
+    };
+    std::unordered_map<uint32_t, FinalizeMetaState> finalize_meta_state;
 };
 
 void request_worker_forced_abort(SuperBlock* sb,
@@ -4736,6 +4746,8 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
     }
 
     auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+    const size_t page_size = TachyonConfig::Get().page_size;
+    const auto no_progress_cooldown = std::chrono::milliseconds(kEmergencyFinalizeNoProgressCooldownMs);
     uint32_t finalized_files = 0;
     bool finalize_attempted = false;
 
@@ -4768,10 +4780,35 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
             continue;
         }
 
+        AdaptiveEvictionEmergencyState::FinalizeMetaState* per_meta_state = nullptr;
+        const auto candidate_now = std::chrono::steady_clock::now();
+        const uint64_t logical_dirty_before =
+            compute_file_logical_dirty_bytes(shm, sb, meta, page_size);
+        if (emergency_state) {
+            per_meta_state = &emergency_state->finalize_meta_state[meta_offset];
+            const bool dirty_not_advanced_since_last =
+                (per_meta_state->last_logical_dirty_bytes != std::numeric_limits<uint64_t>::max()) &&
+                (logical_dirty_before >= per_meta_state->last_logical_dirty_bytes);
+            if (per_meta_state->cooldown_until != std::chrono::steady_clock::time_point::min() &&
+                candidate_now < per_meta_state->cooldown_until &&
+                dirty_not_advanced_since_last) {
+                const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    per_meta_state->cooldown_until - candidate_now);
+                std::cout << "[SPEAR][Evict] Emergency finalize cooldown skip"
+                          << " file=" << meta->filename
+                          << " logical_dirty_before=" << logical_dirty_before
+                          << " logical_dirty_last=" << per_meta_state->last_logical_dirty_bytes
+                          << " no_progress_streak=" << per_meta_state->no_progress_streak
+                          << " cooldown_remaining_ms=" << remaining_ms.count()
+                          << std::endl;
+                continue;
+            }
+        }
+
         std::cout << "[SPEAR][Evict] Emergency finalize for active MPU file: "
                   << meta->filename << std::endl;
         if (emergency_state && !finalize_attempted) {
-            emergency_state->last_finalize_attempt = now;
+            emergency_state->last_finalize_attempt = candidate_now;
         }
         finalize_attempted = true;
         const uint64_t emergency_finalize_total =
@@ -4791,7 +4828,62 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         if (!success) {
             std::cerr << "[SPEAR][Evict] Emergency finalize failed for "
                       << meta->filename << std::endl;
+            if (per_meta_state) {
+                const bool dirty_advanced_since_last =
+                    (per_meta_state->last_logical_dirty_bytes == std::numeric_limits<uint64_t>::max()) ||
+                    (logical_dirty_before < per_meta_state->last_logical_dirty_bytes);
+                per_meta_state->no_progress_streak = dirty_advanced_since_last
+                                                         ? 0
+                                                         : (per_meta_state->no_progress_streak + 1);
+                per_meta_state->last_logical_dirty_bytes = logical_dirty_before;
+                if (per_meta_state->no_progress_streak >=
+                    kEmergencyFinalizeNoProgressCooldownStreak) {
+                    per_meta_state->cooldown_until = candidate_now + no_progress_cooldown;
+                }
+                std::cout << "[SPEAR][Evict] Emergency finalize no-progress tracking"
+                          << " file=" << meta->filename
+                          << " logical_dirty_before=" << logical_dirty_before
+                          << " logical_dirty_after=NA"
+                          << " no_progress_streak=" << per_meta_state->no_progress_streak
+                          << " cooldown_until_set="
+                          << ((per_meta_state->cooldown_until !=
+                               std::chrono::steady_clock::time_point::min())
+                                  ? 1
+                                  : 0)
+                          << std::endl;
+            }
             continue;
+        }
+
+        const uint64_t logical_dirty_after =
+            compute_file_logical_dirty_bytes(shm, sb, meta, page_size);
+        if (per_meta_state) {
+            const bool dirty_advanced_since_last =
+                (per_meta_state->last_logical_dirty_bytes == std::numeric_limits<uint64_t>::max()) ||
+                (logical_dirty_before < per_meta_state->last_logical_dirty_bytes);
+            const bool attempt_reduced_dirty = logical_dirty_after < logical_dirty_before;
+            if (dirty_advanced_since_last || attempt_reduced_dirty) {
+                per_meta_state->no_progress_streak = 0;
+                per_meta_state->cooldown_until = std::chrono::steady_clock::time_point::min();
+            } else {
+                per_meta_state->no_progress_streak++;
+                if (per_meta_state->no_progress_streak >=
+                    kEmergencyFinalizeNoProgressCooldownStreak) {
+                    per_meta_state->cooldown_until = candidate_now + no_progress_cooldown;
+                }
+            }
+            per_meta_state->last_logical_dirty_bytes = logical_dirty_after;
+            std::cout << "[SPEAR][Evict] Emergency finalize dirty progress"
+                      << " file=" << meta->filename
+                      << " logical_dirty_before=" << logical_dirty_before
+                      << " logical_dirty_after=" << logical_dirty_after
+                      << " no_progress_streak=" << per_meta_state->no_progress_streak
+                      << " cooldown_until_set="
+                      << ((per_meta_state->cooldown_until !=
+                           std::chrono::steady_clock::time_point::min())
+                              ? 1
+                              : 0)
+                      << std::endl;
         }
 
         finalized_files++;
@@ -4908,16 +5000,45 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         return;
     }
 
-    // Do not let synchronous emergency remote reclaim monopolize the main dispatcher
-    // while demand read-miss work is still queued or running.
+    // Under normal contention, let dispatcher/read-miss drain first.
+    // Under critical pressure, allow bounded emergency maintenance to avoid deadlock.
     const bool demand_read_miss_active =
         (read_miss_pool && read_miss_pool->has_pending_or_inflight());
-    const bool pending_dispatch_events = !sb->ring_buffer.is_empty();
-    if (demand_read_miss_active || pending_dispatch_events) {
-        emergency_state.last_free_pages = allocator.get_free_count();
-        emergency_state.last_pending = pool_stats.pending;
-        emergency_state.last_inflight = pool_stats.inflight;
-        return;
+    const bool pending_dispatch_events = sb && !sb->ring_buffer.is_empty();
+    const bool dispatch_contended = demand_read_miss_active || pending_dispatch_events;
+    if (dispatch_contended) {
+        const uint32_t free_now = allocator.get_free_count();
+        const uint32_t critical_free_floor = std::max<uint32_t>(
+            1,
+            std::min<uint32_t>(target_free_pages, std::max<uint32_t>(1, worker_eviction_batch_pages() / 4)));
+        const bool critical_pressure = free_now <= critical_free_floor;
+        if (!critical_pressure) {
+            emergency_state.last_free_pages = free_now;
+            emergency_state.last_pending = pool_stats.pending;
+            emergency_state.last_inflight = pool_stats.inflight;
+            return;
+        }
+
+        const auto now_contended = std::chrono::steady_clock::now();
+        const auto contended_interval =
+            std::chrono::milliseconds(kEmergencyContendedMaintenanceMinIntervalMs);
+        if (emergency_state.last_contended_maintenance != std::chrono::steady_clock::time_point::min() &&
+            contended_interval.count() > 0 &&
+            (now_contended - emergency_state.last_contended_maintenance) < contended_interval) {
+            emergency_state.last_free_pages = free_now;
+            emergency_state.last_pending = pool_stats.pending;
+            emergency_state.last_inflight = pool_stats.inflight;
+            return;
+        }
+        emergency_state.last_contended_maintenance = now_contended;
+
+        std::cout << "[SPEAR][Evict] Critical pressure under contention, allowing bounded emergency maintenance"
+                  << " free_pages=" << free_now
+                  << " critical_floor=" << critical_free_floor
+                  << " target_free_pages=" << target_free_pages
+                  << " demand_read_miss_active=" << (demand_read_miss_active ? 1 : 0)
+                  << " pending_dispatch_events=" << (pending_dispatch_events ? 1 : 0)
+                  << std::endl;
     }
 
     const uint32_t flushed_files = emergency_flush_dirty_files(
