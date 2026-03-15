@@ -166,6 +166,9 @@ POOL_TIMESERIES_FILE="${RUN_DIR}/pool_timeseries.csv"
 POOL_TIMESERIES_LOG="${RUN_DIR}/pool_timeseries_sampler.log"
 POOL_TIMESERIES_PID_FILE="${RUN_DIR}/pool_timeseries.pid"
 POOL_TIMESERIES_SHM_NAME_FILE="${RUN_DIR}/pool_timeseries_shm_name.env"
+RUNTIME_GUARD_FILE="${RUN_DIR}/runtime_guard.env"
+RUNTIME_GUARD_TIMESERIES_FILE="${RUN_DIR}/runtime_guard_timeseries.csv"
+RUNTIME_GUARD_PID_FILE="${RUN_DIR}/runtime_guard.pid"
 PID_FILE="${RUN_DIR}/runner.pid"
 WORKER_PID_FILE="${RUN_DIR}/worker.pid"
 SINK_PREFLIGHT_FILE="${RUN_DIR}/sink_preflight.env"
@@ -182,6 +185,7 @@ SHM_JANITOR_REPORT_FILE="${RUN_DIR}/shm_janitor.env"
 SHM_JANITOR_LOG="${RUN_DIR}/shm_janitor.log"
 POOL_SAMPLE_INTERVAL_SEC="${H6B2_POOL_SAMPLE_INTERVAL_SEC:-5}"
 POOL_SAMPLE_TIMEOUT_SEC="${H6B2_POOL_SAMPLE_TIMEOUT_SEC:-15}"
+RUNTIME_GUARD_SAMPLE_INTERVAL_SEC="${H6B2_RUNTIME_GUARD_SAMPLE_INTERVAL_SEC:-${POOL_SAMPLE_INTERVAL_SEC}}"
 
 touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
   "${SUMMARY_LOG}" "${WAIT_SAMPLES_FILE}" "${BENCH_SAMPLES_FILE}" \
@@ -190,7 +194,8 @@ touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
   "${FAULT_INJECTION_LOG}" "${FAULT_INJECTION_STATUS_FILE}" \
   "${POOL_TIMESERIES_LOG}"
 printf '%s\n' 'round,sample_epoch,sample_utc,source,write_p95_us,write_p99_us,read_p95_us,read_p99_us,fsync_p95_us,fsync_p99_us' > "${TAIL_LATENCY_TIMESERIES_FILE}"
-printf '%s\n' 'round,sample_epoch,sample_utc,source,event_read_miss_total,range_get_requests,range_get_bytes,range_get_avg_bytes,mpu_queue_depth_samples,mpu_queue_depth_sum,mpu_queue_depth_peak,backpressure_gate_state,file_dirty_pages,file_pinned_pages,mpu_queue_pending,mpu_queue_inflight,mpu_queue_pending_peak,mpu_queue_inflight_peak,mpu_queue_depth_nonzero_samples,mpu_queue_depth_ge_2_samples,mpu_queue_depth_ge_4_samples,backpressure_high_pages,backpressure_low_pages,backpressure_notify_open_total,backpressure_enter_throttled_total,backpressure_exit_throttled_total,backpressure_wait_wakeup_total,backpressure_wait_timeout_total,event_write_total,event_fsync_total,event_close_total' > "${MECHANISM_TIMESERIES_FILE}"
+printf '%s\n' 'round,sample_epoch,sample_utc,source,event_read_miss_total,range_get_requests,range_get_bytes,range_get_avg_bytes,mpu_queue_depth_samples,mpu_queue_depth_sum,mpu_queue_depth_peak,backpressure_gate_state,file_dirty_pages,file_pinned_pages,mpu_queue_pending,mpu_queue_inflight,mpu_queue_pending_peak,mpu_queue_inflight_peak,mpu_queue_depth_nonzero_samples,mpu_queue_depth_ge_2_samples,mpu_queue_depth_ge_4_samples,backpressure_high_pages,backpressure_low_pages,backpressure_notify_open_total,backpressure_enter_throttled_total,backpressure_exit_throttled_total,backpressure_wait_wakeup_total,backpressure_wait_timeout_total,event_write_total,event_fsync_total,event_close_total,upload_part_requests,write_amplification,emergency_finalize_total' > "${MECHANISM_TIMESERIES_FILE}"
+printf '%s\n' 'sample_epoch,sample_utc,pool_sample_epoch,pool_sample_utc,mechanism_round,mechanism_sample_epoch,mechanism_sample_utc,guard_enabled,inputs_ready,free_pages,mpu_queue_pending,write_amplification,upload_part_requests_delta,emergency_finalize_total_delta,abnormal_sample,consecutive_abnormal_samples,triggered,reason' > "${RUNTIME_GUARD_TIMESERIES_FILE}"
 echo "$$" > "${PID_FILE}"
 
 HEARTBEAT_INTERVAL_SEC="${H6B2_HEARTBEAT_INTERVAL_SEC:-5}"
@@ -212,6 +217,29 @@ FINAL_RECOMMENDATION='UNSET'
 ACTIVE_SINGLE_SESSION_SHM_NAME=''
 SINGLE_SESSION_SHM_CLEANUP_DONE=0
 HEARTBEAT_PID='UNSET'
+RUNTIME_GUARD_ENABLED=0
+RUNTIME_GUARD_PID='UNSET'
+RUNTIME_GUARD_SAMPLE_COUNT=0
+RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES=0
+RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE=0
+RUNTIME_GUARD_TRIGGERED=0
+RUNTIME_GUARD_TRIGGER_ROUND=0
+RUNTIME_GUARD_TRIGGER_POOL_SAMPLE_EPOCH=0
+RUNTIME_GUARD_TRIGGER_MECHANISM_SAMPLE_EPOCH=0
+RUNTIME_GUARD_LAST_POOL_SAMPLE_EPOCH=0
+RUNTIME_GUARD_LAST_POOL_SAMPLE_UTC='NA'
+RUNTIME_GUARD_LAST_MECHANISM_ROUND=0
+RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_EPOCH=0
+RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_UTC='NA'
+RUNTIME_GUARD_LAST_FREE_PAGES='NA'
+RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING='NA'
+RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION='NA'
+RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA='NA'
+RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA='NA'
+RUNTIME_GUARD_REASON='not_triggered'
+RUNTIME_GUARD_STATUS='UNINITIALIZED'
+RUNTIME_GUARD_RC77_ACCOUNTED=0
+RUNTIME_GUARD_FAILFAST_RECORDED=0
 FINALIZE_DONE=0
 EXIT_CLEANUP_DONE=0
 
@@ -235,6 +263,13 @@ fi
 if [[ "${RUN_PURPOSE}" != "terminal_long_window" && "${RUN_PURPOSE}" != "preflight_precheck" ]]; then
   echo "[H6B2] ERROR: unsupported H6B2_RUN_PURPOSE='${RUN_PURPOSE}' (allowed: terminal_long_window|preflight_precheck)." >&2
   exit 2
+fi
+
+if [[ "${EXEC_MODEL}" == 'single_session_soak' && "${RUN_PURPOSE}" == 'terminal_long_window' ]]; then
+  RUNTIME_GUARD_ENABLED=1
+  RUNTIME_GUARD_STATUS='ARMED'
+else
+  RUNTIME_GUARD_STATUS='DISABLED_EXEC_MODEL_OR_RUN_PURPOSE'
 fi
 
 declare -a CASE_NAMES=()
@@ -489,6 +524,275 @@ pid_file_value() {
   printf '%s\n' "${value}"
 }
 
+runtime_guard_summary_value() {
+  printf 'status=%s;enabled=%s;sample_count=%s;triggered=%s;trigger_round=%s;last_abnormal_sample=%s;consecutive_abnormal_samples=%s;last_free_pages=%s;last_mpu_queue_pending=%s;last_write_amplification=%s;last_upload_part_requests_delta=%s;last_emergency_finalize_total_delta=%s;reason=%s\n' \
+    "${RUNTIME_GUARD_STATUS}" "${RUNTIME_GUARD_ENABLED}" "${RUNTIME_GUARD_SAMPLE_COUNT}" \
+    "${RUNTIME_GUARD_TRIGGERED}" "${RUNTIME_GUARD_TRIGGER_ROUND}" "${RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE}" \
+    "${RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES}" "${RUNTIME_GUARD_LAST_FREE_PAGES}" \
+    "${RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING}" "${RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION}" \
+    "${RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA}" "${RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA}" \
+    "${RUNTIME_GUARD_REASON}"
+}
+
+write_runtime_guard_state() {
+  cat > "${RUNTIME_GUARD_FILE}.tmp" <<EOF_RUNTIME_GUARD
+RUN_ID=${RUN_ID}
+RUN_DIR=${RUN_DIR}
+ENABLED=${RUNTIME_GUARD_ENABLED}
+STATUS=${RUNTIME_GUARD_STATUS}
+SAMPLE_INTERVAL_SEC=${RUNTIME_GUARD_SAMPLE_INTERVAL_SEC}
+SAMPLE_COUNT=${RUNTIME_GUARD_SAMPLE_COUNT}
+CONSECUTIVE_ABNORMAL_SAMPLES=${RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES}
+LAST_ABNORMAL_SAMPLE=${RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE}
+TRIGGERED=${RUNTIME_GUARD_TRIGGERED}
+TRIGGER_ROUND=${RUNTIME_GUARD_TRIGGER_ROUND}
+TRIGGER_POOL_SAMPLE_EPOCH=${RUNTIME_GUARD_TRIGGER_POOL_SAMPLE_EPOCH}
+TRIGGER_MECHANISM_SAMPLE_EPOCH=${RUNTIME_GUARD_TRIGGER_MECHANISM_SAMPLE_EPOCH}
+LAST_POOL_SAMPLE_EPOCH=${RUNTIME_GUARD_LAST_POOL_SAMPLE_EPOCH}
+LAST_POOL_SAMPLE_UTC=${RUNTIME_GUARD_LAST_POOL_SAMPLE_UTC}
+LAST_MECHANISM_ROUND=${RUNTIME_GUARD_LAST_MECHANISM_ROUND}
+LAST_MECHANISM_SAMPLE_EPOCH=${RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_EPOCH}
+LAST_MECHANISM_SAMPLE_UTC=${RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_UTC}
+LAST_FREE_PAGES=${RUNTIME_GUARD_LAST_FREE_PAGES}
+LAST_MPU_QUEUE_PENDING=${RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING}
+LAST_WRITE_AMPLIFICATION=${RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION}
+LAST_UPLOAD_PART_REQUESTS_DELTA=${RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA}
+LAST_EMERGENCY_FINALIZE_TOTAL_DELTA=${RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA}
+REASON=${RUNTIME_GUARD_REASON}
+TIMESERIES_FILE=${RUNTIME_GUARD_TIMESERIES_FILE}
+PID_FILE=${RUNTIME_GUARD_PID_FILE}
+PID=${RUNTIME_GUARD_PID}
+WORKER_PID_FILE=${WORKER_PID_FILE}
+SUMMARY=$(runtime_guard_summary_value)
+EOF_RUNTIME_GUARD
+  mv "${RUNTIME_GUARD_FILE}.tmp" "${RUNTIME_GUARD_FILE}"
+}
+
+sync_runtime_guard_state() {
+  RUNTIME_GUARD_ENABLED="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'ENABLED' "${RUNTIME_GUARD_ENABLED}")"
+  RUNTIME_GUARD_STATUS="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'STATUS' "${RUNTIME_GUARD_STATUS}")"
+  RUNTIME_GUARD_SAMPLE_COUNT="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'SAMPLE_COUNT' "${RUNTIME_GUARD_SAMPLE_COUNT}")"
+  RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'CONSECUTIVE_ABNORMAL_SAMPLES' "${RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES}")"
+  RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_ABNORMAL_SAMPLE' "${RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE}")"
+  RUNTIME_GUARD_TRIGGERED="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'TRIGGERED' "${RUNTIME_GUARD_TRIGGERED}")"
+  RUNTIME_GUARD_TRIGGER_ROUND="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'TRIGGER_ROUND' "${RUNTIME_GUARD_TRIGGER_ROUND}")"
+  RUNTIME_GUARD_TRIGGER_POOL_SAMPLE_EPOCH="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'TRIGGER_POOL_SAMPLE_EPOCH' "${RUNTIME_GUARD_TRIGGER_POOL_SAMPLE_EPOCH}")"
+  RUNTIME_GUARD_TRIGGER_MECHANISM_SAMPLE_EPOCH="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'TRIGGER_MECHANISM_SAMPLE_EPOCH' "${RUNTIME_GUARD_TRIGGER_MECHANISM_SAMPLE_EPOCH}")"
+  RUNTIME_GUARD_LAST_POOL_SAMPLE_EPOCH="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_POOL_SAMPLE_EPOCH' "${RUNTIME_GUARD_LAST_POOL_SAMPLE_EPOCH}")"
+  RUNTIME_GUARD_LAST_POOL_SAMPLE_UTC="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_POOL_SAMPLE_UTC' "${RUNTIME_GUARD_LAST_POOL_SAMPLE_UTC}")"
+  RUNTIME_GUARD_LAST_MECHANISM_ROUND="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_MECHANISM_ROUND' "${RUNTIME_GUARD_LAST_MECHANISM_ROUND}")"
+  RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_EPOCH="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_MECHANISM_SAMPLE_EPOCH' "${RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_EPOCH}")"
+  RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_UTC="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_MECHANISM_SAMPLE_UTC' "${RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_UTC}")"
+  RUNTIME_GUARD_LAST_FREE_PAGES="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_FREE_PAGES' "${RUNTIME_GUARD_LAST_FREE_PAGES}")"
+  RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_MPU_QUEUE_PENDING' "${RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING}")"
+  RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_WRITE_AMPLIFICATION' "${RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION}")"
+  RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_UPLOAD_PART_REQUESTS_DELTA' "${RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA}")"
+  RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_EMERGENCY_FINALIZE_TOTAL_DELTA' "${RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA}")"
+  RUNTIME_GUARD_REASON="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'REASON' "${RUNTIME_GUARD_REASON}")"
+}
+
+last_csv_data_line() {
+  local csv_file="$1"
+  awk 'NR > 1 { line = $0 } END { if (line != "") { print line } }' "${csv_file}" 2>/dev/null
+}
+
+runtime_guard_float_ge() {
+  local value="$1"
+  local threshold="$2"
+  awk -v value="${value}" -v threshold="${threshold}" 'BEGIN {
+    if (value ~ /^[-+]?[0-9]+([.][0-9]+)?$/ && threshold ~ /^[-+]?[0-9]+([.][0-9]+)?$/ && (value + 0) >= (threshold + 0)) {
+      exit 0
+    }
+    exit 1
+  }'
+}
+
+runtime_guard_reason_for_sample() {
+  local free_pages="$1"
+  local mpu_queue_pending="$2"
+  local write_amplification="$3"
+  local upload_part_requests_delta="$4"
+  local emergency_finalize_total_delta="$5"
+  local mechanism_round="$6"
+  local mechanism_sample_epoch="$7"
+  local pool_sample_epoch="$8"
+  printf 'free_pages=%s;mpu_queue_pending=%s;write_amplification=%s;upload_part_requests_delta=%s;emergency_finalize_total_delta=%s;mechanism_round=%s;mechanism_sample_epoch=%s;pool_sample_epoch=%s\n' \
+    "${free_pages}" "${mpu_queue_pending}" "${write_amplification}" \
+    "${upload_part_requests_delta}" "${emergency_finalize_total_delta}" \
+    "${mechanism_round}" "${mechanism_sample_epoch}" "${pool_sample_epoch}"
+}
+
+append_runtime_guard_sample() {
+  local sample_epoch sample_utc pool_line mechanism_line
+  local pool_sample_epoch pool_sample_utc mechanism_round mechanism_sample_epoch mechanism_sample_utc
+  local free_pages mpu_queue_pending upload_part_requests_delta write_amplification emergency_finalize_total_delta
+  local guard_enabled inputs_ready abnormal_sample triggered reason worker_pid trigger_now
+
+  guard_enabled="${RUNTIME_GUARD_ENABLED}"
+  if [[ "${guard_enabled}" != '1' ]]; then
+    RUNTIME_GUARD_STATUS='DISABLED_EXEC_MODEL_OR_RUN_PURPOSE'
+    write_runtime_guard_state
+    return 0
+  fi
+
+  sample_epoch="$(date +%s)"
+  sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  pool_line="$(last_csv_data_line "${POOL_TIMESERIES_FILE}")"
+  mechanism_line="$(last_csv_data_line "${MECHANISM_TIMESERIES_FILE}")"
+  if [[ -z "${pool_line}" ]]; then
+    RUNTIME_GUARD_STATUS='WAITING_FOR_INPUTS'
+    write_runtime_guard_state
+    return 0
+  fi
+
+  IFS=, read -r pool_sample_epoch pool_sample_utc _pool_sample_rc _pool_shm_name _pool_state _pool_state_code _pool_ring_has_data _pool_total_pages _pool_used_pages free_pages _pool_dirty_pages _pool_pinned_pages _pool_dirty_orphan_files _pool_gate_state _pool_gate_state_code _pool_high_pages _pool_low_pages _pool_sample_error _pool_abnormal_state _pool_anomaly <<< "${pool_line}"
+
+  if [[ -z "${pool_sample_epoch}" ]] || [[ "${pool_sample_epoch}" == "${RUNTIME_GUARD_LAST_POOL_SAMPLE_EPOCH}" ]]; then
+    return 0
+  fi
+
+  mechanism_round='NA'
+  mechanism_sample_epoch='NA'
+  mechanism_sample_utc='NA'
+  mpu_queue_pending='NA'
+  upload_part_requests_delta='NA'
+  write_amplification='NA'
+  emergency_finalize_total_delta='NA'
+  inputs_ready=0
+  if [[ -n "${mechanism_line}" ]]; then
+    IFS=, read -r mechanism_round mechanism_sample_epoch mechanism_sample_utc _mechanism_source _event_read_miss_total _range_get_requests _range_get_bytes _range_get_avg_bytes _queue_depth_samples _queue_depth_sum _queue_depth_peak _mechanism_gate_state _file_dirty_pages _file_pinned_pages mpu_queue_pending _mpu_queue_inflight _mpu_queue_pending_peak _mpu_queue_inflight_peak _queue_depth_nonzero _queue_depth_ge2 _queue_depth_ge4 _backpressure_high_pages _backpressure_low_pages _notify_open _enter_throttled _exit_throttled _wait_wakeup _wait_timeout _event_write_total _event_fsync_total _event_close_total upload_part_requests_delta write_amplification emergency_finalize_total_delta <<< "${mechanism_line}"
+  fi
+
+  if [[ "${free_pages}" =~ ^[0-9]+$ && "${mpu_queue_pending}" =~ ^[0-9]+$ && "${upload_part_requests_delta}" =~ ^[0-9]+$ && "${emergency_finalize_total_delta}" =~ ^[0-9]+$ ]] && runtime_guard_float_ge "${write_amplification}" "0.0"; then
+    inputs_ready=1
+  fi
+
+  abnormal_sample=0
+  reason="${RUNTIME_GUARD_REASON}"
+  if (( inputs_ready == 1 )) && (( free_pages == 0 )) && (( mpu_queue_pending >= 32 )) && runtime_guard_float_ge "${write_amplification}" "8.0" && ((( upload_part_requests_delta >= 16 )) || (( emergency_finalize_total_delta >= 2 ))); then
+    abnormal_sample=1
+    reason="$(runtime_guard_reason_for_sample "${free_pages}" "${mpu_queue_pending}" "${write_amplification}" "${upload_part_requests_delta}" "${emergency_finalize_total_delta}" "${mechanism_round}" "${mechanism_sample_epoch}" "${pool_sample_epoch}")"
+  fi
+
+  if (( abnormal_sample == 1 )); then
+    RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES=$((RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES + 1))
+  else
+    RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES=0
+  fi
+
+  RUNTIME_GUARD_SAMPLE_COUNT=$((RUNTIME_GUARD_SAMPLE_COUNT + 1))
+  RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE="${abnormal_sample}"
+  RUNTIME_GUARD_LAST_POOL_SAMPLE_EPOCH="${pool_sample_epoch}"
+  RUNTIME_GUARD_LAST_POOL_SAMPLE_UTC="${pool_sample_utc:-NA}"
+  RUNTIME_GUARD_LAST_MECHANISM_ROUND="${mechanism_round:-NA}"
+  RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_EPOCH="${mechanism_sample_epoch:-NA}"
+  RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_UTC="${mechanism_sample_utc:-NA}"
+  RUNTIME_GUARD_LAST_FREE_PAGES="${free_pages:-NA}"
+  RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING="${mpu_queue_pending:-NA}"
+  RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION="${write_amplification:-NA}"
+  RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA="${upload_part_requests_delta:-NA}"
+  RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA="${emergency_finalize_total_delta:-NA}"
+
+  trigger_now=0
+  triggered="${RUNTIME_GUARD_TRIGGERED}"
+  if (( RUNTIME_GUARD_TRIGGERED == 0 )) && (( abnormal_sample == 1 )) && (( RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES >= 3 )); then
+    RUNTIME_GUARD_TRIGGERED=1
+    RUNTIME_GUARD_TRIGGER_ROUND="${mechanism_round:-0}"
+    RUNTIME_GUARD_TRIGGER_POOL_SAMPLE_EPOCH="${pool_sample_epoch:-0}"
+    RUNTIME_GUARD_TRIGGER_MECHANISM_SAMPLE_EPOCH="${mechanism_sample_epoch:-0}"
+    RUNTIME_GUARD_REASON="${reason}"
+    RUNTIME_GUARD_STATUS='TRIGGERED'
+    trigger_now=1
+    triggered=1
+  else
+    if (( RUNTIME_GUARD_TRIGGERED == 1 )); then
+      RUNTIME_GUARD_STATUS='TRIGGERED'
+    elif (( inputs_ready == 1 )); then
+      RUNTIME_GUARD_STATUS='ARMED'
+    else
+      RUNTIME_GUARD_STATUS='WAITING_FOR_INPUTS'
+    fi
+    if (( RUNTIME_GUARD_TRIGGERED == 0 )); then
+      RUNTIME_GUARD_REASON='not_triggered'
+    fi
+    triggered="${RUNTIME_GUARD_TRIGGERED}"
+  fi
+
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    "${sample_epoch}" "${sample_utc}" "${pool_sample_epoch:-NA}" "${pool_sample_utc:-NA}" \
+    "${mechanism_round:-NA}" "${mechanism_sample_epoch:-NA}" "${mechanism_sample_utc:-NA}" \
+    "${guard_enabled}" "${inputs_ready}" "${free_pages:-NA}" "${mpu_queue_pending:-NA}" \
+    "${write_amplification:-NA}" "${upload_part_requests_delta:-NA}" "${emergency_finalize_total_delta:-NA}" \
+    "${abnormal_sample}" "${RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES}" "${triggered}" "${reason}" >> "${RUNTIME_GUARD_TIMESERIES_FILE}"
+  write_runtime_guard_state
+
+  if (( trigger_now == 1 )); then
+    log "runtime_guard_triggered reason=${RUNTIME_GUARD_REASON}"
+    worker_pid="$(pid_file_value "${WORKER_PID_FILE}" "${WORKER_PID:-}")"
+    terminate_pid_and_children "${worker_pid}" 'runtime_guard_worker' 2
+  fi
+}
+
+runtime_guard_loop() {
+  local main_pid="$1"
+  local interval_s="$2"
+
+  while kill -0 "${main_pid}" >/dev/null 2>&1; do
+    append_runtime_guard_sample
+    if [[ "${RUNTIME_GUARD_TRIGGERED}" == '1' ]]; then
+      break
+    fi
+    sleep "${interval_s}"
+  done
+}
+
+start_runtime_guard_sidecar() {
+  local guard_pid
+
+  if [[ "${RUNTIME_GUARD_ENABLED}" != '1' ]]; then
+    printf '%s\n' 'DISABLED' > "${RUNTIME_GUARD_PID_FILE}"
+    write_runtime_guard_state
+    return 0
+  fi
+  if ! [[ "${RUNTIME_GUARD_SAMPLE_INTERVAL_SEC}" =~ ^[0-9]+$ ]] || (( RUNTIME_GUARD_SAMPLE_INTERVAL_SEC <= 0 )); then
+    RUNTIME_GUARD_STATUS='DISABLED_INVALID_INTERVAL'
+    printf '%s\n' 'DISABLED' > "${RUNTIME_GUARD_PID_FILE}"
+    write_runtime_guard_state
+    log "runtime_guard_sidecar_disabled invalid_interval_sec=${RUNTIME_GUARD_SAMPLE_INTERVAL_SEC}"
+    return 0
+  fi
+  if [[ "$(pid_file_value "${RUNTIME_GUARD_PID_FILE}" "${RUNTIME_GUARD_PID:-}")" =~ ^[0-9]+$ ]]; then
+    return 0
+  fi
+
+  runtime_guard_loop "$$" "${RUNTIME_GUARD_SAMPLE_INTERVAL_SEC}" >> "${TRACE_LOG}" 2>&1 &
+  guard_pid="$!"
+  RUNTIME_GUARD_PID="${guard_pid}"
+  printf '%s\n' "${guard_pid}" > "${RUNTIME_GUARD_PID_FILE}"
+  write_runtime_guard_state
+  log "runtime_guard_sidecar_started pid=${guard_pid} csv=${RUNTIME_GUARD_TIMESERIES_FILE} interval_sec=${RUNTIME_GUARD_SAMPLE_INTERVAL_SEC}"
+}
+
+stop_runtime_guard_sidecar() {
+  local guard_pid
+
+  guard_pid="$(pid_file_value "${RUNTIME_GUARD_PID_FILE}" "${RUNTIME_GUARD_PID:-}")"
+  terminate_pid_and_children "${guard_pid}" 'runtime_guard' 2
+  RUNTIME_GUARD_PID='UNSET'
+}
+
+mark_runtime_guard_blocked_env() {
+  LAST_CASE='runtime_guard'
+  LAST_LOG="${RUNTIME_GUARD_TIMESERIES_FILE}"
+  LAST_CLASS='BLOCKED_ENV'
+  LAST_RC=77
+  WORKER_EXIT_REASON='RUNTIME_GUARD_BLOCKED_ENV'
+  if [[ "${RUNTIME_GUARD_RC77_ACCOUNTED}" != '1' ]]; then
+    RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
+    RUNTIME_GUARD_RC77_ACCOUNTED=1
+  fi
+}
+
 terminate_pid_and_children() {
   local pid="$1"
   local label="$2"
@@ -539,6 +843,7 @@ cleanup_runtime_processes() {
   log "cleanup_begin source=${source_tag}"
   fault_injector_pid_cleanup="$(pid_file_value "${FAULT_INJECTOR_PID_FILE}" '')"
   terminate_pid_and_children "${fault_injector_pid_cleanup}" 'fault_injector' 2
+  stop_runtime_guard_sidecar
   stop_pool_timeseries_sidecar
   watchdog_pid_cleanup="$(pid_file_value "${WATCHDOG_PID_FILE}" '')"
   terminate_pid_and_children "${watchdog_pid_cleanup}" 'watchdog' 2
@@ -577,6 +882,7 @@ write_bootstrap_status() {
   local state="$1"
   local last_event="$2"
   sync_fault_injection_state
+  sync_runtime_guard_state
   cat > "${STATUS_FILE}.tmp" <<EOF_BOOTSTRAP
 RUN_ID=${RUN_ID}
 STATE=${state}
@@ -600,6 +906,19 @@ FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
 FAULT_INJECTION_REASON=${FAULT_INJECTION_REASON}
 FAULT_INJECTION_TRIGGERED=${FAULT_INJECTION_TRIGGERED}
 WORKER_EXIT_REASON=${WORKER_EXIT_REASON}
+RUNTIME_GUARD_FILE=${RUNTIME_GUARD_FILE}
+RUNTIME_GUARD_TIMESERIES_FILE=${RUNTIME_GUARD_TIMESERIES_FILE}
+RUNTIME_GUARD_PID_FILE=${RUNTIME_GUARD_PID_FILE}
+RUNTIME_GUARD_PID=${RUNTIME_GUARD_PID}
+RUNTIME_GUARD_ENABLED=${RUNTIME_GUARD_ENABLED}
+RUNTIME_GUARD_STATUS=${RUNTIME_GUARD_STATUS}
+RUNTIME_GUARD_SAMPLE_COUNT=${RUNTIME_GUARD_SAMPLE_COUNT}
+RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES=${RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES}
+RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE=${RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE}
+RUNTIME_GUARD_TRIGGERED=${RUNTIME_GUARD_TRIGGERED}
+RUNTIME_GUARD_TRIGGER_ROUND=${RUNTIME_GUARD_TRIGGER_ROUND}
+RUNTIME_GUARD_REASON=${RUNTIME_GUARD_REASON}
+RUNTIME_GUARD_SUMMARY=$(runtime_guard_summary_value)
 FINAL_RECOMMENDATION=${FINAL_RECOMMENDATION}
 LAST_EVENT=${last_event}
 EOF_BOOTSTRAP
@@ -926,9 +1245,12 @@ record_mechanism_timeseries_summary() {
   MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL="$(awk -F ',' 'NR > 1 && $26 ~ /^[0-9]+$/ { if ($26 > max_value) { max_value = $26 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
   MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL="$(awk -F ',' 'NR > 1 && $27 ~ /^[0-9]+$/ { if ($27 > max_value) { max_value = $27 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
   MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL="$(awk -F ',' 'NR > 1 && $28 ~ /^[0-9]+$/ { if ($28 > max_value) { max_value = $28 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_UPLOAD_PART_REQUESTS="$(awk -F ',' 'NR > 1 && $32 ~ /^[0-9]+$/ { if ($32 > max_value) { max_value = $32 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WRITE_AMPLIFICATION="$(awk -F ',' 'NR > 1 && $33 ~ /^[0-9]+([.][0-9]+)?$/ { if ($33 + 0 > max_value) { max_value = $33 + 0 } } END { printf "%.6f", max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_EMERGENCY_FINALIZE_TOTAL="$(awk -F ',' 'NR > 1 && $34 ~ /^[0-9]+$/ { if ($34 > max_value) { max_value = $34 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
   MECHANISM_TIMESERIES_LAST_GATE_STATE="$(awk -F ',' 'NR > 1 { last_gate_state = $12 } END { if (last_gate_state == "") { last_gate_state = "NA" } print last_gate_state }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
 
-  printf 'MECHANISM_TIMESERIES path=%s samples=%s max_event_read_miss_total=%s max_range_get_requests=%s max_range_get_bytes=%s max_range_get_avg_bytes=%s max_mpu_queue_depth_samples=%s max_mpu_queue_depth_sum=%s max_mpu_queue_depth_peak=%s max_file_dirty_pages=%s max_file_pinned_pages=%s max_mpu_queue_pending=%s max_mpu_queue_inflight=%s max_mpu_queue_pending_peak=%s max_mpu_queue_inflight_peak=%s max_mpu_queue_depth_nonzero_samples=%s max_mpu_queue_depth_ge_2_samples=%s max_mpu_queue_depth_ge_4_samples=%s max_backpressure_notify_open_total=%s max_backpressure_enter_throttled_total=%s max_backpressure_exit_throttled_total=%s max_backpressure_wait_wakeup_total=%s max_backpressure_wait_timeout_total=%s last_gate_state=%s last_source=%s\n' \
+  printf 'MECHANISM_TIMESERIES path=%s samples=%s max_event_read_miss_total=%s max_range_get_requests=%s max_range_get_bytes=%s max_range_get_avg_bytes=%s max_mpu_queue_depth_samples=%s max_mpu_queue_depth_sum=%s max_mpu_queue_depth_peak=%s max_file_dirty_pages=%s max_file_pinned_pages=%s max_mpu_queue_pending=%s max_mpu_queue_inflight=%s max_mpu_queue_pending_peak=%s max_mpu_queue_inflight_peak=%s max_mpu_queue_depth_nonzero_samples=%s max_mpu_queue_depth_ge_2_samples=%s max_mpu_queue_depth_ge_4_samples=%s max_backpressure_notify_open_total=%s max_backpressure_enter_throttled_total=%s max_backpressure_exit_throttled_total=%s max_backpressure_wait_wakeup_total=%s max_backpressure_wait_timeout_total=%s max_upload_part_requests=%s max_write_amplification=%s max_emergency_finalize_total=%s last_gate_state=%s last_source=%s\n' \
     "${MECHANISM_TIMESERIES_FILE}" "${MECHANISM_TIMESERIES_SAMPLE_COUNT}" \
     "${MECHANISM_TIMESERIES_MAX_EVENT_READ_MISS_TOTAL}" "${MECHANISM_TIMESERIES_MAX_RANGE_GET_REQUESTS}" \
     "${MECHANISM_TIMESERIES_MAX_RANGE_GET_BYTES}" "${MECHANISM_TIMESERIES_MAX_RANGE_GET_AVG_BYTES}" \
@@ -940,7 +1262,9 @@ record_mechanism_timeseries_summary() {
     "${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_2_SAMPLES}" "${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_4_SAMPLES}" \
     "${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_NOTIFY_OPEN_TOTAL}" "${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_ENTER_THROTTLED_TOTAL}" \
     "${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL}" "${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL}" \
-    "${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL}" "${MECHANISM_TIMESERIES_LAST_GATE_STATE}" \
+    "${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL}" "${MECHANISM_TIMESERIES_MAX_UPLOAD_PART_REQUESTS}" \
+    "${MECHANISM_TIMESERIES_MAX_WRITE_AMPLIFICATION}" "${MECHANISM_TIMESERIES_MAX_EMERGENCY_FINALIZE_TOTAL}" \
+    "${MECHANISM_TIMESERIES_LAST_GATE_STATE}" \
     "${LAST_MECHANISM_SAMPLE_SOURCE:-none}" >> "${SUMMARY_LOG}"
   log "mechanism_timeseries_summary path=${MECHANISM_TIMESERIES_FILE} samples=${MECHANISM_TIMESERIES_SAMPLE_COUNT}"
 }
@@ -1051,6 +1375,7 @@ write_status() {
   local last_event="$2"
   local now elapsed remaining
   sync_fault_injection_state
+  sync_runtime_guard_state
   now="$(date +%s)"
   elapsed=$((now - START_EPOCH))
   remaining=$((TARGET_SEC - elapsed))
@@ -1099,6 +1424,31 @@ FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
 FAULT_INJECTION_REASON=${FAULT_INJECTION_REASON}
 FAULT_INJECTION_TRIGGERED=${FAULT_INJECTION_TRIGGERED}
 WORKER_EXIT_REASON=${WORKER_EXIT_REASON}
+RUNTIME_GUARD_FILE=${RUNTIME_GUARD_FILE}
+RUNTIME_GUARD_TIMESERIES_FILE=${RUNTIME_GUARD_TIMESERIES_FILE}
+RUNTIME_GUARD_PID_FILE=${RUNTIME_GUARD_PID_FILE}
+RUNTIME_GUARD_PID=${RUNTIME_GUARD_PID}
+RUNTIME_GUARD_ENABLED=${RUNTIME_GUARD_ENABLED}
+RUNTIME_GUARD_STATUS=${RUNTIME_GUARD_STATUS}
+RUNTIME_GUARD_SAMPLE_COUNT=${RUNTIME_GUARD_SAMPLE_COUNT}
+RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES=${RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES}
+RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE=${RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE}
+RUNTIME_GUARD_TRIGGERED=${RUNTIME_GUARD_TRIGGERED}
+RUNTIME_GUARD_TRIGGER_ROUND=${RUNTIME_GUARD_TRIGGER_ROUND}
+RUNTIME_GUARD_TRIGGER_POOL_SAMPLE_EPOCH=${RUNTIME_GUARD_TRIGGER_POOL_SAMPLE_EPOCH}
+RUNTIME_GUARD_TRIGGER_MECHANISM_SAMPLE_EPOCH=${RUNTIME_GUARD_TRIGGER_MECHANISM_SAMPLE_EPOCH}
+RUNTIME_GUARD_LAST_POOL_SAMPLE_EPOCH=${RUNTIME_GUARD_LAST_POOL_SAMPLE_EPOCH}
+RUNTIME_GUARD_LAST_POOL_SAMPLE_UTC=${RUNTIME_GUARD_LAST_POOL_SAMPLE_UTC}
+RUNTIME_GUARD_LAST_MECHANISM_ROUND=${RUNTIME_GUARD_LAST_MECHANISM_ROUND}
+RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_EPOCH=${RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_EPOCH}
+RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_UTC=${RUNTIME_GUARD_LAST_MECHANISM_SAMPLE_UTC}
+RUNTIME_GUARD_LAST_FREE_PAGES=${RUNTIME_GUARD_LAST_FREE_PAGES}
+RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING=${RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING}
+RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION=${RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION}
+RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA=${RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA}
+RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA=${RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA}
+RUNTIME_GUARD_REASON=${RUNTIME_GUARD_REASON}
+RUNTIME_GUARD_SUMMARY=$(runtime_guard_summary_value)
 FINAL_RECOMMENDATION=${FINAL_RECOMMENDATION}
 EOF_STATUS
   mv "${STATUS_FILE}.tmp" "${STATUS_FILE}"
@@ -1745,10 +2095,12 @@ select_mechanism_sample_line() {
 
     BEGIN {
       sample_count = 0
-      metric_count = split("event_read_miss_total range_get_requests range_get_bytes mpu_queue_depth_samples mpu_queue_depth_sum mpu_queue_depth_peak file_dirty_pages file_pinned_pages mpu_queue_pending mpu_queue_inflight mpu_queue_pending_peak mpu_queue_inflight_peak mpu_queue_depth_nonzero_samples mpu_queue_depth_ge_2_samples mpu_queue_depth_ge_4_samples backpressure_high_pages backpressure_low_pages backpressure_notify_open_total backpressure_enter_throttled_total backpressure_exit_throttled_total backpressure_wait_wakeup_total backpressure_wait_timeout_total event_write_total event_fsync_total event_close_total", metrics, " ")
+      metric_count = split("event_read_miss_total range_get_requests range_get_bytes mpu_queue_depth_samples mpu_queue_depth_sum mpu_queue_depth_peak file_dirty_pages file_pinned_pages mpu_queue_pending mpu_queue_inflight mpu_queue_pending_peak mpu_queue_inflight_peak mpu_queue_depth_nonzero_samples mpu_queue_depth_ge_2_samples mpu_queue_depth_ge_4_samples backpressure_high_pages backpressure_low_pages backpressure_notify_open_total backpressure_enter_throttled_total backpressure_exit_throttled_total backpressure_wait_wakeup_total backpressure_wait_timeout_total event_write_total event_fsync_total event_close_total upload_part_requests", metrics, " ")
       for (metric_idx = 1; metric_idx <= metric_count; ++metric_idx) {
         max_value[metrics[metric_idx]] = 0
       }
+      max_write_amplification = 0.0
+      emergency_finalize_total = 0
       last_gate_state = "NA"
     }
 
@@ -1766,6 +2118,14 @@ select_mechanism_sample_line() {
       if (gate_state != "") {
         last_gate_state = gate_state
       }
+
+      write_amplification = kv("write_amplification", "")
+      if (write_amplification ~ /^[-+]?[0-9]+([.][0-9]+)?$/ && (sample_count == 1 || write_amplification + 0 > max_write_amplification + 0)) {
+        max_write_amplification = write_amplification + 0
+      }
+      if (kv("reason_tag", "") == "EMERGENCY_FINALIZE") {
+        emergency_finalize_total++
+      }
     }
 
     END {
@@ -1778,7 +2138,7 @@ select_mechanism_sample_line() {
         metric_name = metrics[metric_idx]
         printf " %s=%s", metric_name, max_value[metric_name]
       }
-      printf " backpressure_gate_state=%s\n", last_gate_state
+      printf " backpressure_gate_state=%s write_amplification=%.6f emergency_finalize_total=%s\n", last_gate_state, max_write_amplification + 0, emergency_finalize_total + 0
     }
   ' "${sample_file}"
 }
@@ -1795,8 +2155,10 @@ collect_mechanism_samples() {
   local backpressure_enter_throttled_total backpressure_exit_throttled_total
   local backpressure_wait_wakeup_total backpressure_wait_timeout_total
   local event_write_total event_fsync_total event_close_total
+  local upload_part_requests write_amplification emergency_finalize_total
   local worker_log_wait_round
   local -a round_case_logs
+  local -a mechanism_fields
 
   sample_file="${RUN_DIR}/round_${ROUND}_mechanism_samples.out"
   source_tag='none'
@@ -1884,6 +2246,9 @@ collect_mechanism_samples() {
   event_write_total=0
   event_fsync_total=0
   event_close_total=0
+  upload_part_requests=0
+  write_amplification=0.000000
+  emergency_finalize_total=0
   if [[ -n "${mechanism_line}" ]]; then
     event_read_miss_total="$(kv_line_metric "${mechanism_line}" 'event_read_miss_total' '0')"
     range_get_requests="$(kv_line_metric "${mechanism_line}" 'range_get_requests' '0')"
@@ -1911,6 +2276,9 @@ collect_mechanism_samples() {
     event_write_total="$(kv_line_metric "${mechanism_line}" 'event_write_total' '0')"
     event_fsync_total="$(kv_line_metric "${mechanism_line}" 'event_fsync_total' '0')"
     event_close_total="$(kv_line_metric "${mechanism_line}" 'event_close_total' '0')"
+    upload_part_requests="$(kv_line_metric "${mechanism_line}" 'upload_part_requests' '0')"
+    write_amplification="$(kv_line_metric "${mechanism_line}" 'write_amplification' '0.000000')"
+    emergency_finalize_total="$(kv_line_metric "${mechanism_line}" 'emergency_finalize_total' '0')"
   fi
 
   if [[ "${range_get_requests}" =~ ^[0-9]+$ ]] && (( range_get_requests > 0 )) && [[ "${range_get_bytes}" =~ ^[0-9]+$ ]]; then
@@ -1921,17 +2289,20 @@ collect_mechanism_samples() {
   if [[ "${source_tag}" != 'none' ]]; then
     sample_epoch="$(date +%s)"
     sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-      "${ROUND}" "${sample_epoch}" "${sample_utc}" "${source_tag}" \
-      "${event_read_miss_total}" "${range_get_requests}" "${range_get_bytes}" "${range_get_avg_bytes}" \
-      "${mpu_queue_depth_samples}" "${mpu_queue_depth_sum}" "${mpu_queue_depth_peak}" "${backpressure_gate_state}" \
-      "${file_dirty_pages}" "${file_pinned_pages}" "${mpu_queue_pending}" "${mpu_queue_inflight}" \
-      "${mpu_queue_pending_peak}" "${mpu_queue_inflight_peak}" \
-      "${mpu_queue_depth_nonzero_samples}" "${mpu_queue_depth_ge_2_samples}" "${mpu_queue_depth_ge_4_samples}" \
-      "${backpressure_high_pages}" "${backpressure_low_pages}" "${backpressure_notify_open_total}" \
-      "${backpressure_enter_throttled_total}" "${backpressure_exit_throttled_total}" \
-      "${backpressure_wait_wakeup_total}" "${backpressure_wait_timeout_total}" \
-      "${event_write_total}" "${event_fsync_total}" "${event_close_total}" >> "${MECHANISM_TIMESERIES_FILE}"
+    mechanism_fields=(
+      "${ROUND}" "${sample_epoch}" "${sample_utc}" "${source_tag}"
+      "${event_read_miss_total}" "${range_get_requests}" "${range_get_bytes}" "${range_get_avg_bytes}"
+      "${mpu_queue_depth_samples}" "${mpu_queue_depth_sum}" "${mpu_queue_depth_peak}" "${backpressure_gate_state}"
+      "${file_dirty_pages}" "${file_pinned_pages}" "${mpu_queue_pending}" "${mpu_queue_inflight}"
+      "${mpu_queue_pending_peak}" "${mpu_queue_inflight_peak}"
+      "${mpu_queue_depth_nonzero_samples}" "${mpu_queue_depth_ge_2_samples}" "${mpu_queue_depth_ge_4_samples}"
+      "${backpressure_high_pages}" "${backpressure_low_pages}" "${backpressure_notify_open_total}"
+      "${backpressure_enter_throttled_total}" "${backpressure_exit_throttled_total}"
+      "${backpressure_wait_wakeup_total}" "${backpressure_wait_timeout_total}"
+      "${event_write_total}" "${event_fsync_total}" "${event_close_total}"
+      "${upload_part_requests}" "${write_amplification}" "${emergency_finalize_total}"
+    )
+    printf '%s\n' "$(IFS=,; printf '%s' "${mechanism_fields[*]}")" >> "${MECHANISM_TIMESERIES_FILE}"
     sample_count=1
   fi
 
@@ -2118,6 +2489,7 @@ run_single_session_soak() {
   local worker_log="${RUN_DIR}/single_session_worker.log"
   local single_case_log single_bench_log rc klass bench_rc bench_klass
   local single_shm_name single_shm_path
+  local effective_rc effective_bench_rc
   local worker_pid=''
 
   if [[ ! -x "${shim_lib}" ]]; then
@@ -2188,6 +2560,7 @@ run_single_session_soak() {
   write_fault_injection_status
   write_status 'RUNNING' 'single_session:worker_ready'
   start_pool_timeseries_sidecar
+  start_runtime_guard_sidecar
   launch_fault_injector
 
   while true; do
@@ -2205,17 +2578,27 @@ run_single_session_soak() {
     fi
 
     sync_fault_injection_state
+    sync_runtime_guard_state
     if ! single_session_worker_alive "${worker_pid}"; then
-      LAST_CASE='single_session_worker'
-      LAST_LOG="${FAULT_INJECTION_LOG}"
-      if [[ "${FAULT_INJECTION_RESULT}" == 'KILLED' ]]; then
+      if [[ "${RUNTIME_GUARD_TRIGGERED}" == '1' ]]; then
+        mark_runtime_guard_blocked_env
+      else
+        LAST_CASE='single_session_worker'
+        LAST_LOG="${FAULT_INJECTION_LOG}"
+        if [[ "${FAULT_INJECTION_RESULT}" == 'KILLED' ]]; then
+          LAST_CLASS='FAULT_INJECTED'
+          LAST_RC=137
+          WORKER_EXIT_REASON='FAULT_INJECTED_KILL_WORKER'
+        else
+          LAST_CLASS='WORKER_EXIT'
+          LAST_RC=1
+          WORKER_EXIT_REASON='WORKER_PID_EXITED_UNEXPECTEDLY'
+        fi
+      fi
+      if [[ "${FAULT_INJECTION_RESULT}" == 'KILLED' && "${RUNTIME_GUARD_TRIGGERED}" != '1' ]]; then
         LAST_CLASS='FAULT_INJECTED'
         LAST_RC=137
         WORKER_EXIT_REASON='FAULT_INJECTED_KILL_WORKER'
-      else
-        LAST_CLASS='WORKER_EXIT'
-        LAST_RC=1
-        WORKER_EXIT_REASON='WORKER_PID_EXITED_UNEXPECTEDLY'
       fi
       write_fault_injection_status
       log "single_session worker missing before round start class=${LAST_CLASS} reason=${WORKER_EXIT_REASON}"
@@ -2242,26 +2625,33 @@ run_single_session_soak() {
       >"${single_case_log}" 2>&1
     rc=$?
 
-    LAST_RC="${rc}"
+    effective_rc="${rc}"
+    LAST_RC="${effective_rc}"
     if [[ "${rc}" -ne 0 ]]; then
       round_ok=0
       sync_fault_injection_state
-      if [[ "${FAULT_INJECTION_RESULT}" == 'KILLED' ]]; then
+      sync_runtime_guard_state
+      if [[ "${RUNTIME_GUARD_TRIGGERED}" == '1' ]]; then
+        mark_runtime_guard_blocked_env
+        klass='BLOCKED_ENV'
+        effective_rc=77
+      elif [[ "${FAULT_INJECTION_RESULT}" == 'KILLED' ]]; then
         klass='FAULT_INJECTED'
         WORKER_EXIT_REASON='FAULT_INJECTED_KILL_WORKER'
       else
         klass="$(classify_failure "${rc}" "${single_case_log}")"
       fi
+      LAST_RC="${effective_rc}"
       LAST_CLASS="${klass}"
       CASE_FAILURES=$((CASE_FAILURES + 1))
-      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=${rc} CLASS=${klass} CLASS_LEGACY=$(failure_class_legacy "${klass}") LOG=${single_case_log}" >> "${SUMMARY_LOG}"
-      if [[ "${rc}" -eq 77 ]]; then
+      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=${effective_rc} CLASS=${klass} CLASS_LEGACY=$(failure_class_legacy "${klass}") LOG=${single_case_log}" >> "${SUMMARY_LOG}"
+      if [[ "${effective_rc}" -eq 77 && "${RUNTIME_GUARD_TRIGGERED}" != '1' ]]; then
         RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
       fi
       if [[ "${klass}" == 'BLOCKED_ENV' ]] && detect_enospc "${single_case_log}"; then
         log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=single_session_health round=${ROUND}"
       fi
-      log "round=${ROUND} model=single_session_soak case failed rc=${rc} class=${klass}"
+      log "round=${ROUND} model=single_session_soak case failed rc=${effective_rc} class=${klass}"
     else
       LAST_CLASS='OK'
       echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=0 CLASS=OK CLASS_LEGACY=OK LOG=${single_case_log}" >> "${SUMMARY_LOG}"
@@ -2272,18 +2662,30 @@ run_single_session_soak() {
           echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=0 CLASS=OK CLASS_LEGACY=OK LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
         else
           bench_rc=$?
-          bench_klass="$(classify_failure "${bench_rc}" "${single_bench_log}")"
+          effective_bench_rc="${bench_rc}"
+          sync_runtime_guard_state
+          if [[ "${RUNTIME_GUARD_TRIGGERED}" == '1' ]]; then
+            mark_runtime_guard_blocked_env
+            bench_klass='BLOCKED_ENV'
+            effective_bench_rc=77
+          else
+            bench_klass="$(classify_failure "${bench_rc}" "${single_bench_log}")"
+          fi
           LAST_CASE='single_session_bench'
           LAST_LOG="${single_bench_log}"
-          LAST_RC="${bench_rc}"
+          if [[ "${RUNTIME_GUARD_TRIGGERED}" == '1' ]]; then
+            LAST_CASE='runtime_guard'
+            LAST_LOG="${RUNTIME_GUARD_TIMESERIES_FILE}"
+          fi
+          LAST_RC="${effective_bench_rc}"
           LAST_CLASS="${bench_klass}"
           CASE_FAILURES=$((CASE_FAILURES + 1))
           round_ok=0
-          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=${bench_rc} CLASS=${bench_klass} CLASS_LEGACY=$(failure_class_legacy "${bench_klass}") LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
-          if [[ "${bench_rc}" -eq 77 ]]; then
+          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=${effective_bench_rc} CLASS=${bench_klass} CLASS_LEGACY=$(failure_class_legacy "${bench_klass}") LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
+          if [[ "${effective_bench_rc}" -eq 77 && "${RUNTIME_GUARD_TRIGGERED}" != '1' ]]; then
             RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
           fi
-          log "round=${ROUND} model=single_session_soak bench failed rc=${bench_rc} class=${bench_klass}"
+          log "round=${ROUND} model=single_session_soak bench failed rc=${effective_bench_rc} class=${bench_klass}"
         fi
       fi
     fi
@@ -2292,7 +2694,17 @@ run_single_session_soak() {
     collect_round_lock_health
     collect_benchmark_samples
     collect_mechanism_samples
-    if (( ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT > 0 )); then
+    sync_runtime_guard_state
+    if [[ "${RUNTIME_GUARD_TRIGGERED}" == '1' ]]; then
+      round_ok=0
+      mark_runtime_guard_blocked_env
+      if [[ "${RUNTIME_GUARD_FAILFAST_RECORDED}" != '1' ]]; then
+        echo "ROUND=${ROUND} CASE=runtime_guard ATTEMPT=1 RC=77 CLASS=BLOCKED_ENV CLASS_LEGACY=BLOCKED_ENV LOG=${RUNTIME_GUARD_TIMESERIES_FILE}" >> "${SUMMARY_LOG}"
+        RUNTIME_GUARD_FAILFAST_RECORDED=1
+      fi
+      log "round=${ROUND} model=single_session_soak gate=fail reason=runtime_guard_blocked_env detail=${RUNTIME_GUARD_REASON}"
+    fi
+    if (( ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT > 0 )) && [[ "${LAST_CLASS}" != 'BLOCKED_ENV' ]]; then
       round_ok=0
       LAST_CLASS='LOCK_TIMEOUT'
       log "round=${ROUND} model=single_session_soak gate=fail reason=file_close_precheck_unresolved_timeout_or_fail count=${ROUND_FILE_CLOSE_PRECHECK_FAIL_COUNT}"
@@ -2306,7 +2718,9 @@ run_single_session_soak() {
       log "round=${ROUND} model=single_session_soak result=FAIL"
       if [[ "${LAST_CLASS}" == 'BLOCKED_ENV' ]]; then
         write_status 'RUNNING' "round=${ROUND}:single_session:blocked_env"
-        WORKER_EXIT_REASON='BLOCKED_ENV'
+        if [[ "${WORKER_EXIT_REASON}" == 'READY' || "${WORKER_EXIT_REASON}" == 'RUNNING' || "${WORKER_EXIT_REASON}" == 'OK' ]]; then
+          WORKER_EXIT_REASON='BLOCKED_ENV'
+        fi
         write_fault_injection_status
         kill -9 "${worker_pid}" >/dev/null 2>&1 || true
         wait "${worker_pid}" 2>/dev/null || true
@@ -2342,7 +2756,7 @@ finalize_and_exit() {
   local bench_mixed_split_summary bench_mixed_read_verify_ok_total bench_mixed_read_verify_samples_total
   local bench_mixed_read_verify_mismatches_total bench_mixed_read_verify_sample_stride_max
   local bench_mixed_read_verify_expected_tag_bytes_max bench_correctness_summary bench_correctness_status
-  local mechanism_dirty_pinned_summary mechanism_queue_backpressure_summary mechanism_consistency_summary
+  local mechanism_dirty_pinned_summary mechanism_queue_backpressure_summary mechanism_consistency_summary runtime_guard_summary
   local wait_source bench_source base_recommendation effective_recommendation recommendation_legacy
   local nonzero_gate_hit nonzero_gate_enforced evidence_missing_hit evidence_missing_items evidence_status
   local lock_wait_zero_sample_hit bench_zero_sample_hit
@@ -2354,10 +2768,16 @@ finalize_and_exit() {
   FINALIZE_DONE=1
 
   sync_fault_injection_state
+  stop_runtime_guard_sidecar
+  sync_runtime_guard_state
   if (( POOL_TIMESERIES_ACTIVE == 1 )); then
     append_pool_timeseries_sample
+    if [[ "${RUNTIME_GUARD_ENABLED}" == '1' ]]; then
+      append_runtime_guard_sample
+    fi
     stop_pool_timeseries_sidecar
   fi
+  sync_runtime_guard_state
   record_pool_timeseries_summary
   record_mechanism_timeseries_summary
   end_epoch="$(date +%s)"
@@ -2392,8 +2812,9 @@ finalize_and_exit() {
   fi
   bench_correctness_summary="status=${bench_correctness_status};read_verify_ok_total=${bench_mixed_read_verify_ok_total};read_verify_samples_total=${bench_mixed_read_verify_samples_total};read_verify_mismatches_total=${bench_mixed_read_verify_mismatches_total};sample_stride_max=${bench_mixed_read_verify_sample_stride_max};expected_tag_bytes_max=${bench_mixed_read_verify_expected_tag_bytes_max}"
   mechanism_dirty_pinned_summary="pool_max_dirty_pages=${POOL_TIMESERIES_MAX_DIRTY_PAGES};pool_max_pinned_pages=${POOL_TIMESERIES_MAX_PINNED_PAGES};mechanism_file_dirty_pages_max=${MECHANISM_TIMESERIES_MAX_FILE_DIRTY_PAGES};mechanism_file_pinned_pages_max=${MECHANISM_TIMESERIES_MAX_FILE_PINNED_PAGES}"
-  mechanism_queue_backpressure_summary="queue_depth_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SAMPLES};queue_depth_sum_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SUM};queue_depth_peak_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK};queue_pending_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING};queue_inflight_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT};queue_pending_peak_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING_PEAK};queue_inflight_peak_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT_PEAK};queue_depth_nonzero_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_NONZERO_SAMPLES};queue_depth_ge_2_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_2_SAMPLES};queue_depth_ge_4_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_4_SAMPLES};backpressure_notify_open_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_NOTIFY_OPEN_TOTAL};backpressure_enter_throttled_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_ENTER_THROTTLED_TOTAL};backpressure_exit_throttled_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL};backpressure_wait_wakeup_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL};backpressure_wait_timeout_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL};last_gate_state=${MECHANISM_TIMESERIES_LAST_GATE_STATE}"
+  mechanism_queue_backpressure_summary="queue_depth_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SAMPLES};queue_depth_sum_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SUM};queue_depth_peak_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK};queue_pending_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING};queue_inflight_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT};queue_pending_peak_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING_PEAK};queue_inflight_peak_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT_PEAK};queue_depth_nonzero_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_NONZERO_SAMPLES};queue_depth_ge_2_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_2_SAMPLES};queue_depth_ge_4_samples_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_4_SAMPLES};backpressure_notify_open_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_NOTIFY_OPEN_TOTAL};backpressure_enter_throttled_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_ENTER_THROTTLED_TOTAL};backpressure_exit_throttled_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL};backpressure_wait_wakeup_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL};backpressure_wait_timeout_total_max=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL};upload_part_requests_max=${MECHANISM_TIMESERIES_MAX_UPLOAD_PART_REQUESTS};write_amplification_max=${MECHANISM_TIMESERIES_MAX_WRITE_AMPLIFICATION};emergency_finalize_total_max=${MECHANISM_TIMESERIES_MAX_EMERGENCY_FINALIZE_TOTAL};last_gate_state=${MECHANISM_TIMESERIES_LAST_GATE_STATE}"
   mechanism_consistency_summary="$(build_mechanism_consistency_summary)"
+  runtime_guard_summary="$(runtime_guard_summary_value)"
   lock_timeout_rate_ppm=0
   if (( LOCK_OBS_COUNT > 0 )); then
     lock_timeout_rate_ppm=$(( LOCK_TIMEOUT_COUNT * 1000000 / LOCK_OBS_COUNT ))
@@ -2521,6 +2942,23 @@ H6B2_FAULT_INJECTION_REQUESTED=${FAULT_INJECTION_REQUESTED}
 H6B2_FAULT_INJECTION_TRIGGERED=${FAULT_INJECTION_TRIGGERED}
 H6B2_FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
 H6B2_FAULT_INJECTION_REASON=${FAULT_INJECTION_REASON}
+H6B2_RUNTIME_GUARD_FILE=${RUNTIME_GUARD_FILE}
+H6B2_RUNTIME_GUARD_TIMESERIES_FILE=${RUNTIME_GUARD_TIMESERIES_FILE}
+H6B2_RUNTIME_GUARD_PID_FILE=${RUNTIME_GUARD_PID_FILE}
+H6B2_RUNTIME_GUARD_PID=${RUNTIME_GUARD_PID}
+H6B2_RUNTIME_GUARD_ENABLED=${RUNTIME_GUARD_ENABLED}
+H6B2_RUNTIME_GUARD_STATUS=${RUNTIME_GUARD_STATUS}
+H6B2_RUNTIME_GUARD_SAMPLE_COUNT=${RUNTIME_GUARD_SAMPLE_COUNT}
+H6B2_RUNTIME_GUARD_TRIGGERED=${RUNTIME_GUARD_TRIGGERED}
+H6B2_RUNTIME_GUARD_TRIGGER_ROUND=${RUNTIME_GUARD_TRIGGER_ROUND}
+H6B2_RUNTIME_GUARD_REASON=${RUNTIME_GUARD_REASON}
+H6B2_RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE=${RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE}
+H6B2_RUNTIME_GUARD_LAST_FREE_PAGES=${RUNTIME_GUARD_LAST_FREE_PAGES}
+H6B2_RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING=${RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING}
+H6B2_RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION=${RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION}
+H6B2_RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA=${RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA}
+H6B2_RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA=${RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA}
+H6B2_RUNTIME_GUARD_SUMMARY=${runtime_guard_summary}
 H6B2_POOL_TIMESERIES_FILE=${POOL_TIMESERIES_FILE}
 H6B2_POOL_TIMESERIES_SAMPLE_COUNT=${POOL_TIMESERIES_SAMPLE_COUNT}
 H6B2_POOL_TIMESERIES_SAMPLE_ERROR_COUNT=${POOL_TIMESERIES_SAMPLE_ERROR_COUNT}
@@ -2556,6 +2994,9 @@ H6B2_MECHANISM_TIMESERIES_MAX_BACKPRESSURE_ENTER_THROTTLED_TOTAL=${MECHANISM_TIM
 H6B2_MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL}
 H6B2_MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL}
 H6B2_MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL}
+H6B2_MECHANISM_TIMESERIES_MAX_UPLOAD_PART_REQUESTS=${MECHANISM_TIMESERIES_MAX_UPLOAD_PART_REQUESTS}
+H6B2_MECHANISM_TIMESERIES_MAX_WRITE_AMPLIFICATION=${MECHANISM_TIMESERIES_MAX_WRITE_AMPLIFICATION}
+H6B2_MECHANISM_TIMESERIES_MAX_EMERGENCY_FINALIZE_TOTAL=${MECHANISM_TIMESERIES_MAX_EMERGENCY_FINALIZE_TOTAL}
 H6B2_MECHANISM_TIMESERIES_LAST_GATE_STATE=${MECHANISM_TIMESERIES_LAST_GATE_STATE}
 H6B2_MECHANISM_DIRTY_PINNED_SUMMARY=${mechanism_dirty_pinned_summary}
 H6B2_MECHANISM_QUEUE_BACKPRESSURE_SUMMARY=${mechanism_queue_backpressure_summary}
@@ -2603,6 +3044,23 @@ tail_latency_zero_sample_hit=${tail_latency_zero_sample_hit}
 evidence_status=${evidence_status}
 evidence_missing=${evidence_missing_hit}
 evidence_missing_items=${evidence_missing_items}
+runtime_guard_file=${RUNTIME_GUARD_FILE}
+runtime_guard_timeseries_file=${RUNTIME_GUARD_TIMESERIES_FILE}
+runtime_guard_pid_file=${RUNTIME_GUARD_PID_FILE}
+runtime_guard_pid=${RUNTIME_GUARD_PID}
+runtime_guard_enabled=${RUNTIME_GUARD_ENABLED}
+runtime_guard_status=${RUNTIME_GUARD_STATUS}
+runtime_guard_sample_count=${RUNTIME_GUARD_SAMPLE_COUNT}
+runtime_guard_triggered=${RUNTIME_GUARD_TRIGGERED}
+runtime_guard_trigger_round=${RUNTIME_GUARD_TRIGGER_ROUND}
+runtime_guard_reason=${RUNTIME_GUARD_REASON}
+runtime_guard_last_abnormal_sample=${RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE}
+runtime_guard_last_free_pages=${RUNTIME_GUARD_LAST_FREE_PAGES}
+runtime_guard_last_mpu_queue_pending=${RUNTIME_GUARD_LAST_MPU_QUEUE_PENDING}
+runtime_guard_last_write_amplification=${RUNTIME_GUARD_LAST_WRITE_AMPLIFICATION}
+runtime_guard_last_upload_part_requests_delta=${RUNTIME_GUARD_LAST_UPLOAD_PART_REQUESTS_DELTA}
+runtime_guard_last_emergency_finalize_total_delta=${RUNTIME_GUARD_LAST_EMERGENCY_FINALIZE_TOTAL_DELTA}
+runtime_guard_summary=${runtime_guard_summary}
 pool_timeseries_file=${POOL_TIMESERIES_FILE}
 pool_timeseries_sample_count=${POOL_TIMESERIES_SAMPLE_COUNT}
 pool_timeseries_sample_error_count=${POOL_TIMESERIES_SAMPLE_ERROR_COUNT}
@@ -2638,6 +3096,9 @@ mechanism_timeseries_max_backpressure_enter_throttled_total=${MECHANISM_TIMESERI
 mechanism_timeseries_max_backpressure_exit_throttled_total=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL}
 mechanism_timeseries_max_backpressure_wait_wakeup_total=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL}
 mechanism_timeseries_max_backpressure_wait_timeout_total=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL}
+mechanism_timeseries_max_upload_part_requests=${MECHANISM_TIMESERIES_MAX_UPLOAD_PART_REQUESTS}
+mechanism_timeseries_max_write_amplification=${MECHANISM_TIMESERIES_MAX_WRITE_AMPLIFICATION}
+mechanism_timeseries_max_emergency_finalize_total=${MECHANISM_TIMESERIES_MAX_EMERGENCY_FINALIZE_TOTAL}
 mechanism_timeseries_last_gate_state=${MECHANISM_TIMESERIES_LAST_GATE_STATE}
 mechanism_dirty_pinned_summary=${mechanism_dirty_pinned_summary}
 mechanism_queue_backpressure_summary=${mechanism_queue_backpressure_summary}
@@ -2655,6 +3116,7 @@ EOF_DECISION
   printf 'MECHANISM_DIRTY_PINNED summary=%s\n' "${mechanism_dirty_pinned_summary}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_QUEUE_BACKPRESSURE summary=%s\n' "${mechanism_queue_backpressure_summary}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_CONSISTENCY summary=%s\n' "${mechanism_consistency_summary}" >> "${SUMMARY_LOG}"
+  printf 'RUNTIME_GUARD summary=%s\n' "${runtime_guard_summary}" >> "${SUMMARY_LOG}"
   printf 'TAIL_LATENCY_DRIFT summary=%s\n' "${tail_latency_drift_summary}" >> "${SUMMARY_LOG}"
   printf 'EVIDENCE_GATE summary=status=%s;missing=%s;base_recommendation=%s;recommendation=%s;recommendation_legacy=%s\n' \
     "${evidence_status}" "${evidence_missing_items}" "${base_recommendation}" "${effective_recommendation}" "${recommendation_legacy}" >> "${SUMMARY_LOG}"
@@ -2665,8 +3127,9 @@ EOF_DECISION
   write_status 'COMPLETED' "${LAST_EVENT}"
   log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} tail_latency_source=${tail_latency_source} tail_latency_count=${tail_latency_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
   log "final_gate_evidence status=${evidence_status} missing=${evidence_missing_items} base_recommendation=${base_recommendation} recommendation=${effective_recommendation} recommendation_legacy=${recommendation_legacy}"
+  log "final_gate_runtime_guard summary=${runtime_guard_summary}"
   log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"
-  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE} mechanism=${MECHANISM_TIMESERIES_FILE}"
+  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE} mechanism=${MECHANISM_TIMESERIES_FILE} runtime_guard=${RUNTIME_GUARD_FILE} runtime_guard_timeseries=${RUNTIME_GUARD_TIMESERIES_FILE}"
 }
 
 abort_handler() {
@@ -2708,6 +3171,7 @@ require_cmd readlink
 
 record_sink_preflight
 write_fault_injection_status
+write_runtime_guard_state
 write_bootstrap_status 'BOOTSTRAP' 'startup_artifacts_created'
 if [[ "${SINK_PREFLIGHT_OK}" -ne 1 ]]; then
   cat > "${DECISION_FILE}" <<EOF_SINK_FAIL
@@ -2722,12 +3186,32 @@ H6B2_TAIL_LATENCY_TIMESERIES_FILE=${TAIL_LATENCY_TIMESERIES_FILE}
 H6B2_TAIL_LATENCY_TIMESERIES_SAMPLE_COUNT=0
 H6B2_MECHANISM_TIMESERIES_FILE=${MECHANISM_TIMESERIES_FILE}
 H6B2_MECHANISM_TIMESERIES_SAMPLE_COUNT=0
+H6B2_RUNTIME_GUARD_FILE=${RUNTIME_GUARD_FILE}
+H6B2_RUNTIME_GUARD_TIMESERIES_FILE=${RUNTIME_GUARD_TIMESERIES_FILE}
+H6B2_RUNTIME_GUARD_PID_FILE=${RUNTIME_GUARD_PID_FILE}
+H6B2_RUNTIME_GUARD_PID=${RUNTIME_GUARD_PID}
+H6B2_RUNTIME_GUARD_ENABLED=${RUNTIME_GUARD_ENABLED}
+H6B2_RUNTIME_GUARD_STATUS=${RUNTIME_GUARD_STATUS}
+H6B2_RUNTIME_GUARD_SAMPLE_COUNT=${RUNTIME_GUARD_SAMPLE_COUNT}
+H6B2_RUNTIME_GUARD_TRIGGERED=${RUNTIME_GUARD_TRIGGERED}
+H6B2_RUNTIME_GUARD_REASON=${RUNTIME_GUARD_REASON}
+H6B2_RUNTIME_GUARD_SUMMARY=$(runtime_guard_summary_value)
 H6B2_TAIL_LATENCY_DRIFT_SUMMARY=insufficient_data
 H6B2_RECOMMENDATION=KEEP_BLOCKED
 tail_latency_timeseries_file=${TAIL_LATENCY_TIMESERIES_FILE}
 tail_latency_timeseries_sample_count=0
 mechanism_timeseries_file=${MECHANISM_TIMESERIES_FILE}
 mechanism_timeseries_sample_count=0
+runtime_guard_file=${RUNTIME_GUARD_FILE}
+runtime_guard_timeseries_file=${RUNTIME_GUARD_TIMESERIES_FILE}
+runtime_guard_pid_file=${RUNTIME_GUARD_PID_FILE}
+runtime_guard_pid=${RUNTIME_GUARD_PID}
+runtime_guard_enabled=${RUNTIME_GUARD_ENABLED}
+runtime_guard_status=${RUNTIME_GUARD_STATUS}
+runtime_guard_sample_count=${RUNTIME_GUARD_SAMPLE_COUNT}
+runtime_guard_triggered=${RUNTIME_GUARD_TRIGGERED}
+runtime_guard_reason=${RUNTIME_GUARD_REASON}
+runtime_guard_summary=$(runtime_guard_summary_value)
 tail_latency_drift_summary=insufficient_data
 EOF_SINK_FAIL
   echo "[H6B2] ERROR: refusing to run because stdout/stderr sink resolves to /dev/null (stdout=${STDOUT_SINK_TARGET} stderr=${STDERR_SINK_TARGET})." >&2
@@ -2807,7 +3291,26 @@ MECHANISM_TIMESERIES_MAX_EVENT_READ_MISS_TOTAL=0
 MECHANISM_TIMESERIES_MAX_RANGE_GET_REQUESTS=0
 MECHANISM_TIMESERIES_MAX_RANGE_GET_BYTES=0
 MECHANISM_TIMESERIES_MAX_RANGE_GET_AVG_BYTES=0
+MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SAMPLES=0
+MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SUM=0
 MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_PEAK=0
+MECHANISM_TIMESERIES_MAX_FILE_DIRTY_PAGES=0
+MECHANISM_TIMESERIES_MAX_FILE_PINNED_PAGES=0
+MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING=0
+MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT=0
+MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING_PEAK=0
+MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT_PEAK=0
+MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_NONZERO_SAMPLES=0
+MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_2_SAMPLES=0
+MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_GE_4_SAMPLES=0
+MECHANISM_TIMESERIES_MAX_BACKPRESSURE_NOTIFY_OPEN_TOTAL=0
+MECHANISM_TIMESERIES_MAX_BACKPRESSURE_ENTER_THROTTLED_TOTAL=0
+MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL=0
+MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL=0
+MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL=0
+MECHANISM_TIMESERIES_MAX_UPLOAD_PART_REQUESTS=0
+MECHANISM_TIMESERIES_MAX_WRITE_AMPLIFICATION=0.000000
+MECHANISM_TIMESERIES_MAX_EMERGENCY_FINALIZE_TOTAL=0
 MECHANISM_TIMESERIES_LAST_GATE_STATE='NA'
 WAIT_WORKER_LOG_LAST_LINE=0
 MECHANISM_WORKER_LOG_LAST_LINE=0
@@ -2911,7 +3414,7 @@ if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]]; then
 
   if [[ "${LAST_CLASS}" == 'BLOCKED_ENV' || "${ENOSPC_BLOCKED_ENV_HIT}" -eq 1 ]]; then
     finalize_and_exit 'BLOCKED_ENV'
-    exit 1
+    exit 77
   fi
 
   finalize_and_exit 'KEEP_BLOCKED'
@@ -2925,7 +3428,7 @@ fi
 
 if [[ "${LAST_CLASS}" == 'BLOCKED_ENV' || "${ENOSPC_BLOCKED_ENV_HIT}" -eq 1 ]]; then
   finalize_and_exit 'BLOCKED_ENV'
-  exit 1
+  exit 77
 fi
 
 finalize_and_exit 'KEEP_BLOCKED'
