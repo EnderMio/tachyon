@@ -738,10 +738,17 @@ const ShimWaitEnvConfig& get_shim_wait_env_config() {
 }
 
 struct ShimBackpressureEnvConfig {
-    bool has_watermarks = false;
-    uint32_t high_watermark_pages = 0;
-    uint32_t low_watermark_pages = 0;
+    enum class Mode {
+        AUTO,
+        OFF,
+    };
+
+    Mode mode = Mode::AUTO;
+    bool has_explicit_watermarks = false;
+    uint32_t explicit_high_watermark_pages = 0;
+    uint32_t explicit_low_watermark_pages = 0;
     uint64_t wait_timeout_ms = kDefaultBackpressureWaitTimeoutMs;
+    const char* mode_source = "default_auto";
 };
 
 const ShimBackpressureEnvConfig& get_shim_backpressure_env_config() {
@@ -750,22 +757,31 @@ const ShimBackpressureEnvConfig& get_shim_backpressure_env_config() {
         cfg.wait_timeout_ms =
             parse_env_u64_or_default("TACHYON_BP_WAIT_TIMEOUT_MS", kDefaultBackpressureWaitTimeoutMs);
 
+        const char* raw_mode = std::getenv("TACHYON_BP_MODE");
+        if (raw_mode && raw_mode[0] != '\0') {
+            if (std::strcmp(raw_mode, "auto") == 0) {
+                cfg.mode = ShimBackpressureEnvConfig::Mode::AUTO;
+                cfg.mode_source = "env_auto";
+            } else if (std::strcmp(raw_mode, "off") == 0) {
+                cfg.mode = ShimBackpressureEnvConfig::Mode::OFF;
+                cfg.mode_source = "env_off";
+            } else {
+                std::fprintf(stderr,
+                             "[Shim][Backpressure] event=invalid_config key=TACHYON_BP_MODE raw=%s using_default=auto\n",
+                             raw_mode);
+                cfg.mode_source = "invalid_env_default_auto";
+            }
+        }
+
         uint32_t high_pages = 0;
         uint32_t low_pages = 0;
         const bool has_high = parse_env_u32("TACHYON_BP_HIGH_PAGES", &high_pages);
         const bool has_low = parse_env_u32("TACHYON_BP_LOW_PAGES", &low_pages);
 
         if (has_high && has_low) {
-            cfg.has_watermarks = true;
-            cfg.high_watermark_pages = high_pages;
-            cfg.low_watermark_pages = low_pages;
-            if (cfg.low_watermark_pages > cfg.high_watermark_pages) {
-                cfg.low_watermark_pages = cfg.high_watermark_pages;
-                fprintf(stderr,
-                        "[Shim][Backpressure] event=clamp_low_watermark high_pages=%u low_pages=%u\n",
-                        cfg.high_watermark_pages,
-                        cfg.low_watermark_pages);
-            }
+            cfg.has_explicit_watermarks = true;
+            cfg.explicit_high_watermark_pages = high_pages;
+            cfg.explicit_low_watermark_pages = low_pages;
         } else if (has_high || has_low) {
             fprintf(stderr,
                     "[Shim][Backpressure] event=partial_config_ignored requires_high_and_low=1\n");
@@ -774,6 +790,74 @@ const ShimBackpressureEnvConfig& get_shim_backpressure_env_config() {
         return cfg;
     }();
     return config;
+}
+
+struct ResolvedShimBackpressureConfig {
+    bool enabled = false;
+    uint32_t high_watermark_pages = 0;
+    uint32_t low_watermark_pages = 0;
+    const char* watermarks_source = "disabled";
+};
+
+uint32_t clamp_backpressure_watermark(uint32_t total_pages, uint32_t desired_pages) {
+    if (total_pages == 0) {
+        return 0;
+    }
+    return std::min(std::max<uint32_t>(desired_pages, 1U), total_pages);
+}
+
+ResolvedShimBackpressureConfig resolve_shim_backpressure_config(TachyonShimContext& ctx) {
+    ResolvedShimBackpressureConfig resolved;
+    if (!ctx.sb) {
+        return resolved;
+    }
+
+    const ShimBackpressureEnvConfig& env_cfg = get_shim_backpressure_env_config();
+
+    const uint32_t total_pages = ctx.sb->total_pages;
+    if (total_pages == 0) {
+        resolved.watermarks_source = "empty_pool";
+        return resolved;
+    }
+
+    if (env_cfg.mode == ShimBackpressureEnvConfig::Mode::OFF) {
+        resolved.watermarks_source = "mode_off";
+        return resolved;
+    }
+
+    uint32_t high_pages = 0;
+    uint32_t low_pages = 0;
+    if (env_cfg.has_explicit_watermarks) {
+        high_pages = clamp_backpressure_watermark(total_pages, env_cfg.explicit_high_watermark_pages);
+        low_pages = clamp_backpressure_watermark(total_pages, env_cfg.explicit_low_watermark_pages);
+        resolved.watermarks_source = "explicit_env";
+    } else if (TachyonConfig::Get().persistence_mode != "shm_only") {
+        const uint32_t high_free_pages =
+            std::min(std::max<uint32_t>(2U, total_pages / 20U), total_pages - 1U);
+        const uint32_t low_free_pages =
+            std::min(std::max<uint32_t>(high_free_pages + 2U, total_pages / 10U), total_pages - 1U);
+        high_pages = total_pages - high_free_pages;
+        low_pages = total_pages - low_free_pages;
+        resolved.watermarks_source = "auto_persistence";
+    } else {
+        resolved.watermarks_source = "auto_shm_only_disabled";
+        return resolved;
+    }
+
+    if (low_pages > high_pages) {
+        low_pages = high_pages;
+        std::fprintf(stderr,
+                     "[Shim][Backpressure] event=clamp_low_watermark source=%s high_pages=%u low_pages=%u total_pages=%u\n",
+                     resolved.watermarks_source,
+                     high_pages,
+                     low_pages,
+                     total_pages);
+    }
+
+    resolved.enabled = true;
+    resolved.high_watermark_pages = high_pages;
+    resolved.low_watermark_pages = low_pages;
+    return resolved;
 }
 
 uint32_t read_used_pages_with_allocator_lock(TachyonShimContext& ctx) {
@@ -791,29 +875,49 @@ void maybe_apply_backpressure_env_config(TachyonShimContext& ctx) {
 
     static std::once_flag apply_once;
     std::call_once(apply_once, [&ctx]() {
-        const ShimBackpressureEnvConfig& cfg = get_shim_backpressure_env_config();
-        if (!cfg.has_watermarks) {
+        const ShimBackpressureEnvConfig& env_cfg = get_shim_backpressure_env_config();
+        const ResolvedShimBackpressureConfig resolved = resolve_shim_backpressure_config(ctx);
+        const uint32_t total_pages = ctx.sb->total_pages;
+        if (!resolved.enabled) {
+            ctx.sb->backpressure_high_watermark_pages.store(total_pages, std::memory_order_release);
+            ctx.sb->backpressure_low_watermark_pages.store(total_pages, std::memory_order_release);
+            ctx.sb->backpressure_gate_state.store(BackpressureGateState::DISABLED, std::memory_order_release);
+            const uint32_t wakeup_seq = notify_backpressure_waiters(ctx.sb);
+            std::fprintf(stderr,
+                         "[Shim][Backpressure] event=config_disabled mode_source=%s watermarks_source=%s wait_timeout_ms=%llu "
+                         "persistence_mode=%s total_pages=%u wakeup_seq=%u gate_state=%s\n",
+                         env_cfg.mode_source,
+                         resolved.watermarks_source,
+                         static_cast<unsigned long long>(env_cfg.wait_timeout_ms),
+                         TachyonConfig::Get().persistence_mode.c_str(),
+                         total_pages,
+                         wakeup_seq,
+                         backpressure_gate_state_to_cstr(BackpressureGateState::DISABLED));
             return;
         }
 
-        ctx.sb->backpressure_high_watermark_pages.store(cfg.high_watermark_pages,
+        ctx.sb->backpressure_high_watermark_pages.store(resolved.high_watermark_pages,
                                                         std::memory_order_release);
-        ctx.sb->backpressure_low_watermark_pages.store(cfg.low_watermark_pages,
+        ctx.sb->backpressure_low_watermark_pages.store(resolved.low_watermark_pages,
                                                        std::memory_order_release);
 
         const uint32_t used_pages = read_used_pages_with_allocator_lock(ctx);
         const BackpressureGateState initial_gate_state =
-            used_pages >= cfg.high_watermark_pages ? BackpressureGateState::THROTTLED
-                                                   : BackpressureGateState::OPEN;
+            used_pages >= resolved.high_watermark_pages ? BackpressureGateState::THROTTLED
+                                                        : BackpressureGateState::OPEN;
         ctx.sb->backpressure_gate_state.store(initial_gate_state, std::memory_order_release);
 
-        fprintf(stderr,
-                "[Shim][Backpressure] event=config high_pages=%u low_pages=%u "
-                "wait_timeout_ms=%llu gate_state=%s\n",
-                cfg.high_watermark_pages,
-                cfg.low_watermark_pages,
-                static_cast<unsigned long long>(cfg.wait_timeout_ms),
-                backpressure_gate_state_to_cstr(initial_gate_state));
+        std::fprintf(stderr,
+                     "[Shim][Backpressure] event=config mode_source=%s watermarks_source=%s high_pages=%u low_pages=%u total_pages=%u "
+                     "wait_timeout_ms=%llu gate_state=%s persistence_mode=%s\n",
+                     env_cfg.mode_source,
+                     resolved.watermarks_source,
+                     resolved.high_watermark_pages,
+                     resolved.low_watermark_pages,
+                     ctx.sb->total_pages,
+                     static_cast<unsigned long long>(env_cfg.wait_timeout_ms),
+                     backpressure_gate_state_to_cstr(initial_gate_state),
+                     TachyonConfig::Get().persistence_mode.c_str());
     });
 }
 
@@ -1555,6 +1659,13 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
         if (s == PageState::ALLOCATED || s == PageState::FETCHING) {
             // Release read lock before waiting on remote fetch to avoid writer starvation.
             read_guard.release();
+            if (!wait_for_backpressure_gate_open(ctx)) {
+                unpin_page_for_io(page);
+                if (bytes_read > 0) {
+                    return bytes_read;
+                }
+                return -1;
+            }
             fprintf(stderr, "[Shim] Read Miss! Triggering download for page at offset %lu\n", page->file_offset);
             if (!trigger_read_miss_and_wait(handle, page, page_addr, meta_offset)) {
                 // 下载失败 (可能是 S3 404 或者网络错误)
