@@ -120,6 +120,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--mixed-read-pcts', default='50', help='Space/comma separated mixed read percentages. Default keeps one ratio and two profiles total.')
     parser.add_argument('--lt-shm-ratio-pct', type=int, default=50, help='<SHM working-set ratio relative to pool size.')
     parser.add_argument('--gt-shm-ratio-pct', type=int, default=150, help='>SHM working-set ratio relative to pool size.')
+    parser.add_argument('--bp-mode', choices=('auto', 'off'), default='auto', help='Shim backpressure mode passed through to LT2 matrix runs.')
     parser.add_argument('--bp-wait-timeout-ms', type=int, default=30000, help='Backpressure wait timeout used for the long steady-state matrix.')
     return parser.parse_args()
 
@@ -614,6 +615,7 @@ def make_base_payload(
     output_dir: pathlib.Path,
     profile_target_sec: int,
     mixed_read_pcts: str,
+    bp_mode: str,
     bp_wait_timeout_ms: int,
 ) -> Dict[str, Any]:
     return {
@@ -621,6 +623,7 @@ def make_base_payload(
         'output_dir': str(output_dir),
         'profile_target_sec': profile_target_sec,
         'mixed_read_pcts': mixed_read_pcts,
+        'bp_mode': bp_mode,
         'bp_wait_timeout_ms': bp_wait_timeout_ms,
         'shim_sync_wait_timeout_ms': None,
         'shim_sync_wait_timeout_source': '',
@@ -715,6 +718,7 @@ def write_lt2_outputs(
         'LT2_RUN_ID': payload['run_id'],
         'LT2_STATUS': payload['final_status'],
         'LT2_DECISION': payload['decision'],
+        'LT2_BP_MODE': payload.get('bp_mode'),
         'LT2_SHIM_SYNC_WAIT_TIMEOUT_MS': payload.get('shim_sync_wait_timeout_ms'),
         'LT2_SHIM_SYNC_WAIT_TIMEOUT_SOURCE': payload.get('shim_sync_wait_timeout_source'),
         'LT2_SHIM_READ_MISS_TIMEOUT_MS': payload.get('shim_read_miss_timeout_ms'),
@@ -757,6 +761,7 @@ def write_lt2_outputs(
     decision_payload = {
         'recommendation': payload['decision'],
         'status': payload['final_status'],
+        'bp_mode': payload.get('bp_mode'),
         'shim_sync_wait_timeout_ms': payload.get('shim_sync_wait_timeout_ms'),
         'shim_sync_wait_timeout_source': payload.get('shim_sync_wait_timeout_source'),
         'shim_read_miss_timeout_ms': payload.get('shim_read_miss_timeout_ms'),
@@ -799,6 +804,7 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- profile_target_sec: `{payload['profile_target_sec']}`",
         f"- total_profiles: `{payload['profile_count']}`",
         f"- mixed_read_pcts: `{payload['mixed_read_pcts']}`",
+        f"- bp_mode: `{payload['bp_mode']}`",
         f"- bp_wait_timeout_ms: `{payload['bp_wait_timeout_ms']}`",
         '',
         '## Git snapshot',
@@ -903,6 +909,7 @@ def main() -> int:
         'mixed_read_pcts': args.mixed_read_pcts,
         'lt_shm_ratio_pct': args.lt_shm_ratio_pct,
         'gt_shm_ratio_pct': args.gt_shm_ratio_pct,
+        'bp_mode': args.bp_mode,
         'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
         'seaweed_object_prefixes': object_prefixes,
         'seaweed_required_free_bytes': required_free_bytes,
@@ -940,6 +947,7 @@ def main() -> int:
         output_dir=matrix_root,
         profile_target_sec=args.profile_target_sec,
         mixed_read_pcts=args.mixed_read_pcts,
+        bp_mode=args.bp_mode,
         bp_wait_timeout_ms=args.bp_wait_timeout_ms,
     )
     base_payload.update(shim_wait_config)
@@ -993,6 +1001,7 @@ def main() -> int:
         'W5_KE7_MIXED_READ_PCTS': args.mixed_read_pcts,
         'W5_KE7_LT_SHM_RATIO_PCT': str(args.lt_shm_ratio_pct),
         'W5_KE7_GT_SHM_RATIO_PCT': str(args.gt_shm_ratio_pct),
+        'W5_KE7_BP_MODE': args.bp_mode,
         'W5_KE7_BP_WAIT_TIMEOUT_MS': str(args.bp_wait_timeout_ms),
         'H6B2_EXEC_MODEL': 'single_session_soak',
         'H6B2_SINGLE_SESSION_BENCH_WORKLOAD': 'mixed',
