@@ -883,7 +883,7 @@ REAL_WORLD_RUNNER='tests/benchmarks/run_fits_real_world_suite.py'
 W5_RUNNER='tests/scripts/run_w5_ke7_matrix.sh'
 KE6_RUNNER='tests/scripts/test_ke6_fault_matrix.sh'
 V2_SENSITIVITY_RUNNER='tests/scripts/run_v2_sensitivity_suite.sh'
-LT2_GATE_RUNNER='tests/scripts/run_lt2_w5_longtest.py'
+LT2_GATE_RUNNER='tests/scripts/run_lt2_historical_gate.sh'
 Q1_EVIDENCE_RUNNER='tests/benchmarks/run_q1_evidence_suite.py'
 LONGTEST_RUNNER='tests/scripts/run_longtest_suite.py'
 CLEANUP_TARGETS_FLAG='--cleanup-targets'
@@ -1186,9 +1186,10 @@ for suite in "${SELECTED_SUITES[@]}"; do
       lt2_gate_upstream_summary_path="${lt2_gate_output_dir}/summary.json"
       lt2_gate_upstream_report_path="${lt2_gate_output_dir}/report.md"
       lt2_gate_cmd=(
-        python3 "${LT2_GATE_RUNNER}"
+        bash "${LT2_GATE_RUNNER}"
         --output-dir "${lt2_gate_output_dir}"
-        --run-id "${RUN_ID}"
+        --run-id-prefix "${RUN_ID}"
+        --repeat 1
       )
       if (( DRY_RUN == 1 )); then
         run_invocation \
