@@ -34,8 +34,9 @@ Minimum credible pass bar:
 
 ## Current Ground Truth
 
-1. The direct LT2 runner now passes on the current dirty repair tree, but the historical gate has
-   not yet been rerun after the latest pressure-finalize fix, so the branch is not sealed yet.
+1. The current repair commit `72d6a8f5cfe36c70032ec38722a1cf8cc8fb9ee9` now passes both:
+   - direct LT2 20s / 120s validation
+   - historical gate `5/5`
 2. The latest trustworthy historical-gate repro before the latest pressure-finalize fix again hit
    the original failure:
    - `event=timeout phase=wait_page_ready`
@@ -75,6 +76,13 @@ Minimum credible pass bar:
     - active-MPU uploaded-part reclaim had to be disabled for correctness
     - pressure recovery also needed a narrow escape hatch so the hot active MPU file could still
       finalize under throttled pressure despite a tiny residual pin window
+13. Historical gate is now also green on the repaired tree:
+    - `PASS_COUNT=5`
+    - `ALL_PASS=1`
+    - every run recorded `round1_pass=1`
+    - every run recorded `wait_page_ready_timeout_absent=1`
+    - every run recorded `connection_timeout_absent=1`
+    - every run recorded `duration_limit_present=1`
 
 ## Evidence
 
@@ -287,6 +295,47 @@ Interpretation:
   `>SHM` lane alive on the current tree.
 - The next required check is historical-gate rerun, not more blind direct-run tuning.
 
+### Validation: `lt2_historical_gate_postfix_20260316`
+
+Artifacts:
+
+- `.tachyon-validation/longtests/lt2_historical_gate_postfix_20260316/historical_gate.env`
+- `.tachyon-validation/longtests/lt2_historical_gate_postfix_20260316/historical_gate_summary.tsv`
+- `.tachyon-validation/longtests/lt2_historical_gate_postfix_20260316/lt2_historical_gate_postfix_05/runs/lt2_historical_gate_postfix_05_gt_shm_read50_write50/round_1_single_session_bench.log`
+- `.tachyon-validation/longtests/lt2_historical_gate_postfix_20260316/lt2_historical_gate_postfix_05/runs/lt2_historical_gate_postfix_05_gt_shm_read50_write50/decision.out`
+
+Observed:
+
+- the wrapper finished with:
+  - `PASS_COUNT=5`
+  - `ALL_PASS=1`
+- `historical_gate_summary.tsv` shows all five runs with:
+  - `rc=0`
+  - `round1_pass=1`
+  - `wait_page_ready_timeout_absent=1`
+  - `connection_timeout_absent=1`
+  - `duration_limit_present=1`
+  - `gate_pass=1`
+- latest `>SHM` gate sample (`run_index=5`) ended cleanly with:
+  - `PHASE phase=steady_state_done duration_limit_seconds=120`
+  - `RESULT workload=mixed ... termination_reason=duration_limit`
+  - `mixed_read_verify_mismatches=0`
+  - `H6B2_RECOMMENDATION=COMPLETED`
+- the repaired pressure shape remained active but healthy:
+  - `mechanism_timeseries_max_backpressure_enter_throttled_total=11`
+  - `mechanism_timeseries_max_backpressure_wait_timeout_total=0`
+  - `mechanism_timeseries_max_emergency_finalize_total=11`
+  - `mechanism_timeseries_last_gate_state=OPEN`
+
+Interpretation:
+
+- The LT2 repair target is now met on both the direct runner and the historical gate.
+- The old `wait_page_ready` timeout path is no longer reproducible on the latest repair commit in
+  the canonical historical wrapper.
+- The narrow pressure-finalize pin guard is not merely masking the symptom with timeout inflation;
+  worker still encounters throttle pressure, but now exits it via successful finalize instead of
+  stalling into app-side timeout.
+
 ### Run: `lt2_gdb_trace_debug_r1`
 
 Artifacts:
@@ -319,9 +368,12 @@ Observed:
 
 Interpretation:
 
-- This is the current highest-confidence LT2 status on the branch.
-- The old `READ_MISS wait_page_ready timeout` bug is still reproducible.
-- The next useful step is not another blind patch; it is improving the GDB event selection so we can see whether pages stall:
+- This is a preserved pre-fix historical repro, not the current branch state anymore.
+- It remains useful as the clearest baseline for the old failure shape:
+  - `event=timeout phase=wait_page_ready`
+  - `page_state=FETCHING`
+  - `benchmark: Connection timed out`
+- The next useful debugger work, if needed later, is still improving event selection so we can see whether pages stall:
   - before `read_miss_pool.submit`
   - after submit but before `handle_read_miss`
   - or inside `handle_read_miss` / after recovery churn
@@ -799,9 +851,9 @@ Current stronger hypothesis after `lt2_bench_fail_probe_20s`:
 
 ## Next Questions
 
-1. Why does `demand_read_miss_active=1` keep pre-throttle finalize in the "no safe candidate" state even when the same file later becomes eligible for `EMERGENCY_FINALIZE`?
-2. Can active MPU files shed resident pressure for read-miss progress without forcing a large `missing_parts` materialization?
-3. After rescue reopens the gate, should background MPU dispatch be temporarily damped so the pool does not climb straight back toward throttle?
+1. Do we want to keep all LT2-specific instrumentation, or trim any now-redundant debug-only observability before merge?
+2. Should the historical gate wrapper be promoted into regular regression coverage for this branch family, since it now cleanly detects the original failure shape?
+3. Is there still a worthwhile follow-up optimization to reduce read-miss volume and tail latency under `>SHM`, even though correctness and gate liveness are now restored?
 
 ## Validation Notes After Background-Flush Deferral Patch
 
