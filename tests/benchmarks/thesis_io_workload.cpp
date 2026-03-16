@@ -481,6 +481,36 @@ void set_mixed_read_verify_failure(BenchMetrics* metrics,
     metrics->mixed_read_verify_failed_expected_tag = expected_tag;
 }
 
+void log_mixed_failure(const BenchMetrics& metrics,
+                       const char* stage,
+                       uint64_t completed_ops,
+                       uint64_t transfer_bytes,
+                       uint64_t block_idx,
+                       uint64_t offset,
+                       uint64_t writes_since_fsync,
+                       int errno_value) {
+    std::cerr << "PHASE phase=steady_state_failed"
+              << " stage=" << stage
+              << " errno=" << errno_value
+              << " errno_text=\"" << std::strerror(errno_value) << "\""
+              << " completed_op_count=" << completed_ops
+              << " transfer_bytes=" << transfer_bytes
+              << " block_idx=" << block_idx
+              << " offset=" << offset
+              << " writes_since_fsync=" << writes_since_fsync
+              << " write_ops=" << metrics.write_ops
+              << " read_ops=" << metrics.read_ops
+              << " fsync_count=" << metrics.fsync_count
+              << " barrier_seconds=" << metrics.barrier_seconds
+              << " mixed_read_verify_status=" << metrics.mixed_read_verify_status
+              << " mixed_read_verify_ok=" << metrics.mixed_read_verify_ok
+              << " mixed_read_verify_samples=" << metrics.mixed_read_verify_samples
+              << " mixed_read_verify_mismatches=" << metrics.mixed_read_verify_mismatches
+              << " mixed_read_verify_failed_block=" << metrics.mixed_read_verify_failed_block
+              << " mixed_read_verify_failed_expected_tag=" << metrics.mixed_read_verify_failed_expected_tag
+              << std::endl;
+}
+
 uint64_t mixed_expected_tag(uint64_t seed, uint64_t completed_ops, uint64_t block_idx) {
     return (seed << 24) ^ completed_ops ^ (block_idx * 1315423911ULL);
 }
@@ -899,6 +929,7 @@ bool run_mixed(int fd,
     out->prefill_final_fsync_enabled = options.prefill_final_fsync_enabled ? 1U : 0U;
     out->prefill_io_size_bytes = resolve_prefill_io_size_bytes(block_buf.size(), options.prefill_io_size_bytes, block_count);
     if (!prefill_blocks(fd, block_count, block_buf.size(), options.prefill_io_size_bytes, options.prefill_fsync_interval_ops, options.prefill_final_fsync_enabled)) {
+        log_mixed_failure(*out, "prefill", 0, 0, 0, 0, 0, errno);
         return false;
     }
     out->prefill_seconds = seconds_between(prefill_start, Clock::now());
@@ -962,11 +993,13 @@ bool run_mixed(int fd,
 
         const uint64_t offset = block_idx * static_cast<uint64_t>(block_buf.size());
         if (!seek_to(fd, offset)) {
+            log_mixed_failure(*out, "seek", completed_ops, transfer, block_idx, offset, writes_since_fsync, errno);
             return false;
         }
 
         if (is_read) {
             if (!timed_read_full(fd, block_buf.data(), block_buf.size(), out)) {
+                log_mixed_failure(*out, "read", completed_ops, transfer, block_idx, offset, writes_since_fsync, errno);
                 return false;
             }
             if (used_seq_read) {
@@ -980,6 +1013,7 @@ bool run_mixed(int fd,
                 out->mixed_read_verify_samples += 1;
                 if (!verify_expected_block(block_buf, &expected_block, expected_tag)) {
                     set_mixed_read_verify_failure(out, "mixed_read_data_mismatch", block_idx, expected_tag);
+                    log_mixed_failure(*out, "verify", completed_ops, transfer, block_idx, offset, writes_since_fsync, 0);
                     return false;
                 }
             }
@@ -993,11 +1027,13 @@ bool run_mixed(int fd,
             const uint64_t expected_tag = mixed_expected_tag(seed, completed_ops, block_idx);
             fill_block_pattern(block_buf, expected_tag);
             if (!timed_write_full(fd, block_buf.data(), block_buf.size(), out)) {
+                log_mixed_failure(*out, "write", completed_ops, transfer, block_idx, offset, writes_since_fsync, errno);
                 return false;
             }
             expected_tags[static_cast<size_t>(block_idx)] = expected_tag;
             writes_since_fsync += 1;
             if (!maybe_run_periodic_fsync(fd, &writes_since_fsync, options, out)) {
+                log_mixed_failure(*out, "periodic_fsync", completed_ops, transfer, block_idx, offset, writes_since_fsync, errno);
                 return false;
             }
         }
@@ -1015,6 +1051,7 @@ bool run_mixed(int fd,
               << std::endl;
 
     if (!flush_remaining_writes(fd, writes_since_fsync, out->write_ops, options, out)) {
+        log_mixed_failure(*out, "flush_remaining_writes", completed_ops, transfer, 0, 0, writes_since_fsync, errno);
         return false;
     }
 

@@ -64,6 +64,8 @@
 #include "core/per_file_lock_tuning.hpp"
 #include "core/backpressure.hpp"
 
+class BackgroundFlushPool;
+
 std::atomic<bool> g_running{true};
 std::atomic<int> g_worker_forced_exit_code{0};
 std::atomic<uint64_t> g_bench_q3_backpressure_notify_open_total{0};
@@ -81,6 +83,12 @@ std::atomic<uint64_t> g_bench_q3_emergency_flush_total{0};
 std::atomic<uint64_t> g_bench_q3_emergency_finalize_total{0};
 std::atomic<uint64_t> g_bench_q3_emergency_no_progress_total{0};
 std::atomic<uint64_t> g_bench_q3_emergency_abort_total{0};
+std::atomic<uint64_t> g_bench_q3_dispatcher_fsync_wait_pending_ms_max{0};
+std::atomic<uint64_t> g_bench_q3_dispatcher_fsync_total_ms_max{0};
+std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_wait_pending_ms_max{0};
+std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_total_ms_max{0};
+std::atomic<uint64_t> g_bench_q3_dispatcher_eviction_pressure_ms_max{0};
+std::atomic<BackgroundFlushPool*> g_bench_q3_read_miss_pool_observer{nullptr};
 
 struct BenchQ3BackpressureObserverState {
     std::mutex mutex;
@@ -113,6 +121,7 @@ constexpr int kEvictionTickMs = 100;
 constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
 constexpr int kEmergencyFinalizeMinIntervalMs = 1000;
 constexpr int kEmergencyContendedMaintenanceMinIntervalMs = 250;
+constexpr int kEmergencyFinalizeForegroundQuietMs = 1000;
 constexpr uint32_t kEmergencyFinalizeNoProgressCooldownStreak = 2;
 constexpr int kEmergencyFinalizeNoProgressCooldownMs = 1500;
 constexpr uint32_t kEmergencyNoProgressAbortStreak = 20;
@@ -697,6 +706,41 @@ uint64_t elapsed_wait_ms(const std::chrono::steady_clock::time_point& begin) {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(delta).count());
 }
 
+void update_atomic_max(std::atomic<uint64_t>& target, uint64_t candidate) {
+    uint64_t observed = target.load(std::memory_order_acquire);
+    while (candidate > observed &&
+           !target.compare_exchange_weak(
+               observed,
+               candidate,
+               std::memory_order_acq_rel,
+               std::memory_order_acquire)) {
+    }
+}
+
+class ScopedTimingMaxRecorder {
+public:
+    explicit ScopedTimingMaxRecorder(std::atomic<uint64_t>* target, bool enabled = true)
+        : target_(target),
+          enabled_(enabled && target != nullptr),
+          begin_(std::chrono::steady_clock::now()) {}
+
+    ~ScopedTimingMaxRecorder() {
+        if (!enabled_) {
+            return;
+        }
+        update_atomic_max(*target_, elapsed_wait_ms(begin_));
+    }
+
+    uint64_t elapsed_ms() const {
+        return elapsed_wait_ms(begin_);
+    }
+
+private:
+    std::atomic<uint64_t>* target_ = nullptr;
+    bool enabled_ = false;
+    std::chrono::steady_clock::time_point begin_;
+};
+
 std::string sanitize_obs_value(const std::string& raw) {
     if (raw.empty()) {
         return "NA";
@@ -712,6 +756,70 @@ std::string sanitize_obs_value(const std::string& raw) {
         }
     }
     return sanitized.empty() ? "NA" : sanitized;
+}
+
+const char* worker_page_state_to_cstr(PageState state) {
+    switch (state) {
+        case PageState::FREE:
+            return "FREE";
+        case PageState::ALLOCATED:
+            return "ALLOCATED";
+        case PageState::FETCHING:
+            return "FETCHING";
+        case PageState::READY:
+            return "READY";
+    }
+    return "UNKNOWN";
+}
+
+bool is_lt2_single_bench_path(const char* path) {
+    static constexpr char kPrefix[] = "/tachyon/h6b2_single_bench_";
+    if (!path) {
+        return false;
+    }
+    return std::strncmp(path, kPrefix, sizeof(kPrefix) - 1) == 0;
+}
+
+bool should_trace_lt2_read_miss(const FileMeta* meta) {
+    return meta && meta->is_valid && is_lt2_single_bench_path(meta->filename);
+}
+
+void emit_lt2_read_miss_trace(std::ostream& os,
+                              const char* stage,
+                              const char* pool_name,
+                              const FileMeta* meta,
+                              uint32_t meta_offset,
+                              const Page* page,
+                              uint32_t page_offset,
+                              bool is_speculative,
+                              const std::string& extra = std::string()) {
+    if (!should_trace_lt2_read_miss(meta)) {
+        return;
+    }
+
+    const PageState page_state =
+        page ? page->state.load(std::memory_order_acquire) : PageState::FREE;
+    const uint64_t file_offset = page ? page->file_offset : 0;
+    const uint64_t data_len = page ? page->data_len : 0;
+    const uint32_t pin_count =
+        page ? page->pin_count.load(std::memory_order_acquire) : 0;
+
+    os << "lt2_read_miss_v1"
+       << " stage=" << (stage ? stage : "unknown")
+       << " pool=" << (pool_name ? pool_name : "unknown")
+       << " path=" << sanitize_obs_value(meta->filename)
+       << " meta_offset=" << meta_offset
+       << " page_offset=" << page_offset
+       << " file_offset=" << file_offset
+       << " data_len=" << data_len
+       << " pin_count=" << pin_count
+       << " page_state=" << worker_page_state_to_cstr(page_state)
+       << " meta_file_size=" << meta->file_size
+       << " speculative=" << (is_speculative ? 1 : 0);
+    if (!extra.empty()) {
+        os << extra;
+    }
+    os << std::endl;
 }
 
 void emit_obs_v1(std::ostream& os,
@@ -797,6 +905,15 @@ struct BenchQ3MechanismSnapshot {
     uint64_t emergency_finalize_total = 0;
     uint64_t emergency_no_progress_total = 0;
     uint64_t emergency_abort_total = 0;
+    uint64_t read_miss_pool_pending = 0;
+    uint64_t read_miss_pool_inflight = 0;
+    uint64_t read_miss_pool_pending_peak = 0;
+    uint64_t read_miss_pool_inflight_peak = 0;
+    uint64_t dispatcher_fsync_wait_pending_ms_max = 0;
+    uint64_t dispatcher_fsync_total_ms_max = 0;
+    uint64_t dispatcher_file_close_wait_pending_ms_max = 0;
+    uint64_t dispatcher_file_close_total_ms_max = 0;
+    uint64_t dispatcher_eviction_pressure_ms_max = 0;
 };
 
 struct BackgroundFlushPoolStats {
@@ -955,6 +1072,15 @@ void emit_bench_q3_v1(std::ostream& os,
        << " emergency_finalize_total=" << mechanism.emergency_finalize_total
        << " emergency_no_progress_total=" << mechanism.emergency_no_progress_total
        << " emergency_abort_total=" << mechanism.emergency_abort_total
+       << " read_miss_pool_pending=" << mechanism.read_miss_pool_pending
+       << " read_miss_pool_inflight=" << mechanism.read_miss_pool_inflight
+       << " read_miss_pool_pending_peak=" << mechanism.read_miss_pool_pending_peak
+       << " read_miss_pool_inflight_peak=" << mechanism.read_miss_pool_inflight_peak
+       << " dispatcher_fsync_wait_pending_ms_max=" << mechanism.dispatcher_fsync_wait_pending_ms_max
+       << " dispatcher_fsync_total_ms_max=" << mechanism.dispatcher_fsync_total_ms_max
+       << " dispatcher_file_close_wait_pending_ms_max=" << mechanism.dispatcher_file_close_wait_pending_ms_max
+       << " dispatcher_file_close_total_ms_max=" << mechanism.dispatcher_file_close_total_ms_max
+       << " dispatcher_eviction_pressure_ms_max=" << mechanism.dispatcher_eviction_pressure_ms_max
        << std::endl;
 }
 
@@ -985,6 +1111,7 @@ struct MPUState {
     Aws::String upload_id;
     uint64_t file_size = 0;
     uint64_t part_size = 0;
+    uint64_t base_object_size = 0;
     uint32_t expected_parts = 0;
     uint32_t pending_parts = 0;
     std::atomic<bool> base_object_ready{false};
@@ -1037,6 +1164,20 @@ enum class FlushTaskSubmitResult : uint8_t {
     STOPPING = 2,
     INVALID = 3,
 };
+
+const char* flush_task_submit_result_to_cstr(FlushTaskSubmitResult result) {
+    switch (result) {
+        case FlushTaskSubmitResult::ACCEPTED:
+            return "ACCEPTED";
+        case FlushTaskSubmitResult::DUPLICATE:
+            return "DUPLICATE";
+        case FlushTaskSubmitResult::STOPPING:
+            return "STOPPING";
+        case FlushTaskSubmitResult::INVALID:
+            return "INVALID";
+    }
+    return "UNKNOWN";
+}
 
 struct PageFlushTask {
     FlushTaskKind kind = FlushTaskKind::DEFAULT;
@@ -2620,6 +2761,7 @@ bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
                                 FileMeta* meta,
                                 uint64_t range_start,
                                 uint64_t part_size,
+                                uint64_t remote_base_object_size,
                                 std::vector<PinnedPageSnapshot>& out_pinned_pages,
                                 std::vector<ScatterGatherSegment>& out_segments,
                                 std::string* err_msg) {
@@ -2699,8 +2841,8 @@ bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
 
     auto merged_buffer = std::make_shared<std::vector<char>>(static_cast<size_t>(part_size), static_cast<char>(0));
     const uint64_t baseline_len =
-        (meta && meta->file_size > range_start)
-            ? std::min<uint64_t>(part_size, meta->file_size - range_start)
+        (remote_base_object_size > range_start)
+            ? std::min<uint64_t>(part_size, remote_base_object_size - range_start)
             : 0;
     if (baseline_len > 0 && !fetch_object_range_into_buffer(
             s3_client,
@@ -2857,14 +2999,17 @@ std::shared_ptr<MPUState> find_active_mpu_state(MPURuntimeContext& mpu_ctx, uint
     return it->second;
 }
 
-bool has_materialized_base_object(const FileMeta* meta) {
+bool load_materialized_base_object_size(const FileMeta* meta, uint64_t* out_file_size) {
     uint32_t crc32 = 0;
     uint64_t file_size = 0;
-    return meta && load_file_crc32_metadata(meta, &crc32, &file_size) && file_size > 0;
-}
-
-bool active_mpu_requires_resident_baseline(const std::shared_ptr<MPUState>& state) {
-    return state && !state->base_object_ready.load(std::memory_order_acquire);
+    if (!meta || !out_file_size) {
+        return false;
+    }
+    if (!load_file_crc32_metadata(meta, &crc32, &file_size) || file_size == 0) {
+        return false;
+    }
+    *out_file_size = file_size;
+    return true;
 }
 
 bool probe_remote_base_object_ready(Aws::S3::S3Client& s3_client,
@@ -2873,6 +3018,7 @@ bool probe_remote_base_object_ready(Aws::S3::S3Client& s3_client,
                                     const std::shared_ptr<MPUState>& state,
                                     const char* reason_tag,
                                     bool* out_ready,
+                                    uint64_t* out_size,
                                     std::string* err_msg) {
     if (!state || !out_ready) {
         if (err_msg) *err_msg = "invalid args for remote base-object probe";
@@ -2883,10 +3029,16 @@ bool probe_remote_base_object_ready(Aws::S3::S3Client& s3_client,
         std::lock_guard<std::mutex> guard(state->mutex);
         if (state->base_object_ready.load(std::memory_order_acquire)) {
             *out_ready = true;
+            if (out_size) {
+                *out_size = state->base_object_size;
+            }
             return true;
         }
         if (state->base_object_probe_attempted) {
             *out_ready = false;
+            if (out_size) {
+                *out_size = 0;
+            }
             return true;
         }
     }
@@ -2902,8 +3054,10 @@ bool probe_remote_base_object_ready(Aws::S3::S3Client& s3_client,
 
     const auto head_outcome = s3_client.HeadObject(head_req);
     bool remote_ready = false;
+    uint64_t remote_size = 0;
     if (head_outcome.IsSuccess()) {
-        remote_ready = head_outcome.GetResult().GetContentLength() > 0;
+        remote_size = static_cast<uint64_t>(head_outcome.GetResult().GetContentLength());
+        remote_ready = remote_size > 0;
     } else {
         const auto response_code = head_outcome.GetError().GetResponseCode();
         if (response_code != Aws::Http::HttpResponseCode::NOT_FOUND) {
@@ -2917,11 +3071,15 @@ bool probe_remote_base_object_ready(Aws::S3::S3Client& s3_client,
     {
         std::lock_guard<std::mutex> guard(state->mutex);
         state->base_object_probe_attempted = true;
+        state->base_object_size = remote_ready ? remote_size : 0;
         if (remote_ready) {
             state->base_object_ready.store(true, std::memory_order_release);
         }
     }
     *out_ready = remote_ready;
+    if (out_size) {
+        *out_size = remote_ready ? remote_size : 0;
+    }
     return true;
 }
 
@@ -2941,8 +3099,12 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
     }
 
     if (auto existing = find_active_mpu_state(mpu_ctx, meta_offset)) {
-        if (!has_materialized_base_object(meta)) {
+        uint64_t materialized_base_size = 0;
+        const bool materialized_base_ready =
+            load_materialized_base_object_size(meta, &materialized_base_size);
+        if (!materialized_base_ready) {
             bool remote_ready = false;
+            uint64_t remote_size = 0;
             std::string probe_err;
             if (!probe_remote_base_object_ready(
                     s3_client,
@@ -2951,6 +3113,7 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
                     existing,
                     reason_tag,
                     &remote_ready,
+                    &remote_size,
                     &probe_err)) {
                 if (err_msg) *err_msg = probe_err;
                 return false;
@@ -2958,9 +3121,10 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
         }
         std::lock_guard<std::mutex> guard(existing->mutex);
         existing->file_size = std::max<uint64_t>(existing->file_size, meta->file_size);
-        if (has_materialized_base_object(meta)) {
+        if (materialized_base_ready) {
             existing->base_object_ready.store(true, std::memory_order_release);
             existing->base_object_probe_attempted = true;
+            existing->base_object_size = materialized_base_size;
         }
         existing->bench_q3.retry_max = std::max(existing->bench_q3.retry_max, bench_q3_retry_max());
         if (!ensure_part_trackers_unlocked(
@@ -3006,8 +3170,12 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
     state->upload_id = create_outcome.GetResult().GetUploadId();
     state->file_size = meta->file_size;
     state->part_size = part_size;
-    state->base_object_ready.store(has_materialized_base_object(meta), std::memory_order_release);
-    state->base_object_probe_attempted = state->base_object_ready.load(std::memory_order_acquire);
+    uint64_t materialized_base_size = 0;
+    const bool materialized_base_ready =
+        load_materialized_base_object_size(meta, &materialized_base_size);
+    state->base_object_size = materialized_base_ready ? materialized_base_size : 0;
+    state->base_object_ready.store(materialized_base_ready, std::memory_order_release);
+    state->base_object_probe_attempted = materialized_base_ready;
     state->bench_q3.retry_max = bench_q3_retry_max();
     if (bench_q3_counters) {
         state->bench_q3 = *bench_q3_counters;
@@ -3015,6 +3183,7 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
 
     if (!state->base_object_ready.load(std::memory_order_acquire)) {
         bool remote_ready = false;
+        uint64_t remote_size = 0;
         std::string probe_err;
         if (!probe_remote_base_object_ready(
                 s3_client,
@@ -3023,6 +3192,7 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
                 state,
                 reason_tag,
                 &remote_ready,
+                &remote_size,
                 &probe_err)) {
             if (err_msg) *err_msg = probe_err;
             return false;
@@ -3348,6 +3518,249 @@ bool collect_missing_finalize_parts(const FileMeta* meta,
     return true;
 }
 
+void maybe_notify_backpressure_gate_open(SuperBlock* sb, const char* source_tag);
+bool is_low_value_page_for_eviction(const FileMeta* meta, uint32_t page_idx);
+uint32_t worker_eviction_batch_pages();
+uint32_t target_free_pages_for_adaptive_eviction(const SuperBlock* sb, uint32_t total_pages);
+
+bool page_range_fully_within_uploaded_part(uint64_t file_offset,
+                                           uint64_t data_len,
+                                           uint64_t part_size,
+                                           uint64_t file_size,
+                                           const std::vector<bool>& committed_parts,
+                                           bool preserve_partial_tail_part) {
+    if (part_size == 0 || data_len == 0 || committed_parts.empty()) {
+        return false;
+    }
+
+    const uint64_t range_end = file_offset + data_len - 1;
+    const uint64_t first_part_idx = file_offset / part_size;
+    const uint64_t last_part_idx = range_end / part_size;
+    if (first_part_idx != last_part_idx) {
+        return false;
+    }
+    if (first_part_idx >= committed_parts.size()) {
+        return false;
+    }
+    if (!committed_parts[static_cast<size_t>(first_part_idx)]) {
+        return false;
+    }
+    if (preserve_partial_tail_part && file_size > 0) {
+        const uint64_t tail_part_size = file_size % part_size;
+        if (tail_part_size != 0) {
+            const uint64_t tail_part_idx = (file_size - 1) / part_size;
+            if (first_part_idx == tail_part_idx) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool page_range_overlaps_uploaded_part(uint64_t file_offset,
+                                       uint64_t data_len,
+                                       uint64_t part_size,
+                                       const std::vector<bool>& committed_parts) {
+    if (part_size == 0 || data_len == 0 || committed_parts.empty()) {
+        return false;
+    }
+    if (file_offset > (std::numeric_limits<uint64_t>::max() - data_len)) {
+        return true;
+    }
+
+    const uint64_t range_end = file_offset + data_len - 1;
+    const uint64_t first_part_idx = file_offset / part_size;
+    const uint64_t last_part_idx = range_end / part_size;
+    if (first_part_idx >= committed_parts.size()) {
+        return false;
+    }
+
+    const uint64_t last_in_bounds =
+        std::min<uint64_t>(last_part_idx, static_cast<uint64_t>(committed_parts.size() - 1));
+    for (uint64_t idx = first_part_idx; idx <= last_in_bounds; ++idx) {
+        if (committed_parts[static_cast<size_t>(idx)]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct ActiveMPUReclaimSnapshot {
+    bool has_state = false;
+    bool base_object_ready = false;
+    uint64_t part_size = 0;
+    std::vector<bool> committed_parts;
+};
+
+ActiveMPUReclaimSnapshot snapshot_active_mpu_reclaim_state(const std::shared_ptr<MPUState>& state) {
+    ActiveMPUReclaimSnapshot snapshot;
+    if (!state) {
+        return snapshot;
+    }
+
+    snapshot.has_state = true;
+    snapshot.base_object_ready = state->base_object_ready.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> guard(state->mutex);
+    snapshot.part_size = state->part_size;
+    snapshot.committed_parts = state->committed_parts;
+    return snapshot;
+}
+
+bool page_is_runtime_evictable_with_active_mpu(const Page* page,
+                                               const ActiveMPUReclaimSnapshot& snapshot) {
+    if (!page) {
+        return false;
+    }
+    if (!snapshot.has_state) {
+        return true;
+    }
+    if (!snapshot.base_object_ready) {
+        return false;
+    }
+    return !page_range_overlaps_uploaded_part(
+        page->file_offset,
+        std::max<uint64_t>(1, page->data_len),
+        snapshot.part_size,
+        snapshot.committed_parts);
+}
+
+struct ActiveMPUPressureSnapshot {
+    bool has_state = false;
+    bool base_object_ready = false;
+    bool has_committed_parts = false;
+    bool has_inflight_parts = false;
+    uint32_t pending_parts = 0;
+};
+
+ActiveMPUPressureSnapshot snapshot_active_mpu_pressure_state(const std::shared_ptr<MPUState>& state) {
+    ActiveMPUPressureSnapshot snapshot;
+    if (!state) {
+        return snapshot;
+    }
+
+    snapshot.has_state = true;
+    snapshot.base_object_ready = state->base_object_ready.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> guard(state->mutex);
+    snapshot.pending_parts = state->pending_parts;
+    snapshot.has_committed_parts = std::any_of(
+        state->committed_parts.begin(),
+        state->committed_parts.end(),
+        [](bool committed) { return committed; });
+    snapshot.has_inflight_parts = std::any_of(
+        state->inflight_parts.begin(),
+        state->inflight_parts.end(),
+        [](bool inflight) { return inflight; });
+    return snapshot;
+}
+
+bool active_mpu_needs_pressure_finalize(const ActiveMPUPressureSnapshot& snapshot) {
+    if (!snapshot.has_state) {
+        return false;
+    }
+    return !snapshot.base_object_ready ||
+           snapshot.has_committed_parts ||
+           snapshot.has_inflight_parts ||
+           snapshot.pending_parts > 0;
+}
+
+uint32_t reclaim_uploaded_clean_pages_for_uploaded_state(SharedMemoryManager& shm,
+                                                         const SuperBlock* sb,
+                                                         FileMeta* meta,
+                                                         const std::shared_ptr<MPUState>& state,
+                                                         bool preserve_partial_tail_part,
+                                                         uint32_t max_reclaim_pages,
+                                                         bool low_value_only) {
+    if (!meta || !state || !sb || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return 0;
+    }
+    if (max_reclaim_pages == 0) {
+        return 0;
+    }
+
+    uint64_t part_size = 0;
+    std::vector<bool> committed_parts;
+    {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        part_size = state->part_size;
+        committed_parts = state->committed_parts;
+    }
+    if (part_size == 0 || committed_parts.empty()) {
+        return 0;
+    }
+
+    PageAllocator allocator(shm.get_base());
+    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
+    uint32_t reclaimed = 0;
+    const uint64_t page_size = static_cast<uint64_t>(TachyonConfig::Get().page_size);
+    WorkerAllocatorLockGuard guard(sb_mut->allocator_lock);
+
+    uint32_t prev = TachyonConfig::NULL_OFFSET;
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Upload][FILE_CLOSE] CRITICAL: Page chain loop detected while reclaiming uploaded clean pages."
+                      << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            break;
+        }
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Upload][FILE_CLOSE] CRITICAL: Invalid page offset while reclaiming uploaded clean pages: "
+                      << current << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            break;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        const uint32_t next = page->next_offset;
+        const PageState page_state = page->state.load(std::memory_order_acquire);
+        const uint32_t pin_count = page->pin_count.load(std::memory_order_acquire);
+        const uint32_t page_idx = static_cast<uint32_t>(page->file_offset / page_size);
+        const bool can_reclaim = (page_state == PageState::READY) &&
+                                 !page_has_unflushed_writes(page) &&
+                                 (pin_count == 0) &&
+                                 (!low_value_only || is_low_value_page_for_eviction(meta, page_idx)) &&
+                                 page_range_fully_within_uploaded_part(
+                                     page->file_offset,
+                                     std::max<uint64_t>(1, page->data_len),
+                                     part_size,
+                                     meta->file_size,
+                                     committed_parts,
+                                     preserve_partial_tail_part);
+        if (!can_reclaim) {
+            prev = current;
+            current = next;
+            continue;
+        }
+
+        if (prev == TachyonConfig::NULL_OFFSET) {
+            meta->first_page_offset = next;
+        } else {
+            Page* prev_page = reinterpret_cast<Page*>(shm.get_ptr(prev));
+            prev_page->next_offset = next;
+        }
+        if (meta->last_page_offset == current) {
+            meta->last_page_offset = prev;
+        }
+        allocator.deallocate_under_lock(current);
+        reclaimed++;
+        if (reclaimed >= max_reclaim_pages) {
+            current = next;
+            break;
+        }
+        current = next;
+    }
+
+    if (meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+    }
+    return reclaimed;
+}
+
 bool reserve_sync_finalize_part_task(const std::shared_ptr<MPUState>& state,
                                      uint32_t part_number,
                                      std::string* err_msg) {
@@ -3471,6 +3884,18 @@ bool upload_missing_finalize_part_from_remote_copy(Aws::S3::S3Client& s3_client,
     return wait_for_all_mpu_parts(state, err_msg);
 }
 
+bool remote_base_object_covers_range(uint64_t remote_base_object_size,
+                                     uint64_t range_start,
+                                     uint64_t range_size) {
+    if (range_size == 0) {
+        return true;
+    }
+    if (range_start >= remote_base_object_size) {
+        return false;
+    }
+    return range_size <= (remote_base_object_size - range_start);
+}
+
 void finish_mpu_part_task(const std::shared_ptr<MPUState>& state,
                           uint32_t part_number,
                           bool success,
@@ -3565,6 +3990,13 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
 
     std::vector<PinnedPageSnapshot> pinned_pages;
     std::vector<ScatterGatherSegment> segments;
+    uint64_t remote_base_object_size = 0;
+    {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        remote_base_object_size = state->base_object_ready.load(std::memory_order_acquire)
+            ? state->base_object_size
+            : 0;
+    }
     std::string payload_err;
     if (!build_upload_part_segments(
             s3_client,
@@ -3575,6 +4007,7 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
             meta,
             task.part_offset,
             task.part_size,
+            remote_base_object_size,
             pinned_pages,
             segments,
             &payload_err)) {
@@ -4031,6 +4464,25 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         return !state->failed;
     }
 
+    const bool file_close_finalize =
+        reason_tag && std::strcmp(reason_tag, "FILE_CLOSE") == 0;
+    const auto finalize_begin = std::chrono::steady_clock::now();
+    bool finalize_dirty_phase_recorded = false;
+    uint64_t finalize_dirty_phase_ms = 0;
+    uint64_t finalize_materialize_missing_ms = 0;
+    uint64_t finalize_complete_mpu_ms = 0;
+    uint64_t finalize_missing_parts = 0;
+    uint64_t finalize_reclaimed_uploaded_clean_pages = 0;
+    auto emit_finalize_timing = [&](std::ostream& os) {
+        os << "[Upload][" << reason_tag << "] Finalize timing"
+           << " dirty_phase_ms=" << finalize_dirty_phase_ms
+           << " materialize_missing_ms=" << finalize_materialize_missing_ms
+           << " complete_mpu_ms=" << finalize_complete_mpu_ms
+           << " missing_parts=" << finalize_missing_parts
+           << " reclaimed_uploaded_clean_pages=" << finalize_reclaimed_uploaded_clean_pages
+           << std::endl;
+    };
+
     constexpr int kFinalizeRounds = 128;
     for (int round = 0; round < kFinalizeRounds; ++round) {
         std::string wait_err;
@@ -4048,9 +4500,17 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 capture_mechanism_snapshot(),
                 snapshot.upload_bytes
             );
+            emit_finalize_timing(std::cerr);
             std::cerr << "[Upload][" << reason_tag << "] MPU wait failed for "
                       << key_name << ": " << wait_err << std::endl;
             return false;
+        }
+
+        if (file_close_finalize) {
+            // Do not reclaim pages that are only covered by active MPU uploaded parts before
+            // CompleteMultipartUpload succeeds. READ_MISS currently rehydrates via GetObject(key, range)
+            // from the visible base object, so reclaiming these resident pages early can make later
+            // reads observe stale pre-MPU contents.
         }
 
         if (!schedule_dirty_once()) {
@@ -4089,10 +4549,20 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         if (still_dirty) {
             continue;
         }
+        if (!finalize_dirty_phase_recorded) {
+            finalize_dirty_phase_ms = elapsed_wait_ms(finalize_begin);
+            finalize_dirty_phase_recorded = true;
+        }
 
         bool remote_base_ready = state->base_object_ready.load(std::memory_order_acquire);
+        uint64_t remote_base_object_size = 0;
+        {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            remote_base_object_size = state->base_object_size;
+        }
         if (!remote_base_ready) {
             bool probed_remote_ready = false;
+            uint64_t probed_remote_size = 0;
             std::string probe_err;
             if (!probe_remote_base_object_ready(
                     s3_client,
@@ -4101,12 +4571,14 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                     state,
                     reason_tag,
                     &probed_remote_ready,
+                    &probed_remote_size,
                     &probe_err)) {
                 std::cerr << "[Upload][" << reason_tag << "] Failed to probe remote base object for "
                           << key_name << ": " << probe_err << std::endl;
                 return false;
             }
             remote_base_ready = probed_remote_ready;
+            remote_base_object_size = probed_remote_size;
         }
 
         std::vector<MissingFinalizePart> missing_parts;
@@ -4117,11 +4589,20 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             return false;
         }
         if (!missing_parts.empty()) {
+            const auto materialize_begin = std::chrono::steady_clock::now();
+            finalize_missing_parts += missing_parts.size();
             std::cerr << "[Upload][" << reason_tag << "] Finalize missing part count=" << missing_parts.size()
-                      << " remote_base_ready=" << (remote_base_ready ? 1 : 0) << std::endl;
+                      << " remote_base_ready=" << (remote_base_ready ? 1 : 0)
+                      << " remote_base_size=" << remote_base_object_size << std::endl;
             for (const auto& missing_part : missing_parts) {
                 bool part_ok = false;
-                if (remote_base_ready) {
+                const bool remote_copy_eligible =
+                    remote_base_ready &&
+                    remote_base_object_covers_range(
+                        remote_base_object_size,
+                        missing_part.part_offset,
+                        missing_part.part_size);
+                if (remote_copy_eligible) {
                     part_ok = upload_missing_finalize_part_from_remote_copy(
                         s3_client,
                         bucket_name,
@@ -4154,6 +4635,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                     return false;
                 }
             }
+            finalize_materialize_missing_ms += elapsed_wait_ms(materialize_begin);
             continue;
         }
 
@@ -4219,7 +4701,9 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             state->bench_q3.complete_multipart_upload_requests++;
         }
 
+        const auto complete_begin = std::chrono::steady_clock::now();
         const auto complete_outcome = s3_client.CompleteMultipartUpload(complete_req);
+        finalize_complete_mpu_ms += elapsed_wait_ms(complete_begin);
         if (!complete_outcome.IsSuccess()) {
             errno = EIO;
             const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
@@ -4235,6 +4719,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 capture_mechanism_snapshot(),
                 snapshot.upload_bytes
             );
+            emit_finalize_timing(std::cerr);
             std::cerr << "[Upload][" << reason_tag << "] CompleteMultipartUpload failed for "
                       << key_name << ": " << complete_outcome.GetError().GetMessage() << std::endl;
             return false;
@@ -4246,6 +4731,30 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             std::lock_guard<std::mutex> guard(state->mutex);
             successful_upload_parts = state->successful_upload_parts;
             successful_upload_bytes = state->successful_upload_bytes;
+        }
+
+        const bool pressure_finalize =
+            reason_tag && std::strcmp(reason_tag, "EMERGENCY_FINALIZE") == 0;
+        if (pressure_finalize) {
+            const uint32_t reclaimed_uploaded_clean_pages =
+                reclaim_uploaded_clean_pages_for_uploaded_state(
+                    shm,
+                    sb,
+                    meta,
+                    state,
+                    true,
+                    worker_eviction_batch_pages(),
+                    true);
+            if (reclaimed_uploaded_clean_pages > 0) {
+                finalize_reclaimed_uploaded_clean_pages += reclaimed_uploaded_clean_pages;
+                std::cout << "[Upload][" << reason_tag << "] Reclaimed uploaded clean pages after finalize"
+                          << " reclaimed_pages=" << reclaimed_uploaded_clean_pages
+                          << " pool_free_pages=" << PageAllocator(shm.get_base()).get_free_count()
+                          << std::endl;
+                maybe_notify_backpressure_gate_open(
+                    static_cast<SuperBlock*>(shm.get_base()),
+                    "emergency_finalize_clean");
+            }
         }
 
         const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
@@ -4269,6 +4778,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             capture_mechanism_snapshot(),
             snapshot.upload_bytes
         );
+        emit_finalize_timing(std::cout);
         std::cout << "[Upload][" << reason_tag << "] MPU Stats for " << key_name
                   << ": logical_parts=" << required_parts
                   << ", successful_upload_parts=" << successful_upload_parts
@@ -4281,6 +4791,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         return true;
     }
 
+    emit_finalize_timing(std::cerr);
     std::cerr << "[Upload][" << reason_tag << "] Finalization rounds exceeded for "
               << key_name << std::endl;
     return false;
@@ -4522,6 +5033,12 @@ void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
         return;
     }
 
+    const auto* sb = static_cast<const SuperBlock*>(shm.get_base());
+    const uint32_t target_free_pages = target_free_pages_for_adaptive_eviction(sb, total_pages);
+    if (free_pages < target_free_pages) {
+        return;
+    }
+
     const double free_ratio = static_cast<double>(free_pages) / static_cast<double>(total_pages);
     if (free_ratio <= kSpearMinFreeHeadroomRatio) {
         return;
@@ -4571,6 +5088,25 @@ void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
         prefetch_task.meta_offset = meta_offset;
         prefetch_task.is_speculative = true;
         const FlushTaskSubmitResult submit_result = prefetch_pool->submit(prefetch_task);
+        if (should_trace_lt2_read_miss(meta)) {
+            const BackgroundFlushPoolStats prefetch_stats = prefetch_pool->stats();
+            std::ostringstream trace_extra;
+            trace_extra << " submit_result=" << flush_task_submit_result_to_cstr(submit_result)
+                        << " queue_pending=" << prefetch_stats.pending
+                        << " queue_inflight=" << prefetch_stats.inflight
+                        << " queue_pending_peak=" << prefetch_stats.pending_peak
+                        << " queue_inflight_peak=" << prefetch_stats.inflight_peak;
+            emit_lt2_read_miss_trace(
+                std::cout,
+                "prefetch_submit",
+                "prefetch_pool",
+                meta,
+                meta_offset,
+                predicted_page,
+                predicted_page_offset,
+                true,
+                trace_extra.str());
+        }
         if (submit_result != FlushTaskSubmitResult::ACCEPTED) {
             PageState rollback_expected = PageState::FETCHING;
             if (predicted_page->state.compare_exchange_strong(
@@ -4580,6 +5116,17 @@ void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
                     std::memory_order_acquire)) {
                 predicted_page->data_len = 0;
             }
+            emit_lt2_read_miss_trace(
+                std::cout,
+                "prefetch_rollback",
+                "prefetch_pool",
+                meta,
+                meta_offset,
+                predicted_page,
+                predicted_page_offset,
+                true,
+                std::string(" reason=submit_") +
+                    sanitize_obs_value(flush_task_submit_result_to_cstr(submit_result)));
             continue;
         }
         issued++;
@@ -4666,6 +5213,7 @@ struct AdaptiveEvictionEmergencyState {
     uint64_t last_inflight = 0;
     std::chrono::steady_clock::time_point last_finalize_attempt = std::chrono::steady_clock::time_point::min();
     std::chrono::steady_clock::time_point last_contended_maintenance = std::chrono::steady_clock::time_point::min();
+    std::chrono::steady_clock::time_point last_foreground_busy = std::chrono::steady_clock::time_point::min();
     struct FinalizeMetaState {
         uint64_t last_logical_dirty_bytes = std::numeric_limits<uint64_t>::max();
         uint32_t no_progress_streak = 0;
@@ -4689,6 +5237,7 @@ void reset_adaptive_eviction_episode(AdaptiveEvictionEmergencyState& emergency_s
     emergency_state.finalize_storm_streak = 0;
     emergency_state.last_finalize_attempt = std::chrono::steady_clock::time_point::min();
     emergency_state.last_contended_maintenance = std::chrono::steady_clock::time_point::min();
+    emergency_state.last_foreground_busy = std::chrono::steady_clock::time_point::min();
     emergency_state.finalize_meta_state.clear();
     snapshot_adaptive_eviction_state(emergency_state, free_pages, pool_stats);
 }
@@ -4802,6 +5351,24 @@ uint32_t read_used_pages_with_allocator_lock(const SuperBlock* sb) {
     snapshot.emergency_no_progress_total =
         g_bench_q3_emergency_no_progress_total.load(std::memory_order_acquire);
     snapshot.emergency_abort_total = g_bench_q3_emergency_abort_total.load(std::memory_order_acquire);
+    if (BackgroundFlushPool* read_miss_pool =
+            g_bench_q3_read_miss_pool_observer.load(std::memory_order_acquire)) {
+        const BackgroundFlushPoolStats read_miss_stats = read_miss_pool->stats();
+        snapshot.read_miss_pool_pending = read_miss_stats.pending;
+        snapshot.read_miss_pool_inflight = read_miss_stats.inflight;
+        snapshot.read_miss_pool_pending_peak = read_miss_stats.pending_peak;
+        snapshot.read_miss_pool_inflight_peak = read_miss_stats.inflight_peak;
+    }
+    snapshot.dispatcher_fsync_wait_pending_ms_max =
+        g_bench_q3_dispatcher_fsync_wait_pending_ms_max.load(std::memory_order_acquire);
+    snapshot.dispatcher_fsync_total_ms_max =
+        g_bench_q3_dispatcher_fsync_total_ms_max.load(std::memory_order_acquire);
+    snapshot.dispatcher_file_close_wait_pending_ms_max =
+        g_bench_q3_dispatcher_file_close_wait_pending_ms_max.load(std::memory_order_acquire);
+    snapshot.dispatcher_file_close_total_ms_max =
+        g_bench_q3_dispatcher_file_close_total_ms_max.load(std::memory_order_acquire);
+    snapshot.dispatcher_eviction_pressure_ms_max =
+        g_bench_q3_dispatcher_eviction_pressure_ms_max.load(std::memory_order_acquire);
     return snapshot;
 }
 
@@ -4872,7 +5439,10 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
         if (flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) {
             continue;
         }
-        if (active_mpu_requires_resident_baseline(find_active_mpu_state(mpu_ctx, meta_offset))) {
+        const auto active_state = find_active_mpu_state(mpu_ctx, meta_offset);
+        const ActiveMPUReclaimSnapshot reclaim_snapshot =
+            snapshot_active_mpu_reclaim_state(active_state);
+        if (reclaim_snapshot.has_state && !reclaim_snapshot.base_object_ready) {
             continue;
         }
 
@@ -4905,7 +5475,8 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
             const bool can_evict = (state == PageState::READY) &&
                                    !page_has_unflushed_writes(page) &&
                                    (pin_count == 0) &&
-                                   (allow_hot_pages || is_low_value_page_for_eviction(meta, page_idx));
+                                   (allow_hot_pages || is_low_value_page_for_eviction(meta, page_idx)) &&
+                                   page_is_runtime_evictable_with_active_mpu(page, reclaim_snapshot);
 
             if (can_evict) {
                 if (prev == TachyonConfig::NULL_OFFSET) {
@@ -5090,7 +5661,9 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
                                              BackgroundFlushPool* mpu_part_pool,
                                              MPURuntimeContext& mpu_ctx,
                                              uint32_t target_free_pages,
-                                             AdaptiveEvictionEmergencyState* emergency_state) {
+                                             AdaptiveEvictionEmergencyState* emergency_state,
+                                             bool allow_dispatch_contended_finalize,
+                                             bool allow_pending_mpu_work) {
     if (!sb || !mpu_part_pool || target_free_pages == 0) {
         return 0;
     }
@@ -5111,7 +5684,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
     bool finalize_attempted = false;
 
     for (uint32_t i = 0; i < sb->max_files && allocator.get_free_count() < target_free_pages; ++i) {
-        if (!sb->ring_buffer.is_empty()) {
+        if (!allow_dispatch_contended_finalize && !sb->ring_buffer.is_empty()) {
             break;
         }
 
@@ -5121,21 +5694,35 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         }
 
         const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
-        if (!active_mpu_requires_resident_baseline(find_active_mpu_state(mpu_ctx, meta_offset))) {
+        const auto active_state = find_active_mpu_state(mpu_ctx, meta_offset);
+        const ActiveMPUPressureSnapshot pressure_snapshot =
+            snapshot_active_mpu_pressure_state(active_state);
+        if (!active_mpu_needs_pressure_finalize(pressure_snapshot)) {
             continue;
         }
 
         if ((flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) ||
             (read_miss_pool && read_miss_pool->has_pending_or_inflight(meta_offset)) ||
             (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset)) ||
-            (mpu_part_pool && mpu_part_pool->has_pending_or_inflight(meta_offset))) {
+            ((!allow_pending_mpu_work) &&
+             mpu_part_pool && mpu_part_pool->has_pending_or_inflight(meta_offset))) {
             continue;
         }
 
-        if (!active_mpu_requires_resident_baseline(find_active_mpu_state(mpu_ctx, meta_offset))) {
-            continue;
-        }
-        if (file_has_pinned_pages(shm, sb, meta)) {
+        const bool meta_has_pending_mpu_work =
+            mpu_part_pool && mpu_part_pool->has_pending_or_inflight(meta_offset);
+        const uint32_t pinned_pages = count_file_pinned_pages(shm, sb, meta);
+        // In the throttled pressure-scan mode we must tolerate the smallest residual pin window,
+        // otherwise finalize can never run on the hot file that is causing pressure. Keep the
+        // exception narrow: allow a single residual pin, or the pins that clearly belong to
+        // pending/in-flight MPU work for this same file.
+        const bool allow_pinned_pressure_finalize =
+            allow_pending_mpu_work &&
+            (pinned_pages <= 1 ||
+             pressure_snapshot.pending_parts > 0 ||
+             pressure_snapshot.has_inflight_parts ||
+             meta_has_pending_mpu_work);
+        if (pinned_pages != 0 && !allow_pinned_pressure_finalize) {
             continue;
         }
 
@@ -5165,7 +5752,16 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         }
 
         std::cout << "[SPEAR][Evict] Emergency finalize for active MPU file: "
-                  << meta->filename << std::endl;
+                  << meta->filename
+                  << " base_object_ready=" << (pressure_snapshot.base_object_ready ? 1 : 0)
+                  << " committed_parts=" << (pressure_snapshot.has_committed_parts ? 1 : 0)
+                  << " pending_parts=" << pressure_snapshot.pending_parts
+                  << " inflight_parts=" << (pressure_snapshot.has_inflight_parts ? 1 : 0)
+                  << " pinned_pages=" << pinned_pages
+                  << " meta_has_pending_mpu=" << (meta_has_pending_mpu_work ? 1 : 0)
+                  << " allow_dispatch_contended=" << (allow_dispatch_contended_finalize ? 1 : 0)
+                  << " allow_pending_mpu=" << (allow_pending_mpu_work ? 1 : 0)
+                  << std::endl;
         if (emergency_state && !finalize_attempted) {
             emergency_state->last_finalize_attempt = candidate_now;
         }
@@ -5284,6 +5880,21 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
     return finalized_files;
 }
 
+uint32_t reclaim_low_value_uploaded_clean_pages_under_pressure(
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    MPURuntimeContext& mpu_ctx,
+    uint32_t target_reclaim_pages) {
+    // Unsafe until READ_MISS can source data from active MPU committed parts. While the MPU is
+    // still open, committed_parts[] only means "uploaded and available for finalize", not
+    // "visible through GetObject(key, range)".
+    (void)shm;
+    (void)sb;
+    (void)mpu_ctx;
+    (void)target_reclaim_pages;
+    return 0;
+}
+
 void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                                  SharedMemoryManager& shm,
                                  SuperBlock* sb,
@@ -5303,17 +5914,39 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
     const uint32_t free_pages = allocator.get_free_count();
     const BackgroundFlushPoolStats pool_stats =
         mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{};
+    const BackpressureSnapshot backpressure_snapshot = read_backpressure_snapshot(sb);
+    const bool gate_throttled =
+        backpressure_snapshot.gate_state == BackpressureGateState::THROTTLED;
+    const uint32_t target_free_pages = target_free_pages_for_adaptive_eviction(sb, total_pages);
+    const bool within_pressure_window = free_pages < target_free_pages;
+    ScopedTimingMaxRecorder eviction_pressure_timer(
+        &g_bench_q3_dispatcher_eviction_pressure_ms_max,
+        within_pressure_window || gate_throttled);
+    const bool demand_read_miss_active =
+        (read_miss_pool && read_miss_pool->has_pending_or_inflight());
+    const bool pending_dispatch_events = sb && !sb->ring_buffer.is_empty();
+    const bool dispatch_contended = demand_read_miss_active || pending_dispatch_events;
+    const auto eviction_now = std::chrono::steady_clock::now();
+    const bool foreground_quiet =
+        emergency_state.last_foreground_busy == std::chrono::steady_clock::time_point::min() ||
+        (eviction_now - emergency_state.last_foreground_busy) >=
+            std::chrono::milliseconds(kEmergencyFinalizeForegroundQuietMs);
+    if (dispatch_contended) {
+        emergency_state.last_foreground_busy = eviction_now;
+    }
+    const bool prethrottle_finalize_only = false;
     if (!emergency_state.initialized) {
         emergency_state.initialized = true;
         snapshot_adaptive_eviction_state(emergency_state, free_pages, pool_stats);
     }
     const double free_ratio = static_cast<double>(free_pages) / static_cast<double>(total_pages);
-    if (free_ratio > worker_eviction_trigger_free_ratio()) {
+    if (!within_pressure_window &&
+        free_ratio > worker_eviction_trigger_free_ratio() &&
+        !gate_throttled) {
         reset_adaptive_eviction_episode(emergency_state, free_pages, pool_stats);
         return;
     }
 
-    const uint32_t target_free_pages = target_free_pages_for_adaptive_eviction(sb, total_pages);
     uint32_t need_reclaim = (free_pages < target_free_pages) ? (target_free_pages - free_pages) : 0;
     if (need_reclaim == 0) {
         reset_adaptive_eviction_episode(emergency_state, free_pages, pool_stats);
@@ -5321,23 +5954,62 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
     }
     need_reclaim = std::min<uint32_t>(need_reclaim, worker_eviction_batch_pages());
 
-    const uint32_t reclaimed_clean = evict_low_value_clean_pages(
-        shm,
-        sb,
-        allocator,
-        flush_pool,
-        prefetch_pool,
-        mpu_part_pool,
-        mpu_ctx,
-        need_reclaim,
-        TachyonConfig::Get().page_size
-    );
+    uint32_t reclaimed_clean = 0;
+    const bool allow_runtime_clean_reclaim =
+        !gate_throttled &&
+        (free_ratio <= worker_eviction_trigger_free_ratio());
+    if (allow_runtime_clean_reclaim) {
+        reclaimed_clean = evict_low_value_clean_pages(
+            shm,
+            sb,
+            allocator,
+            flush_pool,
+            prefetch_pool,
+            mpu_part_pool,
+            mpu_ctx,
+            need_reclaim,
+            TachyonConfig::Get().page_size
+        );
 
-    if (reclaimed_clean > 0) {
-        std::cout << "[SPEAR][Evict] Reclaimed " << reclaimed_clean
-                  << " clean pages. Free pool: " << allocator.get_free_count()
-                  << "/" << total_pages << std::endl;
-        maybe_notify_backpressure_gate_open(sb, "adaptive_clean");
+        if (reclaimed_clean > 0) {
+            std::cout << "[SPEAR][Evict] Reclaimed " << reclaimed_clean
+                      << " clean pages. Free pool: " << allocator.get_free_count()
+                      << "/" << total_pages << std::endl;
+            maybe_notify_backpressure_gate_open(sb, "adaptive_clean");
+        }
+    } else if (gate_throttled) {
+        std::cout << "[SPEAR][Evict] Throttled gate; deferring clean reclaim in favor of finalize"
+                  << " free_pages=" << free_pages
+                  << " target_free_pages=" << target_free_pages
+                  << std::endl;
+    } else if (within_pressure_window && !foreground_quiet) {
+        std::cout << "[SPEAR][Evict] Pre-throttle pressure window; foreground recently busy so prefer flush over finalize"
+                  << " free_pages=" << free_pages
+                  << " target_free_pages=" << target_free_pages
+                  << std::endl;
+    } else if (within_pressure_window) {
+        std::cout << "[SPEAR][Evict] Pre-throttle pressure window; favoring flush/finalize over clean reclaim"
+                  << " free_pages=" << free_pages
+                  << " target_free_pages=" << target_free_pages
+                  << std::endl;
+    }
+
+    uint32_t reclaimed_uploaded_clean = 0;
+    if (allocator.get_free_count() < target_free_pages && within_pressure_window) {
+        const uint32_t free_now = allocator.get_free_count();
+        const uint32_t uploaded_clean_need_reclaim =
+            std::min<uint32_t>(target_free_pages - free_now, worker_eviction_batch_pages());
+        reclaimed_uploaded_clean = reclaim_low_value_uploaded_clean_pages_under_pressure(
+            shm,
+            sb,
+            mpu_ctx,
+            uploaded_clean_need_reclaim);
+        if (reclaimed_uploaded_clean > 0) {
+            std::cout << "[SPEAR][Evict] Pressure reclaimed " << reclaimed_uploaded_clean
+                      << " uploaded clean pages. Free pool: " << allocator.get_free_count()
+                      << "/" << total_pages << std::endl;
+            maybe_notify_backpressure_gate_open(sb, "adaptive_uploaded_clean");
+        }
     }
 
     if (allocator.get_free_count() >= target_free_pages) {
@@ -5350,54 +6022,67 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
 
     // Under normal contention, let dispatcher/read-miss drain first.
     // Under critical pressure, allow bounded emergency maintenance to avoid deadlock.
-    const bool demand_read_miss_active =
-        (read_miss_pool && read_miss_pool->has_pending_or_inflight());
-    const bool pending_dispatch_events = sb && !sb->ring_buffer.is_empty();
-    const bool dispatch_contended = demand_read_miss_active || pending_dispatch_events;
+    const bool allow_pressure_finalize_scan = gate_throttled && foreground_quiet;
     if (dispatch_contended) {
-        const uint32_t free_now = allocator.get_free_count();
-        const uint32_t critical_free_floor = std::max<uint32_t>(
-            1,
-            std::min<uint32_t>(target_free_pages, std::max<uint32_t>(1, worker_eviction_batch_pages() / 4)));
-        const bool critical_pressure = free_now <= critical_free_floor;
-        if (!critical_pressure) {
-            // Leaving the critical-pressure episode should drop finalize cooldown state so
-            // future pressure spikes can re-evaluate from fresh dirty-byte observations.
-            reset_adaptive_eviction_episode(emergency_state, free_now, pool_stats);
-            return;
-        }
+        if (allow_pressure_finalize_scan) {
+            std::cout << "[SPEAR][Evict] Pressure window allowing bounded finalize scan under contention"
+                      << " free_pages=" << allocator.get_free_count()
+                      << " target_free_pages=" << target_free_pages
+                      << " demand_read_miss_active=" << (demand_read_miss_active ? 1 : 0)
+                      << " pending_dispatch_events=" << (pending_dispatch_events ? 1 : 0)
+                      << std::endl;
+        } else {
+            const uint32_t free_now = allocator.get_free_count();
+            const uint32_t critical_free_floor = target_free_pages;
+            const bool critical_pressure = free_now <= critical_free_floor;
+            if (!critical_pressure) {
+                // Leaving the critical-pressure episode should drop finalize cooldown state so
+                // future pressure spikes can re-evaluate from fresh dirty-byte observations.
+                reset_adaptive_eviction_episode(emergency_state, free_now, pool_stats);
+                return;
+            }
 
-        const auto now_contended = std::chrono::steady_clock::now();
-        const auto contended_interval =
-            std::chrono::milliseconds(kEmergencyContendedMaintenanceMinIntervalMs);
-        if (emergency_state.last_contended_maintenance != std::chrono::steady_clock::time_point::min() &&
-            contended_interval.count() > 0 &&
-            (now_contended - emergency_state.last_contended_maintenance) < contended_interval) {
-            snapshot_adaptive_eviction_state(emergency_state, free_now, pool_stats);
-            return;
-        }
-        emergency_state.last_contended_maintenance = now_contended;
+            const auto now_contended = std::chrono::steady_clock::now();
+            const auto contended_interval =
+                std::chrono::milliseconds(kEmergencyContendedMaintenanceMinIntervalMs);
+            if (emergency_state.last_contended_maintenance != std::chrono::steady_clock::time_point::min() &&
+                contended_interval.count() > 0 &&
+                (now_contended - emergency_state.last_contended_maintenance) < contended_interval) {
+                snapshot_adaptive_eviction_state(emergency_state, free_now, pool_stats);
+                return;
+            }
+            emergency_state.last_contended_maintenance = now_contended;
 
-        std::cout << "[SPEAR][Evict] Critical pressure under contention, allowing bounded emergency maintenance"
-                  << " free_pages=" << free_now
-                  << " critical_floor=" << critical_free_floor
-                  << " target_free_pages=" << target_free_pages
-                  << " demand_read_miss_active=" << (demand_read_miss_active ? 1 : 0)
-                  << " pending_dispatch_events=" << (pending_dispatch_events ? 1 : 0)
-                  << std::endl;
+            std::cout << "[SPEAR][Evict] Critical pressure under contention, allowing bounded emergency maintenance"
+                      << " free_pages=" << free_now
+                      << " critical_floor=" << critical_free_floor
+                      << " target_free_pages=" << target_free_pages
+                      << " demand_read_miss_active=" << (demand_read_miss_active ? 1 : 0)
+                      << " pending_dispatch_events=" << (pending_dispatch_events ? 1 : 0)
+                      << std::endl;
+        }
     }
 
-    const uint32_t flushed_files = emergency_flush_dirty_files(
-        s3_client,
-        shm,
-        sb,
-        bucket_name,
-        flush_pool,
-        read_miss_pool,
-        prefetch_pool,
-        mpu_part_pool,
-        mpu_ctx
-    );
+    uint32_t flushed_files = 0;
+    if (!prethrottle_finalize_only) {
+        flushed_files = emergency_flush_dirty_files(
+            s3_client,
+            shm,
+            sb,
+            bucket_name,
+            flush_pool,
+            read_miss_pool,
+            prefetch_pool,
+            mpu_part_pool,
+            mpu_ctx
+        );
+    } else {
+        std::cout << "[SPEAR][Evict] Pre-throttle pressure window; skipping emergency flush and waiting for a cheaper finalize candidate"
+                  << " free_pages=" << allocator.get_free_count()
+                  << " target_free_pages=" << target_free_pages
+                  << " foreground_quiet=" << (foreground_quiet ? 1 : 0)
+                  << std::endl;
+    }
 
     uint32_t finalized_files = 0;
     if (allocator.get_free_count() < target_free_pages) {
@@ -5413,7 +6098,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
             mpu_part_pool,
             mpu_ctx,
             target_free_pages,
-            &emergency_state
+            &emergency_state,
+            allow_pressure_finalize_scan,
+            allow_pressure_finalize_scan
         );
         if (allocator.get_free_count() >= target_free_pages) {
             reset_adaptive_eviction_episode(
@@ -5425,6 +6112,28 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
     }
 
     if (flushed_files == 0 && finalized_files == 0) {
+        if (gate_throttled) {
+            std::cout << "[SPEAR][Evict] Throttled gate persisted; no safe finalize candidate yet."
+                      << " free_pages=" << allocator.get_free_count()
+                      << " target_free_pages=" << target_free_pages
+                      << " demand_read_miss_active=" << (demand_read_miss_active ? 1 : 0)
+                      << " pending_dispatch_events=" << (pending_dispatch_events ? 1 : 0)
+                      << " foreground_quiet=" << (foreground_quiet ? 1 : 0)
+                      << std::endl;
+            snapshot_adaptive_eviction_state(emergency_state, allocator.get_free_count(), pool_stats);
+            return;
+        }
+        if (prethrottle_finalize_only) {
+            std::cout << "[SPEAR][Evict] Pre-throttle pressure window persisted; no safe finalize candidate yet."
+                      << " free_pages=" << allocator.get_free_count()
+                      << " target_free_pages=" << target_free_pages
+                      << " demand_read_miss_active=" << (demand_read_miss_active ? 1 : 0)
+                      << " pending_dispatch_events=" << (pending_dispatch_events ? 1 : 0)
+                      << " foreground_quiet=" << (foreground_quiet ? 1 : 0)
+                      << std::endl;
+            snapshot_adaptive_eviction_state(emergency_state, allocator.get_free_count(), pool_stats);
+            return;
+        }
         const uint32_t emergency_reclaimed_clean = evict_low_value_clean_pages(
             shm,
             sb,
@@ -5486,7 +6195,8 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
     const uint32_t free_after = allocator.get_free_count();
     const bool still_critical = free_after < target_free_pages;
     const bool maintenance_attempted =
-        (reclaimed_clean > 0) || (flushed_files > 0) || (finalized_files > 0);
+        (reclaimed_clean > 0) || (reclaimed_uploaded_clean > 0) ||
+        (flushed_files > 0) || (finalized_files > 0);
     const bool made_progress =
         (free_after > free_pages) ||
         (pool_stats_after.pending < pool_stats.pending) ||
@@ -5739,16 +6449,43 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
 
     const char* key_name = (meta->filename[0] == '/') ? meta->filename + 1 : meta->filename;
 
-    auto rollback_fetching_page = [&]() {
+    emit_lt2_read_miss_trace(
+        std::cout,
+        "handler_start",
+        enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+        meta,
+        meta_offset,
+        page,
+        page_offset,
+        !enable_spear_prefetch,
+        std::string(" key=") + sanitize_obs_value(key_name));
+
+    auto rollback_fetching_page = [&](const char* reason) {
         // 失败回退：仅允许 FETCHING -> ALLOCATED，避免覆盖并发方已经写入的新状态。
         PageState expected = PageState::FETCHING;
+        bool rolled_back = false;
         if (page->state.compare_exchange_strong(
                 expected,
                 PageState::ALLOCATED,
                 std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
             page->data_len = 0;
+            rolled_back = true;
         }
+
+        std::ostringstream trace_extra;
+        trace_extra << " reason=" << sanitize_obs_value(reason ? reason : "unknown")
+                    << " rollback_applied=" << (rolled_back ? 1 : 0);
+        emit_lt2_read_miss_trace(
+            std::cerr,
+            "rollback",
+            enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+            meta,
+            meta_offset,
+            page,
+            page_offset,
+            !enable_spear_prefetch,
+            trace_extra.str());
     };
 
     if (meta->file_size == kUnknownRemoteFileSize) {
@@ -5756,18 +6493,56 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
         head_request.SetBucket(bucket_name.c_str());
         head_request.SetKey(key_name);
 
+        emit_lt2_read_miss_trace(
+            std::cout,
+            "head_start",
+            enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+            meta,
+            meta_offset,
+            page,
+            page_offset,
+            !enable_spear_prefetch);
         auto head_outcome = s3_client.HeadObject(head_request);
         if (!head_outcome.IsSuccess()) {
             std::cerr << "[Worker] S3 HeadObject Failed: " << head_outcome.GetError().GetMessage()
                       << std::endl;
-            rollback_fetching_page();
+            std::ostringstream trace_extra;
+            trace_extra << " result=error"
+                        << " http_code=" << static_cast<int>(head_outcome.GetError().GetResponseCode())
+                        << " error=" << sanitize_obs_value(head_outcome.GetError().GetMessage());
+            emit_lt2_read_miss_trace(
+                std::cerr,
+                "head_done",
+                enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+                meta,
+                meta_offset,
+                page,
+                page_offset,
+                !enable_spear_prefetch,
+                trace_extra.str());
+            rollback_fetching_page("head_error");
             return;
         }
 
         const auto content_length = head_outcome.GetResult().GetContentLength();
+        {
+            std::ostringstream trace_extra;
+            trace_extra << " result=success"
+                        << " content_length=" << content_length;
+            emit_lt2_read_miss_trace(
+                std::cout,
+                "head_done",
+                enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+                meta,
+                meta_offset,
+                page,
+                page_offset,
+                !enable_spear_prefetch,
+                trace_extra.str());
+        }
         if (content_length < 0) {
             std::cerr << "[Worker] Invalid HeadObject content length for " << key_name << std::endl;
-            rollback_fetching_page();
+            rollback_fetching_page("head_negative_length");
             return;
         }
 
@@ -5777,6 +6552,16 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
             const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
             page->committed_epoch.store(current_epoch, std::memory_order_release);
             page->state.store(PageState::READY, std::memory_order_release);
+            emit_lt2_read_miss_trace(
+                std::cout,
+                "ready",
+                enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+                meta,
+                meta_offset,
+                page,
+                page_offset,
+                !enable_spear_prefetch,
+                " zero_length=1");
             return;
         }
     }
@@ -5796,6 +6581,21 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
     request.SetRange(range_ss.str().c_str());
 
     // 3. 执行下载
+    {
+        std::ostringstream trace_extra;
+        trace_extra << " range_start=" << start_byte
+                    << " range_end=" << end_byte;
+        emit_lt2_read_miss_trace(
+            std::cout,
+            "get_start",
+            enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+            meta,
+            meta_offset,
+            page,
+            page_offset,
+            !enable_spear_prefetch,
+            trace_extra.str());
+    }
     auto outcome = s3_client.GetObject(request);
     
     if (outcome.IsSuccess()) {
@@ -5809,12 +6609,37 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
             g_bench_q3_range_get_bytes.fetch_add(static_cast<uint64_t>(bytes_read), std::memory_order_acq_rel);
             g_bench_q3_range_get_requests.fetch_add(1, std::memory_order_acq_rel);
         }
+        {
+            std::ostringstream trace_extra;
+            trace_extra << " result=success"
+                        << " expected_bytes=" << expected_bytes
+                        << " bytes_read=" << bytes_read;
+            emit_lt2_read_miss_trace(
+                std::cout,
+                "get_done",
+                enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+                meta,
+                meta_offset,
+                page,
+                page_offset,
+                !enable_spear_prefetch,
+                trace_extra.str());
+        }
         page->data_len = bytes_read;
         const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
         page->committed_epoch.store(current_epoch, std::memory_order_release);
         
         // 标记为 READY，唤醒 Shim
         page->state.store(PageState::READY, std::memory_order_release);
+        emit_lt2_read_miss_trace(
+            std::cout,
+            "ready",
+            enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+            meta,
+            meta_offset,
+            page,
+            page_offset,
+            !enable_spear_prefetch);
         if (enable_spear_prefetch) {
             const uint32_t current_page_idx = static_cast<uint32_t>(page->file_offset / config.page_size);
             maybe_issue_spear_prefetch(
@@ -5830,7 +6655,21 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
         // std::cout << "[Worker] Read miss resolved for " << key_name << " (" << bytes_read << " bytes)." << std::endl;
     } else {
         std::cerr << "[Worker] S3 GetObject Failed: " << outcome.GetError().GetMessage() << std::endl;
-        rollback_fetching_page();
+        std::ostringstream trace_extra;
+        trace_extra << " result=error"
+                    << " http_code=" << static_cast<int>(outcome.GetError().GetResponseCode())
+                    << " error=" << sanitize_obs_value(outcome.GetError().GetMessage());
+        emit_lt2_read_miss_trace(
+            std::cerr,
+            "get_done",
+            enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+            meta,
+            meta_offset,
+            page,
+            page_offset,
+            !enable_spear_prefetch,
+            trace_extra.str());
+        rollback_fetching_page("get_error");
     }
 }
 
@@ -6162,9 +7001,11 @@ int main() {
 
         std::mutex flush_debounce_mutex;
         std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_flush_time_by_meta;
+        std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_pressure_defer_time_by_meta;
 
         initialize_bench_q3_backpressure_observer(sb);
 
+        BackgroundFlushPool* read_miss_pool_ptr = nullptr;
         BackgroundFlushPool flush_pool(
             upload_parallelism,
             [&](const PageFlushTask& task) {
@@ -6188,6 +7029,33 @@ int main() {
                 }
 
                 const auto now = std::chrono::steady_clock::now();
+                const uint32_t total_pages = allocator.get_total_count();
+                const uint32_t free_pages = allocator.get_free_count();
+                const uint32_t target_free_pages =
+                    target_free_pages_for_adaptive_eviction(sb, total_pages);
+                const bool pressure_window = total_pages > 0 && free_pages < target_free_pages;
+                const bool same_file_demand_read_miss_active =
+                    read_miss_pool_ptr && read_miss_pool_ptr->has_pending_or_inflight(task.meta_offset);
+                if (pressure_window && same_file_demand_read_miss_active) {
+                    bool emit_log = false;
+                    {
+                        std::lock_guard<std::mutex> guard(flush_debounce_mutex);
+                        auto& last_defer = last_pressure_defer_time_by_meta[task.meta_offset];
+                        if (last_defer == std::chrono::steady_clock::time_point::min() ||
+                            (now - last_defer) >= std::chrono::seconds(1)) {
+                            last_defer = now;
+                            emit_log = true;
+                        }
+                    }
+                    if (emit_log) {
+                        std::cout << "[Upload][BACKGROUND] Deferring same-file background flush under read-miss pressure"
+                                  << " file=" << meta->filename
+                                  << " free_pages=" << free_pages
+                                  << " target_free_pages=" << target_free_pages
+                                  << std::endl;
+                    }
+                    return;
+                }
                 {
                     std::lock_guard<std::mutex> guard(flush_debounce_mutex);
                     auto it = last_flush_time_by_meta.find(task.meta_offset);
@@ -6221,6 +7089,29 @@ int main() {
         BackgroundFlushPool prefetch_pool(
             background_threads,
             [&](const PageFlushTask& task) {
+                FileMeta* trace_meta = meta_from_offset(shm, sb, task.meta_offset);
+                Page* trace_page = is_valid_page_offset(sb, task.page_offset)
+                    ? reinterpret_cast<Page*>(shm.get_ptr(task.page_offset))
+                    : nullptr;
+                if (trace_meta) {
+                    const BackgroundFlushPoolStats prefetch_stats =
+                        prefetch_pool_ptr ? prefetch_pool_ptr->stats() : BackgroundFlushPoolStats{};
+                    std::ostringstream trace_extra;
+                    trace_extra << " queue_pending=" << prefetch_stats.pending
+                                << " queue_inflight=" << prefetch_stats.inflight
+                                << " queue_pending_peak=" << prefetch_stats.pending_peak
+                                << " queue_inflight_peak=" << prefetch_stats.inflight_peak;
+                    emit_lt2_read_miss_trace(
+                        std::cout,
+                        "pool_dequeue",
+                        "prefetch_pool",
+                        trace_meta,
+                        task.meta_offset,
+                        trace_page,
+                        task.page_offset,
+                        task.is_speculative,
+                        trace_extra.str());
+                }
                 handle_read_miss(
                     s3_client,
                     shm,
@@ -6237,6 +7128,29 @@ int main() {
         BackgroundFlushPool read_miss_pool(
             background_threads,
             [&](const PageFlushTask& task) {
+                FileMeta* trace_meta = meta_from_offset(shm, sb, task.meta_offset);
+                Page* trace_page = is_valid_page_offset(sb, task.page_offset)
+                    ? reinterpret_cast<Page*>(shm.get_ptr(task.page_offset))
+                    : nullptr;
+                if (trace_meta) {
+                    const BackgroundFlushPoolStats read_miss_stats =
+                        read_miss_pool_ptr ? read_miss_pool_ptr->stats() : BackgroundFlushPoolStats{};
+                    std::ostringstream trace_extra;
+                    trace_extra << " queue_pending=" << read_miss_stats.pending
+                                << " queue_inflight=" << read_miss_stats.inflight
+                                << " queue_pending_peak=" << read_miss_stats.pending_peak
+                                << " queue_inflight_peak=" << read_miss_stats.inflight_peak;
+                    emit_lt2_read_miss_trace(
+                        std::cout,
+                        "pool_dequeue",
+                        "read_miss_pool",
+                        trace_meta,
+                        task.meta_offset,
+                        trace_page,
+                        task.page_offset,
+                        task.is_speculative,
+                        trace_extra.str());
+                }
                 handle_read_miss(
                     s3_client,
                     shm,
@@ -6249,6 +7163,8 @@ int main() {
                 );
             }
         );
+        read_miss_pool_ptr = &read_miss_pool;
+        g_bench_q3_read_miss_pool_observer.store(&read_miss_pool, std::memory_order_release);
         auto last_eviction_tick = std::chrono::steady_clock::now();
         
         while (g_running.load(std::memory_order_relaxed)) {
@@ -6270,15 +7186,23 @@ int main() {
                         continue;
                     }
 
+                    ScopedTimingMaxRecorder fsync_total_timer(
+                        &g_bench_q3_dispatcher_fsync_total_ms_max);
+                    const auto wait_pending_begin = std::chrono::steady_clock::now();
                     flush_pool.wait_for_file(meta_offset);
                     read_miss_pool.wait_for_file(meta_offset);
                     prefetch_pool.wait_for_file(meta_offset);
                     mpu_part_pool.wait_for_file(meta_offset);
+                    const uint64_t wait_pending_ms = elapsed_wait_ms(wait_pending_begin);
+                    update_atomic_max(
+                        g_bench_q3_dispatcher_fsync_wait_pending_ms_max,
+                        wait_pending_ms);
 
                     bool success = true;
                     int sync_errno = 0;
                     bool has_active_upload = false;
                     bool is_file_dirty = false;
+                    uint64_t sync_upload_ms = 0;
                     const std::string fsync_obs_path = meta->filename;
                     constexpr int kFsyncPrecheckRetryMax = 2;
                     constexpr int kFsyncPrecheckRetryBackoffMs = 10;
@@ -6311,6 +7235,7 @@ int main() {
                     }
 
                     if (success && (is_file_dirty || has_active_upload)) {
+                        const auto sync_begin = std::chrono::steady_clock::now();
                         success = upload_file_to_s3(
                             s3_client,
                             shm,
@@ -6322,6 +7247,7 @@ int main() {
                             "FSYNC",
                             true
                         );
+                        sync_upload_ms = elapsed_wait_ms(sync_begin);
                         if (!success) {
                             sync_errno = (errno != 0) ? errno : EIO;
                         }
@@ -6351,6 +7277,12 @@ int main() {
                     }
 
                     acknowledge_sync_request(meta, req_seq, success ? 0 : sync_errno);
+                    std::cout << "[Upload][FSYNC] Timing"
+                              << " wait_pending_ms=" << wait_pending_ms
+                              << " sync_upload_ms=" << sync_upload_ms
+                              << " total_ms=" << fsync_total_timer.elapsed_ms()
+                              << " success=" << (success ? 1 : 0)
+                              << std::endl;
                     if (!success) {
                         std::cerr << "[Upload][FSYNC] Failed for " << meta->filename
                                   << " (seq=" << req_seq
@@ -6371,16 +7303,25 @@ int main() {
                         continue;
                     }
 
+                    ScopedTimingMaxRecorder file_close_total_timer(
+                        &g_bench_q3_dispatcher_file_close_total_ms_max);
+                    const auto wait_pending_begin = std::chrono::steady_clock::now();
                     // 确保不会在后台线程仍在读取页面时回收链表，避免 UAF。
                     flush_pool.wait_for_file(meta_offset);
                     read_miss_pool.wait_for_file(meta_offset);
                     prefetch_pool.wait_for_file(meta_offset);
                     mpu_part_pool.wait_for_file(meta_offset);
+                    const uint64_t wait_pending_ms = elapsed_wait_ms(wait_pending_begin);
+                    update_atomic_max(
+                        g_bench_q3_dispatcher_file_close_wait_pending_ms_max,
+                        wait_pending_ms);
 
                     bool has_cached_pages = false;
                     bool is_file_dirty = false;
                     bool has_active_upload = false;
                     bool reclaimed_pages = false;
+                    uint64_t sync_upload_ms = 0;
+                    uint64_t reclaim_ms = 0;
                     const std::string file_close_obs_path = meta->filename;
                     constexpr int kFileClosePrecheckRetryMax = 2;
                     constexpr int kFileClosePrecheckRetryBackoffMs = 10;
@@ -6420,6 +7361,7 @@ int main() {
                             std::cout << "[Upload][FILE_CLOSE] Syncing " << meta->filename
                                       << " (" << meta->file_size << " bytes)..." << std::endl;
 
+                            const auto sync_begin = std::chrono::steady_clock::now();
                             const bool success = upload_file_to_s3(
                                 s3_client,
                                 shm,
@@ -6431,6 +7373,7 @@ int main() {
                                 "FILE_CLOSE",
                                 true
                             );
+                            sync_upload_ms = elapsed_wait_ms(sync_begin);
                             if (!success) {
                                 const int upload_errno = (errno != 0) ? errno : EIO;
                                 std::cerr << "[Upload][FILE_CLOSE] CRITICAL FAILED: data remains in RAM (dirty)."
@@ -6449,6 +7392,7 @@ int main() {
                         // released page pins before eviction/deallocation.
                         mpu_part_pool.wait_for_file(meta_offset);
 
+                        const auto reclaim_begin = std::chrono::steady_clock::now();
                         {
                             PerFileWriteGuard reclaim_guard;
                             if (!acquire_per_file_write_guard_with_obs(
@@ -6494,11 +7438,19 @@ int main() {
                                 reclaimed_pages = true;
                             }
                         }
+                        reclaim_ms = elapsed_wait_ms(reclaim_begin);
 
                         if (reclaimed_pages) {
                             maybe_notify_backpressure_gate_open(sb, "file_close");
                         }
 
+                        std::cout << "[Upload][FILE_CLOSE] Close timing"
+                                  << " wait_pending_ms=" << wait_pending_ms
+                                  << " sync_upload_ms=" << sync_upload_ms
+                                  << " reclaim_ms=" << reclaim_ms
+                                  << " total_ms=" << file_close_total_timer.elapsed_ms()
+                                  << " reclaimed_pages=" << (reclaimed_pages ? 1 : 0)
+                                  << std::endl;
                         std::cout << "[Resource] Memory Pool: " << allocator.get_free_count()
                                   << "/" << allocator.get_total_count()
                                   << " pages free." << std::endl;
@@ -6511,7 +7463,40 @@ int main() {
                     read_miss_task.page_offset = evt.arg1;
                     read_miss_task.meta_offset = evt.arg2;
                     read_miss_task.is_speculative = false;
+                    FileMeta* trace_meta = meta_from_offset(shm, sb, evt.arg2);
+                    Page* trace_page = is_valid_page_offset(sb, evt.arg1)
+                        ? reinterpret_cast<Page*>(shm.get_ptr(evt.arg1))
+                        : nullptr;
+                    emit_lt2_read_miss_trace(
+                        std::cout,
+                        "dispatcher_pop",
+                        "dispatcher",
+                        trace_meta,
+                        evt.arg2,
+                        trace_page,
+                        evt.arg1,
+                        false);
                     const FlushTaskSubmitResult submit_result = read_miss_pool.submit(read_miss_task);
+                    if (trace_meta) {
+                        const BackgroundFlushPoolStats read_miss_stats = read_miss_pool.stats();
+                        std::ostringstream trace_extra;
+                        trace_extra << " submit_result="
+                                    << flush_task_submit_result_to_cstr(submit_result)
+                                    << " queue_pending=" << read_miss_stats.pending
+                                    << " queue_inflight=" << read_miss_stats.inflight
+                                    << " queue_pending_peak=" << read_miss_stats.pending_peak
+                                    << " queue_inflight_peak=" << read_miss_stats.inflight_peak;
+                        emit_lt2_read_miss_trace(
+                            std::cout,
+                            "submit_result",
+                            "read_miss_pool",
+                            trace_meta,
+                            evt.arg2,
+                            trace_page,
+                            evt.arg1,
+                            false,
+                            trace_extra.str());
+                    }
                     if (submit_result == FlushTaskSubmitResult::INVALID ||
                         submit_result == FlushTaskSubmitResult::STOPPING) {
                         rollback_fetching_read_miss_page(shm, sb, evt.arg1);
@@ -6555,6 +7540,7 @@ int main() {
             }
         }
 
+        g_bench_q3_read_miss_pool_observer.store(nullptr, std::memory_order_release);
         read_miss_pool.stop();
         prefetch_pool.stop();
         flush_pool.stop();
