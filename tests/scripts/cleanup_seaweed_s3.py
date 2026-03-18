@@ -22,7 +22,7 @@ GIB = 1024 ** 3
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description='Clean stale Tachyon objects and multipart uploads from the SeaweedFS/S3 bucket.'
+        description='Clean stale Tachyon objects, multipart uploads, and low-risk empty Seaweed volumes.'
     )
     parser.add_argument('--output-root', default=str(DEFAULT_OUTPUT_ROOT), help='Root directory for cleanup reports.')
     parser.add_argument('--output-dir', help='Explicit output directory.')
@@ -71,6 +71,10 @@ def summarize_action(report: Dict[str, Any]) -> Dict[str, Any]:
 
     deleted_object_count = int(report.get('deleted_object_count') or 0)
     aborted_upload_count = int(report.get('aborted_multipart_upload_count') or 0)
+    empty_volume_candidate_count = int(report.get('empty_volume_candidate_count') or 0)
+    empty_volume_deleted_count = int(report.get('empty_volume_deleted_count') or 0)
+    empty_volume_delete_error_count = int(report.get('empty_volume_delete_error_count') or 0)
+    empty_volume_prune_status = str(report.get('empty_volume_prune_status') or '').strip().lower()
     guard_status = str(report.get('guard_status') or '').strip().lower()
     blocked_reason = str(report.get('blocked_reason') or '').strip().lower()
 
@@ -79,6 +83,12 @@ def summarize_action(report: Dict[str, Any]) -> Dict[str, Any]:
     if guard_status == 'error' and blocked_reason == 'aws_guard_failed':
         action_required = 'restore_s3_endpoint_connectivity'
         action_reason = 'cleanup failed before object enumeration because the S3/Seaweed endpoint was unreachable'
+    elif guard_status == 'blocked' and empty_volume_prune_status == 'error' and empty_volume_candidate_count > 0:
+        action_required = 'seaweed_empty_volume_prune_investigation_required'
+        action_reason = 'empty Seaweed volume pruning hit an execution error before enough space was reclaimed'
+    elif guard_status == 'blocked' and empty_volume_candidate_count > 0 and empty_volume_deleted_count == 0:
+        action_required = 'seaweed_empty_volume_prune_required'
+        action_reason = 'empty Seaweed volumes remain allocated and must be pruned to reclaim preallocated dat files'
     elif guard_status == 'blocked' and reclaimed_bytes is not None and reclaimed_bytes <= 0 and (
         deleted_object_count > 0 or aborted_upload_count > 0
     ):
@@ -128,7 +138,7 @@ def main() -> int:
     write_json(output_dir / 'seaweed_s3_cleanup.json', report)
 
     guard_status = str(report.get('guard_status') or '').strip().lower()
-    final_status = 'SUCCESS' if guard_status == 'ok' else 'BLOCKED_ENV'
+    final_status = 'SUCCESS' if guard_status in {'ok', 'disabled'} else 'BLOCKED_ENV'
     decision = 'PASS' if final_status == 'SUCCESS' else 'FAIL'
 
     write_env_file(
@@ -145,6 +155,12 @@ def main() -> int:
             'SEAWEED_CLEANUP_OBJECT_COUNT_BEFORE': report.get('object_count_before'),
             'SEAWEED_CLEANUP_DELETED_OBJECT_COUNT': report.get('deleted_object_count'),
             'SEAWEED_CLEANUP_ABORTED_MULTIPART_UPLOAD_COUNT': report.get('aborted_multipart_upload_count'),
+            'SEAWEED_CLEANUP_EMPTY_VOLUME_PRUNE_STATUS': report.get('empty_volume_prune_status'),
+            'SEAWEED_CLEANUP_EMPTY_VOLUME_COLLECTION': report.get('empty_volume_collection'),
+            'SEAWEED_CLEANUP_EMPTY_VOLUME_CANDIDATE_COUNT': report.get('empty_volume_candidate_count'),
+            'SEAWEED_CLEANUP_EMPTY_VOLUME_DELETED_COUNT': report.get('empty_volume_deleted_count'),
+            'SEAWEED_CLEANUP_EMPTY_VOLUME_REMAINING_COUNT': report.get('empty_volume_remaining_candidate_count'),
+            'SEAWEED_CLEANUP_EMPTY_VOLUME_DELETE_ERROR_COUNT': report.get('empty_volume_delete_error_count'),
             'SEAWEED_CLEANUP_VOLUME_FREE_BYTES_BEFORE': report.get('volume_free_bytes_before'),
             'SEAWEED_CLEANUP_VOLUME_FREE_BYTES_AFTER': report.get('volume_free_bytes_after'),
             'SEAWEED_CLEANUP_VOLUME_FREE_BYTES_RECLAIMED': report.get('volume_free_bytes_reclaimed'),

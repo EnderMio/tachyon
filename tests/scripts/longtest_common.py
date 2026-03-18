@@ -326,6 +326,7 @@ DEFAULT_TACHYON_TEST_OBJECT_PREFIXES = (
 DEFAULT_SEAWEED_VACUUM_THRESHOLDS = (0.95, 0.90, 0.80, 0.70, 0.50, 0.40, 0.30, 0.20, 0.10, 0.00)
 DEFAULT_SEAWEED_VACUUM_POLL_ITERATIONS = 6
 DEFAULT_SEAWEED_VACUUM_POLL_INTERVAL_SEC = 10
+DEFAULT_SEAWEED_EMPTY_VOLUME_DELETE_TIMEOUT_SEC = 20
 DEFAULT_SEAWEED_MASTER_URL_CANDIDATES = (
     'http://host.docker.internal:9333',
     'http://127.0.0.1:9333',
@@ -343,8 +344,9 @@ def stat_path_free_bytes(path: Optional[pathlib.Path]) -> Optional[int]:
 
 
 def tachyon_test_object_prefixes(extra_prefixes: Optional[Sequence[str]] = None) -> List[str]:
-    merged = list(DEFAULT_TACHYON_TEST_OBJECT_PREFIXES)
-    for prefix in extra_prefixes or ():
+    merged: List[str] = [str(prefix) for prefix in DEFAULT_TACHYON_TEST_OBJECT_PREFIXES]
+    for raw_prefix in extra_prefixes or ():
+        prefix = str(raw_prefix)
         if prefix and prefix not in merged:
             merged.append(prefix)
     return merged
@@ -357,10 +359,12 @@ def detect_seaweed_volume_dir(repo_root: pathlib.Path, env: Optional[Dict[str, s
         raw = str(base_env.get(key, '') or '').strip()
         if raw:
             candidates.append(pathlib.Path(raw).expanduser())
-    candidates.extend([
-        repo_root.parent / '.seaweed-extra-volume',
-        repo_root.parent / '.seaweed-volume',
-    ])
+    search_roots = [repo_root, *repo_root.parents]
+    for root in search_roots:
+        candidates.extend([
+            root / '.seaweed-extra-volume',
+            root / '.seaweed-volume',
+        ])
     seen: set[str] = set()
     for candidate in candidates:
         try:
@@ -425,6 +429,380 @@ def detect_seaweed_master_url(env: Dict[str, str]) -> Optional[str]:
         if payload:
             return candidate
     return None
+
+
+def _env_flag_enabled(env: Dict[str, str], keys: Sequence[str], *, default: bool = False) -> bool:
+    for key in keys:
+        raw = str(env.get(key, '') or '').strip().lower()
+        if not raw:
+            continue
+        return raw in {'1', 'true', 'yes', 'on'}
+    return default
+
+
+def _protobuf_encode_varint(value: int) -> bytes:
+    number = int(value)
+    if number < 0:
+        raise ValueError('protobuf varint only supports non-negative integers here')
+    encoded = bytearray()
+    while True:
+        chunk = number & 0x7F
+        number >>= 7
+        if number:
+            encoded.append(chunk | 0x80)
+        else:
+            encoded.append(chunk)
+            return bytes(encoded)
+
+
+def build_seaweed_volume_delete_frame(volume_id: int, *, only_empty: bool = True) -> bytes:
+    payload = bytearray()
+    payload.append(0x08)
+    payload.extend(_protobuf_encode_varint(volume_id))
+    if only_empty:
+        payload.extend(b'\x10\x01')
+    return bytes([0]) + len(payload).to_bytes(4, 'big') + bytes(payload)
+
+
+def _iter_seaweed_volume_entries(volume_status_payload: Dict[str, Any]) -> Iterable[tuple[str, Dict[str, Any]]]:
+    volumes = volume_status_payload.get('Volumes', {})
+    data_centers = volumes.get('DataCenters', {}) if isinstance(volumes, dict) else {}
+    for data_center in data_centers.values():
+        if not isinstance(data_center, dict):
+            continue
+        for rack in data_center.values():
+            if not isinstance(rack, dict):
+                continue
+            for server_url, entries in rack.items():
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        yield str(server_url), entry
+
+
+def _parse_seaweed_server_endpoint(server_url: str) -> tuple[str, Optional[int], str]:
+    raw = str(server_url or '').strip()
+    if not raw:
+        return '', None, ''
+    parsed = urllib.parse.urlsplit(raw if '://' in raw else f'//{raw}')
+    host = parsed.hostname or ''
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    authority = parsed.netloc or parsed.path or raw
+    return host, port, authority
+
+
+def _lookup_seaweed_volume_grpc_location(master_url: str,
+                                         volume_id: int,
+                                         *,
+                                         preferred_server_url: str = '',
+                                         request_timeout: int = 10) -> tuple[str, int]:
+    lookup_payload = _http_get_json(f'{master_url}/dir/lookup?volumeId={volume_id}', timeout=request_timeout)
+    locations = lookup_payload.get('locations') if isinstance(lookup_payload, dict) else None
+    if not isinstance(locations, list) or not locations:
+        raise RuntimeError(f'lookup returned no locations for volume_id={volume_id}')
+    preferred_host, preferred_port, preferred_authority = _parse_seaweed_server_endpoint(preferred_server_url)
+    location: Dict[str, Any] = {}
+    fallback_location: Dict[str, Any] = {}
+    selected_server_url = ''
+    fallback_server_url = ''
+    for candidate in locations:
+        if not isinstance(candidate, dict):
+            continue
+        grpc_port = parse_optional_int(candidate.get('grpcPort'))
+        candidate_urls = [
+            str(candidate.get('url', '') or '').strip(),
+            str(candidate.get('publicUrl', '') or '').strip(),
+        ]
+        resolved_server_url = next((value for value in candidate_urls if value), '')
+        if not resolved_server_url or grpc_port is None or grpc_port <= 0:
+            continue
+        if not fallback_location:
+            fallback_location = candidate
+            fallback_server_url = resolved_server_url
+        for candidate_url in candidate_urls:
+            if not candidate_url:
+                continue
+            candidate_host, candidate_port, candidate_authority = _parse_seaweed_server_endpoint(candidate_url)
+            if preferred_authority and candidate_authority == preferred_authority:
+                location = candidate
+                selected_server_url = candidate_url
+                break
+            if preferred_host and candidate_host == preferred_host and preferred_port == candidate_port:
+                location = candidate
+                selected_server_url = candidate_url
+                break
+        if location:
+            break
+    if not location:
+        location = fallback_location
+        selected_server_url = fallback_server_url
+    grpc_port = parse_optional_int(location.get('grpcPort'))
+    server_url = selected_server_url or str(location.get('url', '') or location.get('publicUrl', '') or '').strip()
+    if not server_url:
+        raise RuntimeError(f'lookup returned empty server url for volume_id={volume_id}')
+    if grpc_port is None or grpc_port <= 0:
+        raise RuntimeError(f'lookup returned invalid grpc port for volume_id={volume_id}')
+    return server_url, grpc_port
+
+
+def collect_empty_seaweed_volumes(master_url: str,
+                                  collection: str,
+                                  *,
+                                  request_timeout: int = 10) -> List[Dict[str, Any]]:
+    normalized_collection = str(collection or '').strip()
+    if not master_url or not normalized_collection:
+        return []
+
+    volume_status_payload = _http_get_json(f'{master_url}/vol/status?pretty=y', timeout=request_timeout)
+    candidates: List[Dict[str, Any]] = []
+    for server_url, entry in _iter_seaweed_volume_entries(volume_status_payload):
+        if str(entry.get('Collection', '') or '').strip() != normalized_collection:
+            continue
+        if int(entry.get('FileCount', 0) or 0) != 0:
+            continue
+        volume_id = parse_optional_int(entry.get('Id'))
+        if volume_id is None:
+            continue
+        lookup_server_url, grpc_port = _lookup_seaweed_volume_grpc_location(
+            master_url,
+            volume_id,
+            preferred_server_url=server_url,
+            request_timeout=request_timeout,
+        )
+        candidates.append(
+            {
+                'volume_id': volume_id,
+                'collection': normalized_collection,
+                'server_url': lookup_server_url or server_url,
+                'grpc_port': grpc_port,
+                'file_count': int(entry.get('FileCount', 0) or 0),
+                'delete_count': int(entry.get('DeleteCount', 0) or 0),
+                'deleted_byte_count': int(entry.get('DeletedByteCount', 0) or 0),
+                'size': int(entry.get('Size', 0) or 0),
+            }
+        )
+    candidates.sort(key=lambda candidate: int(candidate.get('volume_id', 0) or 0))
+    return candidates
+
+
+def _parse_grpc_headers(header_text: str) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    for raw_line in header_text.splitlines():
+        line = raw_line.strip()
+        if not line or ':' not in line or line.startswith('HTTP/'):
+            continue
+        key, value = line.split(':', 1)
+        parsed[key.strip().lower()] = value.strip()
+    return parsed
+
+
+def detect_seaweed_volume_delete_curl_args() -> Optional[List[str]]:
+    curl_path = shutil.which('curl')
+    if curl_path is None:
+        return None
+
+    try:
+        proc = subprocess.run(
+            [curl_path, '--help', 'all'],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ['--http2-prior-knowledge']
+
+    help_text = f'{proc.stdout}\n{proc.stderr}'
+    if '--http2-prior-knowledge' in help_text:
+        return ['--http2-prior-knowledge']
+    if '--http2' in help_text:
+        return ['--http2']
+    return []
+
+
+def delete_empty_seaweed_volume_over_grpc_http(repo_root: pathlib.Path,
+                                               grpc_host: str,
+                                               grpc_port: int,
+                                               volume_id: int,
+                                               *,
+                                               timeout_sec: int = DEFAULT_SEAWEED_EMPTY_VOLUME_DELETE_TIMEOUT_SEC) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        'volume_id': int(volume_id),
+        'grpc_host': str(grpc_host),
+        'grpc_port': int(grpc_port),
+        'ok': 0,
+        'grpc_status': '',
+        'grpc_message': '',
+        'error': '',
+    }
+    curl_args = detect_seaweed_volume_delete_curl_args()
+    if curl_args is None:
+        result['error'] = 'curl_missing'
+        return result
+    if not curl_args:
+        result['error'] = 'curl_http2_unsupported'
+        return result
+
+    frame = build_seaweed_volume_delete_frame(volume_id, only_empty=True)
+    fd_payload, payload_path_raw = tempfile.mkstemp(prefix='tachyon-seaweed-volume-delete-', suffix='.bin')
+    fd_headers, headers_path_raw = tempfile.mkstemp(prefix='tachyon-seaweed-volume-delete-', suffix='.headers')
+    fd_body, body_path_raw = tempfile.mkstemp(prefix='tachyon-seaweed-volume-delete-', suffix='.body')
+    payload_path = pathlib.Path(payload_path_raw)
+    headers_path = pathlib.Path(headers_path_raw)
+    body_path = pathlib.Path(body_path_raw)
+    os.close(fd_payload)
+    os.close(fd_headers)
+    os.close(fd_body)
+    try:
+        payload_path.write_bytes(frame)
+        endpoint = f'http://{grpc_host}:{int(grpc_port)}/volume_server_pb.VolumeServer/VolumeDelete'
+        proc = subprocess.run(
+            [
+                'curl',
+                *curl_args,
+                '-sS',
+                '-D', str(headers_path),
+                '-H', 'content-type: application/grpc',
+                '-H', 'te: trailers',
+                '--data-binary', f'@{payload_path}',
+                endpoint,
+                '-o', str(body_path),
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        header_text = headers_path.read_text(encoding='utf-8', errors='replace')
+        parsed_headers = _parse_grpc_headers(header_text)
+        result['grpc_status'] = str(parsed_headers.get('grpc-status', '') or '')
+        result['grpc_message'] = str(parsed_headers.get('grpc-message', '') or '')
+        if proc.returncode != 0:
+            result['error'] = (proc.stderr or proc.stdout or '').strip() or f'curl_rc_{proc.returncode}'
+            return result
+        if result['grpc_status'] != '0':
+            result['error'] = result['grpc_message'] or f'grpc_status_{result["grpc_status"] or "unknown"}'
+            return result
+        result['ok'] = 1
+        return result
+    except subprocess.TimeoutExpired:
+        result['error'] = f'timeout_after_{timeout_sec}s'
+        return result
+    except OSError as exc:
+        result['error'] = repr(exc)
+        return result
+    finally:
+        for path in (payload_path, headers_path, body_path):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def maybe_prune_empty_seaweed_volumes(
+    *,
+    repo_root: pathlib.Path,
+    env: Dict[str, str],
+    floor_bytes: int,
+    volume_dir: Optional[pathlib.Path],
+    free_before_prune: Optional[int],
+) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        'empty_volume_prune_status': 'not_run',
+        'empty_volume_master_url': '',
+        'empty_volume_collection': '',
+        'empty_volume_candidate_count': 0,
+        'empty_volume_candidate_ids': [],
+        'empty_volume_remaining_candidate_count': 0,
+        'empty_volume_remaining_candidate_ids': [],
+        'empty_volume_delete_attempted_count': 0,
+        'empty_volume_deleted_count': 0,
+        'empty_volume_delete_error_count': 0,
+        'empty_volume_delete_errors': [],
+        'empty_volume_free_bytes_before': free_before_prune,
+        'empty_volume_free_bytes_after': free_before_prune,
+        'empty_volume_error_detail': '',
+    }
+    if volume_dir is None or floor_bytes <= 0 or free_before_prune is None or free_before_prune >= floor_bytes:
+        return result
+    if not _env_flag_enabled(
+        env,
+        ('LONGTEST_SEAWEED_PRUNE_EMPTY_VOLUMES', 'TACHYON_SEAWEED_PRUNE_EMPTY_VOLUMES'),
+        default=True,
+    ):
+        result['empty_volume_prune_status'] = 'disabled'
+        return result
+
+    collection = str(
+        env.get('LONGTEST_SEAWEED_EMPTY_VOLUME_COLLECTION', '')
+        or env.get('TACHYON_SEAWEED_EMPTY_VOLUME_COLLECTION', '')
+        or env.get('S3_BUCKET', '')
+        or ''
+    ).strip()
+    master_url = detect_seaweed_master_url(env)
+    result['empty_volume_master_url'] = master_url or ''
+    result['empty_volume_collection'] = collection
+    if not master_url:
+        result['empty_volume_prune_status'] = 'error'
+        result['empty_volume_error_detail'] = 'master_unreachable'
+        return result
+    if not collection:
+        result['empty_volume_prune_status'] = 'error'
+        result['empty_volume_error_detail'] = 'collection_missing'
+        return result
+
+    request_timeout = parse_optional_int(env.get('LONGTEST_SEAWEED_EMPTY_VOLUME_DELETE_TIMEOUT_SEC'))
+    if request_timeout is None or request_timeout <= 0:
+        request_timeout = DEFAULT_SEAWEED_EMPTY_VOLUME_DELETE_TIMEOUT_SEC
+    try:
+        candidates = collect_empty_seaweed_volumes(master_url, collection, request_timeout=request_timeout)
+    except Exception as exc:  # noqa: BLE001
+        result['empty_volume_prune_status'] = 'error'
+        result['empty_volume_error_detail'] = repr(exc)
+        return result
+
+    result['empty_volume_candidate_count'] = len(candidates)
+    result['empty_volume_candidate_ids'] = [candidate['volume_id'] for candidate in candidates]
+    if not candidates:
+        result['empty_volume_prune_status'] = 'ok'
+        return result
+
+    for candidate in candidates:
+        delete_result = delete_empty_seaweed_volume_over_grpc_http(
+            repo_root,
+            _parse_seaweed_server_endpoint(str(candidate.get('server_url', '') or ''))[0],
+            int(candidate.get('grpc_port', 0) or 0),
+            int(candidate.get('volume_id', 0) or 0),
+            timeout_sec=request_timeout,
+        )
+        result['empty_volume_delete_attempted_count'] = int(result['empty_volume_delete_attempted_count']) + 1
+        if int(delete_result.get('ok', 0) or 0) != 0:
+            result['empty_volume_deleted_count'] = int(result['empty_volume_deleted_count']) + 1
+        else:
+            result['empty_volume_delete_error_count'] = int(result['empty_volume_delete_error_count']) + 1
+            result['empty_volume_delete_errors'].append(delete_result)
+
+    try:
+        remaining_candidates = collect_empty_seaweed_volumes(master_url, collection, request_timeout=request_timeout)
+    except Exception as exc:  # noqa: BLE001
+        result['empty_volume_prune_status'] = 'error'
+        result['empty_volume_error_detail'] = repr(exc)
+        result['empty_volume_free_bytes_after'] = stat_path_free_bytes(volume_dir)
+        return result
+
+    result['empty_volume_remaining_candidate_count'] = len(remaining_candidates)
+    result['empty_volume_remaining_candidate_ids'] = [candidate['volume_id'] for candidate in remaining_candidates]
+    result['empty_volume_free_bytes_after'] = stat_path_free_bytes(volume_dir)
+    result['empty_volume_prune_status'] = 'ok' if (
+        int(result['empty_volume_delete_error_count']) == 0 and
+        int(result['empty_volume_remaining_candidate_count']) == 0
+    ) else 'error'
+    return result
 
 
 def maybe_vacuum_seaweed_volumes(
@@ -728,6 +1106,20 @@ def run_longtest_s3_capacity_guard(
         'vacuum_last_error': '',
         'vacuum_free_bytes_before': free_before,
         'vacuum_free_bytes_after': free_before,
+        'empty_volume_prune_status': 'not_run',
+        'empty_volume_master_url': '',
+        'empty_volume_collection': '',
+        'empty_volume_candidate_count': 0,
+        'empty_volume_candidate_ids': [],
+        'empty_volume_remaining_candidate_count': 0,
+        'empty_volume_remaining_candidate_ids': [],
+        'empty_volume_delete_attempted_count': 0,
+        'empty_volume_deleted_count': 0,
+        'empty_volume_delete_error_count': 0,
+        'empty_volume_delete_errors': [],
+        'empty_volume_error_detail': '',
+        'empty_volume_free_bytes_before': free_before,
+        'empty_volume_free_bytes_after': free_before,
     }
     if str(base_env.get('LONGTEST_SEAWEED_GUARD_DISABLE', '') or '').strip().lower() in {'1', 'true', 'yes'}:
         report['guard_status'] = 'disabled'
@@ -810,6 +1202,22 @@ def run_longtest_s3_capacity_guard(
         return report
     free_after = stat_path_free_bytes(volume_dir)
     report['volume_free_bytes_after'] = free_after
+    if free_after is not None and free_after < floor_bytes:
+        empty_volume_report = maybe_prune_empty_seaweed_volumes(
+            repo_root=repo_root,
+            env=base_env,
+            floor_bytes=floor_bytes,
+            volume_dir=volume_dir,
+            free_before_prune=free_after,
+        )
+        report.update(empty_volume_report)
+        free_after = empty_volume_report.get('empty_volume_free_bytes_after')
+        report['volume_free_bytes_after'] = free_after
+        if report.get('empty_volume_prune_status') == 'error':
+            report['guard_status'] = 'blocked'
+            report['blocked_reason'] = 'empty_volume_prune_incomplete'
+            write_json(report_path, report)
+            return report
     if free_after is not None and free_after < floor_bytes:
         vacuum_report = maybe_vacuum_seaweed_volumes(
             env=base_env,
