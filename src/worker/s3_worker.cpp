@@ -63,6 +63,7 @@
 #include "core/sync_barrier_recovery.hpp"
 #include "core/per_file_lock_tuning.hpp"
 #include "core/backpressure.hpp"
+#include "worker/remote_base_fetch_guard.hpp"
 
 class BackgroundFlushPool;
 
@@ -869,6 +870,58 @@ struct BenchQ3UploadCounters {
     int retries_triggered = 0;
 };
 
+enum class FinalizeFailureClass : uint8_t {
+    NONE = 0,
+    REMOTE_BASE_PROBE = 1,
+    GENERAL = 2,
+};
+
+const char* finalize_failure_class_to_cstr(FinalizeFailureClass failure_class) {
+    switch (failure_class) {
+        case FinalizeFailureClass::NONE:
+            return "NA";
+        case FinalizeFailureClass::REMOTE_BASE_PROBE:
+            return "remote_base_probe";
+        case FinalizeFailureClass::GENERAL:
+            return "general";
+    }
+    return "unknown";
+}
+
+struct FinalizeFailureInfo {
+    FinalizeFailureClass failure_class = FinalizeFailureClass::NONE;
+    bool retryable = false;
+    uint32_t part_number = 0;
+    uint64_t part_offset = 0;
+    uint64_t part_size = 0;
+    int http_code = 0;
+    std::string detail;
+
+    bool has_failure() const {
+        return failure_class != FinalizeFailureClass::NONE;
+    }
+};
+
+void set_finalize_failure_info(FinalizeFailureInfo* failure_info,
+                               FinalizeFailureClass failure_class,
+                               bool retryable,
+                               const std::string& detail,
+                               uint32_t part_number = 0,
+                               uint64_t part_offset = 0,
+                               uint64_t part_size = 0,
+                               int http_code = 0) {
+    if (!failure_info) {
+        return;
+    }
+    failure_info->failure_class = failure_class;
+    failure_info->retryable = retryable;
+    failure_info->part_number = part_number;
+    failure_info->part_offset = part_offset;
+    failure_info->part_size = part_size;
+    failure_info->http_code = http_code;
+    failure_info->detail = detail;
+}
+
 struct BenchQ3MechanismSnapshot {
     uint64_t multipart_part_size_bytes = 0;
     uint64_t upload_parallelism = 0;
@@ -1116,8 +1169,10 @@ struct MPUState {
     uint32_t pending_parts = 0;
     std::atomic<bool> base_object_ready{false};
     bool base_object_probe_attempted = false;
+    bool remote_base_reprobe_required = false;
     bool failed = false;
     std::string error_message;
+    FinalizeFailureInfo last_failure_info;
     std::vector<Aws::String> etags_by_part;
     std::vector<bool> committed_parts;
     std::vector<bool> inflight_parts;
@@ -1127,6 +1182,11 @@ struct MPUState {
     BenchQ3UploadCounters bench_q3;
     std::mutex mutex;
     std::condition_variable cv;
+};
+
+enum class MPUPartFailureDisposition : uint8_t {
+    STICKY_FATAL = 0,
+    RETRYABLE_ATTEMPT = 1,
 };
 
 struct BenchQ3UploadSnapshot {
@@ -1146,6 +1206,19 @@ BenchQ3UploadSnapshot snapshot_bench_q3_upload(const std::shared_ptr<MPUState>& 
     snapshot.counters = state->bench_q3;
     snapshot.upload_bytes = state->successful_upload_bytes;
     return snapshot;
+}
+
+FinalizeFailureInfo snapshot_mpu_state_failure_info(const std::shared_ptr<MPUState>& state) {
+    if (!state) {
+        return FinalizeFailureInfo{};
+    }
+
+    std::lock_guard<std::mutex> guard(state->mutex);
+    return state->last_failure_info;
+}
+
+bool should_persist_finalize_failure_info(const FinalizeFailureInfo& failure_info) {
+    return failure_info.failure_class == FinalizeFailureClass::REMOTE_BASE_PROBE;
 }
 
 struct DirtyPageCommitInfo {
@@ -2704,13 +2777,18 @@ bool collect_pinned_pages_for_range(SharedMemoryManager& shm,
     return true;
 }
 
+bool s3_request_error_is_retryable(int http_code,
+                                   const std::string& exception_name,
+                                   const std::string& error_message);
+
 bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
                                     const std::string& bucket_name,
                                     const Aws::String& key_name,
                                     uint64_t range_start,
                                     size_t range_len,
                                     char* dst,
-                                    std::string* err_msg) {
+                                    std::string* err_msg,
+                                    FinalizeFailureInfo* out_failure = nullptr) {
     if (range_len == 0) {
         return true;
     }
@@ -2733,7 +2811,20 @@ bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
 
     const auto outcome = s3_client.GetObject(request);
     if (!outcome.IsSuccess()) {
-        if (err_msg) *err_msg = "GetObject failed: " + outcome.GetError().GetMessage();
+        const auto& error = outcome.GetError();
+        const int http_code = static_cast<int>(error.GetResponseCode());
+        const std::string error_message = error.GetMessage();
+        const std::string exception_name = error.GetExceptionName();
+        if (err_msg) *err_msg = "GetObject failed: " + error_message;
+        set_finalize_failure_info(
+            out_failure,
+            FinalizeFailureClass::REMOTE_BASE_PROBE,
+            tachyon::worker::remote_base_fetch_should_retry(http_code, exception_name, error_message),
+            err_msg ? *err_msg : "GetObject failed",
+            0,
+            range_start,
+            range_len,
+            http_code);
         return false;
     }
 
@@ -2746,6 +2837,14 @@ bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
             oss << "short GetObject read: expected=" << range_len << " actual=" << bytes_read;
             *err_msg = oss.str();
         }
+        set_finalize_failure_info(
+            out_failure,
+            FinalizeFailureClass::REMOTE_BASE_PROBE,
+            false,
+            err_msg ? *err_msg : "short GetObject read",
+            0,
+            range_start,
+            range_len);
         return false;
     }
     g_bench_q3_range_get_bytes.fetch_add(static_cast<uint64_t>(bytes_read), std::memory_order_acq_rel);
@@ -2762,9 +2861,11 @@ bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
                                 uint64_t range_start,
                                 uint64_t part_size,
                                 uint64_t remote_base_object_size,
+                                bool require_remote_baseline_when_gap,
                                 std::vector<PinnedPageSnapshot>& out_pinned_pages,
                                 std::vector<ScatterGatherSegment>& out_segments,
-                                std::string* err_msg) {
+                                std::string* err_msg,
+                                FinalizeFailureInfo* out_failure = nullptr) {
     if (part_size == 0) {
         if (err_msg) *err_msg = "part size is zero";
         return false;
@@ -2844,6 +2945,22 @@ bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
         (remote_base_object_size > range_start)
             ? std::min<uint64_t>(part_size, remote_base_object_size - range_start)
             : 0;
+    if (require_remote_baseline_when_gap && baseline_len == 0) {
+        if (err_msg) {
+            *err_msg = "remote base object is not ready for gap-backed MPU part";
+        }
+        set_finalize_failure_info(
+            out_failure,
+            FinalizeFailureClass::REMOTE_BASE_PROBE,
+            true,
+            err_msg ? *err_msg : "remote base object is not ready for gap-backed MPU part",
+            0,
+            range_start,
+            part_size);
+        release_pinned_pages(shm, sb, out_pinned_pages);
+        out_pinned_pages.clear();
+        return false;
+    }
     if (baseline_len > 0 && !fetch_object_range_into_buffer(
             s3_client,
             bucket_name,
@@ -2851,7 +2968,8 @@ bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
             range_start,
             static_cast<size_t>(baseline_len),
             merged_buffer->data(),
-            err_msg)) {
+            err_msg,
+            out_failure)) {
         if (!has_gap) {
             out_segments.reserve(out_pinned_pages.size());
             for (const auto& snap : out_pinned_pages) {
@@ -3012,6 +3130,10 @@ bool load_materialized_base_object_size(const FileMeta* meta, uint64_t* out_file
     return true;
 }
 
+bool s3_request_error_is_retryable(int http_code,
+                                   const std::string& exception_name,
+                                   const std::string& error_message);
+
 bool probe_remote_base_object_ready(Aws::S3::S3Client& s3_client,
                                     const std::string& bucket_name,
                                     const Aws::String& key_name,
@@ -3019,7 +3141,8 @@ bool probe_remote_base_object_ready(Aws::S3::S3Client& s3_client,
                                     const char* reason_tag,
                                     bool* out_ready,
                                     uint64_t* out_size,
-                                    std::string* err_msg) {
+                                    std::string* err_msg,
+                                    FinalizeFailureInfo* out_failure = nullptr) {
     if (!state || !out_ready) {
         if (err_msg) *err_msg = "invalid args for remote base-object probe";
         return false;
@@ -3027,14 +3150,32 @@ bool probe_remote_base_object_ready(Aws::S3::S3Client& s3_client,
 
     {
         std::lock_guard<std::mutex> guard(state->mutex);
-        if (state->base_object_ready.load(std::memory_order_acquire)) {
+        const bool base_object_ready = state->base_object_ready.load(std::memory_order_acquire);
+        if (tachyon::worker::remote_base_probe_cache_can_short_circuit(
+                base_object_ready,
+                state->base_object_probe_attempted,
+                state->remote_base_reprobe_required)) {
+            *out_ready = true;
+            if (!base_object_ready) {
+                *out_ready = false;
+                if (out_size) {
+                    *out_size = 0;
+                }
+                return true;
+            }
+            if (out_size) {
+                *out_size = state->base_object_size;
+            }
+            return true;
+        }
+        if (base_object_ready) {
             *out_ready = true;
             if (out_size) {
                 *out_size = state->base_object_size;
             }
             return true;
         }
-        if (state->base_object_probe_attempted) {
+        if (state->base_object_probe_attempted && !state->remote_base_reprobe_required) {
             *out_ready = false;
             if (out_size) {
                 *out_size = 0;
@@ -3049,12 +3190,18 @@ bool probe_remote_base_object_ready(Aws::S3::S3Client& s3_client,
 
     if (!verify_network_call_outside_allocator_lock(reason_tag, "HeadObject")) {
         if (err_msg) *err_msg = "HeadObject blocked by allocator_lock guard";
+        set_finalize_failure_info(
+            out_failure,
+            FinalizeFailureClass::REMOTE_BASE_PROBE,
+            false,
+            "HeadObject blocked by allocator_lock guard");
         return false;
     }
 
     const auto head_outcome = s3_client.HeadObject(head_req);
     bool remote_ready = false;
     uint64_t remote_size = 0;
+    bool remote_base_reprobe_required = false;
     if (head_outcome.IsSuccess()) {
         remote_size = static_cast<uint64_t>(head_outcome.GetResult().GetContentLength());
         remote_ready = remote_size > 0;
@@ -3064,17 +3211,32 @@ bool probe_remote_base_object_ready(Aws::S3::S3Client& s3_client,
             if (err_msg) {
                 *err_msg = "HeadObject failed: " + head_outcome.GetError().GetMessage();
             }
+            set_finalize_failure_info(
+                out_failure,
+                FinalizeFailureClass::REMOTE_BASE_PROBE,
+                tachyon::worker::remote_base_fetch_should_retry(
+                    static_cast<int>(response_code),
+                    head_outcome.GetError().GetExceptionName(),
+                    head_outcome.GetError().GetMessage()),
+                err_msg ? *err_msg : "HeadObject failed",
+                0,
+                0,
+                0,
+                static_cast<int>(response_code));
             return false;
         }
+        remote_base_reprobe_required = tachyon::worker::remote_base_probe_miss_requires_reprobe(
+            static_cast<int>(response_code),
+            head_outcome.GetError().GetExceptionName(),
+            head_outcome.GetError().GetMessage());
     }
 
     {
         std::lock_guard<std::mutex> guard(state->mutex);
         state->base_object_probe_attempted = true;
+        state->remote_base_reprobe_required = remote_base_reprobe_required;
         state->base_object_size = remote_ready ? remote_size : 0;
-        if (remote_ready) {
-            state->base_object_ready.store(true, std::memory_order_release);
-        }
+        state->base_object_ready.store(remote_ready, std::memory_order_release);
     }
     *out_ready = remote_ready;
     if (out_size) {
@@ -3092,7 +3254,8 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
                              const char* reason_tag,
                              BenchQ3UploadCounters* bench_q3_counters,
                              std::shared_ptr<MPUState>* out_state,
-                             std::string* err_msg) {
+                             std::string* err_msg,
+                             FinalizeFailureInfo* out_failure = nullptr) {
     if (!meta || !out_state) {
         if (err_msg) *err_msg = "invalid args for ensure_active_mpu_state";
         return false;
@@ -3114,7 +3277,8 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
                     reason_tag,
                     &remote_ready,
                     &remote_size,
-                    &probe_err)) {
+                    &probe_err,
+                    out_failure)) {
                 if (err_msg) *err_msg = probe_err;
                 return false;
             }
@@ -3148,6 +3312,11 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
         if (err_msg) {
             *err_msg = "CreateMultipartUpload blocked by allocator_lock guard";
         }
+        set_finalize_failure_info(
+            out_failure,
+            FinalizeFailureClass::GENERAL,
+            false,
+            err_msg ? *err_msg : "CreateMultipartUpload blocked by allocator_lock guard");
         return false;
     }
 
@@ -3161,6 +3330,18 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
         if (err_msg) {
             *err_msg = "CreateMultipartUpload failed: " + create_outcome.GetError().GetMessage();
         }
+        set_finalize_failure_info(
+            out_failure,
+            FinalizeFailureClass::GENERAL,
+            s3_request_error_is_retryable(
+                static_cast<int>(create_outcome.GetError().GetResponseCode()),
+                create_outcome.GetError().GetExceptionName(),
+                create_outcome.GetError().GetMessage()),
+            err_msg ? *err_msg : "CreateMultipartUpload failed",
+            0,
+            0,
+            0,
+            static_cast<int>(create_outcome.GetError().GetResponseCode()));
         return false;
     }
 
@@ -3193,7 +3374,8 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
                 reason_tag,
                 &remote_ready,
                 &remote_size,
-                &probe_err)) {
+                &probe_err,
+                out_failure)) {
             if (err_msg) *err_msg = probe_err;
             return false;
         }
@@ -3467,7 +3649,8 @@ void finish_mpu_part_task(const std::shared_ptr<MPUState>& state,
                           const Aws::String& etag,
                           uint64_t uploaded_part_size,
                           const std::string& error_message,
-                          bool fatal_error);
+                          MPUPartFailureDisposition failure_disposition,
+                          const FinalizeFailureInfo* failure_info = nullptr);
 void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
                             SharedMemoryManager& shm,
                             const SuperBlock* sb,
@@ -3801,8 +3984,17 @@ bool upload_missing_finalize_part_from_resident(Aws::S3::S3Client& s3_client,
                                                 uint32_t part_number,
                                                 uint64_t part_offset,
                                                 uint64_t part_size,
-                                                std::string* err_msg) {
+                                                std::string* err_msg,
+                                                FinalizeFailureInfo* failure_info) {
     if (!reserve_sync_finalize_part_task(state, part_number, err_msg)) {
+        set_finalize_failure_info(
+            failure_info,
+            FinalizeFailureClass::GENERAL,
+            false,
+            err_msg ? *err_msg : "failed to reserve finalize resident-upload task",
+            part_number,
+            part_offset,
+            part_size);
         return false;
     }
 
@@ -3815,7 +4007,61 @@ bool upload_missing_finalize_part_from_resident(Aws::S3::S3Client& s3_client,
     task.part_offset = part_offset;
     task.part_size = part_size;
     handle_mpu_upload_part(s3_client, shm, sb, bucket_name, task);
-    return wait_for_all_mpu_parts(state, err_msg);
+    if (!wait_for_all_mpu_parts(state, err_msg)) {
+        FinalizeFailureInfo resident_failure = snapshot_mpu_state_failure_info(state);
+        if (resident_failure.has_failure()) {
+            resident_failure.failure_class = FinalizeFailureClass::GENERAL;
+            resident_failure.part_number = part_number;
+            resident_failure.part_offset = part_offset;
+            resident_failure.part_size = part_size;
+            if (failure_info) {
+                *failure_info = resident_failure;
+            }
+        } else {
+            set_finalize_failure_info(
+                failure_info,
+                FinalizeFailureClass::GENERAL,
+                false,
+                err_msg ? *err_msg : "resident finalize upload failed",
+                part_number,
+                part_offset,
+                part_size);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool s3_request_error_is_retryable(int http_code,
+                                   const std::string& exception_name,
+                                   const std::string& error_message) {
+    if (http_code == 408 || http_code == 429 ||
+        http_code == 500 || http_code == 502 ||
+        http_code == 503 || http_code == 504) {
+        return true;
+    }
+
+    const std::string combined =
+        tachyon::worker::remote_base_fetch_guard_lowercase_copy(exception_name + " " + error_message);
+    return combined.find("timeout") != std::string::npos ||
+           combined.find("throttl") != std::string::npos ||
+           combined.find("slowdown") != std::string::npos ||
+           combined.find("internal error") != std::string::npos ||
+           combined.find("temporar") != std::string::npos ||
+           combined.find("service unavailable") != std::string::npos;
+}
+
+bool upload_part_copy_error_is_retryable(int http_code,
+                                         const std::string& exception_name,
+                                         const std::string& error_message) {
+    return s3_request_error_is_retryable(http_code, exception_name, error_message);
+}
+
+bool finalize_errno_is_retryable(int error_code) {
+    return error_code == EAGAIN ||
+           error_code == EBUSY ||
+           error_code == EINTR ||
+           error_code == ETIMEDOUT;
 }
 
 bool upload_missing_finalize_part_from_remote_copy(Aws::S3::S3Client& s3_client,
@@ -3825,8 +4071,26 @@ bool upload_missing_finalize_part_from_remote_copy(Aws::S3::S3Client& s3_client,
                                                    uint64_t part_offset,
                                                    uint64_t part_size,
                                                    const char* reason_tag,
-                                                   std::string* err_msg) {
+                                                   std::string* err_msg,
+                                                   FinalizeFailureInfo* failure_info) {
+    set_finalize_failure_info(
+        failure_info,
+        FinalizeFailureClass::GENERAL,
+        false,
+        std::string(),
+        part_number,
+        part_offset,
+        part_size);
+
     if (!reserve_sync_finalize_part_task(state, part_number, err_msg)) {
+        set_finalize_failure_info(
+            failure_info,
+            FinalizeFailureClass::GENERAL,
+            false,
+            err_msg ? *err_msg : "failed to reserve finalize remote-copy task",
+            part_number,
+            part_offset,
+            part_size);
         return false;
     }
 
@@ -3846,41 +4110,116 @@ bool upload_missing_finalize_part_from_remote_copy(Aws::S3::S3Client& s3_client,
     request.SetCopySourceRange(range_stream.str().c_str());
 
     if (!verify_network_call_outside_allocator_lock(reason_tag, "UploadPartCopy")) {
+        const std::string copy_err = "UploadPartCopy blocked by allocator_lock guard";
         finish_mpu_part_task(
             state,
             part_number,
             false,
             Aws::String(),
             0,
-            "UploadPartCopy blocked by allocator_lock guard",
-            false
+            copy_err,
+            MPUPartFailureDisposition::STICKY_FATAL
         );
-        if (err_msg) *err_msg = "UploadPartCopy blocked by allocator_lock guard";
+        if (err_msg) {
+            *err_msg = copy_err;
+        }
+        set_finalize_failure_info(
+            failure_info,
+            FinalizeFailureClass::GENERAL,
+            false,
+            copy_err,
+            part_number,
+            part_offset,
+            part_size);
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> guard(state->mutex);
-        state->bench_q3.upload_part_requests++;
-    }
+    const int retry_limit = std::max(1, g_worker_runtime_tuning.upload_retry_count.value);
+    const int retry_base_delay_ms = std::max(0, g_worker_runtime_tuning.upload_retry_base_delay_ms.value);
+    std::string copy_err;
+    int last_http_code = 0;
+    bool last_retryable = false;
+    int attempts_performed = 0;
+    for (int attempt = 0; attempt < retry_limit; ++attempt) {
+        attempts_performed = attempt + 1;
+        if (attempt > 0 && retry_base_delay_ms > 0) {
+            const int backoff_shift = std::min(attempt - 1, 20);
+            const uint64_t scaled_delay_ms =
+                static_cast<uint64_t>(retry_base_delay_ms) * (1ULL << backoff_shift);
+            const int backoff_ms = static_cast<int>(std::min<uint64_t>(
+                scaled_delay_ms,
+                static_cast<uint64_t>(std::numeric_limits<int>::max())));
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+        }
 
-    const auto outcome = s3_client.UploadPartCopy(request);
-    if (!outcome.IsSuccess()) {
-        const std::string copy_err = "UploadPartCopy failed: " + outcome.GetError().GetMessage();
-        finish_mpu_part_task(state, part_number, false, Aws::String(), 0, copy_err, false);
-        if (err_msg) *err_msg = copy_err;
-        return false;
+        {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            state->bench_q3.upload_part_requests++;
+        }
+
+        const auto outcome = s3_client.UploadPartCopy(request);
+        if (outcome.IsSuccess()) {
+            if (attempt > 0) {
+                std::lock_guard<std::mutex> guard(state->mutex);
+                state->bench_q3.retries_triggered =
+                    std::max(state->bench_q3.retries_triggered, attempt);
+            }
+            finish_mpu_part_task(
+                state,
+                part_number,
+                true,
+                outcome.GetResult().GetCopyPartResult().GetETag(),
+                part_size,
+                std::string(),
+                MPUPartFailureDisposition::STICKY_FATAL
+            );
+            return wait_for_all_mpu_parts(state, err_msg);
+        }
+
+        const auto& error = outcome.GetError();
+        last_http_code = static_cast<int>(error.GetResponseCode());
+        last_retryable = upload_part_copy_error_is_retryable(
+            last_http_code,
+            error.GetExceptionName(),
+            error.GetMessage());
+        copy_err = "UploadPartCopy failed: " + error.GetMessage();
+        if (!last_retryable || attempt + 1 >= retry_limit) {
+            break;
+        }
     }
 
     finish_mpu_part_task(
         state,
         part_number,
-        true,
-        outcome.GetResult().GetCopyPartResult().GetETag(),
-        part_size,
-        std::string(),
-        false
+        false,
+        Aws::String(),
+        0,
+        copy_err,
+        last_retryable
+            ? MPUPartFailureDisposition::RETRYABLE_ATTEMPT
+            : MPUPartFailureDisposition::STICKY_FATAL
     );
+    if (err_msg) {
+        *err_msg = copy_err;
+    }
+    if (attempts_performed > 1) {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        state->bench_q3.retries_triggered =
+            std::max(state->bench_q3.retries_triggered, attempts_performed - 1);
+    }
+    set_finalize_failure_info(
+        failure_info,
+        FinalizeFailureClass::GENERAL,
+        last_retryable,
+        copy_err,
+        part_number,
+        part_offset,
+        part_size,
+        last_http_code);
+    if (last_retryable) {
+        return false;
+    }
+
     return wait_for_all_mpu_parts(state, err_msg);
 }
 
@@ -3902,7 +4241,8 @@ void finish_mpu_part_task(const std::shared_ptr<MPUState>& state,
                           const Aws::String& etag,
                           uint64_t uploaded_part_size,
                           const std::string& error_message,
-                          bool /*fatal_error*/) {
+                          MPUPartFailureDisposition failure_disposition,
+                          const FinalizeFailureInfo* failure_info) {
     if (!state) {
         return;
     }
@@ -3916,6 +4256,10 @@ void finish_mpu_part_task(const std::shared_ptr<MPUState>& state,
             if (!state->failed) {
                 state->failed = true;
                 state->error_message = "invalid MPU part number while finishing part task";
+                if (failure_info && failure_info->has_failure() &&
+                    should_persist_finalize_failure_info(*failure_info)) {
+                    state->last_failure_info = *failure_info;
+                }
             }
         } else {
             const size_t idx = static_cast<size_t>(part_number - 1);
@@ -3926,13 +4270,23 @@ void finish_mpu_part_task(const std::shared_ptr<MPUState>& state,
                 state->uploaded_part_sizes[idx] = uploaded_part_size;
                 state->successful_upload_parts++;
                 state->successful_upload_bytes += uploaded_part_size;
-            } else if (!state->failed) {
+            } else if (failure_disposition == MPUPartFailureDisposition::STICKY_FATAL &&
+                       !state->failed) {
                 state->failed = true;
                 state->error_message = error_message.empty()
                     ? "MPU part task failed"
                     : error_message;
-            } else if (!error_message.empty() && state->error_message.empty()) {
+                if (failure_info && failure_info->has_failure() &&
+                    should_persist_finalize_failure_info(*failure_info)) {
+                    state->last_failure_info = *failure_info;
+                }
+            } else if (state->failed && !error_message.empty() && state->error_message.empty()) {
                 state->error_message = error_message;
+                if (failure_info && failure_info->has_failure() &&
+                    should_persist_finalize_failure_info(*failure_info) &&
+                    state->last_failure_info.failure_class == FinalizeFailureClass::NONE) {
+                    state->last_failure_info = *failure_info;
+                }
             }
         }
 
@@ -3981,23 +4335,71 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
 
     FileMeta* meta = meta_from_offset(shm, sb, task.meta_offset);
     if (!meta || !meta->is_valid) {
+        FinalizeFailureInfo failure_info;
+        set_finalize_failure_info(
+            &failure_info,
+            FinalizeFailureClass::GENERAL,
+            false,
+            "invalid file meta while uploading MPU part",
+            task.part_number,
+            task.part_offset,
+            task.part_size);
         finish_mpu_part_task(state, task.part_number, false, Aws::String(),
                              0,
-                             "invalid file meta while uploading MPU part",
-                             true);
+                             failure_info.detail,
+                             MPUPartFailureDisposition::STICKY_FATAL,
+                             &failure_info);
         return;
     }
 
     std::vector<PinnedPageSnapshot> pinned_pages;
     std::vector<ScatterGatherSegment> segments;
     uint64_t remote_base_object_size = 0;
+    bool remote_base_reprobe_required = false;
     {
         std::lock_guard<std::mutex> guard(state->mutex);
         remote_base_object_size = state->base_object_ready.load(std::memory_order_acquire)
             ? state->base_object_size
             : 0;
+        remote_base_reprobe_required = state->remote_base_reprobe_required;
+    }
+    if (remote_base_reprobe_required && remote_base_object_size == 0) {
+        const int reprobe_delay_ms =
+            std::max(0, g_worker_runtime_tuning.upload_retry_base_delay_ms.value);
+        if (reprobe_delay_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(reprobe_delay_ms));
+        }
+        bool remote_base_ready = false;
+        uint64_t reprobed_remote_base_size = 0;
+        std::string probe_err;
+        FinalizeFailureInfo probe_failure_info;
+        if (!probe_remote_base_object_ready(
+                s3_client,
+                bucket_name,
+                state->key,
+                state,
+                "MPU_PART",
+                &remote_base_ready,
+                &reprobed_remote_base_size,
+                &probe_err,
+                &probe_failure_info)) {
+            finish_mpu_part_task(
+                state,
+                task.part_number,
+                false,
+                Aws::String(),
+                0,
+                probe_err,
+                probe_failure_info.retryable
+                    ? MPUPartFailureDisposition::RETRYABLE_ATTEMPT
+                    : MPUPartFailureDisposition::STICKY_FATAL,
+                &probe_failure_info);
+            return;
+        }
+        remote_base_object_size = remote_base_ready ? reprobed_remote_base_size : 0;
     }
     std::string payload_err;
+    FinalizeFailureInfo payload_failure_info;
     if (!build_upload_part_segments(
             s3_client,
             shm,
@@ -4008,19 +4410,53 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
             task.part_offset,
             task.part_size,
             remote_base_object_size,
+            remote_base_reprobe_required,
             pinned_pages,
             segments,
-            &payload_err)) {
+            &payload_err,
+            &payload_failure_info)) {
+        FinalizeFailureInfo failure_info = payload_failure_info;
+        if (!failure_info.has_failure()) {
+            set_finalize_failure_info(
+                &failure_info,
+                FinalizeFailureClass::GENERAL,
+                false,
+                "failed to build MPU part scatter-gather segments: " + payload_err,
+                task.part_number,
+                task.part_offset,
+                task.part_size);
+        } else {
+            failure_info.part_number = task.part_number;
+            failure_info.part_offset = task.part_offset;
+            failure_info.part_size = task.part_size;
+            if (failure_info.detail.empty()) {
+                failure_info.detail = "failed to build MPU part scatter-gather segments: " + payload_err;
+            }
+        }
+        if (failure_info.failure_class == FinalizeFailureClass::REMOTE_BASE_PROBE &&
+            failure_info.retryable) {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            state->base_object_ready.store(false, std::memory_order_release);
+            state->base_object_probe_attempted = false;
+            state->base_object_size = 0;
+            state->remote_base_reprobe_required = true;
+            state->last_failure_info = failure_info;
+        }
         finish_mpu_part_task(state, task.part_number, false, Aws::String(),
                              0,
-                             "failed to build MPU part scatter-gather segments: " + payload_err,
-                             false);
+                             failure_info.detail,
+                             (failure_info.failure_class == FinalizeFailureClass::REMOTE_BASE_PROBE &&
+                              failure_info.retryable)
+                                 ? MPUPartFailureDisposition::RETRYABLE_ATTEMPT
+                                 : MPUPartFailureDisposition::STICKY_FATAL,
+                             &failure_info);
         return;
     }
 
     bool upload_success = false;
     Aws::String upload_etag;
     std::string upload_error_message;
+    FinalizeFailureInfo upload_failure_info;
     {
         Aws::S3::Model::UploadPartRequest request;
         request.SetBucket(bucket_name.c_str());
@@ -4040,6 +4476,14 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
 
         if (!verify_network_call_outside_allocator_lock("MPU_PART", "UploadPart")) {
             upload_error_message = "UploadPart blocked by allocator_lock guard";
+            set_finalize_failure_info(
+                &upload_failure_info,
+                FinalizeFailureClass::GENERAL,
+                false,
+                upload_error_message,
+                task.part_number,
+                task.part_offset,
+                task.part_size);
         } else {
             {
                 std::lock_guard<std::mutex> guard(state->mutex);
@@ -4051,6 +4495,18 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
                 upload_etag = outcome.GetResult().GetETag();
             } else {
                 upload_error_message = "UploadPart failed: " + outcome.GetError().GetMessage();
+                set_finalize_failure_info(
+                    &upload_failure_info,
+                    FinalizeFailureClass::GENERAL,
+                    s3_request_error_is_retryable(
+                        static_cast<int>(outcome.GetError().GetResponseCode()),
+                        outcome.GetError().GetExceptionName(),
+                        outcome.GetError().GetMessage()),
+                    upload_error_message,
+                    task.part_number,
+                    task.part_offset,
+                    task.part_size,
+                    static_cast<int>(outcome.GetError().GetResponseCode()));
             }
         }
     }
@@ -4063,7 +4519,8 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
             Aws::String(),
             0,
             upload_error_message,
-            false
+            MPUPartFailureDisposition::STICKY_FATAL,
+            &upload_failure_info
         );
         return;
     }
@@ -4071,14 +4528,24 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
     PerFileRWLockTable lock_table(shm.get_base());
     PerFileWriteGuard commit_guard;
     if (!acquire_per_file_write_guard(&lock_table, sb, task.meta_offset, "MPU_COMMIT", &commit_guard)) {
+        FinalizeFailureInfo failure_info;
+        set_finalize_failure_info(
+            &failure_info,
+            FinalizeFailureClass::GENERAL,
+            finalize_errno_is_retryable(errno),
+            std::string("failed to acquire per-file lock for commit: ") + std::strerror(errno),
+            task.part_number,
+            task.part_offset,
+            task.part_size);
         finish_mpu_part_task(
             state,
             task.part_number,
             false,
             Aws::String(),
             0,
-            std::string("failed to acquire per-file lock for commit: ") + std::strerror(errno),
-            true
+            failure_info.detail,
+            MPUPartFailureDisposition::STICKY_FATAL,
+            &failure_info
         );
         return;
     }
@@ -4092,8 +4559,12 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
         upload_etag,
         task.part_size,
         std::string(),
-        false
+        MPUPartFailureDisposition::STICKY_FATAL
     );
+    if (remote_base_reprobe_required && remote_base_object_size > 0) {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        state->remote_base_reprobe_required = false;
+    }
 }
 
 bool wait_for_all_mpu_parts(const std::shared_ptr<MPUState>& state, std::string* err_msg) {
@@ -4152,12 +4623,18 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                        BackgroundFlushPool* mpu_part_pool,
                        MPURuntimeContext& mpu_ctx,
                        const char* reason_tag,
-                       bool finalize_upload) {
+                       bool finalize_upload,
+                       FinalizeFailureInfo* out_finalize_failure = nullptr) {
     errno = 0;
+    if (out_finalize_failure) {
+        *out_finalize_failure = FinalizeFailureInfo{};
+    }
 
     if (!meta || meta->file_size == 0 || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
         return true;
     }
+    BenchQ3UploadCounters local_bench_q3;
+    local_bench_q3.retry_max = bench_q3_retry_max();
     if (!mpu_part_pool) {
         errno = EIO;
         std::cerr << "[Upload][" << reason_tag << "] MPU part pool is not available." << std::endl;
@@ -4166,15 +4643,15 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
 
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
     if (!resolve_meta_offset(shm, sb, meta, &meta_offset)) {
+        const int resolve_errno = errno;
         std::cerr << "[Upload][" << reason_tag << "] Invalid meta offset for file "
-                  << meta->filename << ": " << std::strerror(errno) << std::endl;
+                  << meta->filename << ": " << std::strerror(resolve_errno) << std::endl;
+        errno = resolve_errno;
         return false;
     }
 
     std::shared_ptr<std::mutex> upload_lock = get_or_create_upload_lock(mpu_ctx, meta_offset);
     std::lock_guard<std::mutex> upload_guard(*upload_lock);
-    BenchQ3UploadCounters local_bench_q3;
-    local_bench_q3.retry_max = bench_q3_retry_max();
     auto capture_mechanism_snapshot = [&]() {
         return capture_bench_q3_mechanism_snapshot(shm, sb, meta, mpu_part_pool);
     };
@@ -4193,12 +4670,15 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             0,
             0,
             &precheck_guard)) {
+        const int precheck_errno = errno;
         std::cerr << "[Upload][" << reason_tag << "] Failed to acquire per-file lock for precheck: "
-                  << std::strerror(errno) << " (meta_offset=" << meta_offset << ")" << std::endl;
+                  << std::strerror(precheck_errno) << " (meta_offset=" << meta_offset << ")" << std::endl;
+        errno = precheck_errno;
         return false;
     }
 
     const Aws::String key_name = key_from_meta(meta);
+    const std::string key_name_str = key_name.c_str();
     const uint64_t file_size = meta->file_size;
     const bool has_active_mpu = static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
     const bool has_dirty_pages = file_has_dirty_pages(shm, sb, meta);
@@ -4303,8 +4783,9 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 return true;
             }
             errno = EIO;
+            const auto& error = outcome.GetError();
             std::cerr << "[Upload][" << reason_tag << "] Attempt " << (attempt + 1)
-                      << " failed: " << outcome.GetError().GetMessage() << std::endl;
+                      << " failed: " << error.GetMessage() << std::endl;
         }
         errno = EIO;
         emit_bench_q3_v1(
@@ -4325,6 +4806,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     const uint64_t part_size = compute_mpu_part_size_bytes();
     std::shared_ptr<MPUState> state;
     std::string ensure_state_err;
+    FinalizeFailureInfo ensure_state_failure_info;
     if (!ensure_active_mpu_state(
             s3_client,
             bucket_name,
@@ -4335,7 +4817,22 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             reason_tag,
             &local_bench_q3,
             &state,
-            &ensure_state_err)) {
+            &ensure_state_err,
+            &ensure_state_failure_info)) {
+        if (finalize_upload && out_finalize_failure) {
+            if (!ensure_state_failure_info.has_failure()) {
+                const FinalizeFailureClass failure_class =
+                    ensure_state_err.find("HeadObject failed:") != std::string::npos
+                        ? FinalizeFailureClass::REMOTE_BASE_PROBE
+                        : FinalizeFailureClass::GENERAL;
+                set_finalize_failure_info(
+                    &ensure_state_failure_info,
+                    failure_class,
+                    false,
+                    ensure_state_err);
+            }
+            *out_finalize_failure = ensure_state_failure_info;
+        }
         emit_bench_q3_v1(
             std::cerr,
             reason_tag,
@@ -4353,6 +4850,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         return false;
     }
 
+    std::string ensure_state_failure;
     {
         std::lock_guard<std::mutex> guard(state->mutex);
         state->file_size = std::max<uint64_t>(state->file_size, file_size);
@@ -4364,15 +4862,28 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             state->error_message = part_count_err;
         }
         if (state->failed) {
-            std::cerr << "[Upload][" << reason_tag << "] " << state->error_message
-                      << " for " << key_name << std::endl;
-            return false;
+            ensure_state_failure = state->error_message;
         }
     }
+    if (!ensure_state_failure.empty() && !finalize_upload) {
+        std::cerr << "[Upload][" << reason_tag << "] " << ensure_state_failure
+                  << " for " << key_name << std::endl;
+        return false;
+    }
 
-    auto schedule_dirty_once = [&]() -> bool {
+    auto schedule_dirty_once = [&](FinalizeFailureInfo* out_failure = nullptr,
+                                  std::string* out_err = nullptr) -> bool {
         PerFileWriteGuard dirty_scan_guard;
         if (!acquire_per_file_write_guard(&lock_table, sb, meta_offset, reason_tag, &dirty_scan_guard)) {
+            if (out_err) {
+                *out_err = std::string("Failed to acquire per-file lock for dirty scan: ") +
+                           std::strerror(errno) + " (meta_offset=" + std::to_string(meta_offset) + ")";
+            }
+            set_finalize_failure_info(
+                out_failure,
+                FinalizeFailureClass::GENERAL,
+                finalize_errno_is_retryable(errno),
+                out_err ? *out_err : "Failed to acquire per-file lock for dirty scan");
             std::cerr << "[Upload][" << reason_tag << "] Failed to acquire per-file lock for dirty scan: "
                       << std::strerror(errno) << " (meta_offset=" << meta_offset << ")" << std::endl;
             return false;
@@ -4389,6 +4900,9 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 false,
                 plans,
                 &scan_err)) {
+            if (out_err) {
+                *out_err = "Failed to scan dirty MPU parts for " + key_name_str + ": " + scan_err;
+            }
             std::cerr << "[Upload][" << reason_tag << "] Failed to scan dirty MPU parts for "
                       << key_name << ": " << scan_err << std::endl;
             return false;
@@ -4404,6 +4918,15 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 {
                     std::lock_guard<std::mutex> guard(state->mutex);
                     if (state->failed) {
+                        const FinalizeFailureInfo state_failure_info = state->last_failure_info;
+                        if (out_failure && state_failure_info.has_failure()) {
+                            *out_failure = state_failure_info;
+                        }
+                        if (out_err) {
+                            *out_err = state->error_message.empty()
+                                           ? "finalize dirty scheduling observed sticky MPU failure"
+                                           : state->error_message;
+                        }
                         return false;
                     }
                     std::string part_count_err;
@@ -4413,6 +4936,19 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                         state->error_message = part_count_err.empty()
                             ? "invalid part number while scheduling finalize MPU plans"
                             : part_count_err;
+                        if (out_failure) {
+                            set_finalize_failure_info(
+                                out_failure,
+                                FinalizeFailureClass::GENERAL,
+                                false,
+                                state->error_message,
+                                plan.part_number,
+                                plan.part_offset,
+                                plan.part_size);
+                        }
+                        if (out_err) {
+                            *out_err = state->error_message;
+                        }
                         return false;
                     }
                     const size_t idx = static_cast<size_t>(plan.part_number - 1);
@@ -4434,6 +4970,14 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
 
                 std::lock_guard<std::mutex> guard(state->mutex);
                 if (state->failed) {
+                    if (out_failure && state->last_failure_info.has_failure()) {
+                        *out_failure = state->last_failure_info;
+                    }
+                    if (out_err) {
+                        *out_err = state->error_message.empty()
+                                       ? "finalize dirty scheduling left MPU state failed"
+                                       : state->error_message;
+                    }
                     return false;
                 }
             }
@@ -4482,12 +5026,12 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
            << " reclaimed_uploaded_clean_pages=" << finalize_reclaimed_uploaded_clean_pages
            << std::endl;
     };
-
-    constexpr int kFinalizeRounds = 128;
-    for (int round = 0; round < kFinalizeRounds; ++round) {
-        std::string wait_err;
-        if (!wait_for_all_mpu_parts(state, &wait_err)) {
-            const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
+    auto emit_classified_finalize_failure =
+        [&](const FinalizeFailureInfo& failure_info, const std::string& message) -> bool {
+            if (out_finalize_failure) {
+                *out_finalize_failure = failure_info;
+            }
+            BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
             emit_bench_q3_v1(
                 std::cerr,
                 reason_tag,
@@ -4501,9 +5045,43 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 snapshot.upload_bytes
             );
             emit_finalize_timing(std::cerr);
-            std::cerr << "[Upload][" << reason_tag << "] MPU wait failed for "
-                      << key_name << ": " << wait_err << std::endl;
+            std::cerr << "[Upload][" << reason_tag << "] " << message << std::endl;
             return false;
+        };
+
+    std::string preexisting_finalize_failure;
+    {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        if (state->failed) {
+            preexisting_finalize_failure = state->error_message.empty()
+                                               ? "active MPU state already failed before finalize"
+                                               : state->error_message;
+        }
+    }
+    if (!preexisting_finalize_failure.empty()) {
+        FinalizeFailureInfo failure_info = snapshot_mpu_state_failure_info(state);
+        if (!failure_info.has_failure()) {
+            failure_info.failure_class = FinalizeFailureClass::GENERAL;
+            failure_info.detail = preexisting_finalize_failure;
+        }
+        return emit_classified_finalize_failure(
+            failure_info,
+            "Active MPU state already failed before finalize for " + key_name_str +
+                ": " + failure_info.detail);
+    }
+
+    constexpr int kFinalizeRounds = 128;
+    for (int round = 0; round < kFinalizeRounds; ++round) {
+        std::string wait_err;
+        if (!wait_for_all_mpu_parts(state, &wait_err)) {
+            FinalizeFailureInfo failure_info = snapshot_mpu_state_failure_info(state);
+            if (!failure_info.has_failure()) {
+                failure_info.failure_class = FinalizeFailureClass::GENERAL;
+                failure_info.detail = wait_err;
+            }
+            return emit_classified_finalize_failure(
+                failure_info,
+                "MPU wait failed for " + key_name_str + ": " + wait_err);
         }
 
         if (file_close_finalize) {
@@ -4513,20 +5091,42 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             // reads observe stale pre-MPU contents.
         }
 
-        if (!schedule_dirty_once()) {
-            return false;
+        std::string dirty_schedule_err;
+        FinalizeFailureInfo dirty_schedule_failure_info;
+        if (!schedule_dirty_once(&dirty_schedule_failure_info, &dirty_schedule_err)) {
+            if (dirty_schedule_err.empty()) {
+                dirty_schedule_err = "finalize dirty scan or scheduling failed";
+            }
+            if (!dirty_schedule_failure_info.has_failure()) {
+                dirty_schedule_failure_info.failure_class = FinalizeFailureClass::GENERAL;
+                dirty_schedule_failure_info.detail = dirty_schedule_err;
+            }
+            return emit_classified_finalize_failure(
+                dirty_schedule_failure_info,
+                "Finalize dirty scan failed for " + key_name_str + ": " + dirty_schedule_err);
         }
 
+        std::string sticky_finalize_failure;
         {
             std::lock_guard<std::mutex> guard(state->mutex);
             if (state->pending_parts > 0) {
                 continue;
             }
             if (state->failed) {
-                std::cerr << "[Upload][" << reason_tag << "] " << state->error_message
-                          << " for " << key_name << std::endl;
-                return false;
+                sticky_finalize_failure = state->error_message.empty()
+                                              ? "active MPU state failed during finalize"
+                                              : state->error_message;
             }
+        }
+        if (!sticky_finalize_failure.empty()) {
+            FinalizeFailureInfo failure_info = snapshot_mpu_state_failure_info(state);
+            if (!failure_info.has_failure()) {
+                failure_info.failure_class = FinalizeFailureClass::GENERAL;
+                failure_info.detail = sticky_finalize_failure;
+            }
+            return emit_classified_finalize_failure(
+                failure_info,
+                failure_info.detail + " for " + key_name_str);
         }
 
         bool still_dirty = false;
@@ -4538,10 +5138,15 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                     meta_offset,
                     reason_tag,
                     &finalize_dirty_guard)) {
-                std::cerr << "[Upload][" << reason_tag
-                          << "] Failed to acquire per-file lock for finalize dirty-check: "
-                          << std::strerror(errno) << " (meta_offset=" << meta_offset << ")" << std::endl;
-                return false;
+                FinalizeFailureInfo failure_info;
+                failure_info.failure_class = FinalizeFailureClass::GENERAL;
+                failure_info.retryable = finalize_errno_is_retryable(errno);
+                failure_info.detail =
+                    std::string("Failed to acquire per-file lock for finalize dirty-check: ") +
+                    std::strerror(errno) + " (meta_offset=" + std::to_string(meta_offset) + ")";
+                return emit_classified_finalize_failure(
+                    failure_info,
+                    failure_info.detail);
             }
             still_dirty = file_has_dirty_pages(shm, sb, meta);
         }
@@ -4564,6 +5169,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             bool probed_remote_ready = false;
             uint64_t probed_remote_size = 0;
             std::string probe_err;
+            FinalizeFailureInfo probe_failure_info;
             if (!probe_remote_base_object_ready(
                     s3_client,
                     bucket_name,
@@ -4572,10 +5178,15 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                     reason_tag,
                     &probed_remote_ready,
                     &probed_remote_size,
-                    &probe_err)) {
-                std::cerr << "[Upload][" << reason_tag << "] Failed to probe remote base object for "
-                          << key_name << ": " << probe_err << std::endl;
-                return false;
+                    &probe_err,
+                    &probe_failure_info)) {
+                if (!probe_failure_info.has_failure()) {
+                    probe_failure_info.failure_class = FinalizeFailureClass::REMOTE_BASE_PROBE;
+                    probe_failure_info.detail = probe_err;
+                }
+                return emit_classified_finalize_failure(
+                    probe_failure_info,
+                    "Failed to probe remote base object for " + key_name_str + ": " + probe_err);
             }
             remote_base_ready = probed_remote_ready;
             remote_base_object_size = probed_remote_size;
@@ -4584,9 +5195,12 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         std::vector<MissingFinalizePart> missing_parts;
         std::string missing_parts_err;
         if (!collect_missing_finalize_parts(meta, state, &missing_parts, &missing_parts_err)) {
-            std::cerr << "[Upload][" << reason_tag << "] Failed to collect missing finalize parts for "
-                      << key_name << ": " << missing_parts_err << std::endl;
-            return false;
+            FinalizeFailureInfo failure_info;
+            failure_info.failure_class = FinalizeFailureClass::GENERAL;
+            failure_info.detail = missing_parts_err;
+            return emit_classified_finalize_failure(
+                failure_info,
+                "Failed to collect missing finalize parts for " + key_name_str + ": " + missing_parts_err);
         }
         if (!missing_parts.empty()) {
             const auto materialize_begin = std::chrono::steady_clock::now();
@@ -4596,6 +5210,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                       << " remote_base_size=" << remote_base_object_size << std::endl;
             for (const auto& missing_part : missing_parts) {
                 bool part_ok = false;
+                FinalizeFailureInfo materialize_failure_info;
                 const bool remote_copy_eligible =
                     remote_base_ready &&
                     remote_base_object_covers_range(
@@ -4611,7 +5226,8 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                         missing_part.part_offset,
                         missing_part.part_size,
                         reason_tag,
-                        &missing_parts_err
+                        &missing_parts_err,
+                        &materialize_failure_info
                     );
                 } else {
                     part_ok = upload_missing_finalize_part_from_resident(
@@ -4624,15 +5240,24 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                         missing_part.part_number,
                         missing_part.part_offset,
                         missing_part.part_size,
-                        &missing_parts_err
+                        &missing_parts_err,
+                        &materialize_failure_info
                     );
                 }
 
                 if (!part_ok) {
-                    std::cerr << "[Upload][" << reason_tag << "] Failed to materialize finalize part "
-                              << missing_part.part_number << " for " << key_name
-                              << ": " << missing_parts_err << std::endl;
-                    return false;
+                    if (materialize_failure_info.failure_class == FinalizeFailureClass::NONE) {
+                        materialize_failure_info.failure_class = FinalizeFailureClass::GENERAL;
+                        materialize_failure_info.part_number = missing_part.part_number;
+                        materialize_failure_info.part_offset = missing_part.part_offset;
+                        materialize_failure_info.part_size = missing_part.part_size;
+                        materialize_failure_info.detail = missing_parts_err;
+                    }
+                    return emit_classified_finalize_failure(
+                        materialize_failure_info,
+                        "Failed to materialize finalize part " +
+                            std::to_string(missing_part.part_number) + " for " + key_name_str +
+                            ": " + missing_parts_err);
                 }
             }
             finalize_materialize_missing_ms += elapsed_wait_ms(materialize_begin);
@@ -4643,35 +5268,57 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         const uint32_t required_parts =
             compute_part_count_for_file(meta->file_size, state->part_size, &part_count_err);
         if (required_parts == 0) {
-            std::cerr << "[Upload][" << reason_tag << "] " << part_count_err
-                      << " for " << key_name << std::endl;
-            return false;
+            FinalizeFailureInfo failure_info;
+            failure_info.failure_class = FinalizeFailureClass::GENERAL;
+            failure_info.detail = part_count_err;
+            return emit_classified_finalize_failure(
+                failure_info,
+                part_count_err + " for " + key_name_str);
         }
 
         Aws::Vector<Aws::S3::Model::CompletedPart> completed_parts;
         completed_parts.reserve(required_parts);
+        bool complete_validation_failed = false;
+        FinalizeFailureInfo complete_validation_failure;
+        std::string complete_validation_message;
         {
             std::lock_guard<std::mutex> guard(state->mutex);
             if (!ensure_part_trackers_unlocked(*state, required_parts, &part_count_err)) {
-                std::cerr << "[Upload][" << reason_tag << "] " << part_count_err
-                          << " for " << key_name << std::endl;
-                return false;
+                complete_validation_failed = true;
+                complete_validation_failure.failure_class =
+                    FinalizeFailureClass::GENERAL;
+                complete_validation_failure.detail = part_count_err;
+                complete_validation_message = part_count_err + " for " + key_name_str;
             }
 
-            for (uint32_t part_number = 1; part_number <= required_parts; ++part_number) {
+            for (uint32_t part_number = 1;
+                 !complete_validation_failed && part_number <= required_parts;
+                 ++part_number) {
                 const Aws::String& part_etag = state->etags_by_part[part_number - 1];
                 if (part_etag.empty()) {
-                    std::cerr << "[Upload][" << reason_tag << "] Missing ETag for part "
-                              << part_number << " of " << key_name << std::endl;
-                    return false;
+                    complete_validation_failed = true;
+                    complete_validation_failure.failure_class =
+                        FinalizeFailureClass::GENERAL;
+                    complete_validation_failure.part_number = part_number;
+                    complete_validation_failure.detail = "Missing ETag";
+                    complete_validation_message =
+                        "Missing ETag for part " + std::to_string(part_number) + " of " + key_name_str;
+                    break;
                 }
                 if (part_number < required_parts &&
                     state->uploaded_part_sizes[part_number - 1] < kS3MultipartMinPartSize) {
-                    std::cerr << "[Upload][" << reason_tag << "] Invalid non-final part size for part "
-                              << part_number << " of " << key_name
-                              << ": uploaded_bytes=" << state->uploaded_part_sizes[part_number - 1]
-                              << " (< " << kS3MultipartMinPartSize << ")" << std::endl;
-                    return false;
+                    complete_validation_failed = true;
+                    complete_validation_failure.failure_class =
+                        FinalizeFailureClass::GENERAL;
+                    complete_validation_failure.part_number = part_number;
+                    complete_validation_failure.detail =
+                        "Invalid non-final part size: uploaded_bytes=" +
+                        std::to_string(state->uploaded_part_sizes[part_number - 1]) +
+                        " (< " + std::to_string(kS3MultipartMinPartSize) + ")";
+                    complete_validation_message =
+                        "Invalid non-final part size for part " + std::to_string(part_number) +
+                        " of " + key_name_str + ": " + complete_validation_failure.detail;
+                    break;
                 }
 
                 Aws::S3::Model::CompletedPart part;
@@ -4679,6 +5326,11 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 part.SetETag(part_etag);
                 completed_parts.push_back(part);
             }
+        }
+        if (complete_validation_failed) {
+            return emit_classified_finalize_failure(
+                complete_validation_failure,
+                complete_validation_message);
         }
 
         Aws::S3::Model::CompletedMultipartUpload completed_upload;
@@ -4691,9 +5343,12 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         complete_req.SetMultipartUpload(completed_upload);
 
         if (!verify_network_call_outside_allocator_lock(reason_tag, "CompleteMultipartUpload")) {
-            std::cerr << "[Upload][" << reason_tag << "] CompleteMultipartUpload blocked by lock-order check for "
-                      << key_name << std::endl;
-            return false;
+            FinalizeFailureInfo failure_info;
+            failure_info.failure_class = FinalizeFailureClass::GENERAL;
+            failure_info.detail = "CompleteMultipartUpload blocked by lock-order check";
+            return emit_classified_finalize_failure(
+                failure_info,
+                "CompleteMultipartUpload blocked by lock-order check for " + key_name_str);
         }
 
         {
@@ -4706,23 +5361,20 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         finalize_complete_mpu_ms += elapsed_wait_ms(complete_begin);
         if (!complete_outcome.IsSuccess()) {
             errno = EIO;
-            const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
-            emit_bench_q3_v1(
-                std::cerr,
-                reason_tag,
-                "failure",
-                "mpu",
-                key_name,
-                meta_offset,
-                finalize_upload,
-                snapshot.counters,
-                capture_mechanism_snapshot(),
-                snapshot.upload_bytes
-            );
-            emit_finalize_timing(std::cerr);
-            std::cerr << "[Upload][" << reason_tag << "] CompleteMultipartUpload failed for "
-                      << key_name << ": " << complete_outcome.GetError().GetMessage() << std::endl;
-            return false;
+            FinalizeFailureInfo failure_info;
+            failure_info.failure_class = FinalizeFailureClass::GENERAL;
+            failure_info.http_code =
+                static_cast<int>(complete_outcome.GetError().GetResponseCode());
+            failure_info.retryable = s3_request_error_is_retryable(
+                failure_info.http_code,
+                complete_outcome.GetError().GetExceptionName(),
+                complete_outcome.GetError().GetMessage());
+            failure_info.detail =
+                "CompleteMultipartUpload failed: " + complete_outcome.GetError().GetMessage();
+            return emit_classified_finalize_failure(
+                failure_info,
+                "CompleteMultipartUpload failed for " + key_name_str + ": " +
+                    complete_outcome.GetError().GetMessage());
         }
 
         uint64_t successful_upload_parts = 0;
@@ -4791,10 +5443,12 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         return true;
     }
 
-    emit_finalize_timing(std::cerr);
-    std::cerr << "[Upload][" << reason_tag << "] Finalization rounds exceeded for "
-              << key_name << std::endl;
-    return false;
+    FinalizeFailureInfo failure_info;
+    failure_info.failure_class = FinalizeFailureClass::GENERAL;
+    failure_info.detail = "Finalization rounds exceeded";
+    return emit_classified_finalize_failure(
+        failure_info,
+        "Finalization rounds exceeded for " + key_name_str);
 }
 
 struct StartupDirtyOrphanRecoveryStats {
@@ -5769,6 +6423,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         const uint64_t emergency_finalize_total =
             g_bench_q3_emergency_finalize_total.fetch_add(1, std::memory_order_acq_rel) + 1;
 
+        FinalizeFailureInfo finalize_failure_info;
         const bool success = upload_file_to_s3(
             s3_client,
             shm,
@@ -5778,12 +6433,34 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
             mpu_part_pool,
             mpu_ctx,
             "EMERGENCY_FINALIZE",
-            true
+            true,
+            &finalize_failure_info
         );
         if (!success) {
             std::cerr << "[SPEAR][Evict] Emergency finalize failed for "
-                      << meta->filename << std::endl;
+                      << meta->filename
+                      << " failure_class="
+                      << finalize_failure_class_to_cstr(finalize_failure_info.failure_class)
+                      << " retryable=" << (finalize_failure_info.retryable ? 1 : 0)
+                      << " part_number=" << finalize_failure_info.part_number
+                      << " part_offset=" << finalize_failure_info.part_offset
+                      << " part_size=" << finalize_failure_info.part_size
+                      << std::endl;
             if (per_meta_state) {
+                if (finalize_failure_info.retryable) {
+                    per_meta_state->no_progress_streak = 0;
+                    per_meta_state->cooldown_until = std::chrono::steady_clock::time_point::min();
+                    per_meta_state->last_logical_dirty_bytes = logical_dirty_before;
+                    std::cout << "[SPEAR][Evict] Emergency finalize retryable failure"
+                              << " file=" << meta->filename
+                              << " failure_class="
+                              << finalize_failure_class_to_cstr(finalize_failure_info.failure_class)
+                              << " logical_dirty_before=" << logical_dirty_before
+                              << " no_progress_streak=" << per_meta_state->no_progress_streak
+                              << " cooldown_until_set=0"
+                              << std::endl;
+                    continue;
+                }
                 const bool dirty_advanced_since_last =
                     (per_meta_state->last_logical_dirty_bytes == std::numeric_limits<uint64_t>::max()) ||
                     (logical_dirty_before > per_meta_state->last_logical_dirty_bytes);
@@ -5797,6 +6474,8 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
                 }
                 std::cout << "[SPEAR][Evict] Emergency finalize no-progress tracking"
                           << " file=" << meta->filename
+                          << " failure_class="
+                          << finalize_failure_class_to_cstr(finalize_failure_info.failure_class)
                           << " logical_dirty_before=" << logical_dirty_before
                           << " logical_dirty_after=NA"
                           << " no_progress_streak=" << per_meta_state->no_progress_streak

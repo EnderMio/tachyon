@@ -72,6 +72,9 @@ tachyon_add_standalone_test(test_fsync_ack_serialization internal/test_fsync_ack
 # Crash-recovery stale FSYNC barrier 回归
 tachyon_add_standalone_test(test_sync_barrier_recovery internal/test_sync_barrier_recovery.cpp)
 
+# Remote-base fetch failure classification regression
+tachyon_add_standalone_test(test_remote_base_fetch_guard internal/test_remote_base_fetch_guard.cpp)
+
 # 共享内存基础验证 (如果有的话)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/internal/test_shm.cpp")
     tachyon_add_standalone_test(test_shm internal/test_shm.cpp)
