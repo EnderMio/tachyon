@@ -149,6 +149,7 @@ for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
     --sample-interval-sec "${SAMPLE_INTERVAL_SEC}" \
     --fd-interval-sec "${FD_INTERVAL_SEC}" \
     --mixed-read-pcts '50' \
+    --profile-scope gt_shm \
     --lt-shm-ratio-pct 50 \
     --gt-shm-ratio-pct 150 >"${stdout_log}" 2>"${stderr_log}"
   rc=$?

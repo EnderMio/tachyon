@@ -153,8 +153,23 @@ PY
   esac
 }
 
+resolve_matrix_root() {
+  local log_root_base="$1"
+  local matrix_root_override="$2"
+  local matrix_run_id="$3"
+  local matrix_root
+
+  if [[ -n "${matrix_root_override}" ]]; then
+    matrix_root="$(resolve_path "${matrix_root_override}")"
+  else
+    matrix_root="${log_root_base}/${matrix_run_id}"
+  fi
+  ensure_output_root_not_memory_backed "${matrix_root}"
+  printf '%s\n' "${matrix_root}"
+}
+
 write_matrix_manifest() {
-  python3 - "${MANIFEST_FILE}" "${MATRIX_RUN_ID}" "${MATRIX_MODE}" "${MATRIX_ROOT}" "${INDEX_FILE}" "${DECISION_FILE}" "${STATUS_FILE}" <<'PY'
+  python3 - "${MANIFEST_FILE}" "${MATRIX_RUN_ID}" "${MATRIX_MODE}" "${PROFILE_SCOPE}" "${MATRIX_ROOT}" "${INDEX_FILE}" "${DECISION_FILE}" "${STATUS_FILE}" <<'PY'
 import json
 import pathlib
 import sys
@@ -163,10 +178,11 @@ payload = {
     'suite': 'w5',
     'run_id': sys.argv[2],
     'mode': sys.argv[3],
-    'output_dir': sys.argv[4],
-    'result_csv': sys.argv[5],
-    'decision_path': sys.argv[6],
-    'env_summary_path': sys.argv[7],
+    'profile_scope': sys.argv[4],
+    'output_dir': sys.argv[5],
+    'result_csv': sys.argv[6],
+    'decision_path': sys.argv[7],
+    'env_summary_path': sys.argv[8],
 }
 path.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
 PY
@@ -174,7 +190,7 @@ PY
 
 write_matrix_summary_json() {
   local status="$1"
-  python3 - "${MATRIX_SUMMARY_JSON}" "${MATRIX_RUN_ID}" "${MATRIX_MODE}" "${status}" "${MATRIX_ROOT}" "${RUNS_ROOT}" "${INDEX_FILE}" "${PLANNED_PROFILES}" "${EXECUTED_PROFILES}" "${SUCCESSFUL_PROFILES}" "${OVERALL_RC}" <<'PY'
+  python3 - "${MATRIX_SUMMARY_JSON}" "${MATRIX_RUN_ID}" "${MATRIX_MODE}" "${PROFILE_SCOPE}" "${status}" "${MATRIX_ROOT}" "${RUNS_ROOT}" "${INDEX_FILE}" "${PLANNED_PROFILES}" "${EXECUTED_PROFILES}" "${SUCCESSFUL_PROFILES}" "${OVERALL_RC}" <<'PY'
 import json
 import pathlib
 import sys
@@ -183,14 +199,15 @@ payload = {
     'suite': 'w5',
     'run_id': sys.argv[2],
     'mode': sys.argv[3],
-    'status': sys.argv[4],
-    'matrix_root': sys.argv[5],
-    'runs_root': sys.argv[6],
-    'index_file': sys.argv[7],
-    'planned_profiles': int(sys.argv[8]),
-    'executed_profiles': int(sys.argv[9]),
-    'successful_profiles': int(sys.argv[10]),
-    'overall_rc': int(sys.argv[11]),
+    'profile_scope': sys.argv[4],
+    'status': sys.argv[5],
+    'matrix_root': sys.argv[6],
+    'runs_root': sys.argv[7],
+    'index_file': sys.argv[8],
+    'planned_profiles': int(sys.argv[9]),
+    'executed_profiles': int(sys.argv[10]),
+    'successful_profiles': int(sys.argv[11]),
+    'overall_rc': int(sys.argv[12]),
 }
 path.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
 PY
@@ -202,6 +219,7 @@ write_matrix_status() {
   cat > "${STATUS_FILE}.tmp" <<EOF
 W5_KE7_RUN_ID=${MATRIX_RUN_ID}
 W5_KE7_MODE=${MATRIX_MODE}
+W5_KE7_PROFILE_SCOPE=${PROFILE_SCOPE}
 W5_KE7_STATUS=${status}
 W5_KE7_MATRIX_ROOT=${MATRIX_ROOT}
 W5_KE7_RUNS_ROOT=${RUNS_ROOT}
@@ -223,6 +241,7 @@ write_matrix_decision() {
   cat > "${DECISION_FILE}" <<EOF
 W5_KE7_RUN_ID=${MATRIX_RUN_ID}
 W5_KE7_MODE=${MATRIX_MODE}
+W5_KE7_PROFILE_SCOPE=${PROFILE_SCOPE}
 W5_KE7_STATUS=${status}
 W5_KE7_MATRIX_ROOT=${MATRIX_ROOT}
 W5_KE7_RUNS_ROOT=${RUNS_ROOT}
@@ -240,6 +259,58 @@ EOF
 
 log() {
   printf '%s %s\n' '[W5KE7]' "$*" >&2
+}
+
+recommendation_is_ready() {
+  local recommendation="${1:-}"
+  case "${recommendation^^}" in
+    READY|PASS|COMPLETED)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+correctness_summary_is_clean() {
+  local summary="${1:-}"
+  local token
+  local normalized="${summary,,}"
+
+  case "${normalized}" in
+    ''|missing_decision|missing_status_and_decision|insufficient_evidence)
+      return 1
+      ;;
+  esac
+
+  if [[ "${normalized}" != *mismatch* ]]; then
+    return 0
+  fi
+
+  for token in ${normalized//[;,]/ }; do
+    if [[ "${token}" == *mismatch* && "${token}" == *=* && "${token}" != *=0 ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+profile_contract_is_ready() {
+  local profile_rc="${1:-1}"
+  local recommendation="${2:-}"
+  local decision_present="${3:-0}"
+  local evidence_status="${4:-UNKNOWN}"
+  local correctness_summary="${5:-}"
+
+  if (( profile_rc != 0 )); then
+    return 1
+  fi
+  recommendation_is_ready "${recommendation}" || return 1
+  [[ "${decision_present}" == '1' ]] || return 1
+  [[ "${evidence_status^^}" == 'COMPLETE' ]] || return 1
+  correctness_summary_is_clean "${correctness_summary}" || return 1
+  return 0
 }
 
 require_cmd() {
@@ -314,7 +385,7 @@ compute_target_bytes() {
 }
 
 write_index_header() {
-  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	bp_high_pages	bp_low_pages	bp_wait_timeout_ms	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync	bench_seq_read_ops_total	bench_rand_read_ops_total	bench_hot_write_ops_total	bench_cold_write_ops_total	bench_mixed_split_summary	bench_mixed_read_verify_ok_total	bench_mixed_read_verify_samples_total	bench_mixed_read_verify_mismatches_total	bench_mixed_read_verify_sample_stride_max	bench_mixed_read_verify_expected_tag_bytes_max	bench_correctness_summary	mechanism_file_dirty_pages_max	mechanism_file_pinned_pages_max	mechanism_queue_depth_samples_max	mechanism_queue_depth_sum_max	mechanism_queue_pending_max	mechanism_queue_inflight_max	mechanism_queue_pending_peak_max	mechanism_queue_inflight_peak_max	mechanism_queue_depth_nonzero_samples_max	mechanism_queue_depth_ge_2_samples_max	mechanism_queue_depth_ge_4_samples_max	mechanism_backpressure_notify_open_total_max	mechanism_backpressure_enter_throttled_total_max	mechanism_backpressure_exit_throttled_total_max	mechanism_backpressure_wait_wakeup_total_max	mechanism_backpressure_wait_timeout_total_max	mechanism_dirty_pinned_summary	mechanism_queue_backpressure_summary	mechanism_consistency_summary' > "${INDEX_FILE}"
+  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	bp_high_pages	bp_low_pages	bp_wait_timeout_ms	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	decision_present	decision_evidence_status	mechanism_sample_count	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync	bench_seq_read_ops_total	bench_rand_read_ops_total	bench_hot_write_ops_total	bench_cold_write_ops_total	bench_mixed_split_summary	bench_mixed_read_verify_ok_total	bench_mixed_read_verify_samples_total	bench_mixed_read_verify_mismatches_total	bench_mixed_read_verify_sample_stride_max	bench_mixed_read_verify_expected_tag_bytes_max	bench_correctness_summary	mechanism_file_dirty_pages_max	mechanism_file_pinned_pages_max	mechanism_queue_depth_samples_max	mechanism_queue_depth_sum_max	mechanism_queue_pending_max	mechanism_queue_inflight_max	mechanism_queue_pending_peak_max	mechanism_queue_inflight_peak_max	mechanism_queue_depth_nonzero_samples_max	mechanism_queue_depth_ge_2_samples_max	mechanism_queue_depth_ge_4_samples_max	mechanism_backpressure_notify_open_total_max	mechanism_backpressure_enter_throttled_total_max	mechanism_backpressure_exit_throttled_total_max	mechanism_backpressure_wait_wakeup_total_max	mechanism_backpressure_wait_timeout_total_max	mechanism_dirty_pinned_summary	mechanism_queue_backpressure_summary	mechanism_consistency_summary' > "${INDEX_FILE}"
 }
 
 append_index_row() {
@@ -395,7 +466,7 @@ run_profile() {
   local tail_latency_timeseries="${run_dir}/tail_latency_timeseries.csv"
   local pool_timeseries="${run_dir}/pool_timeseries.csv"
   local mechanism_timeseries="${run_dir}/mechanism_timeseries.csv"
-  local run_rc recommendation
+  local run_rc recommendation decision_present decision_evidence_status mechanism_sample_count
   local read_miss_max range_get_requests_max range_get_bytes_max range_get_avg_bytes_max queue_depth_peak_max
   local pool_min_free_pages pool_max_dirty_pages pool_max_pinned_pages pool_gate_throttled_count
   local tail_latency_sample_count tail_latency_drift_summary mechanism_last_gate_state
@@ -463,6 +534,9 @@ run_profile() {
 
   if [[ -r "${decision_file}" ]]; then
     recommendation="$(read_key "${decision_file}" 'H6B2_RECOMMENDATION' "$(read_key "${decision_file}" 'recommendation' 'UNKNOWN')")"
+    decision_present='1'
+    decision_evidence_status="$(read_key "${decision_file}" 'H6B2_EVIDENCE_STATUS' 'UNKNOWN')"
+    mechanism_sample_count="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_SAMPLE_COUNT' 'NA')"
     read_miss_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_EVENT_READ_MISS_TOTAL' '0')"
     range_get_requests_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_RANGE_GET_REQUESTS' '0')"
     range_get_bytes_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_RANGE_GET_BYTES' '0')"
@@ -506,94 +580,105 @@ run_profile() {
     mechanism_queue_backpressure_summary="$(read_key "${decision_file}" 'H6B2_MECHANISM_QUEUE_BACKPRESSURE_SUMMARY' 'NA')"
     mechanism_consistency_summary="$(read_key "${decision_file}" 'H6B2_MECHANISM_CONSISTENCY_SUMMARY' 'NA')"
   elif [[ -r "${status_file}" ]]; then
-    recommendation="$(read_key "${status_file}" 'FINAL_RECOMMENDATION' 'MISSING_DECISION')"
-    read_miss_max='0'
-    range_get_requests_max='0'
-    range_get_bytes_max='0'
-    range_get_avg_bytes_max='0'
-    queue_depth_peak_max='0'
-    pool_min_free_pages='0'
-    pool_max_dirty_pages='0'
-    pool_max_pinned_pages='0'
-    pool_gate_throttled_count='0'
-    tail_latency_sample_count='0'
+    recommendation='MISSING_DECISION'
+    decision_present='0'
+    decision_evidence_status='MISSING_DECISION'
+    mechanism_sample_count='NA'
+    read_miss_max='NA'
+    range_get_requests_max='NA'
+    range_get_bytes_max='NA'
+    range_get_avg_bytes_max='NA'
+    queue_depth_peak_max='NA'
+    pool_min_free_pages='NA'
+    pool_max_dirty_pages='NA'
+    pool_max_pinned_pages='NA'
+    pool_gate_throttled_count='NA'
+    tail_latency_sample_count='NA'
     tail_latency_drift_summary='MISSING_DECISION'
     mechanism_last_gate_state='NA'
-    bench_seq_read_ops_total='0'
-    bench_rand_read_ops_total='0'
-    bench_hot_write_ops_total='0'
-    bench_cold_write_ops_total='0'
+    bench_seq_read_ops_total='NA'
+    bench_rand_read_ops_total='NA'
+    bench_hot_write_ops_total='NA'
+    bench_cold_write_ops_total='NA'
     bench_mixed_split_summary='NA'
-    bench_mixed_read_verify_ok_total='0'
-    bench_mixed_read_verify_samples_total='0'
-    bench_mixed_read_verify_mismatches_total='0'
-    bench_mixed_read_verify_sample_stride_max='0'
-    bench_mixed_read_verify_expected_tag_bytes_max='0'
+    bench_mixed_read_verify_ok_total='NA'
+    bench_mixed_read_verify_samples_total='NA'
+    bench_mixed_read_verify_mismatches_total='NA'
+    bench_mixed_read_verify_sample_stride_max='NA'
+    bench_mixed_read_verify_expected_tag_bytes_max='NA'
     bench_correctness_summary='MISSING_DECISION'
-    mechanism_file_dirty_pages_max='0'
-    mechanism_file_pinned_pages_max='0'
-    mechanism_queue_depth_samples_max='0'
-    mechanism_queue_depth_sum_max='0'
-    mechanism_queue_pending_max='0'
-    mechanism_queue_inflight_max='0'
-    mechanism_queue_pending_peak_max='0'
-    mechanism_queue_inflight_peak_max='0'
-    mechanism_queue_depth_nonzero_samples_max='0'
-    mechanism_queue_depth_ge_2_samples_max='0'
-    mechanism_queue_depth_ge_4_samples_max='0'
-    mechanism_backpressure_notify_open_total_max='0'
-    mechanism_backpressure_enter_throttled_total_max='0'
-    mechanism_backpressure_exit_throttled_total_max='0'
-    mechanism_backpressure_wait_wakeup_total_max='0'
-    mechanism_backpressure_wait_timeout_total_max='0'
+    mechanism_file_dirty_pages_max='NA'
+    mechanism_file_pinned_pages_max='NA'
+    mechanism_queue_depth_samples_max='NA'
+    mechanism_queue_depth_sum_max='NA'
+    mechanism_queue_pending_max='NA'
+    mechanism_queue_inflight_max='NA'
+    mechanism_queue_pending_peak_max='NA'
+    mechanism_queue_inflight_peak_max='NA'
+    mechanism_queue_depth_nonzero_samples_max='NA'
+    mechanism_queue_depth_ge_2_samples_max='NA'
+    mechanism_queue_depth_ge_4_samples_max='NA'
+    mechanism_backpressure_notify_open_total_max='NA'
+    mechanism_backpressure_enter_throttled_total_max='NA'
+    mechanism_backpressure_exit_throttled_total_max='NA'
+    mechanism_backpressure_wait_wakeup_total_max='NA'
+    mechanism_backpressure_wait_timeout_total_max='NA'
     mechanism_dirty_pinned_summary='NA'
     mechanism_queue_backpressure_summary='NA'
     mechanism_consistency_summary='MISSING_DECISION'
   else
     recommendation='MISSING_STATUS_AND_DECISION'
-    read_miss_max='0'
-    range_get_requests_max='0'
-    range_get_bytes_max='0'
-    range_get_avg_bytes_max='0'
-    queue_depth_peak_max='0'
-    pool_min_free_pages='0'
-    pool_max_dirty_pages='0'
-    pool_max_pinned_pages='0'
-    pool_gate_throttled_count='0'
-    tail_latency_sample_count='0'
+    decision_present='0'
+    decision_evidence_status='MISSING_STATUS_AND_DECISION'
+    mechanism_sample_count='NA'
+    read_miss_max='NA'
+    range_get_requests_max='NA'
+    range_get_bytes_max='NA'
+    range_get_avg_bytes_max='NA'
+    queue_depth_peak_max='NA'
+    pool_min_free_pages='NA'
+    pool_max_dirty_pages='NA'
+    pool_max_pinned_pages='NA'
+    pool_gate_throttled_count='NA'
+    tail_latency_sample_count='NA'
     tail_latency_drift_summary='MISSING_STATUS_AND_DECISION'
     mechanism_last_gate_state='NA'
-    bench_seq_read_ops_total='0'
-    bench_rand_read_ops_total='0'
-    bench_hot_write_ops_total='0'
-    bench_cold_write_ops_total='0'
+    bench_seq_read_ops_total='NA'
+    bench_rand_read_ops_total='NA'
+    bench_hot_write_ops_total='NA'
+    bench_cold_write_ops_total='NA'
     bench_mixed_split_summary='NA'
-    bench_mixed_read_verify_ok_total='0'
-    bench_mixed_read_verify_samples_total='0'
-    bench_mixed_read_verify_mismatches_total='0'
-    bench_mixed_read_verify_sample_stride_max='0'
-    bench_mixed_read_verify_expected_tag_bytes_max='0'
+    bench_mixed_read_verify_ok_total='NA'
+    bench_mixed_read_verify_samples_total='NA'
+    bench_mixed_read_verify_mismatches_total='NA'
+    bench_mixed_read_verify_sample_stride_max='NA'
+    bench_mixed_read_verify_expected_tag_bytes_max='NA'
     bench_correctness_summary='MISSING_STATUS_AND_DECISION'
-    mechanism_file_dirty_pages_max='0'
-    mechanism_file_pinned_pages_max='0'
-    mechanism_queue_depth_samples_max='0'
-    mechanism_queue_depth_sum_max='0'
-    mechanism_queue_pending_max='0'
-    mechanism_queue_inflight_max='0'
-    mechanism_queue_pending_peak_max='0'
-    mechanism_queue_inflight_peak_max='0'
-    mechanism_queue_depth_nonzero_samples_max='0'
-    mechanism_queue_depth_ge_2_samples_max='0'
-    mechanism_queue_depth_ge_4_samples_max='0'
-    mechanism_backpressure_notify_open_total_max='0'
-    mechanism_backpressure_enter_throttled_total_max='0'
-    mechanism_backpressure_exit_throttled_total_max='0'
-    mechanism_backpressure_wait_wakeup_total_max='0'
-    mechanism_backpressure_wait_timeout_total_max='0'
+    mechanism_file_dirty_pages_max='NA'
+    mechanism_file_pinned_pages_max='NA'
+    mechanism_queue_depth_samples_max='NA'
+    mechanism_queue_depth_sum_max='NA'
+    mechanism_queue_pending_max='NA'
+    mechanism_queue_inflight_max='NA'
+    mechanism_queue_pending_peak_max='NA'
+    mechanism_queue_inflight_peak_max='NA'
+    mechanism_queue_depth_nonzero_samples_max='NA'
+    mechanism_queue_depth_ge_2_samples_max='NA'
+    mechanism_queue_depth_ge_4_samples_max='NA'
+    mechanism_backpressure_notify_open_total_max='NA'
+    mechanism_backpressure_enter_throttled_total_max='NA'
+    mechanism_backpressure_exit_throttled_total_max='NA'
+    mechanism_backpressure_wait_wakeup_total_max='NA'
+    mechanism_backpressure_wait_timeout_total_max='NA'
     mechanism_dirty_pinned_summary='NA'
     mechanism_queue_backpressure_summary='NA'
     mechanism_consistency_summary='MISSING_STATUS_AND_DECISION'
   fi
+
+  LAST_PROFILE_RECOMMENDATION="${recommendation}"
+  LAST_PROFILE_DECISION_PRESENT="${decision_present}"
+  LAST_PROFILE_EVIDENCE_STATUS="${decision_evidence_status}"
+  LAST_PROFILE_BENCH_CORRECTNESS_SUMMARY="${bench_correctness_summary}"
 
   append_index_row \
     "${profile_label}" \
@@ -614,6 +699,9 @@ run_profile() {
     "${status_file}" \
     "${run_rc}" \
     "${recommendation}" \
+    "${decision_present}" \
+    "${decision_evidence_status}" \
+    "${mechanism_sample_count}" \
     "${read_miss_max}" \
     "${range_get_requests_max}" \
     "${range_get_bytes_max}" \
@@ -673,6 +761,7 @@ execute_profile() {
   local read_pct="$4"
   local profile_run_id="${MATRIX_RUN_ID}_${profile_slug}"
   local profile_rc
+  local profile_ready=0
   local janitor_report
   local prefix
   local -a profile_janitor_prefixes=()
@@ -684,9 +773,16 @@ execute_profile() {
   run_profile "${ws_scope}" "${profile_slug}" "${target_bytes}" "${read_pct}"
   profile_rc=$?
   EXECUTED_PROFILES=$((EXECUTED_PROFILES + 1))
-  if (( profile_rc == 0 )); then
+  if profile_contract_is_ready \
+    "${profile_rc}" \
+    "${LAST_PROFILE_RECOMMENDATION:-}" \
+    "${LAST_PROFILE_DECISION_PRESENT:-0}" \
+    "${LAST_PROFILE_EVIDENCE_STATUS:-UNKNOWN}" \
+    "${LAST_PROFILE_BENCH_CORRECTNESS_SUMMARY:-}"; then
+    profile_ready=1
     SUCCESSFUL_PROFILES=$((SUCCESSFUL_PROFILES + 1))
-  else
+  fi
+  if (( profile_ready == 0 )); then
     OVERALL_RC=1
   fi
 
@@ -778,11 +874,7 @@ MATRIX_ROOT_OVERRIDE="${W5_KE7_MATRIX_ROOT:-}"
 
 LOG_ROOT_BASE="$(resolve_path "${LOG_ROOT_BASE}")"
 ensure_output_root_not_memory_backed "${LOG_ROOT_BASE}"
-if [[ -n "${MATRIX_ROOT_OVERRIDE}" ]]; then
-  MATRIX_ROOT="$(resolve_path "${MATRIX_ROOT_OVERRIDE}")"
-else
-  MATRIX_ROOT="${LOG_ROOT_BASE}/${MATRIX_RUN_ID}"
-fi
+MATRIX_ROOT="$(resolve_matrix_root "${LOG_ROOT_BASE}" "${MATRIX_ROOT_OVERRIDE}" "${MATRIX_RUN_ID}")"
 RUNS_ROOT="${MATRIX_ROOT}/runs"
 INDEX_FILE="${W5_KE7_INDEX_FILE:-${MATRIX_ROOT}/matrix_summary.tsv}"
 INDEX_FILE="$(resolve_path "${INDEX_FILE}")"
@@ -884,13 +976,29 @@ BP_HIGH_PAGES_SUMMARY="${BP_HIGH_PAGES:-INHERIT}"
 BP_LOW_PAGES_SUMMARY="${BP_LOW_PAGES:-INHERIT}"
 BP_WAIT_TIMEOUT_MS_SUMMARY="${BP_WAIT_TIMEOUT_MS:-INHERIT}"
 BP_MODE_SUMMARY="${BP_MODE:-INHERIT}"
+PROFILE_SCOPE="${W5_KE7_PROFILE_SCOPE:-all}"
+case "${PROFILE_SCOPE}" in
+  all|lt_shm|gt_shm)
+    ;;
+  *)
+    echo "[W5KE7] ERROR: unsupported W5_KE7_PROFILE_SCOPE='${PROFILE_SCOPE}' (allowed: all|lt_shm|gt_shm)." >&2
+    exit 2
+    ;;
+esac
 read -r -a READ_PCTS <<< "${MIXED_READ_PCTS_RAW//,/ }"
 if (( ${#READ_PCTS[@]} == 0 )); then
   echo "[W5KE7] ERROR: W5_KE7_MIXED_READ_PCTS must provide at least one ratio." >&2
   exit 2
 fi
+for read_pct in "${READ_PCTS[@]}"; do
+  ensure_ratio_pct 'W5_KE7_MIXED_READ_PCT' "${read_pct}"
+done
 
-PLANNED_PROFILES=$(( ${#READ_PCTS[@]} * 2 ))
+profiles_per_ratio=2
+if [[ "${PROFILE_SCOPE}" != 'all' ]]; then
+  profiles_per_ratio=1
+fi
+PLANNED_PROFILES=$(( ${#READ_PCTS[@]} * profiles_per_ratio ))
 EXECUTED_PROFILES=0
 SUCCESSFUL_PROFILES=0
 OVERALL_RC=0
@@ -899,7 +1007,7 @@ mkdir -p "${MATRIX_ROOT}" "${RUNS_ROOT}" "$(dirname "${INDEX_FILE}")"
 write_index_header
 write_matrix_manifest
 
-log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} page_size=${TACHYON_PAGE_SIZE} pool_total_pages=${POOL_TOTAL_PAGES} matrix_mode=${MATRIX_MODE} matrix_root=${MATRIX_ROOT} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_mode=${BP_MODE_SUMMARY} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} gt_shm_bp_default_high_pages=${GT_SHM_BP_HIGH_PAGES_DEFAULT} gt_shm_bp_default_low_pages=${GT_SHM_BP_LOW_PAGES_DEFAULT} shim_lock_timeout_ms=${LOCK_TIMEOUT_MS_SHIM} shim_lock_lease_ms=${LOCK_LEASE_MS_SHIM} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
+log "matrix_run_id=${MATRIX_RUN_ID} pool_size=${TACHYON_POOL_SIZE} page_size=${TACHYON_PAGE_SIZE} pool_total_pages=${POOL_TOTAL_PAGES} matrix_mode=${MATRIX_MODE} matrix_root=${MATRIX_ROOT} profile_scope=${PROFILE_SCOPE} lt_shm_target_bytes=${LT_SHM_TARGET_BYTES} gt_shm_target_bytes=${GT_SHM_TARGET_BYTES} target_sec=${TARGET_SEC} bench_duration_sec=${BENCH_DURATION_SEC} bench_timeout_sec=${BENCH_TIMEOUT_SEC} prefill_io_size_bytes=${PREFILL_IO_SIZE_BYTES} prefill_barrier_bytes=${PREFILL_BARRIER_BYTES} prefill_fsync_interval_ops=${PREFILL_FSYNC_INTERVAL_OPS} skip_prefill_final_fsync=${SKIP_PREFILL_FINAL_FSYNC} bp_mode=${BP_MODE_SUMMARY} bp_high_pages=${BP_HIGH_PAGES_SUMMARY} bp_low_pages=${BP_LOW_PAGES_SUMMARY} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS_SUMMARY} gt_shm_bp_default_high_pages=${GT_SHM_BP_HIGH_PAGES_DEFAULT} gt_shm_bp_default_low_pages=${GT_SHM_BP_LOW_PAGES_DEFAULT} shim_lock_timeout_ms=${LOCK_TIMEOUT_MS_SHIM} shim_lock_lease_ms=${LOCK_LEASE_MS_SHIM} exec_model=${EXEC_MODEL} bench_workload=${BENCH_WORKLOAD} read_pcts=${READ_PCTS[*]} io_size_bytes=${IO_SIZE_BYTES}"
 
 if (( DRY_RUN == 1 )); then
   MATRIX_STATUS='DRY_RUN_READY'
@@ -929,15 +1037,18 @@ if ! run_shm_janitor \
 fi
 
 for read_pct in "${READ_PCTS[@]}"; do
-  ensure_ratio_pct 'W5_KE7_MIXED_READ_PCT' "${read_pct}"
   write_pct=$((100 - read_pct))
 
-  if ! execute_profile '<SHM' "lt_shm_read${read_pct}_write${write_pct}" "${LT_SHM_TARGET_BYTES}" "${read_pct}"; then
-    break
+  if [[ "${PROFILE_SCOPE}" != 'gt_shm' ]]; then
+    if ! execute_profile '<SHM' "lt_shm_read${read_pct}_write${write_pct}" "${LT_SHM_TARGET_BYTES}" "${read_pct}"; then
+      break
+    fi
   fi
 
-  if ! execute_profile '>SHM' "gt_shm_read${read_pct}_write${write_pct}" "${GT_SHM_TARGET_BYTES}" "${read_pct}"; then
-    break
+  if [[ "${PROFILE_SCOPE}" != 'lt_shm' ]]; then
+    if ! execute_profile '>SHM' "gt_shm_read${read_pct}_write${write_pct}" "${GT_SHM_TARGET_BYTES}" "${read_pct}"; then
+      break
+    fi
   fi
 done
 

@@ -3029,6 +3029,13 @@ finalize_and_exit() {
       evidence_missing_items="${evidence_missing_items},bench"
     fi
   fi
+  if (( MECHANISM_TIMESERIES_SAMPLE_COUNT == 0 )); then
+    if [[ "${evidence_missing_items}" == 'NONE' ]]; then
+      evidence_missing_items='mechanism'
+    else
+      evidence_missing_items="${evidence_missing_items},mechanism"
+    fi
+  fi
   if (( tail_latency_count == 0 )); then
     tail_latency_nonzero_gate_hit=1
     tail_latency_zero_sample_hit=1
@@ -3328,7 +3335,7 @@ EOF_DECISION
   LAST_EVENT="finalized:${effective_recommendation}"
   write_fault_injection_status
   write_status 'COMPLETED' "${LAST_EVENT}"
-  log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} tail_latency_source=${tail_latency_source} tail_latency_count=${tail_latency_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
+  log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} mechanism_count=${MECHANISM_TIMESERIES_SAMPLE_COUNT} tail_latency_source=${tail_latency_source} tail_latency_count=${tail_latency_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
   log "final_gate_evidence status=${evidence_status} missing=${evidence_missing_items} base_recommendation=${base_recommendation} recommendation=${effective_recommendation} recommendation_legacy=${recommendation_legacy}"
   log "final_gate_runtime_guard summary=${runtime_guard_summary}"
   log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"

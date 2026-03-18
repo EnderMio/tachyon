@@ -50,7 +50,7 @@ SHM_JANITOR_PREFIXES = (
     'h6b2_single_probe_',
     'tachyon_read_miss_probe_',
 )
-SEAWEED_GUARD_NON_BLOCKING_STATUSES = {'ok'}
+SEAWEED_GUARD_NON_BLOCKING_STATUSES = {'ok', 'disabled'}
 SHM_JANITOR_OWNER_AWARE = True
 
 
@@ -120,6 +120,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--mixed-read-pcts', default='50', help='Space/comma separated mixed read percentages. Default keeps one ratio and two profiles total.')
     parser.add_argument('--lt-shm-ratio-pct', type=int, default=50, help='<SHM working-set ratio relative to pool size.')
     parser.add_argument('--gt-shm-ratio-pct', type=int, default=150, help='>SHM working-set ratio relative to pool size.')
+    parser.add_argument('--profile-scope', choices=('all', 'lt_shm', 'gt_shm'), default='all', help='Restrict execution to all profiles, only <SHM, or only >SHM.')
     parser.add_argument('--bp-mode', choices=('auto', 'off'), default='auto', help='Shim backpressure mode passed through to LT2 matrix runs.')
     parser.add_argument('--bp-wait-timeout-ms', type=int, default=30000, help='Backpressure wait timeout used for the long steady-state matrix.')
     return parser.parse_args()
@@ -136,14 +137,37 @@ def make_run_dir(repo_root: pathlib.Path, args: argparse.Namespace, run_id: str)
     return (root / run_id).resolve()
 
 
-def estimate_profile_count(mixed_read_pcts: str) -> int:
+def build_runtime_env(repo_root: pathlib.Path) -> Dict[str, str]:
+    env = os.environ.copy()
+    try:
+        env_lines = (repo_root / 'tachyon.env').read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        env_lines = []
+    for raw_line in env_lines:
+        line = raw_line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        if line.startswith('export '):
+            line = line[len('export '):].strip()
+        key, value = line.split('=', 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if key and (key not in env or not str(env.get(key, '')).strip()):
+            env[key] = value
+    return env
+
+
+def estimate_profile_count(mixed_read_pcts: str, profile_scope: str) -> int:
     tokens: List[str] = []
     for chunk in mixed_read_pcts.split(','):
         for token in chunk.split():
             normalized = token.strip()
             if normalized:
                 tokens.append(normalized)
-    return max(1, len(tokens)) * 2
+    profile_multiplier = 2 if profile_scope == 'all' else 1
+    return max(1, len(tokens)) * profile_multiplier
 
 
 def derive_oldest_dirty_age(pool_csv: pathlib.Path, out_csv: pathlib.Path) -> Dict[str, Any]:
@@ -209,9 +233,45 @@ def summarize_external_samples(system_csv: pathlib.Path, run_dir_name: str) -> D
     }
 
 
-def derive_shm_janitor_age_sec(profile_target_sec: int, mixed_read_pcts: str) -> int:
-    estimated_total_sec = max(1, profile_target_sec) * estimate_profile_count(mixed_read_pcts)
+def derive_shm_janitor_age_sec(profile_target_sec: int, mixed_read_pcts: str, profile_scope: str) -> int:
+    estimated_total_sec = max(1, profile_target_sec) * estimate_profile_count(mixed_read_pcts, profile_scope)
     return max(12 * 60 * 60, estimated_total_sec + 60 * 60)
+
+
+def profile_has_decision(row: Dict[str, Any]) -> bool:
+    return str(row.get('decision_present') or '').strip() == '1'
+
+
+def profile_evidence_complete(row: Dict[str, Any]) -> bool:
+    evidence_status = str(row.get('decision_evidence_status') or '').strip().upper()
+    return bool(evidence_status) and evidence_status == 'COMPLETE'
+
+
+def recommendation_ready(row: Dict[str, Any]) -> bool:
+    if not profile_has_decision(row) or not profile_evidence_complete(row):
+        return False
+    recommendation = str(row.get('recommendation') or '').strip().upper()
+    return recommendation in {'COMPLETED', 'READY', 'PASS'}
+
+
+def correctness_clean(row: Dict[str, Any]) -> bool:
+    if not profile_has_decision(row) or not profile_evidence_complete(row):
+        return False
+    summary = (row.get('bench_correctness_summary') or '').lower()
+    if summary in {'missing_decision', 'missing_status_and_decision', 'insufficient_evidence'}:
+        return False
+    if 'mismatch' not in summary:
+        return True
+    for token in summary.replace(';', ' ').replace(',', ' ').split():
+        if 'mismatch' in token and '=' in token:
+            if not token.endswith('=0'):
+                return False
+    return True
+
+
+def profile_ready(row: Dict[str, Any]) -> bool:
+    rc = row.get('run_rc')
+    return rc is not None and int(rc) == 0 and recommendation_ready(row) and correctness_clean(row)
 
 
 def parse_timeout_ms(raw: Any) -> Optional[int]:
@@ -615,6 +675,7 @@ def make_base_payload(
     output_dir: pathlib.Path,
     profile_target_sec: int,
     mixed_read_pcts: str,
+    profile_scope: str,
     bp_mode: str,
     bp_wait_timeout_ms: int,
 ) -> Dict[str, Any]:
@@ -623,6 +684,7 @@ def make_base_payload(
         'output_dir': str(output_dir),
         'profile_target_sec': profile_target_sec,
         'mixed_read_pcts': mixed_read_pcts,
+        'profile_scope': profile_scope,
         'bp_mode': bp_mode,
         'bp_wait_timeout_ms': bp_wait_timeout_ms,
         'shim_sync_wait_timeout_ms': None,
@@ -718,6 +780,7 @@ def write_lt2_outputs(
         'LT2_RUN_ID': payload['run_id'],
         'LT2_STATUS': payload['final_status'],
         'LT2_DECISION': payload['decision'],
+        'LT2_PROFILE_SCOPE': payload.get('profile_scope'),
         'LT2_BP_MODE': payload.get('bp_mode'),
         'LT2_SHIM_SYNC_WAIT_TIMEOUT_MS': payload.get('shim_sync_wait_timeout_ms'),
         'LT2_SHIM_SYNC_WAIT_TIMEOUT_SOURCE': payload.get('shim_sync_wait_timeout_source'),
@@ -761,6 +824,7 @@ def write_lt2_outputs(
     decision_payload = {
         'recommendation': payload['decision'],
         'status': payload['final_status'],
+        'profile_scope': payload.get('profile_scope'),
         'bp_mode': payload.get('bp_mode'),
         'shim_sync_wait_timeout_ms': payload.get('shim_sync_wait_timeout_ms'),
         'shim_sync_wait_timeout_source': payload.get('shim_sync_wait_timeout_source'),
@@ -804,6 +868,7 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- profile_target_sec: `{payload['profile_target_sec']}`",
         f"- total_profiles: `{payload['profile_count']}`",
         f"- mixed_read_pcts: `{payload['mixed_read_pcts']}`",
+        f"- profile_scope: `{payload.get('profile_scope', 'all')}`",
         f"- bp_mode: `{payload['bp_mode']}`",
         f"- bp_wait_timeout_ms: `{payload['bp_wait_timeout_ms']}`",
         '',
@@ -887,7 +952,7 @@ def main() -> int:
     matrix_root = make_run_dir(repo_root, args, run_id)
     ensure_dir(matrix_root)
 
-    env = os.environ.copy()
+    env = build_runtime_env(repo_root)
     shim_wait_config = resolve_shim_wait_config(env)
     shim_wait_config_report = write_shim_wait_config(matrix_root, shim_wait_config)
     git_snapshot = capture_git_snapshot(repo_root, matrix_root, env)
@@ -895,8 +960,10 @@ def main() -> int:
     pool_size_bytes = parse_optional_int(env.get('TACHYON_POOL_SIZE')) or 0
     estimated_active_bytes = 0
     if pool_size_bytes > 0:
-        estimated_active_bytes += (pool_size_bytes * max(1, args.lt_shm_ratio_pct)) // 100
-        estimated_active_bytes += (pool_size_bytes * max(1, args.gt_shm_ratio_pct)) // 100
+        if args.profile_scope in {'all', 'lt_shm'}:
+            estimated_active_bytes += (pool_size_bytes * max(1, args.lt_shm_ratio_pct)) // 100
+        if args.profile_scope in {'all', 'gt_shm'}:
+            estimated_active_bytes += (pool_size_bytes * max(1, args.gt_shm_ratio_pct)) // 100
     object_prefixes = tachyon_test_object_prefixes(['tachyon/lt1_', 'tachyon/h6b2_single_bench_'])
     required_free_bytes = max(estimated_active_bytes * 4, 24 * 1024 * 1024 * 1024)
 
@@ -907,6 +974,7 @@ def main() -> int:
         'repo_root': str(repo_root),
         'profile_target_sec': args.profile_target_sec,
         'mixed_read_pcts': args.mixed_read_pcts,
+        'profile_scope': args.profile_scope,
         'lt_shm_ratio_pct': args.lt_shm_ratio_pct,
         'gt_shm_ratio_pct': args.gt_shm_ratio_pct,
         'bp_mode': args.bp_mode,
@@ -915,7 +983,11 @@ def main() -> int:
         'seaweed_required_free_bytes': required_free_bytes,
     }
     shm_janitor_prefixes = list(SHM_JANITOR_PREFIXES)
-    shm_janitor_age_sec = derive_shm_janitor_age_sec(args.profile_target_sec, args.mixed_read_pcts)
+    shm_janitor_age_sec = derive_shm_janitor_age_sec(
+        args.profile_target_sec,
+        args.mixed_read_pcts,
+        args.profile_scope,
+    )
     shm_janitor_pre = make_shm_janitor_result(matrix_root, 'pre', status='not_run')
     shm_janitor_post = make_shm_janitor_result(matrix_root, 'post', status='not_run')
     seaweed_pre_cleanup = make_seaweed_cleanup_result(matrix_root, 'pre', status='not_run')
@@ -947,6 +1019,7 @@ def main() -> int:
         output_dir=matrix_root,
         profile_target_sec=args.profile_target_sec,
         mixed_read_pcts=args.mixed_read_pcts,
+        profile_scope=args.profile_scope,
         bp_mode=args.bp_mode,
         bp_wait_timeout_ms=args.bp_wait_timeout_ms,
     )
@@ -999,6 +1072,7 @@ def main() -> int:
         'W5_KE7_TARGET_SEC': str(args.profile_target_sec),
         'W5_KE7_BENCH_DURATION_SEC': str(args.profile_target_sec),
         'W5_KE7_MIXED_READ_PCTS': args.mixed_read_pcts,
+        'W5_KE7_PROFILE_SCOPE': args.profile_scope,
         'W5_KE7_LT_SHM_RATIO_PCT': str(args.lt_shm_ratio_pct),
         'W5_KE7_GT_SHM_RATIO_PCT': str(args.gt_shm_ratio_pct),
         'W5_KE7_BP_MODE': args.bp_mode,
@@ -1058,23 +1132,6 @@ def main() -> int:
         rc = row.get('run_rc')
         return rc is not None and int(rc) == 0
 
-    def recommendation_ready(row: Dict[str, Any]) -> bool:
-        recommendation = str(row.get('recommendation') or '').strip().upper()
-        return recommendation in {'COMPLETED', 'READY', 'PASS'}
-
-    def correctness_clean(row: Dict[str, Any]) -> bool:
-        summary = (row.get('bench_correctness_summary') or '').lower()
-        if 'mismatch' not in summary:
-            return True
-        for token in summary.replace(';', ' ').replace(',', ' ').split():
-            if 'mismatch' in token and '=' in token:
-                if not token.endswith('=0'):
-                    return False
-        return True
-
-    def profile_ready(row: Dict[str, Any]) -> bool:
-        return rc_is_zero(row) and recommendation_ready(row) and correctness_clean(row)
-
     cmd = ['bash', str(repo_root / 'tests' / 'scripts' / 'run_w5_ke7_matrix.sh')]
     stdout_log = matrix_root / 'matrix_runner.stdout.log'
     stderr_log = matrix_root / 'matrix_runner.stderr.log'
@@ -1129,6 +1186,7 @@ def main() -> int:
             writer = csv.writer(fp)
             writer.writerow([
                 'profile', 'ws_scope', 'run_dir', 'run_rc', 'recommendation', 'bench_correctness_summary',
+                'decision_present', 'decision_evidence_status', 'mechanism_sample_count',
                 'read_miss_max', 'range_get_requests_max', 'range_get_bytes_max', 'queue_depth_peak_max',
                 'pool_min_free_pages', 'pool_max_dirty_pages', 'pool_max_pinned_pages',
                 'oldest_dirty_age_proxy_sec_max', 'oldest_dirty_age_proxy_sec_last', 'dirty_active_span_count', 'final_quiesced',
@@ -1145,6 +1203,9 @@ def main() -> int:
                     'run_rc': parse_optional_int(row.get('run_rc')),
                     'recommendation': row.get('recommendation', ''),
                     'bench_correctness_summary': row.get('bench_correctness_summary', ''),
+                    'decision_present': parse_optional_int(row.get('decision_present')),
+                    'decision_evidence_status': row.get('decision_evidence_status', ''),
+                    'mechanism_sample_count': parse_optional_int(row.get('mechanism_sample_count')),
                     'read_miss_max': parse_optional_int(row.get('read_miss_max')),
                     'range_get_requests_max': parse_optional_int(row.get('range_get_requests_max')),
                     'range_get_bytes_max': parse_optional_int(row.get('range_get_bytes_max')),
@@ -1158,6 +1219,7 @@ def main() -> int:
                 profile_rows.append(summary_row)
                 writer.writerow([
                     summary_row['profile'], summary_row['ws_scope'], summary_row['run_dir'], maybe_int_text(summary_row['run_rc']), summary_row['recommendation'], summary_row['bench_correctness_summary'],
+                    maybe_int_text(summary_row['decision_present']), summary_row['decision_evidence_status'], maybe_int_text(summary_row['mechanism_sample_count']),
                     maybe_int_text(summary_row['read_miss_max']), maybe_int_text(summary_row['range_get_requests_max']), maybe_int_text(summary_row['range_get_bytes_max']), maybe_int_text(summary_row['queue_depth_peak_max']),
                     maybe_int_text(summary_row['pool_min_free_pages']), maybe_int_text(summary_row['pool_max_dirty_pages']), maybe_int_text(summary_row['pool_max_pinned_pages']),
                     maybe_float_text(summary_row['oldest_dirty_age_proxy_sec_max'], 3), maybe_float_text(summary_row['oldest_dirty_age_proxy_sec_last'], 3), maybe_int_text(summary_row['dirty_active_span_count']), maybe_int_text(summary_row['final_quiesced']),
