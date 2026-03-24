@@ -63,6 +63,7 @@
 #include "core/sync_barrier_recovery.hpp"
 #include "core/per_file_lock_tuning.hpp"
 #include "core/backpressure.hpp"
+#include "worker/active_mpu_policy.hpp"
 #include "worker/remote_base_fetch_guard.hpp"
 
 class BackgroundFlushPool;
@@ -3794,17 +3795,16 @@ bool page_is_runtime_evictable_with_active_mpu(const Page* page,
     if (!page) {
         return false;
     }
-    if (!snapshot.has_state) {
-        return true;
-    }
-    if (!snapshot.base_object_ready) {
-        return false;
-    }
-    return !page_range_overlaps_uploaded_part(
+    const bool overlaps_uploaded_part = page_range_overlaps_uploaded_part(
         page->file_offset,
         std::max<uint64_t>(1, page->data_len),
         snapshot.part_size,
         snapshot.committed_parts);
+    return tachyon::worker::active_mpu_page_runtime_evictable({
+        .active_mpu_present = snapshot.has_state,
+        .base_object_ready = snapshot.base_object_ready,
+        .overlaps_uploaded_part = overlaps_uploaded_part,
+    });
 }
 
 struct ActiveMPUPressureSnapshot {
@@ -3837,13 +3837,17 @@ ActiveMPUPressureSnapshot snapshot_active_mpu_pressure_state(const std::shared_p
 }
 
 bool active_mpu_needs_pressure_finalize(const ActiveMPUPressureSnapshot& snapshot) {
-    if (!snapshot.has_state) {
-        return false;
-    }
-    return !snapshot.base_object_ready ||
-           snapshot.has_committed_parts ||
-           snapshot.has_inflight_parts ||
-           snapshot.pending_parts > 0;
+    return snapshot.has_state &&
+           tachyon::worker::active_mpu_can_force_finalize_under_pressure({
+               .gate_throttled = true,
+               .allow_pending_mpu_work = true,
+               .has_pending_mpu_part_work = snapshot.pending_parts > 0 || snapshot.has_inflight_parts,
+               .base_object_ready = snapshot.base_object_ready,
+               .has_committed_parts = snapshot.has_committed_parts,
+               .has_inflight_parts = snapshot.has_inflight_parts,
+               .pending_parts = snapshot.pending_parts,
+               .pinned_pages = 0,
+           });
 }
 
 uint32_t reclaim_uploaded_clean_pages_for_uploaded_state(SharedMemoryManager& shm,
@@ -6096,7 +6100,11 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
         const auto active_state = find_active_mpu_state(mpu_ctx, meta_offset);
         const ActiveMPUReclaimSnapshot reclaim_snapshot =
             snapshot_active_mpu_reclaim_state(active_state);
-        if (reclaim_snapshot.has_state && !reclaim_snapshot.base_object_ready) {
+        if (tachyon::worker::active_mpu_page_must_stay_resident({
+                .active_mpu_present = reclaim_snapshot.has_state,
+                .base_object_ready = reclaim_snapshot.base_object_ready,
+                .overlaps_uploaded_part = true,
+            })) {
             continue;
         }
 
@@ -6370,12 +6378,16 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         // otherwise finalize can never run on the hot file that is causing pressure. Keep the
         // exception narrow: allow a single residual pin, or the pins that clearly belong to
         // pending/in-flight MPU work for this same file.
-        const bool allow_pinned_pressure_finalize =
-            allow_pending_mpu_work &&
-            (pinned_pages <= 1 ||
-             pressure_snapshot.pending_parts > 0 ||
-             pressure_snapshot.has_inflight_parts ||
-             meta_has_pending_mpu_work);
+        const bool allow_pinned_pressure_finalize = tachyon::worker::active_mpu_can_force_finalize_under_pressure({
+            .gate_throttled = true,
+            .allow_pending_mpu_work = allow_pending_mpu_work,
+            .has_pending_mpu_part_work = meta_has_pending_mpu_work,
+            .base_object_ready = pressure_snapshot.base_object_ready,
+            .has_committed_parts = pressure_snapshot.has_committed_parts,
+            .has_inflight_parts = pressure_snapshot.has_inflight_parts,
+            .pending_parts = pressure_snapshot.pending_parts,
+            .pinned_pages = pinned_pages,
+        });
         if (pinned_pages != 0 && !allow_pinned_pressure_finalize) {
             continue;
         }

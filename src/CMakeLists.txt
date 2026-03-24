@@ -19,6 +19,10 @@ file(GLOB_RECURSE CORE_SOURCES "core/*.cpp")
 
 add_library(tachyon_core STATIC ${CORE_SOURCES})
 
+set_target_properties(tachyon_core PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+)
+
 target_include_directories(tachyon_core PUBLIC 
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src>
@@ -49,7 +53,7 @@ target_compile_definitions(tachyon_shim PRIVATE TACHYON_BUILD_SHIM)
 # ==========================================
 # 3. S3 异步上传 Worker
 # ==========================================
-add_executable(tachyon_worker worker/s3_worker.cpp core/config.cpp)
+add_executable(tachyon_worker worker/s3_worker.cpp worker/active_mpu_policy.cpp core/config.cpp)
 
 target_link_libraries(tachyon_worker PRIVATE 
     tachyon_core 

@@ -72,6 +72,17 @@ tachyon_add_standalone_test(test_fsync_ack_serialization internal/test_fsync_ack
 # Crash-recovery stale FSYNC barrier 回归
 tachyon_add_standalone_test(test_sync_barrier_recovery internal/test_sync_barrier_recovery.cpp)
 
+add_executable(test_active_mpu_policy
+    internal/test_active_mpu_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/active_mpu_policy.cpp
+)
+target_link_libraries(test_active_mpu_policy PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_active_mpu_policy PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_active_mpu_policy COMMAND test_active_mpu_policy)
+
 # Remote-base fetch failure classification regression
 tachyon_add_standalone_test(test_remote_base_fetch_guard internal/test_remote_base_fetch_guard.cpp)
 
