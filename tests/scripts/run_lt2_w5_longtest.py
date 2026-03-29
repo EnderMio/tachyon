@@ -11,10 +11,11 @@ import threading
 import time
 import subprocess
 import traceback
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from longtest_common import (
     default_run_id,
+    detect_seaweed_volume_dir,
     ensure_dir,
     json_dumps,
     load_csv_rows,
@@ -29,6 +30,7 @@ from longtest_common import (
     run_longtest_s3_capacity_guard,
     sample_pid_fd_count,
     sample_pid_rss_kib,
+    stat_path_free_bytes,
     tachyon_test_object_prefixes,
     utc_iso,
     write_env_file,
@@ -43,6 +45,7 @@ GIT_COMMIT_REPORT_NAME = 'git_commit.txt'
 GIT_STATUS_SHORT_REPORT_NAME = 'git_status_short.txt'
 SEAWEED_CLEANUP_PRE_REPORT_NAME = 'seaweed_s3_cleanup_pre.json'
 SEAWEED_CLEANUP_POST_REPORT_NAME = 'seaweed_s3_cleanup_post.json'
+SEAWEED_RUNTIME_CAPACITY_REPORT_NAME = 'seaweed_runtime_capacity_guard.json'
 SHM_JANITOR_PREFIXES = (
     'tachyon_h6b2_single_',
     'tachyon_shm_pool_',
@@ -52,6 +55,9 @@ SHM_JANITOR_PREFIXES = (
 )
 SEAWEED_GUARD_NON_BLOCKING_STATUSES = {'ok', 'disabled'}
 SHM_JANITOR_OWNER_AWARE = True
+DEFAULT_LT2_SEAWEED_RUNTIME_MIN_FREE_BYTES_FLOOR = 48 * 1024 ** 3
+DEFAULT_LT2_SEAWEED_RUNTIME_POLL_INTERVAL_SEC = 1.0
+DEFAULT_LT2_SEAWEED_RUNTIME_CONSECUTIVE_BREACH_SAMPLES = 2
 
 
 class LT2SystemSampler(threading.Thread):
@@ -107,6 +113,192 @@ class LT2SystemSampler(threading.Thread):
             if self.stop_event.wait(self.sample_interval_sec):
                 break
         self.fp.close()
+
+
+class LT2SeaweedCapacityWatcher(threading.Thread):
+    def __init__(
+        self,
+        *,
+        matrix_root: pathlib.Path,
+        volume_dir: Optional[pathlib.Path],
+        free_bytes_threshold: int,
+        poll_interval_sec: float,
+        consecutive_breach_samples: int,
+        proc: Any,
+        stderr_fp: Any,
+        sample_free_bytes: Any = stat_path_free_bytes,
+        terminate_fn: Optional[Any] = None,
+    ) -> None:
+        super().__init__(daemon=True)
+        self.matrix_root = matrix_root
+        self.volume_dir = volume_dir
+        self.free_bytes_threshold = max(1, int(free_bytes_threshold))
+        self.poll_interval_sec = max(0.1, float(poll_interval_sec))
+        self.consecutive_breach_samples = max(1, int(consecutive_breach_samples))
+        self.proc = proc
+        self.stderr_fp = stderr_fp
+        self.sample_free_bytes = sample_free_bytes
+        self.terminate_fn = terminate_process_group if terminate_fn is None else terminate_fn
+        self.stop_event = threading.Event()
+        self.output_path = matrix_root / SEAWEED_RUNTIME_CAPACITY_REPORT_NAME
+        self._lock = threading.Lock()
+        self._terminate_requested = False
+        self._report: Dict[str, Any] = {
+            'status': 'armed' if volume_dir is not None else 'volume_dir_missing',
+            'armed': 1 if volume_dir is not None else 0,
+            'tripped': 0,
+            'volume_dir': '' if volume_dir is None else str(volume_dir),
+            'threshold_free_bytes': self.free_bytes_threshold,
+            'poll_interval_sec': self.poll_interval_sec,
+            'consecutive_breach_samples': self.consecutive_breach_samples,
+            'sample_count': 0,
+            'breach_streak': 0,
+            'last_free_bytes': None,
+            'last_sample_epoch': None,
+            'last_sample_utc': '',
+            'reason': '',
+            'report_path': str(self.output_path),
+        }
+        self._write_report()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._report)
+
+    def _update_report(self, **fields: Any) -> Dict[str, Any]:
+        with self._lock:
+            self._report.update(fields)
+            snapshot = dict(self._report)
+        self._write_report(snapshot)
+        return snapshot
+
+    def _write_report(self, report: Optional[Dict[str, Any]] = None) -> None:
+        write_json(self.output_path, self.snapshot() if report is None else report)
+
+    def sample_once(self) -> Dict[str, Any]:
+        sample_epoch = time.time()
+        free_bytes = self.sample_free_bytes(self.volume_dir)
+        breach_streak = 0
+        tripped = 0
+        status = 'armed' if self.volume_dir is not None else 'volume_dir_missing'
+        reason = ''
+        previous = self.snapshot()
+        if self.volume_dir is not None:
+            breach_streak = int(previous.get('breach_streak') or 0)
+            if free_bytes is not None and free_bytes < self.free_bytes_threshold:
+                breach_streak += 1
+            else:
+                breach_streak = 0
+            if breach_streak >= self.consecutive_breach_samples:
+                tripped = 1
+                status = 'tripped'
+                reason = (
+                    'seaweed_runtime_capacity_breach:'
+                    f' free_bytes={free_bytes} threshold={self.free_bytes_threshold}'
+                    f' consecutive_samples={breach_streak}'
+                )
+        report = self._update_report(
+            status=status,
+            tripped=tripped,
+            sample_count=int(previous.get('sample_count') or 0) + 1,
+            breach_streak=breach_streak,
+            last_free_bytes=free_bytes,
+            last_sample_epoch=round(sample_epoch, 3),
+            last_sample_utc=utc_iso(sample_epoch),
+            reason=reason,
+        )
+        if tripped and not self._terminate_requested:
+            self._terminate_requested = True
+            self.stderr_fp.write(reason + '\n')
+            self.stderr_fp.flush()
+            self.terminate_fn(self.proc, stderr_fp=self.stderr_fp, reason=reason)
+        return report
+
+    def run(self) -> None:
+        if self.volume_dir is None:
+            return
+        while not self.stop_event.is_set():
+            if self.proc is not None and self.proc.poll() is not None:
+                break
+            report = self.sample_once()
+            if int(report.get('tripped') or 0) != 0:
+                break
+            if self.stop_event.wait(self.poll_interval_sec):
+                break
+        report = self.snapshot()
+        if report.get('status') == 'armed':
+            self._update_report(status='stopped')
+
+
+def resolve_lt2_runtime_capacity_guard_config(
+    env: Dict[str, str],
+    *,
+    matrix_root: pathlib.Path,
+    volume_dir: Optional[pathlib.Path],
+    default_threshold_bytes: int,
+) -> Dict[str, Any]:
+    threshold = parse_optional_int(
+        env.get('LT2_SEAWEED_RUNTIME_MIN_FREE_BYTES')
+        or env.get('LONGTEST_SEAWEED_RUNTIME_MIN_FREE_BYTES')
+        or env.get('TACHYON_SEAWEED_RUNTIME_MIN_FREE_BYTES')
+    )
+    poll_interval_sec = parse_optional_float(
+        env.get('LT2_SEAWEED_RUNTIME_POLL_INTERVAL_SEC')
+        or env.get('LONGTEST_SEAWEED_RUNTIME_POLL_INTERVAL_SEC')
+        or env.get('TACHYON_SEAWEED_RUNTIME_POLL_INTERVAL_SEC')
+    )
+    consecutive_breach_samples = parse_optional_int(
+        env.get('LT2_SEAWEED_RUNTIME_CONSECUTIVE_BREACH_SAMPLES')
+        or env.get('LONGTEST_SEAWEED_RUNTIME_CONSECUTIVE_BREACH_SAMPLES')
+        or env.get('TACHYON_SEAWEED_RUNTIME_CONSECUTIVE_BREACH_SAMPLES')
+    )
+    hardened_default_threshold = max(default_threshold_bytes * 2, DEFAULT_LT2_SEAWEED_RUNTIME_MIN_FREE_BYTES_FLOOR)
+    effective_threshold = max(
+        1,
+        int(threshold if threshold is not None and threshold > 0 else hardened_default_threshold),
+    )
+    effective_poll_interval_sec = max(
+        0.1,
+        float(poll_interval_sec if poll_interval_sec is not None and poll_interval_sec > 0 else DEFAULT_LT2_SEAWEED_RUNTIME_POLL_INTERVAL_SEC),
+    )
+    effective_consecutive_samples = max(
+        1,
+        int(
+            consecutive_breach_samples
+            if consecutive_breach_samples is not None and consecutive_breach_samples > 0
+            else DEFAULT_LT2_SEAWEED_RUNTIME_CONSECUTIVE_BREACH_SAMPLES
+        ),
+    )
+    status = 'armed' if volume_dir is not None else 'volume_dir_missing'
+    reason = ''
+    if volume_dir is None:
+        reason = 'seaweed_runtime_guard_unavailable: volume_dir_missing (Seaweed volume dir could not be detected)'
+    return {
+        'status': status,
+        'armed': 1 if volume_dir is not None else 0,
+        'tripped': 0,
+        'report_path': str(matrix_root / SEAWEED_RUNTIME_CAPACITY_REPORT_NAME),
+        'volume_dir': '' if volume_dir is None else str(volume_dir),
+        'threshold_free_bytes': effective_threshold,
+        'poll_interval_sec': effective_poll_interval_sec,
+        'consecutive_breach_samples': effective_consecutive_samples,
+        'breach_streak': 0,
+        'last_free_bytes': None,
+        'last_sample_epoch': None,
+        'last_sample_utc': '',
+        'reason': reason,
+    }
+
+
+def normalize_subprocess_stream_text(value: Any) -> str:
+    if value is None:
+        return ''
+    if isinstance(value, bytes):
+        return value.decode('utf-8', errors='replace')
+    return str(value)
 
 
 def parse_args() -> argparse.Namespace:
@@ -536,7 +728,7 @@ def run_shm_janitor(
     matrix_root: pathlib.Path,
     env: Dict[str, str],
     phase: str,
-    prefixes: List[str],
+    prefixes: Sequence[str],
     age_sec: int,
     owner_aware: bool,
 ) -> Dict[str, Any]:
@@ -583,10 +775,11 @@ def run_shm_janitor(
         })
         return result
     except subprocess.TimeoutExpired as exc:
-        stdout_log.write_text(exc.stdout or '', encoding='utf-8')
+        stdout_log.write_text(normalize_subprocess_stream_text(exc.stdout), encoding='utf-8')
         stderr_lines: List[str] = []
-        if exc.stderr:
-            stderr_lines.append(exc.stderr.rstrip('\n'))
+        stderr_text = normalize_subprocess_stream_text(exc.stderr)
+        if stderr_text:
+            stderr_lines.append(stderr_text.rstrip('\n'))
         stderr_lines.append(f'cleanup_stale_shm.sh timed out after {timeout_sec}s')
         stderr_log.write_text('\n'.join(stderr_lines) + '\n', encoding='utf-8')
         result.update({
@@ -603,7 +796,7 @@ def safe_run_shm_janitor(
     matrix_root: pathlib.Path,
     env: Dict[str, str],
     phase: str,
-    prefixes: List[str],
+    prefixes: Sequence[str],
     age_sec: int,
     owner_aware: bool,
 ) -> Dict[str, Any]:
@@ -634,7 +827,7 @@ def apply_shm_janitor_payload(
     payload: Dict[str, Any],
     *,
     age_sec: int,
-    prefixes: List[str],
+    prefixes: Sequence[str],
     pre_result: Dict[str, Any],
     post_result: Dict[str, Any],
 ) -> None:
@@ -709,6 +902,19 @@ def make_base_payload(
         'max_oldest_dirty_age_proxy_sec': None,
         'max_worker_rss_kib': None,
         'max_worker_fd_count': None,
+        'seaweed_runtime_guard_status': None,
+        'seaweed_runtime_guard_armed': 0,
+        'seaweed_runtime_guard_tripped': 0,
+        'seaweed_runtime_guard_report': '',
+        'seaweed_runtime_guard_volume_dir': '',
+        'seaweed_runtime_guard_threshold_free_bytes': None,
+        'seaweed_runtime_guard_poll_interval_sec': None,
+        'seaweed_runtime_guard_consecutive_breach_samples': None,
+        'seaweed_runtime_guard_breach_streak': 0,
+        'seaweed_runtime_guard_last_free_bytes': None,
+        'seaweed_runtime_guard_last_sample_epoch': None,
+        'seaweed_runtime_guard_last_sample_utc': '',
+        'seaweed_runtime_guard_reason': '',
     }
 
 
@@ -739,6 +945,24 @@ def apply_seaweed_cleanup_payload(
     payload.update(make_seaweed_guard_payload(pre_result))
 
 
+def apply_lt2_runtime_capacity_guard_payload(payload: Dict[str, Any], guard_report: Dict[str, Any]) -> None:
+    payload.update({
+        'seaweed_runtime_guard_status': guard_report.get('status'),
+        'seaweed_runtime_guard_armed': guard_report.get('armed'),
+        'seaweed_runtime_guard_tripped': guard_report.get('tripped'),
+        'seaweed_runtime_guard_report': guard_report.get('report_path'),
+        'seaweed_runtime_guard_volume_dir': guard_report.get('volume_dir'),
+        'seaweed_runtime_guard_threshold_free_bytes': guard_report.get('threshold_free_bytes'),
+        'seaweed_runtime_guard_poll_interval_sec': guard_report.get('poll_interval_sec'),
+        'seaweed_runtime_guard_consecutive_breach_samples': guard_report.get('consecutive_breach_samples'),
+        'seaweed_runtime_guard_breach_streak': guard_report.get('breach_streak'),
+        'seaweed_runtime_guard_last_free_bytes': guard_report.get('last_free_bytes'),
+        'seaweed_runtime_guard_last_sample_epoch': guard_report.get('last_sample_epoch'),
+        'seaweed_runtime_guard_last_sample_utc': guard_report.get('last_sample_utc'),
+        'seaweed_runtime_guard_reason': guard_report.get('reason', ''),
+    })
+
+
 def append_git_snapshot_env(mapping: Dict[str, Any], payload: Dict[str, Any], prefix: str) -> None:
     mapping.update({
         f'{prefix}_GIT_COMMIT': payload.get('git_commit'),
@@ -764,6 +988,24 @@ def append_seaweed_cleanup_env(mapping: Dict[str, Any], payload: Dict[str, Any],
         f'{prefix}_SEAWEED_POST_CLEANUP_REPORT': payload.get('seaweed_post_cleanup_report'),
         f'{prefix}_SEAWEED_POST_CLEANUP_REASON': payload.get('seaweed_post_cleanup_blocked_reason', ''),
         f'{prefix}_SEAWEED_POST_CLEANUP_VERIFIED': payload.get('seaweed_post_cleanup_cleanup_verified'),
+    })
+
+
+def append_lt2_runtime_capacity_guard_env(mapping: Dict[str, Any], payload: Dict[str, Any], prefix: str) -> None:
+    mapping.update({
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_STATUS': payload.get('seaweed_runtime_guard_status'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_ARMED': payload.get('seaweed_runtime_guard_armed'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_TRIPPED': payload.get('seaweed_runtime_guard_tripped'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_REPORT': payload.get('seaweed_runtime_guard_report'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_VOLUME_DIR': payload.get('seaweed_runtime_guard_volume_dir'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_THRESHOLD_FREE_BYTES': payload.get('seaweed_runtime_guard_threshold_free_bytes'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_POLL_INTERVAL_SEC': payload.get('seaweed_runtime_guard_poll_interval_sec'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_CONSECUTIVE_BREACH_SAMPLES': payload.get('seaweed_runtime_guard_consecutive_breach_samples'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_BREACH_STREAK': payload.get('seaweed_runtime_guard_breach_streak'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_LAST_FREE_BYTES': payload.get('seaweed_runtime_guard_last_free_bytes'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_LAST_SAMPLE_EPOCH': payload.get('seaweed_runtime_guard_last_sample_epoch'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_LAST_SAMPLE_UTC': payload.get('seaweed_runtime_guard_last_sample_utc'),
+        f'{prefix}_SEAWEED_RUNTIME_GUARD_REASON': payload.get('seaweed_runtime_guard_reason', ''),
     })
 
 
@@ -810,6 +1052,7 @@ def write_lt2_outputs(
         })
     append_git_snapshot_env(status_payload, payload, 'LT2')
     append_seaweed_cleanup_env(status_payload, payload, 'LT2')
+    append_lt2_runtime_capacity_guard_env(status_payload, payload, 'LT2')
     if payload.get('failure_stage'):
         status_payload.update({
             'LT2_FAILURE_STAGE': payload.get('failure_stage'),
@@ -844,6 +1087,7 @@ def write_lt2_outputs(
         decision_payload['seaweed_guard_report'] = payload.get('seaweed_guard_report')
     append_git_snapshot_env(decision_payload, payload, 'LT2')
     append_seaweed_cleanup_env(decision_payload, payload, 'LT2')
+    append_lt2_runtime_capacity_guard_env(decision_payload, payload, 'LT2')
     if payload.get('failure_stage'):
         decision_payload.update({
             'failure_stage': payload.get('failure_stage'),
@@ -895,6 +1139,14 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- pre_cleanup_report: `{payload.get('seaweed_pre_cleanup_report', '')}`",
         f"- post_cleanup_status: `{payload.get('seaweed_post_cleanup_status', 'not_run')}` verified=`{payload.get('seaweed_post_cleanup_cleanup_verified', 0)}`",
         f"- post_cleanup_report: `{payload.get('seaweed_post_cleanup_report', '')}`",
+        '',
+        '## Seaweed runtime capacity guard',
+        f"- status: `{payload.get('seaweed_runtime_guard_status', 'not_run')}` armed=`{payload.get('seaweed_runtime_guard_armed', 0)}` tripped=`{payload.get('seaweed_runtime_guard_tripped', 0)}`",
+        f"- volume_dir: `{payload.get('seaweed_runtime_guard_volume_dir', '')}`",
+        f"- threshold_free_bytes: `{payload.get('seaweed_runtime_guard_threshold_free_bytes')}` poll_interval_sec=`{payload.get('seaweed_runtime_guard_poll_interval_sec')}` consecutive_breach_samples=`{payload.get('seaweed_runtime_guard_consecutive_breach_samples')}`",
+        f"- last_free_bytes: `{payload.get('seaweed_runtime_guard_last_free_bytes')}` breach_streak=`{payload.get('seaweed_runtime_guard_breach_streak')}` sample_utc=`{payload.get('seaweed_runtime_guard_last_sample_utc', '')}`",
+        f"- reason: `{payload.get('seaweed_runtime_guard_reason', '') or 'none'}`",
+        f"- report: `{payload.get('seaweed_runtime_guard_report', '')}`",
         '',
         '## /dev/shm janitor',
         f"- age_sec: `{payload.get('shm_janitor_age_sec')}`",
@@ -966,6 +1218,14 @@ def main() -> int:
             estimated_active_bytes += (pool_size_bytes * max(1, args.gt_shm_ratio_pct)) // 100
     object_prefixes = tachyon_test_object_prefixes(['tachyon/lt1_', 'tachyon/h6b2_single_bench_'])
     required_free_bytes = max(estimated_active_bytes * 4, 24 * 1024 * 1024 * 1024)
+    seaweed_volume_dir = detect_seaweed_volume_dir(repo_root, env)
+    runtime_capacity_guard = resolve_lt2_runtime_capacity_guard_config(
+        env,
+        matrix_root=matrix_root,
+        volume_dir=seaweed_volume_dir,
+        default_threshold_bytes=required_free_bytes,
+    )
+    write_json(pathlib.Path(runtime_capacity_guard['report_path']), runtime_capacity_guard)
 
     manifest = {
         'run_id': run_id,
@@ -981,6 +1241,10 @@ def main() -> int:
         'bp_wait_timeout_ms': args.bp_wait_timeout_ms,
         'seaweed_object_prefixes': object_prefixes,
         'seaweed_required_free_bytes': required_free_bytes,
+        'seaweed_runtime_guard_status': runtime_capacity_guard.get('status'),
+        'seaweed_runtime_guard_report': runtime_capacity_guard.get('report_path'),
+        'seaweed_runtime_guard_volume_dir': runtime_capacity_guard.get('volume_dir'),
+        'seaweed_runtime_guard_threshold_free_bytes': runtime_capacity_guard.get('threshold_free_bytes'),
     }
     shm_janitor_prefixes = list(SHM_JANITOR_PREFIXES)
     shm_janitor_age_sec = derive_shm_janitor_age_sec(
@@ -1026,6 +1290,7 @@ def main() -> int:
     base_payload.update(shim_wait_config)
     base_payload['shim_wait_config_report'] = str(shim_wait_config_report)
     apply_git_snapshot_payload(base_payload, git_snapshot)
+    apply_lt2_runtime_capacity_guard_payload(base_payload, runtime_capacity_guard)
     if seaweed_guard_blocks_run(seaweed_pre_cleanup):
         shm_janitor_post = safe_run_shm_janitor(
             repo_root=repo_root,
@@ -1059,6 +1324,56 @@ def main() -> int:
             'final_status': payload['final_status'],
             'decision': payload['decision'],
             'seaweed_guard_status': payload.get('seaweed_guard_status'),
+        })
+        write_json(matrix_root / 'manifest.json', manifest)
+        write_lt2_outputs(matrix_root=matrix_root, payload=payload, profile_rows=[], include_matrix_artifacts=False)
+        print(json_dumps(payload))
+        return 2
+
+    if runtime_capacity_guard.get('status') == 'volume_dir_missing':
+        shm_janitor_post = safe_run_shm_janitor(
+            repo_root=repo_root,
+            matrix_root=matrix_root,
+            env=env,
+            phase='post',
+            prefixes=shm_janitor_prefixes,
+            age_sec=shm_janitor_age_sec,
+            owner_aware=SHM_JANITOR_OWNER_AWARE,
+        )
+        payload = dict(base_payload)
+        payload.update({
+            'final_status': 'BLOCKED_ENV',
+            'decision': 'FAIL',
+            'failure_stage': 'seaweed_runtime_guard_unavailable',
+            'failure_reason': str(
+                runtime_capacity_guard.get('reason')
+                or 'seaweed_runtime_guard_unavailable: volume_dir_missing'
+            ),
+        })
+        apply_seaweed_cleanup_payload(
+            payload,
+            object_prefixes=object_prefixes,
+            required_free_bytes=required_free_bytes,
+            pre_result=seaweed_pre_cleanup,
+            post_result=seaweed_post_cleanup,
+        )
+        apply_shm_janitor_payload(
+            payload,
+            age_sec=shm_janitor_age_sec,
+            prefixes=shm_janitor_prefixes,
+            pre_result=shm_janitor_pre,
+            post_result=shm_janitor_post,
+        )
+        manifest.update({
+            'final_status': payload['final_status'],
+            'decision': payload['decision'],
+            'failure_stage': payload['failure_stage'],
+            'failure_reason': payload['failure_reason'],
+            'seaweed_guard_status': payload.get('seaweed_guard_status'),
+            'seaweed_runtime_guard_status': payload.get('seaweed_runtime_guard_status'),
+            'seaweed_runtime_guard_report': payload.get('seaweed_runtime_guard_report'),
+            'seaweed_runtime_guard_armed': payload.get('seaweed_runtime_guard_armed'),
+            'seaweed_runtime_guard_reason': payload.get('seaweed_runtime_guard_reason'),
         })
         write_json(matrix_root / 'manifest.json', manifest)
         write_lt2_outputs(matrix_root=matrix_root, payload=payload, profile_rows=[], include_matrix_artifacts=False)
@@ -1142,6 +1457,8 @@ def main() -> int:
     matrix_rc: Optional[int] = None
     profile_rows: List[Dict[str, Any]] = []
     sampler: Optional[LT2SystemSampler] = None
+    runtime_capacity_watcher: Optional[LT2SeaweedCapacityWatcher] = None
+    runtime_capacity_report = dict(runtime_capacity_guard)
     try:
         sampler = LT2SystemSampler(matrix_root=matrix_root, sample_interval_sec=args.sample_interval_sec, fd_interval_sec=args.fd_interval_sec)
         sampler.start()
@@ -1158,6 +1475,17 @@ def main() -> int:
                         text=True,
                         start_new_session=True,
                     )
+                    runtime_capacity_watcher = LT2SeaweedCapacityWatcher(
+                        matrix_root=matrix_root,
+                        volume_dir=seaweed_volume_dir,
+                        free_bytes_threshold=int(runtime_capacity_guard['threshold_free_bytes']),
+                        poll_interval_sec=float(runtime_capacity_guard['poll_interval_sec']),
+                        consecutive_breach_samples=int(runtime_capacity_guard['consecutive_breach_samples']),
+                        proc=matrix_proc,
+                        stderr_fp=err_fp,
+                    )
+                    if int(runtime_capacity_guard.get('armed') or 0) != 0:
+                        runtime_capacity_watcher.start()
                     matrix_rc = matrix_proc.wait(timeout=matrix_timeout_sec)
                 except subprocess.TimeoutExpired:
                     matrix_rc = 124
@@ -1173,6 +1501,16 @@ def main() -> int:
                         reason=f'run_w5_ke7_matrix.sh raised {type(exc).__name__}: {exc}',
                     )
                     raise
+                finally:
+                    if runtime_capacity_watcher is not None:
+                        runtime_capacity_watcher.stop()
+                        runtime_capacity_watcher.join(
+                            timeout=max(5, int(float(runtime_capacity_guard['poll_interval_sec'])) + 2)
+                        )
+                        runtime_capacity_report = runtime_capacity_watcher.snapshot()
+                        if int(runtime_capacity_report.get('tripped') or 0) != 0:
+                            failure_stage = 'seaweed_runtime_capacity_guard'
+                            failure_reason = str(runtime_capacity_report.get('reason') or '')
         except Exception as exc:
             failure_stage = failure_stage or 'matrix_exception'
             failure_reason = failure_reason or f'run_w5_ke7_matrix.sh raised {type(exc).__name__}: {exc}'
@@ -1229,6 +1567,11 @@ def main() -> int:
         all_profile_rc_zero = all(rc_is_zero(row) for row in profile_rows)
         all_profile_recommendations_ready = all(recommendation_ready(row) for row in profile_rows)
         all_correctness_clean = all(correctness_clean(row) for row in profile_rows)
+        min_free_pages_candidates = [
+            int(value)
+            for value in (row.get('pool_min_free_pages') for row in profile_rows)
+            if value is not None
+        ]
         payload = dict(base_payload)
         payload.update({
             'matrix_rc': matrix_rc,
@@ -1240,7 +1583,7 @@ def main() -> int:
             'max_read_miss_total': max((row.get('read_miss_max') or 0) for row in profile_rows) if profile_rows else None,
             'max_range_get_requests': max((row.get('range_get_requests_max') or 0) for row in profile_rows) if profile_rows else None,
             'max_queue_depth_peak': max((row.get('queue_depth_peak_max') or 0) for row in profile_rows) if profile_rows else None,
-            'min_free_pages': min((row.get('pool_min_free_pages') for row in profile_rows if row.get('pool_min_free_pages') is not None), default=None),
+            'min_free_pages': min(min_free_pages_candidates) if min_free_pages_candidates else None,
             'max_dirty_pages': max((row.get('pool_max_dirty_pages') or 0) for row in profile_rows) if profile_rows else None,
             'max_pinned_pages': max((row.get('pool_max_pinned_pages') or 0) for row in profile_rows) if profile_rows else None,
             'max_oldest_dirty_age_proxy_sec': max((row.get('oldest_dirty_age_proxy_sec_max') or 0.0) for row in profile_rows) if profile_rows else None,
@@ -1269,6 +1612,8 @@ def main() -> int:
         if sampler is not None:
             sampler.stop()
             sampler.join(timeout=max(10, args.sample_interval_sec + 2))
+        if runtime_capacity_watcher is not None and runtime_capacity_report == runtime_capacity_guard:
+            runtime_capacity_report = runtime_capacity_watcher.snapshot()
         seaweed_post_cleanup = safe_run_seaweed_cleanup(
             repo_root=repo_root,
             matrix_root=matrix_root,
@@ -1295,6 +1640,7 @@ def main() -> int:
             payload['failure_traceback_log'] = str(failure_traceback_path)
         if failure_stage == 'matrix_timeout':
             payload['matrix_timeout_sec'] = matrix_timeout_sec
+    apply_lt2_runtime_capacity_guard_payload(payload, runtime_capacity_report)
     apply_shm_janitor_payload(
         payload,
         age_sec=shm_janitor_age_sec,
@@ -1312,11 +1658,17 @@ def main() -> int:
     manifest.update({
         'final_status': payload['final_status'],
         'decision': payload['decision'],
+        'failure_stage': payload.get('failure_stage'),
+        'failure_reason': payload.get('failure_reason', ''),
         'matrix_rc': payload.get('matrix_rc'),
         'profile_count': payload.get('profile_count'),
         'successful_profiles': payload.get('successful_profiles'),
         'seaweed_guard_status': payload.get('seaweed_guard_status'),
         'seaweed_guard_report': payload.get('seaweed_guard_report'),
+        'seaweed_runtime_guard_status': payload.get('seaweed_runtime_guard_status'),
+        'seaweed_runtime_guard_report': payload.get('seaweed_runtime_guard_report'),
+        'seaweed_runtime_guard_armed': payload.get('seaweed_runtime_guard_armed'),
+        'seaweed_runtime_guard_reason': payload.get('seaweed_runtime_guard_reason', ''),
         'seaweed_post_cleanup_status': seaweed_post_cleanup.get('status'),
         'seaweed_post_cleanup_report': seaweed_post_cleanup.get('report_path'),
         'seaweed_post_cleanup_blocked_reason': seaweed_post_cleanup.get('blocked_reason', ''),

@@ -327,6 +327,7 @@ DEFAULT_SEAWEED_VACUUM_THRESHOLDS = (0.95, 0.90, 0.80, 0.70, 0.50, 0.40, 0.30, 0
 DEFAULT_SEAWEED_VACUUM_POLL_ITERATIONS = 6
 DEFAULT_SEAWEED_VACUUM_POLL_INTERVAL_SEC = 10
 DEFAULT_SEAWEED_EMPTY_VOLUME_DELETE_TIMEOUT_SEC = 20
+DEFAULT_RESETTABLE_TEST_COLLECTION_BUCKETS = {'tachyon-data'}
 DEFAULT_SEAWEED_MASTER_URL_CANDIDATES = (
     'http://host.docker.internal:9333',
     'http://127.0.0.1:9333',
@@ -429,6 +430,24 @@ def detect_seaweed_master_url(env: Dict[str, str]) -> Optional[str]:
         if payload:
             return candidate
     return None
+
+
+def enable_default_test_collection_reset(env: Dict[str, str]) -> None:
+    bucket = str(env.get('S3_BUCKET', '') or '').strip()
+    if bucket not in DEFAULT_RESETTABLE_TEST_COLLECTION_BUCKETS:
+        return
+    env.setdefault('LONGTEST_SEAWEED_RESET_COLLECTION_VOLUMES', '1')
+    env.setdefault('LONGTEST_SEAWEED_RESET_COLLECTION', bucket)
+
+
+def is_allowlisted_test_collection_bucket(env: Dict[str, str]) -> bool:
+    bucket = str(
+        env.get('LONGTEST_SEAWEED_RESET_COLLECTION', '')
+        or env.get('TACHYON_SEAWEED_RESET_COLLECTION', '')
+        or env.get('S3_BUCKET', '')
+        or ''
+    ).strip()
+    return bucket in DEFAULT_RESETTABLE_TEST_COLLECTION_BUCKETS
 
 
 def _env_flag_enabled(env: Dict[str, str], keys: Sequence[str], *, default: bool = False) -> bool:
@@ -553,6 +572,20 @@ def collect_empty_seaweed_volumes(master_url: str,
                                   collection: str,
                                   *,
                                   request_timeout: int = 10) -> List[Dict[str, Any]]:
+    candidates = collect_seaweed_collection_volumes(
+        master_url,
+        collection,
+        include_nonempty=False,
+        request_timeout=request_timeout,
+    )
+    return candidates
+
+
+def collect_seaweed_collection_volumes(master_url: str,
+                                       collection: str,
+                                       *,
+                                       include_nonempty: bool = True,
+                                       request_timeout: int = 10) -> List[Dict[str, Any]]:
     normalized_collection = str(collection or '').strip()
     if not master_url or not normalized_collection:
         return []
@@ -562,7 +595,7 @@ def collect_empty_seaweed_volumes(master_url: str,
     for server_url, entry in _iter_seaweed_volume_entries(volume_status_payload):
         if str(entry.get('Collection', '') or '').strip() != normalized_collection:
             continue
-        if int(entry.get('FileCount', 0) or 0) != 0:
+        if not include_nonempty and int(entry.get('FileCount', 0) or 0) != 0:
             continue
         volume_id = parse_optional_int(entry.get('Id'))
         if volume_id is None:
@@ -624,16 +657,18 @@ def detect_seaweed_volume_delete_curl_args() -> Optional[List[str]]:
     return []
 
 
-def delete_empty_seaweed_volume_over_grpc_http(repo_root: pathlib.Path,
-                                               grpc_host: str,
-                                               grpc_port: int,
-                                               volume_id: int,
-                                               *,
-                                               timeout_sec: int = DEFAULT_SEAWEED_EMPTY_VOLUME_DELETE_TIMEOUT_SEC) -> Dict[str, Any]:
+def delete_seaweed_volume_over_grpc_http(repo_root: pathlib.Path,
+                                         grpc_host: str,
+                                         grpc_port: int,
+                                         volume_id: int,
+                                         *,
+                                         only_empty: bool = True,
+                                         timeout_sec: int = DEFAULT_SEAWEED_EMPTY_VOLUME_DELETE_TIMEOUT_SEC) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         'volume_id': int(volume_id),
         'grpc_host': str(grpc_host),
         'grpc_port': int(grpc_port),
+        'only_empty': 1 if only_empty else 0,
         'ok': 0,
         'grpc_status': '',
         'grpc_message': '',
@@ -647,7 +682,7 @@ def delete_empty_seaweed_volume_over_grpc_http(repo_root: pathlib.Path,
         result['error'] = 'curl_http2_unsupported'
         return result
 
-    frame = build_seaweed_volume_delete_frame(volume_id, only_empty=True)
+    frame = build_seaweed_volume_delete_frame(volume_id, only_empty=only_empty)
     fd_payload, payload_path_raw = tempfile.mkstemp(prefix='tachyon-seaweed-volume-delete-', suffix='.bin')
     fd_headers, headers_path_raw = tempfile.mkstemp(prefix='tachyon-seaweed-volume-delete-', suffix='.headers')
     fd_body, body_path_raw = tempfile.mkstemp(prefix='tachyon-seaweed-volume-delete-', suffix='.body')
@@ -702,6 +737,22 @@ def delete_empty_seaweed_volume_over_grpc_http(repo_root: pathlib.Path,
                 path.unlink()
             except OSError:
                 pass
+
+
+def delete_empty_seaweed_volume_over_grpc_http(repo_root: pathlib.Path,
+                                               grpc_host: str,
+                                               grpc_port: int,
+                                               volume_id: int,
+                                               *,
+                                               timeout_sec: int = DEFAULT_SEAWEED_EMPTY_VOLUME_DELETE_TIMEOUT_SEC) -> Dict[str, Any]:
+    return delete_seaweed_volume_over_grpc_http(
+        repo_root,
+        grpc_host,
+        grpc_port,
+        volume_id,
+        only_empty=True,
+        timeout_sec=timeout_sec,
+    )
 
 
 def maybe_prune_empty_seaweed_volumes(
@@ -801,6 +852,122 @@ def maybe_prune_empty_seaweed_volumes(
     result['empty_volume_prune_status'] = 'ok' if (
         int(result['empty_volume_delete_error_count']) == 0 and
         int(result['empty_volume_remaining_candidate_count']) == 0
+    ) else 'error'
+    return result
+
+
+def maybe_reset_seaweed_collection_volumes(
+    *,
+    repo_root: pathlib.Path,
+    env: Dict[str, str],
+    floor_bytes: int,
+    volume_dir: Optional[pathlib.Path],
+    free_before_reset: Optional[int],
+    object_count_after: int,
+    multipart_upload_count_after: int,
+) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        'collection_volume_reset_status': 'not_run',
+        'collection_volume_reset_collection': '',
+        'collection_volume_candidate_count': 0,
+        'collection_volume_candidate_ids': [],
+        'collection_volume_remaining_candidate_count': 0,
+        'collection_volume_remaining_candidate_ids': [],
+        'collection_volume_delete_attempted_count': 0,
+        'collection_volume_deleted_count': 0,
+        'collection_volume_delete_error_count': 0,
+        'collection_volume_delete_errors': [],
+        'collection_volume_free_bytes_before': free_before_reset,
+        'collection_volume_free_bytes_after': free_before_reset,
+        'collection_volume_error_detail': '',
+    }
+    strict_zero_occupancy = is_allowlisted_test_collection_bucket(env)
+    reset_already_above_floor = (
+        free_before_reset is not None
+        and free_before_reset >= floor_bytes
+    )
+    if (
+        volume_dir is None
+        or (floor_bytes <= 0 and not strict_zero_occupancy)
+        or (free_before_reset is None and not strict_zero_occupancy)
+        or (reset_already_above_floor and not strict_zero_occupancy)
+    ):
+        return result
+    if not _env_flag_enabled(
+        env,
+        ('LONGTEST_SEAWEED_RESET_COLLECTION_VOLUMES', 'TACHYON_SEAWEED_RESET_COLLECTION_VOLUMES'),
+        default=strict_zero_occupancy,
+    ):
+        result['collection_volume_reset_status'] = 'disabled'
+        return result
+
+    collection = str(
+        env.get('LONGTEST_SEAWEED_RESET_COLLECTION', '')
+        or env.get('TACHYON_SEAWEED_RESET_COLLECTION', '')
+        or env.get('S3_BUCKET', '')
+        or ''
+    ).strip()
+    master_url = detect_seaweed_master_url(env)
+    result['collection_volume_reset_collection'] = collection
+    if not master_url:
+        result['collection_volume_reset_status'] = 'error'
+        result['collection_volume_error_detail'] = 'master_unreachable'
+        return result
+    if not collection:
+        result['collection_volume_reset_status'] = 'error'
+        result['collection_volume_error_detail'] = 'collection_missing'
+        return result
+    if int(object_count_after) != 0 or int(multipart_upload_count_after) != 0:
+        result['collection_volume_reset_status'] = 'not_run'
+        result['collection_volume_error_detail'] = 'objects_or_uploads_remaining'
+        return result
+
+    request_timeout = parse_optional_int(env.get('LONGTEST_SEAWEED_EMPTY_VOLUME_DELETE_TIMEOUT_SEC'))
+    if request_timeout is None or request_timeout <= 0:
+        request_timeout = DEFAULT_SEAWEED_EMPTY_VOLUME_DELETE_TIMEOUT_SEC
+    try:
+        candidates = collect_seaweed_collection_volumes(master_url, collection, request_timeout=request_timeout)
+    except Exception as exc:  # noqa: BLE001
+        result['collection_volume_reset_status'] = 'error'
+        result['collection_volume_error_detail'] = repr(exc)
+        return result
+
+    result['collection_volume_candidate_count'] = len(candidates)
+    result['collection_volume_candidate_ids'] = [candidate['volume_id'] for candidate in candidates]
+    if not candidates:
+        result['collection_volume_reset_status'] = 'ok'
+        return result
+
+    for candidate in candidates:
+        delete_result = delete_seaweed_volume_over_grpc_http(
+            repo_root,
+            _parse_seaweed_server_endpoint(str(candidate.get('server_url', '') or ''))[0],
+            int(candidate.get('grpc_port', 0) or 0),
+            int(candidate.get('volume_id', 0) or 0),
+            only_empty=False,
+            timeout_sec=request_timeout,
+        )
+        result['collection_volume_delete_attempted_count'] = int(result['collection_volume_delete_attempted_count']) + 1
+        if int(delete_result.get('ok', 0) or 0) != 0:
+            result['collection_volume_deleted_count'] = int(result['collection_volume_deleted_count']) + 1
+        else:
+            result['collection_volume_delete_error_count'] = int(result['collection_volume_delete_error_count']) + 1
+            result['collection_volume_delete_errors'].append(delete_result)
+
+    try:
+        remaining_candidates = collect_seaweed_collection_volumes(master_url, collection, request_timeout=request_timeout)
+    except Exception as exc:  # noqa: BLE001
+        result['collection_volume_reset_status'] = 'error'
+        result['collection_volume_error_detail'] = repr(exc)
+        result['collection_volume_free_bytes_after'] = stat_path_free_bytes(volume_dir)
+        return result
+
+    result['collection_volume_remaining_candidate_count'] = len(remaining_candidates)
+    result['collection_volume_remaining_candidate_ids'] = [candidate['volume_id'] for candidate in remaining_candidates]
+    result['collection_volume_free_bytes_after'] = stat_path_free_bytes(volume_dir)
+    result['collection_volume_reset_status'] = 'ok' if (
+        int(result['collection_volume_delete_error_count']) == 0 and
+        int(result['collection_volume_remaining_candidate_count']) == 0
     ) else 'error'
     return result
 
@@ -1059,6 +1226,7 @@ def run_longtest_s3_capacity_guard(
 ) -> Dict[str, Any]:
     ensure_dir(output_dir)
     base_env = dict(os.environ if env is None else env)
+    enable_default_test_collection_reset(base_env)
     report_path = output_dir / report_name
     keep_tokens = [token for token in current_run_tokens if token]
     prefixes = [prefix for prefix in object_prefixes if prefix]
@@ -1120,6 +1288,19 @@ def run_longtest_s3_capacity_guard(
         'empty_volume_error_detail': '',
         'empty_volume_free_bytes_before': free_before,
         'empty_volume_free_bytes_after': free_before,
+        'collection_volume_reset_status': 'not_run',
+        'collection_volume_reset_collection': '',
+        'collection_volume_candidate_count': 0,
+        'collection_volume_candidate_ids': [],
+        'collection_volume_remaining_candidate_count': 0,
+        'collection_volume_remaining_candidate_ids': [],
+        'collection_volume_delete_attempted_count': 0,
+        'collection_volume_deleted_count': 0,
+        'collection_volume_delete_error_count': 0,
+        'collection_volume_delete_errors': [],
+        'collection_volume_error_detail': '',
+        'collection_volume_free_bytes_before': free_before,
+        'collection_volume_free_bytes_after': free_before,
     }
     if str(base_env.get('LONGTEST_SEAWEED_GUARD_DISABLE', '') or '').strip().lower() in {'1', 'true', 'yes'}:
         report['guard_status'] = 'disabled'
@@ -1202,6 +1383,12 @@ def run_longtest_s3_capacity_guard(
         return report
     free_after = stat_path_free_bytes(volume_dir)
     report['volume_free_bytes_after'] = free_after
+    strict_zero_occupancy = is_allowlisted_test_collection_bucket(base_env)
+    if strict_zero_occupancy and int(report.get('cleanup_verified') or 0) == 0:
+        report['guard_status'] = 'blocked'
+        report['blocked_reason'] = 'objects_or_uploads_remaining_after_cleanup'
+        write_json(report_path, report)
+        return report
     if free_after is not None and free_after < floor_bytes:
         empty_volume_report = maybe_prune_empty_seaweed_volumes(
             repo_root=repo_root,
@@ -1216,6 +1403,31 @@ def run_longtest_s3_capacity_guard(
         if report.get('empty_volume_prune_status') == 'error':
             report['guard_status'] = 'blocked'
             report['blocked_reason'] = 'empty_volume_prune_incomplete'
+            write_json(report_path, report)
+            return report
+    should_attempt_collection_reset = False
+    if free_after is not None and free_after < floor_bytes:
+        should_attempt_collection_reset = True
+    elif strict_zero_occupancy:
+        should_attempt_collection_reset = True
+    if should_attempt_collection_reset:
+        collection_reset_report = maybe_reset_seaweed_collection_volumes(
+            repo_root=repo_root,
+            env=base_env,
+            floor_bytes=floor_bytes,
+            volume_dir=volume_dir,
+            free_before_reset=free_after,
+            object_count_after=int(report.get('object_count_after') or 0),
+            multipart_upload_count_after=int(report.get('multipart_upload_count_after') or 0),
+        )
+        report.update(collection_reset_report)
+        free_after = collection_reset_report.get('collection_volume_free_bytes_after')
+        report['volume_free_bytes_after'] = free_after
+        if report.get('collection_volume_reset_status') == 'error' or (
+            strict_zero_occupancy and report.get('collection_volume_reset_status') != 'ok'
+        ):
+            report['guard_status'] = 'blocked'
+            report['blocked_reason'] = 'collection_volume_reset_incomplete'
             write_json(report_path, report)
             return report
     if free_after is not None and free_after < floor_bytes:

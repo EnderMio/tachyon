@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from longtest_common import (
     default_run_id,
+    enable_default_test_collection_reset,
     ensure_dir,
     json_dumps,
     run_longtest_s3_capacity_guard,
@@ -62,6 +63,32 @@ def make_output_dir(repo_root: pathlib.Path, args: argparse.Namespace) -> pathli
     return (root / run_id).resolve()
 
 
+def build_runtime_env(repo_root: pathlib.Path) -> Dict[str, str]:
+    env = os.environ.copy()
+    try:
+        env_lines = (repo_root / 'tachyon.env').read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        env_lines = []
+    for raw_line in env_lines:
+        line = raw_line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        if line.startswith('export '):
+            line = line[len('export '):].strip()
+        key, value = line.split('=', 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if key and (key not in env or not str(env.get(key, '')).strip()):
+            env[key] = value
+    return env
+
+
+def enable_test_collection_reset(env: Dict[str, str]) -> None:
+    enable_default_test_collection_reset(env)
+
+
 def summarize_action(report: Dict[str, Any]) -> Dict[str, Any]:
     free_before = report.get('volume_free_bytes_before')
     free_after = report.get('volume_free_bytes_after')
@@ -75,6 +102,12 @@ def summarize_action(report: Dict[str, Any]) -> Dict[str, Any]:
     empty_volume_deleted_count = int(report.get('empty_volume_deleted_count') or 0)
     empty_volume_delete_error_count = int(report.get('empty_volume_delete_error_count') or 0)
     empty_volume_prune_status = str(report.get('empty_volume_prune_status') or '').strip().lower()
+    collection_volume_candidate_count = int(report.get('collection_volume_candidate_count') or 0)
+    collection_volume_deleted_count = int(report.get('collection_volume_deleted_count') or 0)
+    collection_volume_delete_error_count = int(report.get('collection_volume_delete_error_count') or 0)
+    collection_volume_reset_status = str(report.get('collection_volume_reset_status') or '').strip().lower()
+    object_count_after = int(report.get('object_count_after') or 0)
+    multipart_upload_count_after = int(report.get('multipart_upload_count_after') or 0)
     guard_status = str(report.get('guard_status') or '').strip().lower()
     blocked_reason = str(report.get('blocked_reason') or '').strip().lower()
 
@@ -83,6 +116,19 @@ def summarize_action(report: Dict[str, Any]) -> Dict[str, Any]:
     if guard_status == 'error' and blocked_reason == 'aws_guard_failed':
         action_required = 'restore_s3_endpoint_connectivity'
         action_reason = 'cleanup failed before object enumeration because the S3/Seaweed endpoint was unreachable'
+    elif guard_status == 'blocked' and collection_volume_reset_status == 'error' and collection_volume_candidate_count > 0:
+        action_required = 'seaweed_collection_volume_reset_investigation_required'
+        action_reason = 'target collection volume reset hit an execution error before enough space was reclaimed'
+    elif (
+        guard_status == 'blocked'
+        and object_count_after == 0
+        and multipart_upload_count_after == 0
+        and collection_volume_candidate_count > 0
+        and collection_volume_deleted_count == 0
+        and collection_volume_delete_error_count == 0
+    ):
+        action_required = 'seaweed_collection_volume_reset_required'
+        action_reason = 'target collection is already empty at the object layer, but its Seaweed volumes still need direct reset to reclaim disk'
     elif guard_status == 'blocked' and empty_volume_prune_status == 'error' and empty_volume_candidate_count > 0:
         action_required = 'seaweed_empty_volume_prune_investigation_required'
         action_reason = 'empty Seaweed volume pruning hit an execution error before enough space was reclaimed'
@@ -111,6 +157,8 @@ def main() -> int:
     output_dir = make_output_dir(repo_root, args)
     run_id = args.run_id or output_dir.name
     ensure_dir(output_dir)
+    env = build_runtime_env(repo_root)
+    enable_test_collection_reset(env)
 
     prefixes = tachyon_test_object_prefixes(args.prefixes)
     keep_tokens = [token for token in args.keep_tokens if token]
@@ -119,7 +167,7 @@ def main() -> int:
     report = run_longtest_s3_capacity_guard(
         repo_root=repo_root,
         output_dir=output_dir,
-        env=os.environ.copy(),
+        env=env,
         current_run_tokens=keep_tokens,
         object_prefixes=prefixes,
         required_free_bytes=required_free_bytes,
@@ -161,6 +209,12 @@ def main() -> int:
             'SEAWEED_CLEANUP_EMPTY_VOLUME_DELETED_COUNT': report.get('empty_volume_deleted_count'),
             'SEAWEED_CLEANUP_EMPTY_VOLUME_REMAINING_COUNT': report.get('empty_volume_remaining_candidate_count'),
             'SEAWEED_CLEANUP_EMPTY_VOLUME_DELETE_ERROR_COUNT': report.get('empty_volume_delete_error_count'),
+            'SEAWEED_CLEANUP_COLLECTION_VOLUME_RESET_STATUS': report.get('collection_volume_reset_status'),
+            'SEAWEED_CLEANUP_COLLECTION_VOLUME_RESET_COLLECTION': report.get('collection_volume_reset_collection'),
+            'SEAWEED_CLEANUP_COLLECTION_VOLUME_CANDIDATE_COUNT': report.get('collection_volume_candidate_count'),
+            'SEAWEED_CLEANUP_COLLECTION_VOLUME_DELETED_COUNT': report.get('collection_volume_deleted_count'),
+            'SEAWEED_CLEANUP_COLLECTION_VOLUME_REMAINING_COUNT': report.get('collection_volume_remaining_candidate_count'),
+            'SEAWEED_CLEANUP_COLLECTION_VOLUME_DELETE_ERROR_COUNT': report.get('collection_volume_delete_error_count'),
             'SEAWEED_CLEANUP_VOLUME_FREE_BYTES_BEFORE': report.get('volume_free_bytes_before'),
             'SEAWEED_CLEANUP_VOLUME_FREE_BYTES_AFTER': report.get('volume_free_bytes_after'),
             'SEAWEED_CLEANUP_VOLUME_FREE_BYTES_RECLAIMED': report.get('volume_free_bytes_reclaimed'),

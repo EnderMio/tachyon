@@ -30,7 +30,6 @@
 #include <memory>
 #include <limits>
 #include <unistd.h>
-
 // AWS SDK Headers
 #include <aws/core/Aws.h>
 #include <aws/s3/S3Client.h>
@@ -3290,6 +3289,12 @@ bool ensure_active_mpu_state(Aws::S3::S3Client& s3_client,
             existing->base_object_ready.store(true, std::memory_order_release);
             existing->base_object_probe_attempted = true;
             existing->base_object_size = materialized_base_size;
+            std::cout << "[ProbeFlip] materialized-base flip: file="
+                      << (meta ? meta->filename : "<unknown>")
+                      << " bucket=" << bucket_name
+                      << " meta_offset=" << meta_offset
+                      << " base_object_size=" << materialized_base_size
+                      << std::endl;
         }
         existing->bench_q3.retry_max = std::max(existing->bench_q3.retry_max, bench_q3_retry_max());
         if (!ensure_part_trackers_unlocked(
@@ -5194,6 +5199,12 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             }
             remote_base_ready = probed_remote_ready;
             remote_base_object_size = probed_remote_size;
+            std::cout << "[Probe] Remote base probe results for file=" << key_name_str
+                      << " bucket=" << bucket_name
+                      << " remote_ready=" << (probed_remote_ready ? 1 : 0)
+                      << " remote_size=" << probed_remote_size
+                      << " probe_err=" << probe_err
+                      << std::endl;
         }
 
         std::vector<MissingFinalizePart> missing_parts;
@@ -6388,6 +6399,18 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
             .pending_parts = pressure_snapshot.pending_parts,
             .pinned_pages = pinned_pages,
         });
+        std::cout << "[SPEAR][Evict] pressure-finalize decision for file="
+                  << (meta ? meta->filename : std::string("<unknown>"))
+                  << " meta_offset=" << meta_offset
+                  << " bucket=" << bucket_name
+                  << " gate_throttled=1"
+                  << " base_object_ready=" << (pressure_snapshot.base_object_ready ? 1 : 0)
+                  << " has_committed_parts=" << (pressure_snapshot.has_committed_parts ? 1 : 0)
+                  << " has_inflight_parts=" << (pressure_snapshot.has_inflight_parts ? 1 : 0)
+                  << " pending_parts=" << pressure_snapshot.pending_parts
+                  << " pinned_pages=" << pinned_pages
+                  << " result=" << (allow_pinned_pressure_finalize ? 1 : 0)
+                  << std::endl;
         if (pinned_pages != 0 && !allow_pinned_pressure_finalize) {
             continue;
         }

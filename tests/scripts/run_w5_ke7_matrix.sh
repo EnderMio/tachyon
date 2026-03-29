@@ -452,6 +452,25 @@ build_profile_shm_janitor_prefixes() {
     "tachyon_read_miss_probe_${run_id}_"
 }
 
+run_post_profile_seaweed_cleanup() {
+  local profile_run_id="$1"
+  local cleanup_output_dir="${LAST_RUN_DIR}/seaweed_cleanup_post_profile"
+  local cleanup_run_id="${profile_run_id}_seaweed_cleanup_post_profile"
+  local cleanup_rc
+
+  mkdir -p "${cleanup_output_dir}"
+  log "seaweed_cleanup phase=post_profile run_id=${cleanup_run_id} output_dir=${cleanup_output_dir}"
+  python3 "${ROOT_DIR}/tests/scripts/cleanup_seaweed_s3.py" \
+    --output-dir "${cleanup_output_dir}" \
+    --run-id "${cleanup_run_id}" \
+    --required-free-gib 0
+  cleanup_rc=$?
+  if (( cleanup_rc != 0 )); then
+    echo "[W5KE7] ERROR: post-profile Seaweed cleanup failed (profile_run_id=${profile_run_id}; output_dir=${cleanup_output_dir}; rc=${cleanup_rc})." >&2
+  fi
+  return "${cleanup_rc}"
+}
+
 run_profile() {
   local ws_scope="$1"
   local profile_slug="$2"
@@ -792,6 +811,10 @@ execute_profile() {
     "${janitor_report}" \
     "${SHM_JANITOR_FRESH_ORPHAN_AGE_SEC}" \
     "${profile_janitor_prefixes[@]}"; then
+    OVERALL_RC=1
+    return 1
+  fi
+  if ! run_post_profile_seaweed_cleanup "${profile_run_id}"; then
     OVERALL_RC=1
     return 1
   fi
