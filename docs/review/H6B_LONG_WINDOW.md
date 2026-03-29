@@ -1,5 +1,7 @@
 # H6.b.1 H6-Equivalent 1h Audit
 
+> Historical record from an earlier H6 review cycle. Keep this file for audit context only, it is not active contributor guidance or a current execution checklist.
+
 ## 提权执行面说明
 - 执行时间（UTC）: 2026-03-07T05:48:23Z ~ 2026-03-07T05:54:47Z
 - 执行模式: `H6B_EXEC_PLANE=ESCALATED`（见 `/tmp/h6b1_exec_plane.out`）
@@ -271,7 +273,7 @@
 - 本轮不改业务代码，仅完成证据链与封板映射对齐，恢复可审计性。
 
 ### 对齐前后差异说明
-- 对齐前（来自 Validator 反馈）：`patch_summary`/post 快照与最终代码状态存在时间线断层，`src/shim/shim.cpp` 未纳入封板映射。
+- 对齐前，来自 earlier audit feedback：`patch_summary`/post 快照与最终代码状态存在时间线断层，`src/shim/shim.cpp` 未纳入封板映射。
 - 对齐后（本轮）：
   - 以当前工作区快照重建 `git_status_pre/post` 与 `diff_name_pre/post`；
   - 重新固定补丁范围文件清单，显式包含 `src/shim/shim.cpp`、`src/worker/s3_worker.cpp`、`docs/review/H6B_LONG_WINDOW.md`；

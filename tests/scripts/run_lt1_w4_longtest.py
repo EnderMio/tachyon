@@ -1065,7 +1065,7 @@ def main() -> int:
             'mode': args.fault_mode,
         })
 
-    def worker_supervisor() -> None:
+    def worker_monitor() -> None:
         while True:
             with state_lock:
                 active = bool(runtime_state.get('current_case_running'))
@@ -1113,7 +1113,7 @@ def main() -> int:
         )
         sampler.start()
         threading.Thread(target=injector, daemon=True).start()
-        threading.Thread(target=worker_supervisor, daemon=True).start()
+        threading.Thread(target=worker_monitor, daemon=True).start()
 
         while time.monotonic() < target_stop_mono and not stop_all:
             total_cases += 1

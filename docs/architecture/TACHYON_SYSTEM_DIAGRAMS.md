@@ -46,7 +46,7 @@ flowchart LR
 left to right direction
 actor "Legacy App\n(CFITSIO)" as App
 actor "Operator" as Ops
-actor "CI/Validator" as CI
+actor "CI/Review" as CI
 actor "S3/MinIO" as S3
 
 rectangle "Tachyon" {
