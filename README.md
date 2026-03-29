@@ -7,101 +7,92 @@
 
 > **An LD_PRELOAD based RAMFS-to-S3 Shim for High-Performance Scientific Computing.**
 
-Tachyon is a user-space storage gateway designed to accelerate legacy scientific applications (specifically those using **CFITSIO**) on cloud infrastructure. By intercepting POSIX I/O calls via `LD_PRELOAD`, it transparently routes file operations to a high-performance **Paged Memory Pool**, while asynchronously persisting data to Object Storage (S3/MinIO) using a lock-free persistence layer.
+Tachyon is a user-space storage gateway designed to accelerate legacy scientific applications, especially CFITSIO-based workloads, on cloud infrastructure. By intercepting POSIX I/O calls via `LD_PRELOAD`, it routes file operations into a paged memory pool and persists data to object storage in the background.
 
 ---
 
-## 🚀 Key Features
+## Contributor Guide
 
-* **Zero Code Modification**: Works with existing binaries by hijacking `open`, `write`, `read`, `lseek`, and `close` symbols.
-* **Low Latency IO**: 
-    * Bypasses kernel VFS overhead for temporary storage.
-    * Utilizes a custom **Page-based Memory Allocator** to minimize fragmentation and `malloc` overhead.
-* **Asynchronous Persistence**: 
-    * Decouples computation from storage latency.
-    * Implements an **SPSC (Single-Producer Single-Consumer) Lock-free Ring Buffer** to offload S3 uploads to background workers.
-* **S3 Native**: Built-in support for AWS S3 and MinIO via AWS SDK for C++.
-* **Sparse File Support**: Efficiently handles large FITS files with non-contiguous writes using a virtual page table.
+- Active contributor guidance lives in `AGENTS.md` and any deeper scoped `AGENTS.md` files.
+- If contributor guidance in `README.md` and `AGENTS.md` conflicts, follow `AGENTS.md`.
+- Historical review notes that still matter live in `docs/review/`, and earlier process context remains available through repository history.
 
-## 🏗 Architecture
+## Key Features
 
-Tachyon sits between the User Application and the OS/Network, acting as a transparent shim.
+- **Zero Code Modification**: Works with existing binaries by intercepting `open`, `write`, `read`, `lseek`, and `close`.
+- **Low Latency I/O**:
+  - Bypasses kernel VFS overhead for temporary storage.
+  - Uses a page-based memory allocator to reduce fragmentation and `malloc` overhead.
+- **Asynchronous Persistence**:
+  - Decouples compute latency from object-store latency.
+  - Uses an SPSC lock-free ring buffer to hand off persistence work to a background worker.
+- **S3 Native**: Built-in support for AWS S3 and MinIO through AWS SDK for C++.
+- **Sparse File Support**: Handles large FITS files with non-contiguous writes through a virtual page table.
+
+## Architecture
+
+Tachyon sits between the application and the OS or network as a transparent shim.
 
 ```mermaid
 graph TD
     UserApp["Legacy Application\n(e.g., CFITSIO)"] -->|LD_PRELOAD| Shim[Tachyon Shim Layer]
-    
+
     subgraph "User Space (Tachyon)"
         Shim -->|Intercept| VFS["Virtual File System"]
         VFS -->|Map| PageTable["Page Table"]
         PageTable -->|Alloc| MemPool["Paged Memory Pool\n(4MB Pages)"]
-        
+
         MemPool -->|Dirty Pages| RingBuffer["Lock-free Ring Buffer"]
         RingBuffer -->|Pop| Worker["Async S3 Worker"]
     end
-    
-    Worker -->|PutObject| S3["Object Storage\n(AWS S3 / MinIO)"]
 
+    Worker -->|PutObject| S3["Object Storage\n(AWS S3 / MinIO)"]
 ```
 
-## 🛠 Build & Install
+## Build & Install
 
 ### Prerequisites
 
-* Linux (Kernel 4.x+)
-* CMake 3.15+
-* GCC 9+ or Clang 10+
-* AWS SDK for C++ (S3 module)
+- Linux, kernel 4.x+
+- CMake 3.15+
+- GCC 9+ or Clang 10+
+- AWS SDK for C++, S3 module
 
 ### Building from Source
 
 ```bash
-# 1. Clone the repository
-git clone [https://github.com/EnderMio/tachyon.git](https://github.com/EnderMio/tachyon.git)
+git clone https://github.com/EnderMio/tachyon.git
 cd tachyon
-
-# 2. Create build directory
-mkdir build && cd build
-
-# 3. Configure and Build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-make -j$(nproc)
-
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
 ```
 
-This will generate `libtachyon.so` in the `lib/` directory.
+This produces `libtachyon.so` under `build/lib/`.
 
-## ⚡ Quick Start
+## Quick Start
 
-You don't need to recompile your application. Simply preload the library.
+You don't need to rebuild the target application. Preload the library and provide the storage configuration.
 
 ### 1. Configuration
 
-Set up your S3 credentials and endpoint via environment variables:
-
 ```bash
-export TACHYON_S3_ENDPOINT="[http://127.0.0.1:9000](http://127.0.0.1:9000)"
+export TACHYON_S3_ENDPOINT="http://127.0.0.1:9000"
 export TACHYON_S3_BUCKET="my-science-data"
 export TACHYON_ACCESS_KEY="minioadmin"
 export TACHYON_SECRET_KEY="minioadmin"
-
 ```
 
 ### 2. Run Your Application
 
-Run your existing FITS processing tool (e.g., a python script using `astropy` or a C binary):
-
 ```bash
-# Inject Tachyon into the process
 LD_PRELOAD=./build/lib/libtachyon.so ./bin/process_fits_image data.fits
-
 ```
 
-The application will "think" it is writing to `data.fits` on disk, but Tachyon is actually buffering it in RAM and asynchronously streaming it to your S3 bucket.
+The application continues to use normal file APIs while Tachyon buffers writes in memory and streams them to the configured object store.
 
-## 📊 Performance (Preliminary)
+## Performance
 
-*Baseline: Local Ext4 vs. S3FS vs. Tachyon (Random Write 4KB)*
+*Baseline: Local Ext4 vs. S3FS vs. Tachyon, random write 4KB*
 
 | Storage Backend | IOPS | Latency (p99) |
 | --- | --- | --- |
@@ -109,19 +100,15 @@ The application will "think" it is writing to `data.fits` on disk, but Tachyon i
 | **S3FS (FUSE)** | 45 | 150ms |
 | **Tachyon** | **1.2M** | **250ns** |
 
-*> Note: Tachyon performance is bounded by memory bandwidth, not disk/network I/O.*
+Tachyon performance is bounded by memory bandwidth, not disk or network I/O.
 
-## 🧩 Project Status
+## Project Layout
 
-* **Phase 1 (Current)**: Core `LD_PRELOAD` harness and naive memory mapping.
-* **Phase 2**: Page-based Memory Pool and LRU eviction.
-* **Phase 3**: Lock-free Ring Buffer and S3 integration.
-* **Phase 4**: Production hardening and extensive benchmarks.
+- `src/core/`: shared-memory layout, allocator, locks, ring buffer primitives
+- `src/shim/`: `LD_PRELOAD` interception path and read or write coordination
+- `src/worker/`, `src/tools/`: background worker and recovery or utility tools
+- `tests/`: unit, script, benchmark, and formal validation assets
 
-## 📄 License
+## License
 
-This project is licensed under the MIT License - see the [LICENSE](https://www.google.com/search?q=LICENSE) file for details.
-
----
-
-*Author: Yuanzhe SHI | 2026*
+This project is licensed under the MIT License. See `LICENSE` for details.

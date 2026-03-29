@@ -1,5 +1,7 @@
 # H6 测试统一蓝图（H6.b.1.b.5.a）
 
+> Historical record from an earlier H6 review cycle. Preserve the technical conclusions, but do not treat this file as current contributor workflow guidance.
+
 ## 任务目标与边界
 - 目标：形成可机审、可复算、可直接驱动 `H6.b.1.b.5` 落地的全测试统一蓝图。
 - 边界：仅输出治理与门禁基线，不修改 `src/**`、`tests/**`、`CMakeLists.txt` 与脚本执行逻辑。
@@ -93,7 +95,7 @@ LAYER=长窗稳定层
 MIN_COMMANDS=READ_MISS_MODE=gating READ_MISS_STRESS_ROUNDS=10 bash tests/scripts/test_read_miss_rollback_stress.sh ; for i in 1 2 3 4 5; do bash tests/scripts/test_recovery_auto.sh || exit 1; done ; for i in 1 2 3; do python3 tests/benchmarks/run_suite.py --mode both --total-bytes 2147483648 --output tests/benchmarks/results_longwindow_${i}.csv || exit 1; done ; for i in 1 2 3; do python3 tests/benchmarks/run_thesis_final_suite.py --total-bytes 536870912 --output tests/benchmarks/thesis_longwindow_${i}.csv || exit 1; done
 PASS_THRESHOLD=long window remains stable and throughput median delta <=8 percent and latency p95 <=10 percent and latency p99 <=12 percent and volatility <=8 percent
 BLOCKER_CONDITION=instability marker or threshold breach or missing hardware fingerprint or missing mandatory metrics
-ESCALATION_PATH=freeze merge collect perf evidence open root cause task and require supervisor signoff
+ESCALATION_PATH=freeze merge collect perf evidence open root cause task and require release review approval
 BENCHMARK_SCOPE=full benchmark long window quant thresholds
 BENCHMARK_REPEAT=3
 
@@ -101,7 +103,7 @@ LAYER=发布层
 MIN_COMMANDS=for i in 1 2 3; do python3 tests/benchmarks/run_suite.py --mode both --total-bytes 2147483648 --output tests/benchmarks/results_release_${i}.csv || exit 1; done ; for i in 1 2 3; do python3 tests/benchmarks/run_thesis_final_suite.py --total-bytes 536870912 --output tests/benchmarks/thesis_release_${i}.csv || exit 1; done
 PASS_THRESHOLD=throughput median delta <=5 percent and latency p95 <=8 percent and latency p99 <=10 percent and volatility <=5 percent across 3 reruns
 BLOCKER_CONDITION=threshold breach or missing artifact or unreproducible median or missing hardware fingerprint
-ESCALATION_PATH=release hold run rollback candidate then unblock only after supervisor signoff
+ESCALATION_PATH=release hold run rollback candidate then unblock only after release review approval
 BENCHMARK_SCOPE=full benchmark mandatory
 BENCHMARK_REPEAT=3
 

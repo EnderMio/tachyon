@@ -116,7 +116,7 @@ mkdir -p "${SUP_DIR}"
 TRACE_LOG="${SUP_DIR}/trace.log"
 STATUS_FILE="${SUP_DIR}/status.env"
 DECISION_FILE="${SUP_DIR}/decision.out"
-PID_FILE="${SUP_DIR}/supervisor.pid"
+PID_FILE="${SUP_DIR}/controller.pid"
 SEGMENT_LIST="${SUP_DIR}/segments.log"
 echo "$$" > "${PID_FILE}"
 touch "${TRACE_LOG}" "${SEGMENT_LIST}"
@@ -195,7 +195,7 @@ EOF
 }
 
 abort_handler() {
-  log "received termination signal, supervisor aborted"
+  log "received termination signal, controller aborted"
   write_status "ABORTED" "terminated_by_signal"
   cat > "${DECISION_FILE}" <<EOF
 H6B2_SUP_RUN_ID=${SUP_RUN_ID}
@@ -260,8 +260,8 @@ SUP_BENCH_SOURCE=none
 SUP_SEGMENT_RECOMMENDATION=INCOMPLETE
 
 write_status "RUNNING" "initialized"
-log "supervisor start run_id=${SUP_RUN_ID} target_sec=${TOTAL_TARGET_SEC}"
-log "supervisor dir=${SUP_DIR}"
+log "controller start run_id=${SUP_RUN_ID} target_sec=${TOTAL_TARGET_SEC}"
+log "controller dir=${SUP_DIR}"
 
 while true; do
   now_epoch="$(date +%s)"
@@ -400,6 +400,6 @@ H6B2_SUP_SEGMENT_RECOMMENDATION=${SUP_SEGMENT_RECOMMENDATION}
 H6B2_SUP_RECOMMENDATION=${SUP_FINAL_RECOMMENDATION}
 EOF
 
-log "supervisor completed duration_sec=${TOTAL_DURATION} window_ok=${WINDOW_OK} segments=${SEGMENT_COUNT} recommendation=${SUP_FINAL_RECOMMENDATION} nonzero_gate_hit=${SUP_NONZERO_GATE_HIT}"
+log "controller completed duration_sec=${TOTAL_DURATION} window_ok=${WINDOW_OK} segments=${SEGMENT_COUNT} recommendation=${SUP_FINAL_RECOMMENDATION} nonzero_gate_hit=${SUP_NONZERO_GATE_HIT}"
 log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} segment_list=${SEGMENT_LIST}"
 exit 0
