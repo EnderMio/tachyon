@@ -51,6 +51,8 @@ Testing/
 docs/slides
 
 .worktrees/
+.sisyphus/
+.tachyon-validation/
 
 .DS_Store
 
