@@ -24,9 +24,10 @@ bool active_mpu_can_force_finalize_under_pressure(const ActiveMpuPressureInputs&
     }
 
     const bool needs_finalize = !inputs.base_object_ready ||
-                                inputs.has_committed_parts ||
-                                inputs.has_inflight_parts ||
-                                inputs.pending_parts > 0;
+                                 inputs.has_committed_parts ||
+                                 inputs.has_inflight_parts ||
+                                 inputs.pending_parts > 0 ||
+                                 inputs.has_pending_mpu_part_work;
     if (!needs_finalize) {
         return false;
     }
