@@ -75,6 +75,17 @@ tachyon_add_standalone_test(test_fsync_ack_serialization internal/test_fsync_ack
 # Crash-recovery stale FSYNC barrier 回归
 tachyon_add_standalone_test(test_sync_barrier_recovery internal/test_sync_barrier_recovery.cpp)
 
+add_executable(test_manifest_journal_recovery
+    internal/test_manifest_journal_recovery.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+)
+target_link_libraries(test_manifest_journal_recovery PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_manifest_journal_recovery PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_manifest_journal_recovery COMMAND test_manifest_journal_recovery)
+
 add_executable(test_active_mpu_policy
     internal/test_active_mpu_policy.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/active_mpu_policy.cpp

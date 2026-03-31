@@ -63,6 +63,7 @@
 #include "core/per_file_lock_tuning.hpp"
 #include "core/backpressure.hpp"
 #include "worker/active_mpu_policy.hpp"
+#include "worker/manifest_journal.hpp"
 #include "worker/remote_base_fetch_guard.hpp"
 
 class BackgroundFlushPool;
@@ -7552,6 +7553,40 @@ int main() {
         PageAllocator allocator(shm.get_base());
         FileRegistry registry(shm.get_base());
         if (!shm.is_creator()) {
+            const auto manifest_journal_path =
+                tachyon::worker::manifest_journal::default_manifest_journal_path(config.shm_name);
+            tachyon::worker::manifest_journal::ManifestJournalRecoveryState manifest_recovery_state;
+            const auto manifest_recovery = tachyon::worker::manifest_journal::load_manifest_recovery_state(
+                manifest_journal_path,
+                &manifest_recovery_state);
+            if (manifest_recovery.status !=
+                tachyon::worker::manifest_journal::ManifestJournalLoadStatus::OK) {
+                std::cerr << "[Worker] Crash recovery manifest journal load failed; refusing READY transition."
+                          << " path=" << manifest_journal_path
+                          << " status=" << static_cast<uint32_t>(manifest_recovery.status)
+                          << " detail=" << manifest_recovery.message << std::endl;
+                sb->last_error.store(static_cast<uint32_t>(TachyonError::WORKER_CRASHED),
+                                     std::memory_order_release);
+                sb->state.store(SharedMemoryState::CORRUPTED, std::memory_order_release);
+                Aws::ShutdownAPI(options);
+                return 1;
+            }
+
+            std::cout << "[Worker] Crash recovery manifest journal: path=" << manifest_journal_path
+                      << " has_visible_generation="
+                      << (manifest_recovery_state.has_visible_generation ? 1 : 0)
+                      << " visible_generation=" << manifest_recovery_state.visible_generation.generation
+                      << " visible_parent_generation="
+                      << manifest_recovery_state.visible_generation.parent_generation
+                      << " visible_extent_count=" << manifest_recovery_state.visible_extent_ids.size()
+                      << " retired_extent_count=" << manifest_recovery_state.retired_extent_ids.size()
+                      << " durable_records_replayed="
+                      << manifest_recovery_state.durable_records_replayed
+                      << " published_generation_records_replayed="
+                      << manifest_recovery_state.published_generation_records_replayed
+                      << " ignored_torn_tail=" << (manifest_recovery.ignored_torn_tail ? 1 : 0)
+                      << std::endl;
+
             const SyncBarrierRecoveryStats barrier_recovery =
                 abort_stale_sync_barriers(shm.get_base(), ECONNRESET);
             std::cout << "[Worker] Crash recovery sync barrier sweep: scanned_valid_files="

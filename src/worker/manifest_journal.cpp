@@ -1,0 +1,597 @@
+#include "worker/manifest_journal.hpp"
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <unordered_map>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "worker/manifest_journal_format.hpp"
+
+namespace tachyon::worker::manifest_journal {
+namespace {
+
+void assign_error(std::string* error, const std::string& message) {
+    if (error) {
+        *error = message;
+    }
+}
+
+std::string errno_message(const std::string& prefix) {
+    return prefix + ": errno=" + std::to_string(errno);
+}
+
+bool checked_add_u64(uint64_t lhs, uint64_t rhs, uint64_t* out) {
+    if (!out) {
+        return false;
+    }
+    if (lhs > UINT64_MAX - rhs) {
+        return false;
+    }
+    *out = lhs + rhs;
+    return true;
+}
+
+uint32_t checksum_payload(const uint8_t* data, size_t size) {
+    uint32_t value = 2166136261u;
+    for (size_t i = 0; i < size; ++i) {
+        value ^= static_cast<uint32_t>(data[i]);
+        value *= 16777619u;
+    }
+    return value;
+}
+
+bool write_all(int fd, const void* data, size_t size, std::string* error) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    size_t written = 0;
+    while (written < size) {
+        const ssize_t rc = ::write(fd, bytes + written, size - written);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            assign_error(error, errno_message("write failed"));
+            return false;
+        }
+        if (rc == 0) {
+            assign_error(error, "write failed: zero bytes written");
+            return false;
+        }
+        written += static_cast<size_t>(rc);
+    }
+    return true;
+}
+
+bool read_all_at(int fd, uint64_t offset, void* out, size_t size, std::string* error) {
+    auto* bytes = static_cast<uint8_t*>(out);
+    size_t read_bytes = 0;
+    while (read_bytes < size) {
+        const ssize_t rc = ::pread(fd,
+                                   bytes + read_bytes,
+                                   size - read_bytes,
+                                   static_cast<off_t>(offset + read_bytes));
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            assign_error(error, errno_message("pread failed"));
+            return false;
+        }
+        if (rc == 0) {
+            assign_error(error, "pread failed: unexpected EOF");
+            return false;
+        }
+        read_bytes += static_cast<size_t>(rc);
+    }
+    return true;
+}
+
+bool validate_file_header(const ManifestJournalFileHeader& header, std::string* error) {
+    if (header.magic != kManifestJournalFileMagic) {
+        assign_error(error, "manifest journal file header magic mismatch");
+        return false;
+    }
+    if (header.version != kManifestJournalFormatVersion) {
+        assign_error(error, "manifest journal file header version mismatch");
+        return false;
+    }
+    if (header.header_bytes != sizeof(ManifestJournalFileHeader)) {
+        assign_error(error, "manifest journal file header size mismatch");
+        return false;
+    }
+    return true;
+}
+
+bool ensure_parent_directory(const std::filesystem::path& path, std::string* error) {
+    if (!path.has_parent_path()) {
+        return true;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+        assign_error(error, "failed to create manifest journal directory: " + ec.message());
+        return false;
+    }
+    return true;
+}
+
+bool load_or_init_file_header_for_append(int fd, std::string* error) {
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        assign_error(error, errno_message("fstat failed"));
+        return false;
+    }
+
+    if (st.st_size == 0) {
+        ManifestJournalFileHeader initial{};
+        initial.magic = kManifestJournalFileMagic;
+        initial.version = kManifestJournalFormatVersion;
+        initial.header_bytes = sizeof(ManifestJournalFileHeader);
+        if (!write_all(fd, &initial, sizeof(initial), error)) {
+            return false;
+        }
+        return true;
+    }
+
+    if (st.st_size < static_cast<off_t>(sizeof(ManifestJournalFileHeader))) {
+        assign_error(error, "manifest journal file is truncated before header");
+        return false;
+    }
+
+    ManifestJournalFileHeader header{};
+    if (!read_all_at(fd, 0, &header, sizeof(header), error)) {
+        return false;
+    }
+    return validate_file_header(header, error);
+}
+
+bool append_record(const std::filesystem::path& journal_path,
+                   ManifestJournalRecordType type,
+                   const std::vector<uint8_t>& payload,
+                   std::string* error) {
+    if (payload.size() > kManifestJournalMaxPayloadBytes) {
+        assign_error(error, "manifest journal payload exceeds max size");
+        return false;
+    }
+
+    if (!ensure_parent_directory(journal_path, error)) {
+        return false;
+    }
+
+    const int fd = ::open(journal_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        assign_error(error, errno_message("open manifest journal failed"));
+        return false;
+    }
+
+    bool ok = false;
+    do {
+        if (!load_or_init_file_header_for_append(fd, error)) {
+            break;
+        }
+
+        const off_t end_offset = ::lseek(fd, 0, SEEK_END);
+        if (end_offset < 0) {
+            assign_error(error, errno_message("lseek failed"));
+            break;
+        }
+
+        uint64_t total_record_bytes = sizeof(ManifestJournalRecordHeader);
+        if (!checked_add_u64(total_record_bytes, payload.size(), &total_record_bytes) ||
+            !checked_add_u64(total_record_bytes, sizeof(ManifestJournalRecordFooter), &total_record_bytes) ||
+            total_record_bytes > UINT32_MAX) {
+            assign_error(error, "manifest journal record size overflow");
+            break;
+        }
+
+        ManifestJournalRecordHeader header{};
+        header.magic = kManifestJournalRecordMagic;
+        header.version = kManifestJournalFormatVersion;
+        header.type = type;
+        header.payload_bytes = static_cast<uint32_t>(payload.size());
+        header.payload_checksum = checksum_payload(payload.data(), payload.size());
+        header.sequence = static_cast<uint64_t>(end_offset);
+
+        ManifestJournalRecordFooter footer{};
+        footer.magic = kManifestJournalRecordFooterMagic;
+        footer.record_bytes = static_cast<uint32_t>(total_record_bytes);
+
+        if (!write_all(fd, &header, sizeof(header), error)) {
+            break;
+        }
+        if (!payload.empty() && !write_all(fd, payload.data(), payload.size(), error)) {
+            break;
+        }
+        if (!write_all(fd, &footer, sizeof(footer), error)) {
+            break;
+        }
+
+        if (::fsync(fd) != 0) {
+            assign_error(error, errno_message("fsync manifest journal failed"));
+            break;
+        }
+
+        ok = true;
+    } while (false);
+
+    if (::close(fd) != 0 && ok) {
+        assign_error(error, errno_message("close manifest journal failed"));
+        return false;
+    }
+
+    return ok;
+}
+
+bool encode_published_generation_payload(const ManifestPublishedGenerationRecord& record,
+                                         std::vector<uint8_t>* payload,
+                                         std::string* error) {
+    if (!payload) {
+        assign_error(error, "payload output is null");
+        return false;
+    }
+
+    if (record.visible_extent_ids.size() > UINT32_MAX ||
+        record.retired_extent_ids.size() > UINT32_MAX) {
+        assign_error(error, "manifest journal generation extent count overflow");
+        return false;
+    }
+
+    ManifestJournalPublishedGenerationPrefix prefix{};
+    prefix.generation = record.generation;
+    prefix.visible_extent_count = static_cast<uint32_t>(record.visible_extent_ids.size());
+    prefix.retired_extent_count = static_cast<uint32_t>(record.retired_extent_ids.size());
+
+    uint64_t total_bytes = sizeof(prefix);
+    if (!checked_add_u64(total_bytes,
+                         static_cast<uint64_t>(prefix.visible_extent_count) * sizeof(uint64_t),
+                         &total_bytes) ||
+        !checked_add_u64(total_bytes,
+                         static_cast<uint64_t>(prefix.retired_extent_count) * sizeof(uint64_t),
+                         &total_bytes) ||
+        total_bytes > kManifestJournalMaxPayloadBytes) {
+        assign_error(error, "manifest journal generation payload size overflow");
+        return false;
+    }
+
+    payload->assign(static_cast<size_t>(total_bytes), 0);
+    std::memcpy(payload->data(), &prefix, sizeof(prefix));
+
+    size_t cursor = sizeof(prefix);
+    if (!record.visible_extent_ids.empty()) {
+        const size_t bytes = record.visible_extent_ids.size() * sizeof(uint64_t);
+        std::memcpy(payload->data() + cursor, record.visible_extent_ids.data(), bytes);
+        cursor += bytes;
+    }
+    if (!record.retired_extent_ids.empty()) {
+        const size_t bytes = record.retired_extent_ids.size() * sizeof(uint64_t);
+        std::memcpy(payload->data() + cursor, record.retired_extent_ids.data(), bytes);
+    }
+
+    return true;
+}
+
+bool decode_published_generation_payload(const std::vector<uint8_t>& payload,
+                                         ManifestJournalPublishedGenerationPrefix* prefix,
+                                         std::vector<uint64_t>* visible_extent_ids,
+                                         std::vector<uint64_t>* retired_extent_ids,
+                                         std::string* error) {
+    if (!prefix || !visible_extent_ids || !retired_extent_ids) {
+        assign_error(error, "published generation decode output is null");
+        return false;
+    }
+
+    if (payload.size() < sizeof(ManifestJournalPublishedGenerationPrefix)) {
+        assign_error(error, "manifest journal generation payload truncated");
+        return false;
+    }
+
+    std::memcpy(prefix, payload.data(), sizeof(ManifestJournalPublishedGenerationPrefix));
+
+    uint64_t expected_bytes = sizeof(ManifestJournalPublishedGenerationPrefix);
+    if (!checked_add_u64(expected_bytes,
+                         static_cast<uint64_t>(prefix->visible_extent_count) * sizeof(uint64_t),
+                         &expected_bytes) ||
+        !checked_add_u64(expected_bytes,
+                         static_cast<uint64_t>(prefix->retired_extent_count) * sizeof(uint64_t),
+                         &expected_bytes)) {
+        assign_error(error, "manifest journal generation payload overflow");
+        return false;
+    }
+
+    if (expected_bytes != payload.size()) {
+        assign_error(error, "manifest journal generation payload size mismatch");
+        return false;
+    }
+
+    visible_extent_ids->assign(prefix->visible_extent_count, 0);
+    retired_extent_ids->assign(prefix->retired_extent_count, 0);
+
+    size_t cursor = sizeof(ManifestJournalPublishedGenerationPrefix);
+    if (!visible_extent_ids->empty()) {
+        const size_t bytes = visible_extent_ids->size() * sizeof(uint64_t);
+        std::memcpy(visible_extent_ids->data(), payload.data() + cursor, bytes);
+        cursor += bytes;
+    }
+    if (!retired_extent_ids->empty()) {
+        const size_t bytes = retired_extent_ids->size() * sizeof(uint64_t);
+        std::memcpy(retired_extent_ids->data(), payload.data() + cursor, bytes);
+    }
+
+    return true;
+}
+
+ManifestJournalLoadResult corrupted_result(const std::string& message) {
+    ManifestJournalLoadResult result{};
+    result.status = ManifestJournalLoadStatus::CORRUPTED;
+    result.message = message;
+    return result;
+}
+
+ManifestJournalLoadResult io_error_result(const std::string& message) {
+    ManifestJournalLoadResult result{};
+    result.status = ManifestJournalLoadStatus::IO_ERROR;
+    result.message = message;
+    return result;
+}
+
+}
+
+std::filesystem::path default_manifest_journal_path(const std::string& shm_name) {
+    const char* override_path = std::getenv("TACHYON_MANIFEST_JOURNAL_PATH");
+    if (override_path && override_path[0] != '\0') {
+        return std::filesystem::path(override_path);
+    }
+
+    std::string sanitized = shm_name;
+    if (sanitized.empty()) {
+        sanitized = "tachyon_shm_pool";
+    }
+    for (char& ch : sanitized) {
+        const bool is_digit = ch >= '0' && ch <= '9';
+        const bool is_lower = ch >= 'a' && ch <= 'z';
+        const bool is_upper = ch >= 'A' && ch <= 'Z';
+        if (!is_digit && !is_lower && !is_upper && ch != '_' && ch != '-') {
+            ch = '_';
+        }
+    }
+    return std::filesystem::path("/tmp") / ("tachyon_manifest_journal_" + sanitized + ".bin");
+}
+
+bool append_manifest_staged_extent(const std::filesystem::path& journal_path,
+                                   const ManifestStagedExtentRecord& record,
+                                   std::string* error) {
+    ManifestJournalStagedExtentPayload payload{};
+    payload.extent_id = record.extent_id;
+    payload.logical_offset = record.logical_offset;
+    payload.logical_length = record.logical_length;
+    payload.storage_offset = record.storage_offset;
+    payload.storage_length = record.storage_length;
+
+    std::vector<uint8_t> encoded(sizeof(payload));
+    std::memcpy(encoded.data(), &payload, sizeof(payload));
+
+    return append_record(journal_path, ManifestJournalRecordType::STAGED_EXTENT, encoded, error);
+}
+
+bool append_manifest_published_generation(const std::filesystem::path& journal_path,
+                                          const ManifestPublishedGenerationRecord& record,
+                                          std::string* error) {
+    std::vector<uint8_t> payload;
+    if (!encode_published_generation_payload(record, &payload, error)) {
+        return false;
+    }
+    return append_record(journal_path, ManifestJournalRecordType::PUBLISHED_GENERATION, payload, error);
+}
+
+ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::path& journal_path,
+                                                       ManifestJournalRecoveryState* out_state) {
+    if (!out_state) {
+        return io_error_result("manifest journal recovery output is null");
+    }
+    *out_state = ManifestJournalRecoveryState{};
+
+    const int fd = ::open(journal_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return ManifestJournalLoadResult{};
+        }
+        return io_error_result(errno_message("open manifest journal for recovery failed"));
+    }
+
+    ManifestJournalLoadResult result{};
+
+    do {
+        struct stat st {};
+        if (::fstat(fd, &st) != 0) {
+            result = io_error_result(errno_message("fstat manifest journal for recovery failed"));
+            break;
+        }
+
+        const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+        if (file_size == 0) {
+            break;
+        }
+        if (file_size < sizeof(ManifestJournalFileHeader)) {
+            result = corrupted_result("manifest journal truncated before header");
+            break;
+        }
+
+        std::string read_error;
+        ManifestJournalFileHeader file_header{};
+        if (!read_all_at(fd, 0, &file_header, sizeof(file_header), &read_error)) {
+            result = io_error_result(read_error);
+            break;
+        }
+        if (!validate_file_header(file_header, &read_error)) {
+            result = corrupted_result(read_error);
+            break;
+        }
+        if (file_size < file_header.header_bytes) {
+            result = corrupted_result("manifest journal file shorter than declared header size");
+            break;
+        }
+
+        uint64_t offset = file_header.header_bytes;
+        std::unordered_map<uint64_t, ManifestStagedExtentRecord> staged_extents;
+
+        while (offset < file_size) {
+            const uint64_t remaining = file_size - offset;
+            if (remaining < sizeof(ManifestJournalRecordHeader)) {
+                result.ignored_torn_tail = true;
+                break;
+            }
+
+            ManifestJournalRecordHeader record_header{};
+            if (!read_all_at(fd, offset, &record_header, sizeof(record_header), &read_error)) {
+                result = io_error_result(read_error);
+                break;
+            }
+
+            if (record_header.magic != kManifestJournalRecordMagic) {
+                result = corrupted_result("manifest journal record magic mismatch");
+                break;
+            }
+            if (record_header.version != kManifestJournalFormatVersion) {
+                result = corrupted_result("manifest journal record version mismatch");
+                break;
+            }
+            if (record_header.type == ManifestJournalRecordType::UNKNOWN) {
+                result = corrupted_result("manifest journal record type is UNKNOWN");
+                break;
+            }
+            if (record_header.payload_bytes > kManifestJournalMaxPayloadBytes) {
+                result = corrupted_result("manifest journal record payload exceeds max size");
+                break;
+            }
+
+            uint64_t total_record_bytes = sizeof(ManifestJournalRecordHeader);
+            if (!checked_add_u64(total_record_bytes,
+                                 static_cast<uint64_t>(record_header.payload_bytes),
+                                 &total_record_bytes) ||
+                !checked_add_u64(total_record_bytes,
+                                 sizeof(ManifestJournalRecordFooter),
+                                 &total_record_bytes)) {
+                result = corrupted_result("manifest journal record size overflow");
+                break;
+            }
+
+            if (remaining < total_record_bytes) {
+                result.ignored_torn_tail = true;
+                break;
+            }
+
+            std::vector<uint8_t> payload(record_header.payload_bytes);
+            if (!payload.empty() &&
+                !read_all_at(fd,
+                             offset + sizeof(ManifestJournalRecordHeader),
+                             payload.data(),
+                             payload.size(),
+                             &read_error)) {
+                result = io_error_result(read_error);
+                break;
+            }
+
+            ManifestJournalRecordFooter footer{};
+            if (!read_all_at(fd,
+                             offset + sizeof(ManifestJournalRecordHeader) + record_header.payload_bytes,
+                             &footer,
+                             sizeof(footer),
+                             &read_error)) {
+                result = io_error_result(read_error);
+                break;
+            }
+
+            if (footer.magic != kManifestJournalRecordFooterMagic) {
+                result = corrupted_result("manifest journal record footer magic mismatch");
+                break;
+            }
+            if (footer.record_bytes != total_record_bytes) {
+                result = corrupted_result("manifest journal record footer size mismatch");
+                break;
+            }
+
+            const uint32_t computed_checksum = checksum_payload(payload.data(), payload.size());
+            if (computed_checksum != record_header.payload_checksum) {
+                result = corrupted_result("manifest journal record payload checksum mismatch");
+                break;
+            }
+
+            if (record_header.type == ManifestJournalRecordType::STAGED_EXTENT) {
+                if (payload.size() != sizeof(ManifestJournalStagedExtentPayload)) {
+                    result = corrupted_result("staged extent payload size mismatch");
+                    break;
+                }
+
+                ManifestJournalStagedExtentPayload staged_payload{};
+                std::memcpy(&staged_payload, payload.data(), sizeof(staged_payload));
+
+                ManifestStagedExtentRecord staged{};
+                staged.extent_id = staged_payload.extent_id;
+                staged.logical_offset = staged_payload.logical_offset;
+                staged.logical_length = staged_payload.logical_length;
+                staged.storage_offset = staged_payload.storage_offset;
+                staged.storage_length = staged_payload.storage_length;
+                staged_extents[staged.extent_id] = staged;
+            } else if (record_header.type == ManifestJournalRecordType::PUBLISHED_GENERATION) {
+                ManifestJournalPublishedGenerationPrefix prefix{};
+                std::vector<uint64_t> visible_extent_ids;
+                std::vector<uint64_t> retired_extent_ids;
+                if (!decode_published_generation_payload(payload,
+                                                        &prefix,
+                                                        &visible_extent_ids,
+                                                        &retired_extent_ids,
+                                                        &read_error)) {
+                    result = corrupted_result(read_error);
+                    break;
+                }
+
+                out_state->has_visible_generation = true;
+                out_state->visible_generation = prefix.generation;
+                out_state->visible_extent_ids = visible_extent_ids;
+                out_state->retired_extent_ids = retired_extent_ids;
+                out_state->visible_extents.clear();
+                out_state->visible_extents.reserve(visible_extent_ids.size());
+
+                for (uint64_t extent_id : visible_extent_ids) {
+                    const auto it = staged_extents.find(extent_id);
+                    if (it == staged_extents.end()) {
+                        result = corrupted_result(
+                            "published generation references unknown staged extent id=" +
+                            std::to_string(extent_id));
+                        break;
+                    }
+                    out_state->visible_extents.push_back(it->second);
+                }
+                if (result.status != ManifestJournalLoadStatus::OK) {
+                    break;
+                }
+
+                out_state->published_generation_records_replayed++;
+            } else {
+                result = corrupted_result("unsupported manifest journal record type");
+                break;
+            }
+
+            out_state->durable_records_replayed++;
+            offset += total_record_bytes;
+        }
+    } while (false);
+
+    if (::close(fd) != 0 && result.status == ManifestJournalLoadStatus::OK) {
+        result = io_error_result(errno_message("close manifest journal after recovery failed"));
+    }
+
+    return result;
+}
+
+}
