@@ -60,6 +60,9 @@ endfunction()
 # 内存布局验证
 tachyon_add_standalone_test(test_layout internal/test_layout.cpp)
 
+# Manifest-generation ABI / event contract validation
+tachyon_add_standalone_test(test_manifest_layout internal/test_manifest_layout.cpp)
+
 # 分配器逻辑验证
 tachyon_add_standalone_test(test_alloc internal/test_alloc.cpp)
 

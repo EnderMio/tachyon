@@ -43,6 +43,87 @@ enum class TachyonError : uint32_t {
     VERSION_MISMATCH = 3001
 };
 
+enum class ManifestCutoverMode : uint32_t {
+    UNKNOWN = 0,
+    ONE_SHOT = 1
+};
+
+enum class ManifestPublishOutcome : uint32_t {
+    UNKNOWN = 0,
+    PENDING = 1,
+    PUBLISHED = 2,
+    REJECTED = 3,
+    FAILED = 4
+};
+
+struct alignas(8) ManifestGenerationId {
+    uint64_t generation;
+    uint64_t parent_generation;
+};
+
+struct alignas(8) PublishedExtentRecord {
+    uint64_t extent_id;
+    ManifestGenerationId generation;
+    uint64_t logical_offset;
+    uint64_t logical_length;
+    uint64_t storage_offset;
+    uint64_t storage_length;
+};
+
+struct alignas(8) ManifestPublishIntent {
+    ManifestGenerationId generation;
+    uint64_t staged_extent_count;
+    uint64_t staged_bytes_reserved;
+    ManifestCutoverMode cutover_mode;
+    uint32_t file_meta_offset;
+    uint32_t barrier_request_seq;
+    uint32_t reserved0;
+};
+
+struct alignas(8) ManifestPublishResult {
+    ManifestGenerationId generation;
+    uint64_t published_extent_count;
+    uint64_t visible_bytes;
+    ManifestPublishOutcome outcome;
+    int32_t publish_errno;
+    uint32_t barrier_ack_seq;
+    uint32_t reserved0;
+};
+
+struct alignas(8) ManifestBarrierBookkeeping {
+    uint32_t request_seq;
+    uint32_t ack_seq;
+    int32_t ack_errno;
+    uint32_t reader_pins_observed;
+    uint64_t requested_generation;
+    uint64_t acked_generation;
+};
+
+struct alignas(8) ManifestReaderPinAccounting {
+    uint64_t visible_generation;
+    uint64_t oldest_reader_generation;
+    uint32_t pinned_reader_count;
+    uint32_t pinned_extent_count;
+    uint64_t pinned_bytes;
+};
+
+struct alignas(8) ManifestStageBudgetReservation {
+    uint64_t reserved_bytes;
+    uint64_t validated_bytes;
+    uint32_t reserved_extent_count;
+    uint32_t staged_extent_count;
+    uint32_t retired_extent_count;
+    uint32_t reclaimable_extent_count;
+};
+
+static_assert(sizeof(ManifestGenerationId) == 16, "ManifestGenerationId must stay 16 bytes");
+static_assert(sizeof(PublishedExtentRecord) == 56, "PublishedExtentRecord must stay 56 bytes");
+static_assert(sizeof(ManifestPublishIntent) == 48, "ManifestPublishIntent must stay 48 bytes");
+static_assert(sizeof(ManifestPublishResult) == 48, "ManifestPublishResult must stay 48 bytes");
+static_assert(sizeof(ManifestBarrierBookkeeping) == 32, "ManifestBarrierBookkeeping must stay 32 bytes");
+static_assert(sizeof(ManifestReaderPinAccounting) == 32, "ManifestReaderPinAccounting must stay 32 bytes");
+static_assert(sizeof(ManifestStageBudgetReservation) == 32, "ManifestStageBudgetReservation must stay 32 bytes");
+
 // 这是一个简单的定长结构，用于在共享内存中记录“在这个池子里打开过哪些文件”
 struct alignas(TACHYON_CACHE_LINE_SIZE) FileMeta {
     uint32_t id;             // 文件唯一ID (可以用 slot index)
@@ -157,5 +238,7 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
 static_assert(sizeof(SuperBlock) % TACHYON_CACHE_LINE_SIZE == 0, "SuperBlock descriptor size must be 128 bytes");
 static_assert(sizeof(std::atomic<SharedMemoryState>) == 4, "Atomic SharedMemoryState must be 4 bytes");
 static_assert(sizeof(std::atomic<BackpressureGateState>) == 4, "Atomic BackpressureGateState must be 4 bytes");
+static_assert(sizeof(std::atomic<ManifestCutoverMode>) == 4, "Atomic ManifestCutoverMode must be 4 bytes");
+static_assert(sizeof(std::atomic<ManifestPublishOutcome>) == 4, "Atomic ManifestPublishOutcome must be 4 bytes");
 static_assert(sizeof(std::atomic<uint32_t>) == 4, "Atomic uint32_t must be 4 bytes");
 static_assert(sizeof(std::atomic<uint64_t>) == 8, "Atomic uint64_t must be 8 bytes");

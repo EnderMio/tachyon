@@ -4,3 +4,5 @@
 - Task 1 freezes a one-shot cutover lane with fixed branch `lt2/authoritative-overlay-cutover` and annotated pre-cutover tag `lt2-cutover-base`.
 - The charter must preserve five invariant phrases verbatim to prevent vocabulary drift across publish, recovery, budget, and GC tasks.
 - After cutover, `base_object_ready`, `committed_parts[]`, and resident-page heuristics are explicitly non-authoritative runtime signals.
+- `tests/internal/test_layout.cpp` must force `TACHYON_PERSISTENCE_MODE=shm_only` before `TachyonConfig::Reload()`; otherwise the standalone layout test aborts on missing `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` preflight instead of exercising ABI logic.
+- The manifest-generation contract can be frozen in `src/core/` as explicit ABI structs plus a typed manifest ring-event envelope without rewiring the legacy `SharedRingBuffer<4096>` users in the same task.
