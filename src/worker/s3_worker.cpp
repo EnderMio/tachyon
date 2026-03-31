@@ -63,6 +63,7 @@
 #include "core/per_file_lock_tuning.hpp"
 #include "core/backpressure.hpp"
 #include "worker/active_mpu_policy.hpp"
+#include "worker/immutable_extent_catalog.hpp"
 #include "worker/manifest_journal.hpp"
 #include "worker/remote_base_fetch_guard.hpp"
 
@@ -91,6 +92,7 @@ std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_wait_pending_ms_max{0};
 std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_total_ms_max{0};
 std::atomic<uint64_t> g_bench_q3_dispatcher_eviction_pressure_ms_max{0};
 std::atomic<BackgroundFlushPool*> g_bench_q3_read_miss_pool_observer{nullptr};
+std::atomic<tachyon::worker::ImmutableExtentCatalog*> g_immutable_extent_catalog{nullptr};
 
 struct BenchQ3BackpressureObserverState {
     std::mutex mutex;
@@ -3026,6 +3028,58 @@ bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
     return true;
 }
 
+bool materialize_upload_segments(const std::vector<ScatterGatherSegment>& segments,
+                                 uint64_t expected_length,
+                                 std::shared_ptr<std::vector<char>>* out_payload,
+                                 std::string* err_msg) {
+    if (!out_payload) {
+        if (err_msg) {
+            *err_msg = "immutable extent staging output pointer is null";
+        }
+        return false;
+    }
+
+    uint64_t total_length = 0;
+    for (const auto& seg : segments) {
+        if (seg.len > 0 && !seg.is_zero_fill && seg.data == nullptr) {
+            if (err_msg) {
+                *err_msg = "immutable extent staging observed null payload segment";
+            }
+            return false;
+        }
+        if (total_length > UINT64_MAX - static_cast<uint64_t>(seg.len)) {
+            if (err_msg) {
+                *err_msg = "immutable extent staging segment length overflow";
+            }
+            return false;
+        }
+        total_length += static_cast<uint64_t>(seg.len);
+    }
+
+    if (total_length != expected_length) {
+        if (err_msg) {
+            *err_msg = "immutable extent staging length mismatch";
+        }
+        return false;
+    }
+
+    auto payload = std::make_shared<std::vector<char>>(static_cast<size_t>(total_length), 0);
+    size_t cursor = 0;
+    for (const auto& seg : segments) {
+        if (seg.len == 0) {
+            continue;
+        }
+        if (seg.is_zero_fill) {
+            std::memset(payload->data() + cursor, 0, seg.len);
+        } else {
+            std::memcpy(payload->data() + cursor, seg.data, seg.len);
+        }
+        cursor += seg.len;
+    }
+    *out_payload = std::move(payload);
+    return true;
+}
+
 class ScatterGatherUploadStream final : public Aws::IOStream {
 public:
     ScatterGatherUploadStream(SharedMemoryManager& shm,
@@ -4459,6 +4513,151 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
                               failure_info.retryable)
                                  ? MPUPartFailureDisposition::RETRYABLE_ATTEMPT
                                  : MPUPartFailureDisposition::STICKY_FATAL,
+                              &failure_info);
+        return;
+    }
+
+    std::shared_ptr<std::vector<char>> staged_payload;
+    if (!materialize_upload_segments(segments, task.part_size, &staged_payload, &payload_err)) {
+        FinalizeFailureInfo failure_info;
+        set_finalize_failure_info(
+            &failure_info,
+            FinalizeFailureClass::GENERAL,
+            false,
+            "failed to materialize immutable MPU extent payload: " + payload_err,
+            task.part_number,
+            task.part_offset,
+            task.part_size);
+        finish_mpu_part_task(state,
+                             task.part_number,
+                             false,
+                             Aws::String(),
+                             0,
+                             failure_info.detail,
+                             MPUPartFailureDisposition::STICKY_FATAL,
+                             &failure_info);
+        return;
+    }
+
+    release_pinned_pages(shm, sb, pinned_pages);
+    pinned_pages.clear();
+    segments.clear();
+
+    auto* extent_catalog = g_immutable_extent_catalog.load(std::memory_order_acquire);
+    if (!extent_catalog) {
+        FinalizeFailureInfo failure_info;
+        set_finalize_failure_info(
+            &failure_info,
+            FinalizeFailureClass::GENERAL,
+            false,
+            "immutable extent catalog is not initialized",
+            task.part_number,
+            task.part_offset,
+            task.part_size);
+        finish_mpu_part_task(state,
+                             task.part_number,
+                             false,
+                             Aws::String(),
+                             0,
+                             failure_info.detail,
+                             MPUPartFailureDisposition::STICKY_FATAL,
+                             &failure_info);
+        return;
+    }
+
+    uint64_t staged_extent_id = 0;
+    std::string stage_error;
+    if (!extent_catalog->stage_extent(task.meta_offset,
+                                      task.part_offset,
+                                      task.part_offset,
+                                      staged_payload->data(),
+                                      staged_payload->size(),
+                                      &staged_extent_id,
+                                      &stage_error)) {
+        FinalizeFailureInfo failure_info;
+        set_finalize_failure_info(
+            &failure_info,
+            FinalizeFailureClass::GENERAL,
+            false,
+            "failed to stage immutable MPU extent: " + stage_error,
+            task.part_number,
+            task.part_offset,
+            task.part_size);
+        finish_mpu_part_task(state,
+                             task.part_number,
+                             false,
+                             Aws::String(),
+                             0,
+                             failure_info.detail,
+                             MPUPartFailureDisposition::STICKY_FATAL,
+                             &failure_info);
+        return;
+    }
+
+    tachyon::worker::ImmutableExtentView staged_extent;
+    if (!extent_catalog->try_get_extent(staged_extent_id, &staged_extent) ||
+        !staged_extent.payload) {
+        FinalizeFailureInfo failure_info;
+        set_finalize_failure_info(
+            &failure_info,
+            FinalizeFailureClass::GENERAL,
+            false,
+            "failed to materialize staged immutable extent view",
+            task.part_number,
+            task.part_offset,
+            task.part_size);
+        finish_mpu_part_task(state,
+                             task.part_number,
+                             false,
+                             Aws::String(),
+                             0,
+                             failure_info.detail,
+                             MPUPartFailureDisposition::STICKY_FATAL,
+                             &failure_info);
+        return;
+    }
+
+    if (staged_extent.record.logical_length != task.part_size) {
+        FinalizeFailureInfo failure_info;
+        set_finalize_failure_info(
+            &failure_info,
+            FinalizeFailureClass::GENERAL,
+            false,
+            "staged immutable extent length mismatch",
+            task.part_number,
+            task.part_offset,
+            task.part_size);
+        finish_mpu_part_task(state,
+                             task.part_number,
+                             false,
+                             Aws::String(),
+                             0,
+                             failure_info.detail,
+                             MPUPartFailureDisposition::STICKY_FATAL,
+                             &failure_info);
+        return;
+    }
+
+    const size_t staged_extent_offset = static_cast<size_t>(staged_extent.payload_offset);
+    const size_t staged_extent_length = static_cast<size_t>(staged_extent.record.logical_length);
+    if (staged_extent_offset > staged_extent.payload->size() ||
+        staged_extent_length > staged_extent.payload->size() - staged_extent_offset) {
+        FinalizeFailureInfo failure_info;
+        set_finalize_failure_info(
+            &failure_info,
+            FinalizeFailureClass::GENERAL,
+            false,
+            "staged immutable extent payload bounds are invalid",
+            task.part_number,
+            task.part_offset,
+            task.part_size);
+        finish_mpu_part_task(state,
+                             task.part_number,
+                             false,
+                             Aws::String(),
+                             0,
+                             failure_info.detail,
+                             MPUPartFailureDisposition::STICKY_FATAL,
                              &failure_info);
         return;
     }
@@ -4473,15 +4672,13 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
         request.SetKey(state->key);
         request.SetUploadId(state->upload_id);
         request.SetPartNumber(static_cast<int>(task.part_number));
-        request.SetContentLength(static_cast<long long>(task.part_size));
+        request.SetContentLength(static_cast<long long>(staged_extent_length));
 
-        auto body = Aws::MakeShared<ScatterGatherUploadStream>(
-            "TachyonMPUPartBody",
-            shm,
-            sb,
-            std::move(pinned_pages),
-            std::move(segments)
-        );
+        const char* staged_extent_data =
+            staged_extent.payload->data() + staged_extent_offset;
+        auto body = Aws::MakeShared<Aws::StringStream>("TachyonImmutableExtentBody");
+        body->write(staged_extent_data, static_cast<std::streamsize>(staged_extent_length));
+        body->seekg(0, std::ios::beg);
         request.SetBody(body);
 
         if (!verify_network_call_outside_allocator_lock("MPU_PART", "UploadPart")) {
@@ -5094,12 +5291,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 "MPU wait failed for " + key_name_str + ": " + wait_err);
         }
 
-        if (file_close_finalize) {
-            // Do not reclaim pages that are only covered by active MPU uploaded parts before
-            // CompleteMultipartUpload succeeds. READ_MISS currently rehydrates via GetObject(key, range)
-            // from the visible base object, so reclaiming these resident pages early can make later
-            // reads observe stale pre-MPU contents.
-        }
+        (void)file_close_finalize;
 
         std::string dirty_schedule_err;
         FinalizeFailureInfo dirty_schedule_failure_info;
@@ -7552,9 +7744,11 @@ int main() {
         // 实例化 Allocator 用于回收内存
         PageAllocator allocator(shm.get_base());
         FileRegistry registry(shm.get_base());
+        const auto manifest_journal_path =
+            tachyon::worker::manifest_journal::default_manifest_journal_path(config.shm_name);
+        tachyon::worker::ImmutableExtentCatalog immutable_extent_catalog(manifest_journal_path);
+        g_immutable_extent_catalog.store(&immutable_extent_catalog, std::memory_order_release);
         if (!shm.is_creator()) {
-            const auto manifest_journal_path =
-                tachyon::worker::manifest_journal::default_manifest_journal_path(config.shm_name);
             tachyon::worker::manifest_journal::ManifestJournalRecoveryState manifest_recovery_state;
             const auto manifest_recovery = tachyon::worker::manifest_journal::load_manifest_recovery_state(
                 manifest_journal_path,

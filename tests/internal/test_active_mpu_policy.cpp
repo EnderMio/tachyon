@@ -32,6 +32,14 @@ bool case_no_active_mpu_runtime_evictable() {
     });
 }
 
+bool case_active_base_ready_non_overlap_runtime_evictable() {
+    return active_mpu_page_runtime_evictable({
+        .active_mpu_present = true,
+        .base_object_ready = true,
+        .overlaps_uploaded_part = false,
+    });
+}
+
 bool case_gate_not_throttled_cannot_force_finalize() {
     return !active_mpu_can_force_finalize_under_pressure({
         .gate_throttled = false,
@@ -147,6 +155,10 @@ int main() {
     }
     if (!case_no_active_mpu_runtime_evictable()) {
         std::cerr << "[FAIL] !active_mpu_present => runtime_evictable=true" << std::endl;
+        return 1;
+    }
+    if (!case_active_base_ready_non_overlap_runtime_evictable()) {
+        std::cerr << "[FAIL] active + base_ready + !overlap => runtime_evictable=true" << std::endl;
         return 1;
     }
     if (!case_gate_not_throttled_cannot_force_finalize()) {

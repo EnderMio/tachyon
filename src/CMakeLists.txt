@@ -57,6 +57,7 @@ add_executable(
     tachyon_worker
     worker/s3_worker.cpp
     worker/active_mpu_policy.cpp
+    worker/immutable_extent_catalog.cpp
     worker/manifest_journal.cpp
     core/config.cpp
 )

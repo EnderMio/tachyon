@@ -97,6 +97,18 @@ target_link_libraries(test_active_mpu_policy PRIVATE
 target_include_directories(test_active_mpu_policy PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_active_mpu_policy COMMAND test_active_mpu_policy)
 
+add_executable(test_immutable_extent_staging
+    internal/test_immutable_extent_staging.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+)
+target_link_libraries(test_immutable_extent_staging PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_immutable_extent_staging PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_immutable_extent_staging COMMAND test_immutable_extent_staging)
+
 # Remote-base fetch failure classification regression
 tachyon_add_standalone_test(test_remote_base_fetch_guard internal/test_remote_base_fetch_guard.cpp)
 
