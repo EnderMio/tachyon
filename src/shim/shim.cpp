@@ -1316,7 +1316,7 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
     }
     if (queued_read_miss) {
         // 推送事件: arg1=page, arg2=meta
-        while (!ctx.sb->ring_buffer.push(EventType::READ_MISS, page_offset, meta_offset)) {
+        while (!ctx.sb->ring_buffer.push(ManifestEventType::READER_PIN_ACCOUNTING, page_offset, meta_offset)) {
             SharedMemoryState shm_state = SharedMemoryState::UNKNOWN;
             uint64_t current_session_id = 0;
             if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
@@ -1540,7 +1540,7 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         if (page_state != PageState::READY) {
             if (page->state.compare_exchange_strong(page_state, PageState::READY, std::memory_order_acquire)) {
                 int retries = 0;
-                while (!ctx.sb->ring_buffer.push(EventType::WRITE_PAGE, page_addr_offset, meta_offset)) {
+                while (!ctx.sb->ring_buffer.push(ManifestEventType::PUBLISH_INTENT, page_addr_offset, meta_offset)) {
                     if (++retries % 100 == 0) std::this_thread::yield();
                 }
             }
@@ -1790,7 +1790,7 @@ int shim_fseek(void* cookie, off64_t *offset, int whence) {
 
 static int shim_queue_sync_request_locked(TachyonHandle* handle,
                                           TachyonShimContext& ctx,
-                                          EventType event_type,
+                                          ManifestEventType event_type,
                                           uint32_t meta_offset,
                                           uint32_t* out_req_seq) {
     if (!out_req_seq) {
@@ -1871,7 +1871,7 @@ static int shim_wait_no_fsync_inflight(TachyonHandle* handle,
 
 static int shim_queue_sync_request_serialized(TachyonHandle* handle,
                                               TachyonShimContext& ctx,
-                                              EventType event_type,
+                                              ManifestEventType event_type,
                                               uint32_t meta_offset,
                                               uint32_t* out_req_seq) {
     if (!out_req_seq) {
@@ -1979,7 +1979,7 @@ int shim_fsync_handle(TachyonHandle* handle) {
     }
 
     uint32_t req_seq = 0;
-    if (shim_queue_sync_request_serialized(handle, ctx, EventType::FSYNC, meta_offset, &req_seq) != 0) {
+    if (shim_queue_sync_request_serialized(handle, ctx, ManifestEventType::BARRIER_BOOKKEEPING, meta_offset, &req_seq) != 0) {
         return -1;
     }
 
@@ -2017,7 +2017,7 @@ int shim_fclose(void* cookie) {
                     if (shim_queue_sync_request_serialized(
                             handle,
                             ctx,
-                            EventType::FILE_CLOSE,
+                            ManifestEventType::PUBLISH_RESULT,
                             meta_offset,
                             &req_seq) != 0) {
                         trace_shim_close("queue_file_close_failed", handle, meta_offset, req_seq);

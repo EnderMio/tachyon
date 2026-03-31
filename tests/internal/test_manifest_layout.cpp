@@ -7,6 +7,9 @@
 #include "core/ring_buffer.hpp"
 
 int main() {
+    using SuperBlockQueue = std::remove_reference_t<decltype(((SuperBlock*)nullptr)->ring_buffer)>;
+    using LegacyQueue = SharedRingBuffer<4096, BufferEvent, EventType>;
+
     static_assert(std::is_standard_layout_v<ManifestGenerationId>);
     static_assert(std::is_standard_layout_v<PublishedExtentRecord>);
     static_assert(std::is_standard_layout_v<ManifestPublishIntent>);
@@ -44,17 +47,19 @@ int main() {
     static_assert(sizeof(ManifestBufferEvent) == 16);
     static_assert(offsetof(ManifestBufferEvent, payload_offset) == 4);
     static_assert(offsetof(ManifestBufferEvent, meta_offset) == 8);
+    static_assert(std::is_same_v<SuperBlockQueue, ManifestRingBuffer<4096>>);
+    static_assert(!std::is_same_v<SuperBlockQueue, LegacyQueue>);
 
-    ManifestRingBuffer<4> rb;
-    rb.init();
-    assert(rb.push(ManifestEventType::PUBLISH_INTENT, 17, 42));
+    SuperBlock sb{};
+    sb.ring_buffer.init();
+    assert(sb.ring_buffer.push(ManifestEventType::PUBLISH_INTENT, 17, 42));
 
     ManifestBufferEvent event;
-    assert(rb.pop(event));
+    assert(sb.ring_buffer.pop(event));
     assert(event.type.load(std::memory_order_relaxed) == ManifestEventType::PUBLISH_INTENT);
     assert(event.payload_offset == 17);
     assert(event.meta_offset == 42);
-    assert(rb.is_empty());
+    assert(sb.ring_buffer.is_empty());
 
     std::cout << ">>> MANIFEST LAYOUT TESTS PASSED <<<" << std::endl;
     return 0;

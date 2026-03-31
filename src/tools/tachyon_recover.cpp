@@ -871,7 +871,7 @@ bool trigger_recovery(SuperBlock* sb, FileMeta* metas, uint32_t target_id) {
 
     const size_t meta_offset = sb->meta_area_offset + (target_id * sizeof(FileMeta));
     int retries = 0;
-    while (!sb->ring_buffer.push(EventType::FILE_CLOSE, static_cast<uint32_t>(meta_offset))) {
+    while (!sb->ring_buffer.push(ManifestEventType::PUBLISH_RESULT, static_cast<uint32_t>(meta_offset))) {
         if (++retries > 100) {
             std::cerr << "Error: Ring Buffer Full! Is the Worker running?" << std::endl;
             return false;

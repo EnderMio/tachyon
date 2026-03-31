@@ -982,18 +982,18 @@ struct BackgroundFlushPoolStats {
     uint64_t depth_peak = 0;
 };
 
-void record_bench_q3_event(EventType type) {
+void record_bench_q3_event(ManifestEventType type) {
     switch (type) {
-        case EventType::WRITE_PAGE:
+        case ManifestEventType::PUBLISH_INTENT:
             g_bench_q3_event_write_total.fetch_add(1, std::memory_order_acq_rel);
             break;
-        case EventType::READ_MISS:
+        case ManifestEventType::READER_PIN_ACCOUNTING:
             g_bench_q3_event_read_miss_total.fetch_add(1, std::memory_order_acq_rel);
             break;
-        case EventType::FSYNC:
+        case ManifestEventType::BARRIER_BOOKKEEPING:
             g_bench_q3_event_fsync_total.fetch_add(1, std::memory_order_acq_rel);
             break;
-        case EventType::FILE_CLOSE:
+        case ManifestEventType::PUBLISH_RESULT:
             g_bench_q3_event_close_total.fetch_add(1, std::memory_order_acq_rel);
             break;
         default:
@@ -7413,17 +7413,17 @@ void rollback_fetching_read_miss_page(SharedMemoryManager& shm, const SuperBlock
 
 void run_shm_only_event_loop(SharedMemoryManager& shm, SuperBlock* sb) {
     while (g_running.load(std::memory_order_relaxed)) {
-        BufferEvent evt;
+        ManifestBufferEvent evt;
         if (!sb->ring_buffer.pop(evt)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
 
-        const EventType type = evt.type.load(std::memory_order_relaxed);
+        const ManifestEventType type = evt.type.load(std::memory_order_relaxed);
         record_bench_q3_event(type);
-        if (type == EventType::FSYNC) {
-            const uint32_t meta_offset = evt.arg1;
-            const uint32_t req_seq = evt.arg2;
+        if (type == ManifestEventType::BARRIER_BOOKKEEPING) {
+            const uint32_t meta_offset = evt.payload_offset;
+            const uint32_t req_seq = evt.meta_offset;
             FileMeta* meta = meta_from_offset(shm, sb, meta_offset);
             if (!meta || !meta->is_valid) {
                 std::cerr << "[Worker][shm_only] Warning: FSYNC received invalid meta offset: "
@@ -7434,12 +7434,12 @@ void run_shm_only_event_loop(SharedMemoryManager& shm, SuperBlock* sb) {
                 continue;
             }
             acknowledge_sync_request(meta, req_seq, 0);
-        } else if (type == EventType::FILE_CLOSE) {
+        } else if (type == ManifestEventType::PUBLISH_RESULT) {
             continue;
-        } else if (type == EventType::WRITE_PAGE) {
+        } else if (type == ManifestEventType::PUBLISH_INTENT) {
             continue;
-        } else if (type == EventType::READ_MISS) {
-            rollback_shm_only_read_miss_page(shm, sb, evt.arg1);
+        } else if (type == ManifestEventType::READER_PIN_ACCOUNTING) {
+            rollback_shm_only_read_miss_page(shm, sb, evt.payload_offset);
             std::cerr << "[Worker][shm_only] READ_MISS unsupported without persistence; rolling page back."
                       << std::endl;
         }
@@ -7882,14 +7882,14 @@ int main() {
         auto last_eviction_tick = std::chrono::steady_clock::now();
         
         while (g_running.load(std::memory_order_relaxed)) {
-            BufferEvent evt;
+            ManifestBufferEvent evt;
             if (sb->ring_buffer.pop(evt)) {
-                const EventType type = evt.type.load(std::memory_order_relaxed);
+                const ManifestEventType type = evt.type.load(std::memory_order_relaxed);
                 record_bench_q3_event(type);
 
-                if (type == EventType::FSYNC) {
-                    const uint32_t meta_offset = evt.arg1;
-                    const uint32_t req_seq = evt.arg2;
+                if (type == ManifestEventType::BARRIER_BOOKKEEPING) {
+                    const uint32_t meta_offset = evt.payload_offset;
+                    const uint32_t req_seq = evt.meta_offset;
                     FileMeta* meta = meta_from_offset(shm, sb, meta_offset);
                     if (!meta || !meta->is_valid) {
                         std::cerr << "[Worker] Warning: FSYNC received invalid meta offset: "
@@ -8004,9 +8004,9 @@ int main() {
                                   << ")" << std::endl;
                     }
                 }
-                else if (type == EventType::FILE_CLOSE) {
-                    const uint32_t meta_offset = evt.arg1;
-                    const uint32_t req_seq = evt.arg2;
+                else if (type == ManifestEventType::PUBLISH_RESULT) {
+                    const uint32_t meta_offset = evt.payload_offset;
+                    const uint32_t req_seq = evt.meta_offset;
                     FileMeta* meta = meta_from_offset(shm, sb, meta_offset);
                     if (!meta || !meta->is_valid) {
                         std::cerr << "[Worker] Warning: FILE_CLOSE received invalid meta offset: "
@@ -8172,23 +8172,23 @@ int main() {
 
                     acknowledge_sync_request(meta, req_seq, 0);
                 }
-                else if (type == EventType::READ_MISS) {
+                else if (type == ManifestEventType::READER_PIN_ACCOUNTING) {
                     PageFlushTask read_miss_task;
-                    read_miss_task.page_offset = evt.arg1;
-                    read_miss_task.meta_offset = evt.arg2;
+                    read_miss_task.page_offset = evt.payload_offset;
+                    read_miss_task.meta_offset = evt.meta_offset;
                     read_miss_task.is_speculative = false;
-                    FileMeta* trace_meta = meta_from_offset(shm, sb, evt.arg2);
-                    Page* trace_page = is_valid_page_offset(sb, evt.arg1)
-                        ? reinterpret_cast<Page*>(shm.get_ptr(evt.arg1))
+                    FileMeta* trace_meta = meta_from_offset(shm, sb, evt.meta_offset);
+                    Page* trace_page = is_valid_page_offset(sb, evt.payload_offset)
+                        ? reinterpret_cast<Page*>(shm.get_ptr(evt.payload_offset))
                         : nullptr;
                     emit_lt2_read_miss_trace(
                         std::cout,
                         "dispatcher_pop",
                         "dispatcher",
                         trace_meta,
-                        evt.arg2,
+                        evt.meta_offset,
                         trace_page,
-                        evt.arg1,
+                        evt.payload_offset,
                         false);
                     const FlushTaskSubmitResult submit_result = read_miss_pool.submit(read_miss_task);
                     if (trace_meta) {
@@ -8205,21 +8205,21 @@ int main() {
                             "submit_result",
                             "read_miss_pool",
                             trace_meta,
-                            evt.arg2,
+                            evt.meta_offset,
                             trace_page,
-                            evt.arg1,
+                            evt.payload_offset,
                             false,
                             trace_extra.str());
                     }
                     if (submit_result == FlushTaskSubmitResult::INVALID ||
                         submit_result == FlushTaskSubmitResult::STOPPING) {
-                        rollback_fetching_read_miss_page(shm, sb, evt.arg1);
+                        rollback_fetching_read_miss_page(shm, sb, evt.payload_offset);
                     }
                 }
-                else if (type == EventType::WRITE_PAGE) {
-                    uint32_t resolved_meta_offset = evt.arg2;
+                else if (type == ManifestEventType::PUBLISH_INTENT) {
+                    uint32_t resolved_meta_offset = evt.meta_offset;
                     if (!is_valid_meta_offset(sb, resolved_meta_offset)) {
-                        resolved_meta_offset = find_meta_offset_for_page(shm, sb, evt.arg1);
+                        resolved_meta_offset = find_meta_offset_for_page(shm, sb, evt.payload_offset);
                     }
 
                     if (resolved_meta_offset == TachyonConfig::NULL_OFFSET) {
@@ -8227,7 +8227,7 @@ int main() {
                     }
 
                     PageFlushTask write_page_task;
-                    write_page_task.page_offset = evt.arg1;
+                    write_page_task.page_offset = evt.payload_offset;
                     write_page_task.meta_offset = resolved_meta_offset;
                     flush_pool.submit(write_page_task);
                 }

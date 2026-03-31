@@ -6,3 +6,4 @@
 - After cutover, `base_object_ready`, `committed_parts[]`, and resident-page heuristics are explicitly non-authoritative runtime signals.
 - `tests/internal/test_layout.cpp` must force `TACHYON_PERSISTENCE_MODE=shm_only` before `TachyonConfig::Reload()`; otherwise the standalone layout test aborts on missing `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` preflight instead of exercising ABI logic.
 - The manifest-generation contract can be frozen in `src/core/` as explicit ABI structs plus a typed manifest ring-event envelope without rewiring the legacy `SharedRingBuffer<4096>` users in the same task.
+- The real ABI gap was that `SuperBlock::ring_buffer` still embedded `SharedRingBuffer<4096>` with legacy `BufferEvent` / `EventType`; freezing helper structs alone was insufficient until the field itself and its producer/consumer call sites switched to the manifest-typed queue contract.
