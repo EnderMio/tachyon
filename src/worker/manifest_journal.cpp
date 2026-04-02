@@ -1,5 +1,6 @@
 #include "worker/manifest_journal.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -248,6 +249,7 @@ bool encode_published_generation_payload(const ManifestPublishedGenerationRecord
 
     ManifestJournalPublishedGenerationPrefix prefix{};
     prefix.generation = record.generation;
+    prefix.visible_file_size = record.visible_file_size;
     prefix.visible_extent_count = static_cast<uint32_t>(record.visible_extent_ids.size());
     prefix.retired_extent_count = static_cast<uint32_t>(record.retired_extent_ids.size());
 
@@ -342,6 +344,72 @@ ManifestJournalLoadResult io_error_result(const std::string& message) {
     result.status = ManifestJournalLoadStatus::IO_ERROR;
     result.message = message;
     return result;
+}
+
+bool default_budget_validator(const ManifestStageBudgetReservation& reservation, std::string* error) {
+    if (reservation.validated_bytes > reservation.reserved_bytes) {
+        assign_error(error, "manifest publish validated bytes exceed reserved bytes");
+        return false;
+    }
+    if (reservation.staged_extent_count > reservation.reserved_extent_count) {
+        assign_error(error, "manifest publish staged extent count exceeds reservation");
+        return false;
+    }
+    return true;
+}
+
+bool range_fully_covered_by_staged(const PublishedExtentRecord& extent,
+                                   const std::vector<ImmutableExtentView>& staged_extents) {
+    if (extent.logical_length == 0) {
+        return true;
+    }
+
+    const uint64_t extent_start = extent.logical_offset;
+    const uint64_t extent_end = extent.logical_offset + extent.logical_length;
+    uint64_t covered_until = extent_start;
+
+    for (const ImmutableExtentView& staged : staged_extents) {
+        const uint64_t staged_start = staged.record.logical_offset;
+        const uint64_t staged_end = staged.record.logical_offset + staged.record.logical_length;
+        if (staged_end <= covered_until) {
+            continue;
+        }
+        if (staged_start > covered_until) {
+            break;
+        }
+
+        covered_until = std::min<uint64_t>(extent_end, staged_end);
+        if (covered_until >= extent_end) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool checked_add_extent_bytes(uint64_t current,
+                              const ImmutableExtentView& extent,
+                              uint64_t* out_total,
+                              std::string* error) {
+    if (!checked_add_u64(current, extent.record.logical_length, out_total)) {
+        assign_error(error, "manifest publish staged byte count overflow");
+        return false;
+    }
+    return true;
+}
+
+ManifestVisibleExtent build_visible_extent(const ImmutableExtentView& staged,
+                                           const ManifestGenerationId& generation) {
+    ManifestVisibleExtent visible{};
+    visible.extent.extent_id = staged.record.extent_id;
+    visible.extent.generation = generation;
+    visible.extent.logical_offset = staged.record.logical_offset;
+    visible.extent.logical_length = staged.record.logical_length;
+    visible.extent.storage_offset = staged.record.storage_offset;
+    visible.extent.storage_length = staged.record.storage_length;
+    visible.payload_offset = staged.payload_offset;
+    visible.payload = staged.payload;
+    return visible;
 }
 
 }
@@ -557,6 +625,7 @@ ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::pa
 
                 out_state->has_visible_generation = true;
                 out_state->visible_generation = prefix.generation;
+                out_state->visible_file_size = prefix.visible_file_size;
                 out_state->visible_extent_ids = visible_extent_ids;
                 out_state->retired_extent_ids = retired_extent_ids;
                 out_state->visible_extents.clear();
@@ -592,6 +661,128 @@ ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::pa
     }
 
     return result;
+}
+
+ManifestPublicationState::ManifestPublicationState(std::filesystem::path journal_path,
+                                                   ImmutableExtentCatalog* catalog)
+    : journal_path_(std::move(journal_path)),
+      catalog_(catalog),
+      budget_validator_(default_budget_validator),
+      journal_appender_(append_manifest_published_generation) {}
+
+void ManifestPublicationState::seed_visible_head(const ManifestJournalRecoveryState& recovery_state) {
+    visible_head_ = ManifestVisibleHead{};
+    visible_head_.has_visible_generation = recovery_state.has_visible_generation;
+    visible_head_.generation = recovery_state.visible_generation;
+    visible_head_.visible_file_size = recovery_state.visible_file_size;
+    visible_head_.retired_extent_ids = recovery_state.retired_extent_ids;
+    visible_head_.visible_extents.reserve(recovery_state.visible_extents.size());
+    for (const ManifestStagedExtentRecord& extent : recovery_state.visible_extents) {
+        ManifestVisibleExtent visible{};
+        visible.extent.extent_id = extent.extent_id;
+        visible.extent.generation = recovery_state.visible_generation;
+        visible.extent.logical_offset = extent.logical_offset;
+        visible.extent.logical_length = extent.logical_length;
+        visible.extent.storage_offset = extent.storage_offset;
+        visible.extent.storage_length = extent.storage_length;
+        visible_head_.visible_extents.push_back(std::move(visible));
+    }
+}
+
+void ManifestPublicationState::set_budget_validator(ManifestBudgetValidator validator) {
+    budget_validator_ = std::move(validator);
+}
+
+void ManifestPublicationState::set_journal_appender(ManifestJournalAppender appender) {
+    journal_appender_ = std::move(appender);
+}
+
+const ManifestVisibleHead& ManifestPublicationState::visible_head() const {
+    return visible_head_;
+}
+
+bool ManifestPublicationState::publish(uint32_t meta_offset,
+                                       const ManifestGenerationId& generation,
+                                       uint64_t visible_file_size,
+                                       const ManifestStageBudgetReservation& reservation,
+                                       std::string* error) {
+    if (!catalog_) {
+        assign_error(error, "manifest publish catalog is null");
+        return false;
+    }
+    if (budget_validator_ && !budget_validator_(reservation, error)) {
+        return false;
+    }
+
+    const auto staged_extents = catalog_->snapshot_staged_extents(meta_offset);
+    uint64_t staged_bytes = 0;
+    for (const ImmutableExtentView& staged : staged_extents) {
+        if (!checked_add_extent_bytes(staged_bytes, staged, &staged_bytes, error)) {
+            return false;
+        }
+    }
+
+    if (reservation.staged_extent_count != staged_extents.size()) {
+        assign_error(error, "manifest publish staged extent snapshot count mismatch");
+        return false;
+    }
+    if (reservation.validated_bytes != staged_bytes) {
+        assign_error(error, "manifest publish validated bytes mismatch staged snapshot");
+        return false;
+    }
+
+    std::vector<uint64_t> retired_extent_ids;
+    retired_extent_ids.reserve(visible_head_.visible_extents.size());
+
+    std::vector<ManifestVisibleExtent> next_visible_extents;
+    next_visible_extents.reserve(visible_head_.visible_extents.size() + staged_extents.size());
+
+    for (const ManifestVisibleExtent& existing : visible_head_.visible_extents) {
+        const bool retired_by_truncate = existing.extent.logical_offset >= visible_file_size;
+        const bool retired_by_overwrite = range_fully_covered_by_staged(existing.extent, staged_extents);
+        if (retired_by_truncate || retired_by_overwrite) {
+            retired_extent_ids.push_back(existing.extent.extent_id);
+            continue;
+        }
+        next_visible_extents.push_back(existing);
+    }
+
+    if (retired_extent_ids.size() > reservation.retired_extent_count) {
+        assign_error(error, "manifest publish retired extent count exceeds reservation");
+        return false;
+    }
+
+    for (const ImmutableExtentView& staged : staged_extents) {
+        if (staged.record.logical_offset >= visible_file_size) {
+            continue;
+        }
+        next_visible_extents.push_back(build_visible_extent(staged, generation));
+    }
+
+    ManifestPublishedGenerationRecord record{};
+    record.generation = generation;
+    record.visible_file_size = visible_file_size;
+    record.retired_extent_ids = retired_extent_ids;
+    record.visible_extent_ids.reserve(next_visible_extents.size());
+    for (const ManifestVisibleExtent& extent : next_visible_extents) {
+        record.visible_extent_ids.push_back(extent.extent.extent_id);
+    }
+
+    if (!journal_appender_) {
+        assign_error(error, "manifest publish journal appender is null");
+        return false;
+    }
+    if (!journal_appender_(journal_path_, record, error)) {
+        return false;
+    }
+
+    visible_head_.has_visible_generation = true;
+    visible_head_.generation = generation;
+    visible_head_.visible_file_size = visible_file_size;
+    visible_head_.visible_extents = std::move(next_visible_extents);
+    visible_head_.retired_extent_ids = std::move(retired_extent_ids);
+    catalog_->discard_staged_extents(meta_offset);
+    return true;
 }
 
 }

@@ -94,6 +94,19 @@ std::atomic<uint64_t> g_bench_q3_dispatcher_eviction_pressure_ms_max{0};
 std::atomic<BackgroundFlushPool*> g_bench_q3_read_miss_pool_observer{nullptr};
 std::atomic<tachyon::worker::ImmutableExtentCatalog*> g_immutable_extent_catalog{nullptr};
 
+struct ManifestPublicationRegistry {
+    std::mutex mutex;
+    std::filesystem::path journal_path;
+    tachyon::worker::ImmutableExtentCatalog* catalog{nullptr};
+    std::unordered_map<uint32_t, std::unique_ptr<tachyon::worker::manifest_journal::ManifestPublicationState>>
+        states_by_meta_offset;
+    bool has_bootstrap_recovery_state{false};
+    bool bootstrap_recovery_state_consumed{false};
+    tachyon::worker::manifest_journal::ManifestJournalRecoveryState bootstrap_recovery_state{};
+};
+
+std::atomic<ManifestPublicationRegistry*> g_manifest_publication_registry{nullptr};
+
 struct BenchQ3BackpressureObserverState {
     std::mutex mutex;
     bool initialized = false;
@@ -156,6 +169,115 @@ const char* worker_env_source_to_cstr(WorkerEnvSource source) {
             return "derived";
     }
     return "unknown";
+}
+
+bool maybe_publish_manifest_generation(uint32_t meta_offset,
+                                       const FileMeta* meta,
+                                       const char* reason_tag,
+                                       std::string* error) {
+    auto* publication_registry = g_manifest_publication_registry.load(std::memory_order_acquire);
+    auto* extent_catalog = g_immutable_extent_catalog.load(std::memory_order_acquire);
+    if (!publication_registry) {
+        if (error) {
+            *error = "manifest publication registry unavailable";
+        }
+        return false;
+    }
+    if (!extent_catalog) {
+        if (error) {
+            *error = "immutable extent catalog unavailable";
+        }
+        return false;
+    }
+    if (!meta) {
+        if (error) {
+            *error = "file metadata unavailable for manifest publish";
+        }
+        return false;
+    }
+
+    tachyon::worker::manifest_journal::ManifestPublicationState* publication_state = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(publication_registry->mutex);
+        auto [it, inserted] = publication_registry->states_by_meta_offset.try_emplace(
+            meta_offset,
+            std::make_unique<tachyon::worker::manifest_journal::ManifestPublicationState>(
+                publication_registry->journal_path,
+                publication_registry->catalog));
+        publication_state = it->second.get();
+        if (inserted && publication_registry->has_bootstrap_recovery_state &&
+            !publication_registry->bootstrap_recovery_state_consumed) {
+            publication_state->seed_visible_head(publication_registry->bootstrap_recovery_state);
+            publication_registry->bootstrap_recovery_state_consumed = true;
+        }
+    }
+
+    const auto staged_extents = extent_catalog->snapshot_staged_extents(meta_offset);
+    const auto& visible_head = publication_state->visible_head();
+    const bool needs_publish =
+        !staged_extents.empty() ||
+        (visible_head.has_visible_generation && visible_head.visible_file_size != meta->file_size);
+    if (!needs_publish) {
+        return true;
+    }
+
+    if (staged_extents.size() > UINT32_MAX ||
+        visible_head.visible_extents.size() > UINT32_MAX) {
+        if (error) {
+            *error = "manifest publish extent count overflow";
+        }
+        return false;
+    }
+
+    uint64_t staged_bytes = 0;
+    for (const auto& staged : staged_extents) {
+        if (staged_bytes > UINT64_MAX - staged.record.logical_length) {
+            if (error) {
+                *error = "manifest publish staged byte count overflow";
+            }
+            return false;
+        }
+        staged_bytes += staged.record.logical_length;
+    }
+
+    const uint64_t parent_generation =
+        visible_head.has_visible_generation ? visible_head.generation.generation : 0;
+    if (parent_generation == std::numeric_limits<uint64_t>::max()) {
+        if (error) {
+            *error = "manifest generation overflow";
+        }
+        return false;
+    }
+
+    ManifestGenerationId generation{};
+    generation.parent_generation = parent_generation;
+    generation.generation = parent_generation + 1;
+
+    ManifestStageBudgetReservation reservation{};
+    reservation.reserved_bytes = staged_bytes;
+    reservation.validated_bytes = staged_bytes;
+    reservation.reserved_extent_count = static_cast<uint32_t>(staged_extents.size());
+    reservation.staged_extent_count = static_cast<uint32_t>(staged_extents.size());
+    reservation.retired_extent_count = static_cast<uint32_t>(visible_head.visible_extents.size());
+    reservation.reclaimable_extent_count = reservation.retired_extent_count;
+
+    if (!publication_state->publish(meta_offset, generation, meta->file_size, reservation, error)) {
+        return false;
+    }
+
+    const auto& committed_head = publication_state->visible_head();
+    std::cout << "[Worker] Manifest publish committed"
+              << " reason=" << (reason_tag ? reason_tag : "UNKNOWN")
+              << " file=" << meta->filename
+              << " meta_offset=" << meta_offset
+              << " generation=" << committed_head.generation.generation
+              << " parent_generation=" << committed_head.generation.parent_generation
+              << " visible_file_size=" << committed_head.visible_file_size
+              << " visible_extent_count=" << committed_head.visible_extents.size()
+              << " staged_extent_count=" << staged_extents.size()
+              << " retired_extent_count=" << committed_head.retired_extent_ids.size()
+              << std::endl;
+    return true;
 }
 
 template <typename T>
@@ -5617,8 +5739,20 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             }
         }
 
+        std::string manifest_publish_error;
+        const bool manifest_publish_ok =
+            maybe_publish_manifest_generation(meta_offset, meta, reason_tag, &manifest_publish_error);
         const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
         unregister_active_mpu_state(mpu_ctx, meta_offset);
+        if (!manifest_publish_ok) {
+            errno = EIO;
+            FinalizeFailureInfo failure_info;
+            failure_info.failure_class = FinalizeFailureClass::GENERAL;
+            failure_info.detail = "Manifest publish failed: " + manifest_publish_error;
+            return emit_classified_finalize_failure(
+                failure_info,
+                "Manifest publish failed for " + key_name_str + ": " + manifest_publish_error);
+        }
         const double logical_mib = static_cast<double>(meta->file_size) / (1024.0 * 1024.0);
         const double physical_mib = static_cast<double>(successful_upload_bytes) / (1024.0 * 1024.0);
         const double write_amplification =
@@ -7747,7 +7881,11 @@ int main() {
         const auto manifest_journal_path =
             tachyon::worker::manifest_journal::default_manifest_journal_path(config.shm_name);
         tachyon::worker::ImmutableExtentCatalog immutable_extent_catalog(manifest_journal_path);
+        ManifestPublicationRegistry manifest_publication_registry;
+        manifest_publication_registry.journal_path = manifest_journal_path;
+        manifest_publication_registry.catalog = &immutable_extent_catalog;
         g_immutable_extent_catalog.store(&immutable_extent_catalog, std::memory_order_release);
+        g_manifest_publication_registry.store(&manifest_publication_registry, std::memory_order_release);
         if (!shm.is_creator()) {
             tachyon::worker::manifest_journal::ManifestJournalRecoveryState manifest_recovery_state;
             const auto manifest_recovery = tachyon::worker::manifest_journal::load_manifest_recovery_state(
@@ -7772,6 +7910,7 @@ int main() {
                       << " visible_generation=" << manifest_recovery_state.visible_generation.generation
                       << " visible_parent_generation="
                       << manifest_recovery_state.visible_generation.parent_generation
+                      << " visible_file_size=" << manifest_recovery_state.visible_file_size
                       << " visible_extent_count=" << manifest_recovery_state.visible_extent_ids.size()
                       << " retired_extent_count=" << manifest_recovery_state.retired_extent_ids.size()
                       << " durable_records_replayed="
@@ -7781,6 +7920,10 @@ int main() {
                       << " ignored_torn_tail=" << (manifest_recovery.ignored_torn_tail ? 1 : 0)
                       << std::endl;
 
+            manifest_publication_registry.bootstrap_recovery_state = manifest_recovery_state;
+            manifest_publication_registry.has_bootstrap_recovery_state =
+                manifest_recovery_state.has_visible_generation;
+
             const SyncBarrierRecoveryStats barrier_recovery =
                 abort_stale_sync_barriers(shm.get_base(), ECONNRESET);
             std::cout << "[Worker] Crash recovery sync barrier sweep: scanned_valid_files="
@@ -7788,6 +7931,18 @@ int main() {
                       << " stale_barriers_aborted="
                       << barrier_recovery.stale_barriers_aborted << std::endl;
         }
+
+        std::cout << "[Worker] Manifest publish state: has_visible_generation="
+                  << (manifest_publication_registry.has_bootstrap_recovery_state ? 1 : 0)
+                  << " visible_generation="
+                  << manifest_publication_registry.bootstrap_recovery_state.visible_generation.generation
+                  << " visible_parent_generation="
+                  << manifest_publication_registry.bootstrap_recovery_state.visible_generation.parent_generation
+                  << " visible_file_size="
+                  << manifest_publication_registry.bootstrap_recovery_state.visible_file_size
+                  << " visible_extent_count="
+                  << manifest_publication_registry.bootstrap_recovery_state.visible_extent_ids.size()
+                  << std::endl;
 
         std::cout << "[Worker] Persistence mode: " << config.persistence_mode << std::endl;
         if (is_shm_only_persistence_mode(config)) {
@@ -8145,6 +8300,7 @@ int main() {
                     int sync_errno = 0;
                     bool has_active_upload = false;
                     bool is_file_dirty = false;
+                    bool publish_committed_via_upload = false;
                     uint64_t sync_upload_ms = 0;
                     const std::string fsync_obs_path = meta->filename;
                     constexpr int kFsyncPrecheckRetryMax = 2;
@@ -8193,6 +8349,8 @@ int main() {
                         sync_upload_ms = elapsed_wait_ms(sync_begin);
                         if (!success) {
                             sync_errno = (errno != 0) ? errno : EIO;
+                        } else {
+                            publish_committed_via_upload = true;
                         }
                     } else if (success) {
                         sync_errno = 0;
@@ -8216,6 +8374,19 @@ int main() {
                             std::cerr << "[Upload][FSYNC] Failed to acquire per-file lock for ack: "
                                       << std::strerror(sync_errno)
                                       << " (meta_offset=" << meta_offset << ")" << std::endl;
+                        } else if (!publish_committed_via_upload) {
+                            std::string publish_error;
+                            if (!maybe_publish_manifest_generation(
+                                    meta_offset,
+                                    meta,
+                                    "FSYNC",
+                                    &publish_error)) {
+                                success = false;
+                                sync_errno = EIO;
+                                std::cerr << "[Upload][FSYNC] Manifest publish failed for "
+                                          << meta->filename
+                                          << ": " << publish_error << std::endl;
+                            }
                         }
                     }
 
@@ -8263,6 +8434,7 @@ int main() {
                     bool is_file_dirty = false;
                     bool has_active_upload = false;
                     bool reclaimed_pages = false;
+                    bool publish_committed_via_upload = false;
                     uint64_t sync_upload_ms = 0;
                     uint64_t reclaim_ms = 0;
                     const std::string file_close_obs_path = meta->filename;
@@ -8325,9 +8497,46 @@ int main() {
                                 // 上传失败时保持链表不回收，防止数据丢失。
                                 acknowledge_sync_request(meta, req_seq, upload_errno);
                                 continue;
+                            } else {
+                                publish_committed_via_upload = true;
                             }
                         } else {
                             std::cout << "[Evict] Cache evicted for clean file: " << meta->filename << std::endl;
+                        }
+
+                        if (!publish_committed_via_upload) {
+                            PerFileWriteGuard publish_guard;
+                            if (!acquire_per_file_write_guard_with_obs(
+                                    &per_file_lock_table,
+                                    sb,
+                                    meta_offset,
+                                    "FILE_CLOSE_PUBLISH",
+                                    "FILE_CLOSE",
+                                    "file_close_publish",
+                                    file_close_obs_path,
+                                    0,
+                                    0,
+                                    &publish_guard)) {
+                                const int publish_errno = (errno != 0) ? errno : EIO;
+                                std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for publish: "
+                                          << std::strerror(publish_errno)
+                                          << " (meta_offset=" << meta_offset << ")" << std::endl;
+                                acknowledge_sync_request(meta, req_seq, publish_errno);
+                                continue;
+                            }
+
+                            std::string publish_error;
+                            if (!maybe_publish_manifest_generation(
+                                    meta_offset,
+                                    meta,
+                                    "FILE_CLOSE",
+                                    &publish_error)) {
+                                std::cerr << "[Upload][FILE_CLOSE] Manifest publish failed for "
+                                          << meta->filename
+                                          << ": " << publish_error << std::endl;
+                                acknowledge_sync_request(meta, req_seq, EIO);
+                                continue;
+                            }
                         }
 
                         // upload_file_to_s3() may return after MPU pending_parts reaches 0.
@@ -8397,6 +8606,41 @@ int main() {
                         std::cout << "[Resource] Memory Pool: " << allocator.get_free_count()
                                   << "/" << allocator.get_total_count()
                                   << " pages free." << std::endl;
+                    }
+
+                    if (!has_cached_pages && !publish_committed_via_upload) {
+                        PerFileWriteGuard publish_guard;
+                        if (!acquire_per_file_write_guard_with_obs(
+                                &per_file_lock_table,
+                                sb,
+                                meta_offset,
+                                "FILE_CLOSE_PUBLISH",
+                                "FILE_CLOSE",
+                                "file_close_publish",
+                                file_close_obs_path,
+                                0,
+                                0,
+                                &publish_guard)) {
+                            const int publish_errno = (errno != 0) ? errno : EIO;
+                            std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for publish: "
+                                      << std::strerror(publish_errno)
+                                      << " (meta_offset=" << meta_offset << ")" << std::endl;
+                            acknowledge_sync_request(meta, req_seq, publish_errno);
+                            continue;
+                        }
+
+                        std::string publish_error;
+                        if (!maybe_publish_manifest_generation(
+                                meta_offset,
+                                meta,
+                                "FILE_CLOSE",
+                                &publish_error)) {
+                            std::cerr << "[Upload][FILE_CLOSE] Manifest publish failed for "
+                                      << meta->filename
+                                      << ": " << publish_error << std::endl;
+                            acknowledge_sync_request(meta, req_seq, EIO);
+                            continue;
+                        }
                     }
 
                     acknowledge_sync_request(meta, req_seq, 0);
@@ -8484,6 +8728,8 @@ int main() {
         }
 
         g_bench_q3_read_miss_pool_observer.store(nullptr, std::memory_order_release);
+        g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+        g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
         read_miss_pool.stop();
         prefetch_pool.stop();
         flush_pool.stop();
