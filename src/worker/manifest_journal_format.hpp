@@ -7,7 +7,7 @@
 namespace tachyon::worker::manifest_journal {
 
 constexpr uint32_t kManifestJournalFileMagic = 0x4D4A4E4C;
-constexpr uint16_t kManifestJournalFormatVersion = 2;
+constexpr uint16_t kManifestJournalFormatVersion = 3;
 constexpr uint32_t kManifestJournalRecordMagic = 0x4D4A5243;
 constexpr uint32_t kManifestJournalRecordFooterMagic = 0x4D4A464F;
 constexpr uint32_t kManifestJournalMaxPayloadBytes = 4U * 1024U * 1024U;

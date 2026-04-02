@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cstring>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -7,13 +8,24 @@
 #include <system_error>
 #include <vector>
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include "worker/manifest_journal.hpp"
+#include "worker/manifest_journal_format.hpp"
 
 namespace {
 
 using namespace tachyon::worker::manifest_journal;
+
+struct LegacyV2PublishedGenerationPrefix {
+    ManifestGenerationId generation;
+    uint64_t visible_file_size;
+    uint32_t visible_extent_count;
+    uint32_t retired_extent_count;
+};
+
+static_assert(sizeof(LegacyV2PublishedGenerationPrefix) == 32);
 
 std::filesystem::path make_unique_journal_path(const char* case_name) {
     const auto base = std::filesystem::temp_directory_path();
@@ -27,6 +39,75 @@ std::filesystem::path make_unique_journal_path(const char* case_name) {
 void cleanup_file(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
+}
+
+uint32_t checksum_payload_for_test(const std::vector<uint8_t>& payload) {
+    uint32_t value = 2166136261u;
+    for (uint8_t byte : payload) {
+        value ^= static_cast<uint32_t>(byte);
+        value *= 16777619u;
+    }
+    return value;
+}
+
+bool write_legacy_v2_generation_record(const std::filesystem::path& journal_path) {
+    cleanup_file(journal_path);
+
+    const int fd = ::open(journal_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+
+    bool ok = false;
+    do {
+        ManifestJournalFileHeader file_header{};
+        file_header.magic = kManifestJournalFileMagic;
+        file_header.version = 2;
+        file_header.header_bytes = sizeof(ManifestJournalFileHeader);
+        if (::write(fd, &file_header, sizeof(file_header)) != static_cast<ssize_t>(sizeof(file_header))) {
+            break;
+        }
+
+        LegacyV2PublishedGenerationPrefix prefix{};
+        prefix.generation.generation = 9;
+        prefix.generation.parent_generation = 8;
+        prefix.visible_file_size = 4096;
+        prefix.visible_extent_count = 1;
+
+        std::vector<uint8_t> payload(sizeof(prefix) + sizeof(uint64_t));
+        std::memcpy(payload.data(), &prefix, sizeof(prefix));
+        const uint64_t visible_extent_id = 1234;
+        std::memcpy(payload.data() + sizeof(prefix), &visible_extent_id, sizeof(visible_extent_id));
+
+        ManifestJournalRecordHeader record_header{};
+        record_header.magic = kManifestJournalRecordMagic;
+        record_header.version = 2;
+        record_header.type = ManifestJournalRecordType::PUBLISHED_GENERATION;
+        record_header.payload_bytes = static_cast<uint32_t>(payload.size());
+        record_header.payload_checksum = checksum_payload_for_test(payload);
+        record_header.sequence = sizeof(file_header);
+
+        const uint32_t record_bytes =
+            static_cast<uint32_t>(sizeof(record_header) + payload.size() + sizeof(ManifestJournalRecordFooter));
+        ManifestJournalRecordFooter footer{};
+        footer.magic = kManifestJournalRecordFooterMagic;
+        footer.record_bytes = record_bytes;
+
+        if (::write(fd, &record_header, sizeof(record_header)) != static_cast<ssize_t>(sizeof(record_header))) {
+            break;
+        }
+        if (::write(fd, payload.data(), payload.size()) != static_cast<ssize_t>(payload.size())) {
+            break;
+        }
+        if (::write(fd, &footer, sizeof(footer)) != static_cast<ssize_t>(sizeof(footer))) {
+            break;
+        }
+
+        ok = true;
+    } while (false);
+
+    const bool close_ok = (::close(fd) == 0);
+    return ok && close_ok;
 }
 
 bool verify_clean_restart_chooses_last_durable_generation() {
@@ -279,6 +360,22 @@ bool verify_multifile_restart_recovers_independent_heads() {
            recovered_b->second.visible_extent_ids[0] == 5001;
 }
 
+bool verify_legacy_v2_journal_is_rejected_explicitly() {
+    const auto journal_path = make_unique_journal_path("legacy_v2_boundary");
+    if (!write_legacy_v2_generation_record(journal_path)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestJournalRecoveryState recovered{};
+    const ManifestJournalLoadResult load_result =
+        load_manifest_recovery_state(journal_path, &recovered);
+    cleanup_file(journal_path);
+
+    return load_result.status == ManifestJournalLoadStatus::CORRUPTED &&
+           load_result.message == "manifest journal file header version mismatch";
+}
+
 }
 
 int main() {
@@ -299,6 +396,11 @@ int main() {
 
     if (!verify_multifile_restart_recovers_independent_heads()) {
         std::cerr << "[FAIL] Expected restart recovery to rebuild per-file visible heads." << std::endl;
+        return 1;
+    }
+
+    if (!verify_legacy_v2_journal_is_rejected_explicitly()) {
+        std::cerr << "[FAIL] Expected legacy v2 journal payloads to fail fast at the version boundary." << std::endl;
         return 1;
     }
 
