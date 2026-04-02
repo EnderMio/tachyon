@@ -13,3 +13,4 @@
 - Task 5 publishes manifest generations in two runtime slots: immediately after successful `CompleteMultipartUpload` inside `upload_file_to_s3()`, and in dispatcher-side `FSYNC` / `FILE_CLOSE` no-upload paths so truncate or retire-only commits still advance the durable visible boundary.
 - Task 5 extends `ManifestJournalPublishedGenerationPrefix` with durable `visible_file_size` and bumps the journal format version to `2` so truncate EOF semantics survive restart and recovery.
 - Task 5 runtime publish state is isolated by `meta_offset` in `s3_worker.cpp`; `ManifestPublicationState` remains the single-file state machine, while worker integration owns the per-file registry and bootstrap handoff.
+- Task 5 durable recovery is also isolated by `meta_offset`: published journal records now carry file identity, recovery materializes `visible_heads_by_meta_offset`, and worker bootstrap seeds per-file publish states from that map instead of a one-shot global handoff.

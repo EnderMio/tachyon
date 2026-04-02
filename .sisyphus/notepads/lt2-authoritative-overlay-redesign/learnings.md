@@ -13,3 +13,5 @@
 - `ManifestPublicationState` currently depends on `ImmutableExtentCatalog`, so any standalone target that links `manifest_journal.cpp` must also link `immutable_extent_catalog.cpp` unless publication code is moved out of that translation unit.
 - A single worker-global `ManifestPublicationState` is only safe for one file; real runtime integration must keep a `meta_offset -> ManifestPublicationState` registry or later publishes will inherit the wrong parent generation and retirement set.
 - The minimal per-file regression is two publishes at different `meta_offset` values with identical logical ranges; the second file must still start at generation `1/0` and keep its own visible extent/file-size head.
+- Runtime per-file registries are not enough by themselves; durable `PUBLISHED_GENERATION` records also need `meta_offset`, otherwise restart recovery collapses all files back into one recovered head.
+- The smallest durable recovery shape is `visible_heads_by_meta_offset` plus a compatibility mirror of the last replayed head; this keeps existing single-head assertions working while enabling worker bootstrap to seed all recovered files.
