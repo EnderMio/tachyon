@@ -122,6 +122,18 @@ target_link_libraries(test_manifest_publish PRIVATE
 target_include_directories(test_manifest_publish PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_manifest_publish COMMAND test_manifest_publish)
 
+add_executable(test_overlay_read_visibility
+    internal/test_overlay_read_visibility.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+)
+target_link_libraries(test_overlay_read_visibility PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_overlay_read_visibility PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_overlay_read_visibility COMMAND test_overlay_read_visibility)
+
 # Remote-base fetch failure classification regression
 tachyon_add_standalone_test(test_remote_base_fetch_guard internal/test_remote_base_fetch_guard.cpp)
 

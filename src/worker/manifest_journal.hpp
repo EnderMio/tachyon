@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -31,6 +32,7 @@ struct ManifestPublishedGenerationRecord {
     uint32_t meta_offset{0};
     ManifestGenerationId generation{};
     uint64_t visible_file_size{0};
+    bool persisted_base_visible{false};
     std::vector<uint64_t> visible_extent_ids;
     std::vector<uint64_t> retired_extent_ids;
 };
@@ -39,6 +41,7 @@ struct ManifestRecoveredFileState {
     bool has_visible_generation{false};
     ManifestGenerationId visible_generation{};
     uint64_t visible_file_size{0};
+    bool persisted_base_visible{false};
     std::vector<uint64_t> visible_extent_ids;
     std::vector<uint64_t> retired_extent_ids;
     std::vector<ManifestStagedExtentRecord> visible_extents;
@@ -48,6 +51,7 @@ struct ManifestJournalRecoveryState {
     bool has_visible_generation{false};
     ManifestGenerationId visible_generation{};
     uint64_t visible_file_size{0};
+    bool persisted_base_visible{false};
     std::vector<uint64_t> visible_extent_ids;
     std::vector<uint64_t> retired_extent_ids;
     std::vector<ManifestStagedExtentRecord> visible_extents;
@@ -66,9 +70,30 @@ struct ManifestVisibleHead {
     bool has_visible_generation{false};
     ManifestGenerationId generation{};
     uint64_t visible_file_size{0};
+    bool persisted_base_visible{false};
     std::vector<ManifestVisibleExtent> visible_extents;
     std::vector<uint64_t> retired_extent_ids;
 };
+
+enum class ManifestReadSource : uint8_t {
+    EXTENT = 0,
+    PERSISTED_BASE = 1,
+};
+
+struct ManifestReadSegment {
+    ManifestReadSource source{ManifestReadSource::EXTENT};
+    uint64_t logical_offset{0};
+    uint64_t logical_length{0};
+    PublishedExtentRecord extent{};
+    uint64_t payload_offset{0};
+    std::shared_ptr<const std::vector<char>> payload;
+};
+
+bool resolve_read_segments_for_visible_manifest(const ManifestVisibleHead& visible_head,
+                                                uint64_t logical_offset,
+                                                uint64_t logical_length,
+                                                std::vector<ManifestReadSegment>* out_segments,
+                                                std::string* error);
 
 using ManifestBudgetValidator = std::function<bool(const ManifestStageBudgetReservation&, std::string*)>;
 using ManifestJournalAppender = std::function<bool(const std::filesystem::path&,
@@ -86,6 +111,12 @@ public:
 
     const ManifestVisibleHead& visible_head() const;
 
+    bool pin_visible_generation(uint64_t* out_pin_token,
+                                ManifestReaderPinAccounting* out_accounting);
+    void unpin_visible_generation(uint64_t pin_token,
+                                  ManifestReaderPinAccounting* out_accounting);
+    ManifestReaderPinAccounting reader_pin_accounting() const;
+
     bool publish(uint32_t meta_offset,
                  const ManifestGenerationId& generation,
                  uint64_t visible_file_size,
@@ -93,11 +124,25 @@ public:
                  std::string* error);
 
 private:
+    struct ManifestPinnedGenerationStats {
+        uint32_t visible_extent_count{0};
+        uint64_t visible_bytes{0};
+    };
+
+    uint64_t visible_head_extent_bytes() const;
+    ManifestReaderPinAccounting build_reader_pin_accounting_unlocked() const;
+
     std::filesystem::path journal_path_;
     ImmutableExtentCatalog* catalog_{nullptr};
     ManifestVisibleHead visible_head_{};
     ManifestBudgetValidator budget_validator_{};
     ManifestJournalAppender journal_appender_{};
+
+    mutable std::mutex reader_pin_mutex_;
+    uint64_t next_reader_pin_token_{1};
+    std::unordered_map<uint64_t, uint64_t> reader_pin_token_to_generation_;
+    std::unordered_map<uint64_t, uint32_t> reader_pins_by_generation_;
+    std::unordered_map<uint64_t, ManifestPinnedGenerationStats> generation_stats_;
 };
 
 struct ManifestJournalLoadResult {

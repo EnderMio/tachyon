@@ -106,6 +106,35 @@ struct ManifestPublicationRegistry {
 
 std::atomic<ManifestPublicationRegistry*> g_manifest_publication_registry{nullptr};
 
+struct ReadMissManifestPlan {
+    std::vector<tachyon::worker::manifest_journal::ManifestReadSegment> segments;
+    uint64_t planned_bytes{0};
+    uint64_t reader_pin_token{0};
+};
+
+tachyon::worker::manifest_journal::ManifestPublicationState* ensure_manifest_publication_state_locked(
+    ManifestPublicationRegistry* publication_registry,
+    uint32_t meta_offset) {
+    if (!publication_registry) {
+        return nullptr;
+    }
+
+    auto [it, inserted] = publication_registry->states_by_meta_offset.try_emplace(
+        meta_offset,
+        std::make_unique<tachyon::worker::manifest_journal::ManifestPublicationState>(
+            publication_registry->journal_path,
+            publication_registry->catalog));
+    auto* publication_state = it->second.get();
+    if (inserted && publication_state) {
+        const auto recovery_it =
+            publication_registry->bootstrap_recovery_states_by_meta_offset.find(meta_offset);
+        if (recovery_it != publication_registry->bootstrap_recovery_states_by_meta_offset.end()) {
+            publication_state->seed_visible_head(recovery_it->second);
+        }
+    }
+    return publication_state;
+}
+
 struct BenchQ3BackpressureObserverState {
     std::mutex mutex;
     bool initialized = false;
@@ -198,24 +227,23 @@ bool maybe_publish_manifest_generation(uint32_t meta_offset,
     tachyon::worker::manifest_journal::ManifestPublicationState* publication_state = nullptr;
     {
         std::lock_guard<std::mutex> guard(publication_registry->mutex);
-        auto [it, inserted] = publication_registry->states_by_meta_offset.try_emplace(
-            meta_offset,
-            std::make_unique<tachyon::worker::manifest_journal::ManifestPublicationState>(
-                publication_registry->journal_path,
-                publication_registry->catalog));
-        publication_state = it->second.get();
-        if (inserted) {
-            const auto recovery_it =
-                publication_registry->bootstrap_recovery_states_by_meta_offset.find(meta_offset);
-            if (recovery_it != publication_registry->bootstrap_recovery_states_by_meta_offset.end()) {
-                publication_state->seed_visible_head(recovery_it->second);
-            }
+        publication_state = ensure_manifest_publication_state_locked(publication_registry, meta_offset);
+    }
+    if (!publication_state) {
+        if (error) {
+            *error = "manifest publication state unavailable";
         }
+        return false;
     }
 
     const auto staged_extents = extent_catalog->snapshot_staged_extents(meta_offset);
     const auto& visible_head = publication_state->visible_head();
+    const bool needs_initial_base_visibility_publish =
+        !visible_head.has_visible_generation &&
+        staged_extents.empty() &&
+        meta->file_size > 0;
     const bool needs_publish =
+        needs_initial_base_visibility_publish ||
         !staged_extents.empty() ||
         (visible_head.has_visible_generation && visible_head.visible_file_size != meta->file_size);
     if (!needs_publish) {
@@ -279,6 +307,91 @@ bool maybe_publish_manifest_generation(uint32_t meta_offset,
               << " retired_extent_count=" << committed_head.retired_extent_ids.size()
               << std::endl;
     return true;
+}
+
+bool plan_read_miss_from_visible_manifest(uint32_t meta_offset,
+                                          uint64_t logical_offset,
+                                          uint64_t max_length,
+                                          ReadMissManifestPlan* out_plan,
+                                          std::string* error) {
+    if (!out_plan) {
+        if (error) {
+            *error = "manifest read plan output is null";
+        }
+        return false;
+    }
+    *out_plan = ReadMissManifestPlan{};
+
+    auto* publication_registry = g_manifest_publication_registry.load(std::memory_order_acquire);
+    if (!publication_registry) {
+        if (error) {
+            *error = "manifest publication registry unavailable";
+        }
+        return false;
+    }
+
+    std::lock_guard<std::mutex> guard(publication_registry->mutex);
+    auto* publication_state = ensure_manifest_publication_state_locked(publication_registry, meta_offset);
+    if (!publication_state) {
+        if (error) {
+            *error = "manifest publication state unavailable";
+        }
+        return false;
+    }
+
+    std::vector<tachyon::worker::manifest_journal::ManifestReadSegment> segments;
+    if (!tachyon::worker::manifest_journal::resolve_read_segments_for_visible_manifest(
+            publication_state->visible_head(),
+            logical_offset,
+            max_length,
+            &segments,
+            error)) {
+        return false;
+    }
+
+    uint64_t planned_bytes = 0;
+    for (const auto& segment : segments) {
+        if (segment.logical_length > (std::numeric_limits<uint64_t>::max() - planned_bytes)) {
+            if (error) {
+                *error = "manifest read planned byte count overflow";
+            }
+            return false;
+        }
+        planned_bytes += segment.logical_length;
+    }
+
+    uint64_t reader_pin_token = 0;
+    if (!segments.empty() &&
+        !publication_state->pin_visible_generation(&reader_pin_token, nullptr)) {
+        if (error) {
+            *error = "manifest read failed to pin visible generation";
+        }
+        return false;
+    }
+
+    out_plan->segments = std::move(segments);
+    out_plan->planned_bytes = planned_bytes;
+    out_plan->reader_pin_token = reader_pin_token;
+    return true;
+}
+
+void release_read_miss_manifest_pin(uint32_t meta_offset, uint64_t pin_token) {
+    if (pin_token == 0) {
+        return;
+    }
+
+    auto* publication_registry = g_manifest_publication_registry.load(std::memory_order_acquire);
+    if (!publication_registry) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> guard(publication_registry->mutex);
+    const auto it = publication_registry->states_by_meta_offset.find(meta_offset);
+    if (it == publication_registry->states_by_meta_offset.end() || !it->second) {
+        return;
+    }
+
+    it->second->unpin_visible_generation(pin_token, nullptr);
 }
 
 template <typename T>
@@ -7530,106 +7643,47 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
             trace_extra.str());
     };
 
-    if (meta->file_size == kUnknownRemoteFileSize) {
-        Aws::S3::Model::HeadObjectRequest head_request;
-        head_request.SetBucket(bucket_name.c_str());
-        head_request.SetKey(key_name);
-
+    const uint64_t start_byte = page->file_offset;
+    ReadMissManifestPlan manifest_plan;
+    std::string manifest_plan_error;
+    if (!plan_read_miss_from_visible_manifest(
+            meta_offset,
+            start_byte,
+            static_cast<uint64_t>(config.page_size),
+            &manifest_plan,
+            &manifest_plan_error)) {
+        std::cerr << "[Worker] Manifest read plan failed for " << meta->filename
+                  << ": " << manifest_plan_error << std::endl;
         emit_lt2_read_miss_trace(
-            std::cout,
-            "head_start",
+            std::cerr,
+            "manifest_plan_error",
             enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
             meta,
             meta_offset,
             page,
             page_offset,
-            !enable_spear_prefetch);
-        auto head_outcome = s3_client.HeadObject(head_request);
-        if (!head_outcome.IsSuccess()) {
-            std::cerr << "[Worker] S3 HeadObject Failed: " << head_outcome.GetError().GetMessage()
-                      << std::endl;
-            std::ostringstream trace_extra;
-            trace_extra << " result=error"
-                        << " http_code=" << static_cast<int>(head_outcome.GetError().GetResponseCode())
-                        << " error=" << sanitize_obs_value(head_outcome.GetError().GetMessage());
-            emit_lt2_read_miss_trace(
-                std::cerr,
-                "head_done",
-                enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
-                meta,
-                meta_offset,
-                page,
-                page_offset,
-                !enable_spear_prefetch,
-                trace_extra.str());
-            rollback_fetching_page("head_error");
-            return;
-        }
-
-        const auto content_length = head_outcome.GetResult().GetContentLength();
-        {
-            std::ostringstream trace_extra;
-            trace_extra << " result=success"
-                        << " content_length=" << content_length;
-            emit_lt2_read_miss_trace(
-                std::cout,
-                "head_done",
-                enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
-                meta,
-                meta_offset,
-                page,
-                page_offset,
-                !enable_spear_prefetch,
-                trace_extra.str());
-        }
-        if (content_length < 0) {
-            std::cerr << "[Worker] Invalid HeadObject content length for " << key_name << std::endl;
-            rollback_fetching_page("head_negative_length");
-            return;
-        }
-
-        meta->file_size = static_cast<uint64_t>(content_length);
-        if (meta->file_size == 0) {
-            page->data_len = 0;
-            const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
-            page->committed_epoch.store(current_epoch, std::memory_order_release);
-            page->state.store(PageState::READY, std::memory_order_release);
-            emit_lt2_read_miss_trace(
-                std::cout,
-                "ready",
-                enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
-                meta,
-                meta_offset,
-                page,
-                page_offset,
-                !enable_spear_prefetch,
-                " zero_length=1");
-            return;
-        }
+            !enable_spear_prefetch,
+            std::string(" detail=") + sanitize_obs_value(manifest_plan_error));
+        rollback_fetching_page("manifest_plan_error");
+        return;
     }
 
-    // 1. 计算 S3 Range
-    uint64_t start_byte = page->file_offset;
-    uint64_t end_byte = start_byte + config.page_size - 1;
-    if (end_byte >= meta->file_size) end_byte = meta->file_size - 1;
+    uint64_t reader_pin_token = manifest_plan.reader_pin_token;
+    auto release_reader_pin = [&]() {
+        if (reader_pin_token != 0) {
+            release_read_miss_manifest_pin(meta_offset, reader_pin_token);
+            reader_pin_token = 0;
+        }
+    };
 
-    // 2. 构造 S3 请求
-    Aws::S3::Model::GetObjectRequest request;
-    request.SetBucket(bucket_name.c_str());
-    request.SetKey(key_name);
-
-    std::stringstream range_ss;
-    range_ss << "bytes=" << start_byte << "-" << end_byte;
-    request.SetRange(range_ss.str().c_str());
-
-    // 3. 执行下载
     {
         std::ostringstream trace_extra;
-        trace_extra << " range_start=" << start_byte
-                    << " range_end=" << end_byte;
+        trace_extra << " planned_bytes=" << manifest_plan.planned_bytes
+                    << " segment_count=" << manifest_plan.segments.size()
+                    << " reader_pin_token=" << manifest_plan.reader_pin_token;
         emit_lt2_read_miss_trace(
             std::cout,
-            "get_start",
+            "manifest_plan_done",
             enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
             meta,
             meta_offset,
@@ -7638,24 +7692,148 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
             !enable_spear_prefetch,
             trace_extra.str());
     }
-    auto outcome = s3_client.GetObject(request);
-    
-    if (outcome.IsSuccess()) {
-        auto& stream = outcome.GetResult().GetBody();
-        char* data_ptr = static_cast<char*>(shm.get_ptr(page->data_offset));
-        const size_t expected_bytes = static_cast<size_t>(end_byte - start_byte + 1);
-        
-        stream.read(data_ptr, static_cast<std::streamsize>(expected_bytes));
-        size_t bytes_read = stream.gcount();
-        if (bytes_read == expected_bytes) {
-            g_bench_q3_range_get_bytes.fetch_add(static_cast<uint64_t>(bytes_read), std::memory_order_acq_rel);
-            g_bench_q3_range_get_requests.fetch_add(1, std::memory_order_acq_rel);
+
+    if (manifest_plan.planned_bytes == 0) {
+        page->data_len = 0;
+        const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
+        page->committed_epoch.store(current_epoch, std::memory_order_release);
+        page->state.store(PageState::READY, std::memory_order_release);
+        emit_lt2_read_miss_trace(
+            std::cout,
+            "ready",
+            enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+            meta,
+            meta_offset,
+            page,
+            page_offset,
+            !enable_spear_prefetch,
+            " zero_length=1");
+        release_reader_pin();
+        return;
+    }
+
+    char* data_ptr = static_cast<char*>(shm.get_ptr(page->data_offset));
+    if (!data_ptr) {
+        rollback_fetching_page("manifest_data_ptr_null");
+        release_reader_pin();
+        return;
+    }
+
+    uint64_t bytes_copied = 0;
+    for (const auto& segment : manifest_plan.segments) {
+        if (segment.logical_length > (std::numeric_limits<uint64_t>::max() - bytes_copied)) {
+            rollback_fetching_page("manifest_copy_overflow");
+            release_reader_pin();
+            return;
         }
+
+        if (segment.source ==
+            tachyon::worker::manifest_journal::ManifestReadSource::EXTENT) {
+            if (!segment.payload) {
+                rollback_fetching_page("manifest_extent_payload_missing");
+                release_reader_pin();
+                return;
+            }
+
+            const uint64_t payload_size = static_cast<uint64_t>(segment.payload->size());
+            if (segment.payload_offset >
+                (std::numeric_limits<uint64_t>::max() - segment.logical_length)) {
+                rollback_fetching_page("manifest_extent_payload_bounds");
+                release_reader_pin();
+                return;
+            }
+            const uint64_t payload_end = segment.payload_offset + segment.logical_length;
+            if (payload_end > payload_size) {
+                rollback_fetching_page("manifest_extent_payload_bounds");
+                release_reader_pin();
+                return;
+            }
+
+            std::memcpy(
+                data_ptr + bytes_copied,
+                segment.payload->data() + segment.payload_offset,
+                static_cast<size_t>(segment.logical_length));
+            bytes_copied += segment.logical_length;
+            continue;
+        }
+
+        if (segment.logical_offset >
+            (std::numeric_limits<uint64_t>::max() - segment.logical_length) ||
+            segment.logical_length == 0) {
+            rollback_fetching_page("manifest_base_range_overflow");
+            release_reader_pin();
+            return;
+        }
+        uint64_t segment_end = segment.logical_offset + segment.logical_length - 1;
+
+        Aws::S3::Model::GetObjectRequest request;
+        request.SetBucket(bucket_name.c_str());
+        request.SetKey(key_name);
+
+        std::stringstream range_ss;
+        range_ss << "bytes=" << segment.logical_offset << "-" << segment_end;
+        request.SetRange(range_ss.str().c_str());
+
+        {
+            std::ostringstream trace_extra;
+            trace_extra << " range_start=" << segment.logical_offset
+                        << " range_end=" << segment_end
+                        << " source=manifest_base";
+            emit_lt2_read_miss_trace(
+                std::cout,
+                "get_start",
+                enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+                meta,
+                meta_offset,
+                page,
+                page_offset,
+                !enable_spear_prefetch,
+                trace_extra.str());
+        }
+
+        auto outcome = s3_client.GetObject(request);
+        if (!outcome.IsSuccess()) {
+            std::cerr << "[Worker] S3 GetObject Failed: " << outcome.GetError().GetMessage() << std::endl;
+            std::ostringstream trace_extra;
+            trace_extra << " result=error"
+                        << " http_code=" << static_cast<int>(outcome.GetError().GetResponseCode())
+                        << " error=" << sanitize_obs_value(outcome.GetError().GetMessage());
+            emit_lt2_read_miss_trace(
+                std::cerr,
+                "get_done",
+                enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+                meta,
+                meta_offset,
+                page,
+                page_offset,
+                !enable_spear_prefetch,
+                trace_extra.str());
+            rollback_fetching_page("manifest_base_get_error");
+            release_reader_pin();
+            return;
+        }
+
+        auto& stream = outcome.GetResult().GetBody();
+        stream.read(
+            data_ptr + bytes_copied,
+            static_cast<std::streamsize>(segment.logical_length));
+        const uint64_t bytes_read = static_cast<uint64_t>(stream.gcount());
+        if (bytes_read != segment.logical_length) {
+            rollback_fetching_page("manifest_base_short_read");
+            release_reader_pin();
+            return;
+        }
+
+        g_bench_q3_range_get_bytes.fetch_add(bytes_read, std::memory_order_acq_rel);
+        g_bench_q3_range_get_requests.fetch_add(1, std::memory_order_acq_rel);
+        bytes_copied += bytes_read;
+
         {
             std::ostringstream trace_extra;
             trace_extra << " result=success"
-                        << " expected_bytes=" << expected_bytes
-                        << " bytes_read=" << bytes_read;
+                        << " expected_bytes=" << segment.logical_length
+                        << " bytes_read=" << bytes_read
+                        << " source=manifest_base";
             emit_lt2_read_miss_trace(
                 std::cout,
                 "get_done",
@@ -7667,52 +7845,42 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
                 !enable_spear_prefetch,
                 trace_extra.str());
         }
-        page->data_len = bytes_read;
-        const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
-        page->committed_epoch.store(current_epoch, std::memory_order_release);
-        
-        // 标记为 READY，唤醒 Shim
-        page->state.store(PageState::READY, std::memory_order_release);
-        emit_lt2_read_miss_trace(
-            std::cout,
-            "ready",
-            enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
-            meta,
-            meta_offset,
-            page,
-            page_offset,
-            !enable_spear_prefetch);
-        if (enable_spear_prefetch) {
-            const uint32_t current_page_idx = static_cast<uint32_t>(page->file_offset / config.page_size);
-            maybe_issue_spear_prefetch(
-                shm,
-                allocator,
-                prefetch_pool,
-                meta,
-                meta_offset,
-                current_page_idx,
-                config.page_size
-            );
-        }
-        // std::cout << "[Worker] Read miss resolved for " << key_name << " (" << bytes_read << " bytes)." << std::endl;
-    } else {
-        std::cerr << "[Worker] S3 GetObject Failed: " << outcome.GetError().GetMessage() << std::endl;
-        std::ostringstream trace_extra;
-        trace_extra << " result=error"
-                    << " http_code=" << static_cast<int>(outcome.GetError().GetResponseCode())
-                    << " error=" << sanitize_obs_value(outcome.GetError().GetMessage());
-        emit_lt2_read_miss_trace(
-            std::cerr,
-            "get_done",
-            enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
-            meta,
-            meta_offset,
-            page,
-            page_offset,
-            !enable_spear_prefetch,
-            trace_extra.str());
-        rollback_fetching_page("get_error");
     }
+
+    if (bytes_copied != manifest_plan.planned_bytes) {
+        rollback_fetching_page("manifest_planned_length_mismatch");
+        release_reader_pin();
+        return;
+    }
+
+    page->data_len = static_cast<uint32_t>(bytes_copied);
+    const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
+    page->committed_epoch.store(current_epoch, std::memory_order_release);
+
+    // 标记为 READY，唤醒 Shim
+    page->state.store(PageState::READY, std::memory_order_release);
+    emit_lt2_read_miss_trace(
+        std::cout,
+        "ready",
+        enable_spear_prefetch ? "read_miss_pool" : "prefetch_pool",
+        meta,
+        meta_offset,
+        page,
+        page_offset,
+        !enable_spear_prefetch);
+    if (enable_spear_prefetch) {
+        const uint32_t current_page_idx = static_cast<uint32_t>(page->file_offset / config.page_size);
+        maybe_issue_spear_prefetch(
+            shm,
+            allocator,
+            prefetch_pool,
+            meta,
+            meta_offset,
+            current_page_idx,
+            config.page_size
+        );
+    }
+    release_reader_pin();
 }
 
 bool is_shm_only_persistence_mode(const TachyonConfig& config) {
