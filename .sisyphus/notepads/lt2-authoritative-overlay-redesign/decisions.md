@@ -14,3 +14,4 @@
 - Task 5 extends `ManifestJournalPublishedGenerationPrefix` with durable `visible_file_size` and bumps the journal format version to `2` so truncate EOF semantics survive restart and recovery.
 - Task 5 runtime publish state is isolated by `meta_offset` in `s3_worker.cpp`; `ManifestPublicationState` remains the single-file state machine, while worker integration owns the per-file registry and bootstrap handoff.
 - Task 5 durable recovery is also isolated by `meta_offset`: published journal records now carry file identity, recovery materializes `visible_heads_by_meta_offset`, and worker bootstrap seeds per-file publish states from that map instead of a one-shot global handoff.
+- Task 5 bumps `kManifestJournalFormatVersion` to `3` because the `PUBLISHED_GENERATION` payload layout changed again when `meta_offset` was added; older version-2 files are now rejected explicitly at the file-header boundary instead of being decoded under the wrong layout.

@@ -15,3 +15,5 @@
 - The minimal per-file regression is two publishes at different `meta_offset` values with identical logical ranges; the second file must still start at generation `1/0` and keep its own visible extent/file-size head.
 - Runtime per-file registries are not enough by themselves; durable `PUBLISHED_GENERATION` records also need `meta_offset`, otherwise restart recovery collapses all files back into one recovered head.
 - The smallest durable recovery shape is `visible_heads_by_meta_offset` plus a compatibility mirror of the last replayed head; this keeps existing single-head assertions working while enabling worker bootstrap to seed all recovered files.
+- Changing the published-generation on-disk prefix without bumping `kManifestJournalFormatVersion` is unsafe even when tests stay green: older files from the previous format number will be routed into the new decoder path and can misparse silently.
+- The minimal protection is a focused recovery test that writes a hand-crafted old-format file and asserts modern recovery stops at `manifest journal file header version mismatch` before any payload decode.
