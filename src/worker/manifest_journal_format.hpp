@@ -49,6 +49,8 @@ struct ManifestJournalStagedExtentPayload {
 };
 
 struct ManifestJournalPublishedGenerationPrefix {
+    uint32_t meta_offset;
+    uint32_t reserved0;
     ManifestGenerationId generation;
     uint64_t visible_file_size;
     uint32_t visible_extent_count;
@@ -59,6 +61,6 @@ static_assert(sizeof(ManifestJournalFileHeader) == 16);
 static_assert(sizeof(ManifestJournalRecordHeader) == 24);
 static_assert(sizeof(ManifestJournalRecordFooter) == 8);
 static_assert(sizeof(ManifestJournalStagedExtentPayload) == 40);
-static_assert(sizeof(ManifestJournalPublishedGenerationPrefix) == 32);
+static_assert(sizeof(ManifestJournalPublishedGenerationPrefix) == 40);
 
 }

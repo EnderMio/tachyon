@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/layout.hpp"
@@ -27,10 +28,20 @@ struct ManifestStagedExtentRecord {
 };
 
 struct ManifestPublishedGenerationRecord {
+    uint32_t meta_offset{0};
     ManifestGenerationId generation{};
     uint64_t visible_file_size{0};
     std::vector<uint64_t> visible_extent_ids;
     std::vector<uint64_t> retired_extent_ids;
+};
+
+struct ManifestRecoveredFileState {
+    bool has_visible_generation{false};
+    ManifestGenerationId visible_generation{};
+    uint64_t visible_file_size{0};
+    std::vector<uint64_t> visible_extent_ids;
+    std::vector<uint64_t> retired_extent_ids;
+    std::vector<ManifestStagedExtentRecord> visible_extents;
 };
 
 struct ManifestJournalRecoveryState {
@@ -40,6 +51,7 @@ struct ManifestJournalRecoveryState {
     std::vector<uint64_t> visible_extent_ids;
     std::vector<uint64_t> retired_extent_ids;
     std::vector<ManifestStagedExtentRecord> visible_extents;
+    std::unordered_map<uint32_t, ManifestRecoveredFileState> visible_heads_by_meta_offset;
     uint64_t durable_records_replayed{0};
     uint64_t published_generation_records_replayed{0};
 };
@@ -68,6 +80,7 @@ public:
     ManifestPublicationState(std::filesystem::path journal_path, ImmutableExtentCatalog* catalog);
 
     void seed_visible_head(const ManifestJournalRecoveryState& recovery_state);
+    void seed_visible_head(const ManifestRecoveredFileState& recovery_state);
     void set_budget_validator(ManifestBudgetValidator validator);
     void set_journal_appender(ManifestJournalAppender appender);
 

@@ -248,6 +248,7 @@ bool encode_published_generation_payload(const ManifestPublishedGenerationRecord
     }
 
     ManifestJournalPublishedGenerationPrefix prefix{};
+    prefix.meta_offset = record.meta_offset;
     prefix.generation = record.generation;
     prefix.visible_file_size = record.visible_file_size;
     prefix.visible_extent_count = static_cast<uint32_t>(record.visible_extent_ids.size());
@@ -623,13 +624,13 @@ ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::pa
                     break;
                 }
 
-                out_state->has_visible_generation = true;
-                out_state->visible_generation = prefix.generation;
-                out_state->visible_file_size = prefix.visible_file_size;
-                out_state->visible_extent_ids = visible_extent_ids;
-                out_state->retired_extent_ids = retired_extent_ids;
-                out_state->visible_extents.clear();
-                out_state->visible_extents.reserve(visible_extent_ids.size());
+                ManifestRecoveredFileState recovered_head{};
+                recovered_head.has_visible_generation = true;
+                recovered_head.visible_generation = prefix.generation;
+                recovered_head.visible_file_size = prefix.visible_file_size;
+                recovered_head.visible_extent_ids = visible_extent_ids;
+                recovered_head.retired_extent_ids = retired_extent_ids;
+                recovered_head.visible_extents.reserve(visible_extent_ids.size());
 
                 for (uint64_t extent_id : visible_extent_ids) {
                     const auto it = staged_extents.find(extent_id);
@@ -639,11 +640,19 @@ ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::pa
                             std::to_string(extent_id));
                         break;
                     }
-                    out_state->visible_extents.push_back(it->second);
+                    recovered_head.visible_extents.push_back(it->second);
                 }
                 if (result.status != ManifestJournalLoadStatus::OK) {
                     break;
                 }
+
+                out_state->visible_heads_by_meta_offset[prefix.meta_offset] = recovered_head;
+                out_state->has_visible_generation = true;
+                out_state->visible_generation = prefix.generation;
+                out_state->visible_file_size = prefix.visible_file_size;
+                out_state->visible_extent_ids = visible_extent_ids;
+                out_state->retired_extent_ids = retired_extent_ids;
+                out_state->visible_extents = recovered_head.visible_extents;
 
                 out_state->published_generation_records_replayed++;
             } else {
@@ -671,6 +680,17 @@ ManifestPublicationState::ManifestPublicationState(std::filesystem::path journal
       journal_appender_(append_manifest_published_generation) {}
 
 void ManifestPublicationState::seed_visible_head(const ManifestJournalRecoveryState& recovery_state) {
+    ManifestRecoveredFileState recovered_file{};
+    recovered_file.has_visible_generation = recovery_state.has_visible_generation;
+    recovered_file.visible_generation = recovery_state.visible_generation;
+    recovered_file.visible_file_size = recovery_state.visible_file_size;
+    recovered_file.visible_extent_ids = recovery_state.visible_extent_ids;
+    recovered_file.retired_extent_ids = recovery_state.retired_extent_ids;
+    recovered_file.visible_extents = recovery_state.visible_extents;
+    seed_visible_head(recovered_file);
+}
+
+void ManifestPublicationState::seed_visible_head(const ManifestRecoveredFileState& recovery_state) {
     visible_head_ = ManifestVisibleHead{};
     visible_head_.has_visible_generation = recovery_state.has_visible_generation;
     visible_head_.generation = recovery_state.visible_generation;
@@ -760,6 +780,7 @@ bool ManifestPublicationState::publish(uint32_t meta_offset,
     }
 
     ManifestPublishedGenerationRecord record{};
+    record.meta_offset = meta_offset;
     record.generation = generation;
     record.visible_file_size = visible_file_size;
     record.retired_extent_ids = retired_extent_ids;

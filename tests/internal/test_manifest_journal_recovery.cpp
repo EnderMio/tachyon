@@ -204,6 +204,81 @@ bool verify_abandoned_staged_extent_is_not_visible() {
     return true;
 }
 
+bool verify_multifile_restart_recovers_independent_heads() {
+    const auto journal_path = make_unique_journal_path("multifile_heads");
+    cleanup_file(journal_path);
+
+    std::string error;
+
+    ManifestStagedExtentRecord file_a_stage{};
+    file_a_stage.extent_id = 4001;
+    file_a_stage.logical_offset = 0;
+    file_a_stage.logical_length = 4096;
+    file_a_stage.storage_offset = 0;
+    file_a_stage.storage_length = 4096;
+    if (!append_manifest_staged_extent(journal_path, file_a_stage, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestPublishedGenerationRecord file_a_gen{};
+    file_a_gen.meta_offset = 41;
+    file_a_gen.generation.generation = 1;
+    file_a_gen.generation.parent_generation = 0;
+    file_a_gen.visible_file_size = 4096;
+    file_a_gen.visible_extent_ids = {4001};
+    if (!append_manifest_published_generation(journal_path, file_a_gen, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestStagedExtentRecord file_b_stage{};
+    file_b_stage.extent_id = 5001;
+    file_b_stage.logical_offset = 0;
+    file_b_stage.logical_length = 2048;
+    file_b_stage.storage_offset = 8192;
+    file_b_stage.storage_length = 2048;
+    if (!append_manifest_staged_extent(journal_path, file_b_stage, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestPublishedGenerationRecord file_b_gen{};
+    file_b_gen.meta_offset = 77;
+    file_b_gen.generation.generation = 1;
+    file_b_gen.generation.parent_generation = 0;
+    file_b_gen.visible_file_size = 2048;
+    file_b_gen.visible_extent_ids = {5001};
+    if (!append_manifest_published_generation(journal_path, file_b_gen, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestJournalRecoveryState recovered{};
+    const ManifestJournalLoadResult load_result =
+        load_manifest_recovery_state(journal_path, &recovered);
+    cleanup_file(journal_path);
+
+    const auto recovered_a = recovered.visible_heads_by_meta_offset.find(41);
+    const auto recovered_b = recovered.visible_heads_by_meta_offset.find(77);
+    return load_result.status == ManifestJournalLoadStatus::OK &&
+           recovered.visible_heads_by_meta_offset.size() == 2 &&
+           recovered_a != recovered.visible_heads_by_meta_offset.end() &&
+           recovered_b != recovered.visible_heads_by_meta_offset.end() &&
+           recovered_a->second.has_visible_generation &&
+           recovered_a->second.visible_generation.generation == 1 &&
+           recovered_a->second.visible_generation.parent_generation == 0 &&
+           recovered_a->second.visible_file_size == 4096 &&
+           recovered_a->second.visible_extent_ids.size() == 1 &&
+           recovered_a->second.visible_extent_ids[0] == 4001 &&
+           recovered_b->second.has_visible_generation &&
+           recovered_b->second.visible_generation.generation == 1 &&
+           recovered_b->second.visible_generation.parent_generation == 0 &&
+           recovered_b->second.visible_file_size == 2048 &&
+           recovered_b->second.visible_extent_ids.size() == 1 &&
+           recovered_b->second.visible_extent_ids[0] == 5001;
+}
+
 }
 
 int main() {
@@ -219,6 +294,11 @@ int main() {
 
     if (!verify_abandoned_staged_extent_is_not_visible()) {
         std::cerr << "[FAIL] Expected abandoned staged extent to stay invisible after recovery." << std::endl;
+        return 1;
+    }
+
+    if (!verify_multifile_restart_recovers_independent_heads()) {
+        std::cerr << "[FAIL] Expected restart recovery to rebuild per-file visible heads." << std::endl;
         return 1;
     }
 

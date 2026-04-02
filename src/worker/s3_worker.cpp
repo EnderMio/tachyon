@@ -100,9 +100,8 @@ struct ManifestPublicationRegistry {
     tachyon::worker::ImmutableExtentCatalog* catalog{nullptr};
     std::unordered_map<uint32_t, std::unique_ptr<tachyon::worker::manifest_journal::ManifestPublicationState>>
         states_by_meta_offset;
-    bool has_bootstrap_recovery_state{false};
-    bool bootstrap_recovery_state_consumed{false};
-    tachyon::worker::manifest_journal::ManifestJournalRecoveryState bootstrap_recovery_state{};
+    std::unordered_map<uint32_t, tachyon::worker::manifest_journal::ManifestRecoveredFileState>
+        bootstrap_recovery_states_by_meta_offset;
 };
 
 std::atomic<ManifestPublicationRegistry*> g_manifest_publication_registry{nullptr};
@@ -205,10 +204,12 @@ bool maybe_publish_manifest_generation(uint32_t meta_offset,
                 publication_registry->journal_path,
                 publication_registry->catalog));
         publication_state = it->second.get();
-        if (inserted && publication_registry->has_bootstrap_recovery_state &&
-            !publication_registry->bootstrap_recovery_state_consumed) {
-            publication_state->seed_visible_head(publication_registry->bootstrap_recovery_state);
-            publication_registry->bootstrap_recovery_state_consumed = true;
+        if (inserted) {
+            const auto recovery_it =
+                publication_registry->bootstrap_recovery_states_by_meta_offset.find(meta_offset);
+            if (recovery_it != publication_registry->bootstrap_recovery_states_by_meta_offset.end()) {
+                publication_state->seed_visible_head(recovery_it->second);
+            }
         }
     }
 
@@ -7881,13 +7882,13 @@ int main() {
         const auto manifest_journal_path =
             tachyon::worker::manifest_journal::default_manifest_journal_path(config.shm_name);
         tachyon::worker::ImmutableExtentCatalog immutable_extent_catalog(manifest_journal_path);
+        tachyon::worker::manifest_journal::ManifestJournalRecoveryState manifest_recovery_state;
         ManifestPublicationRegistry manifest_publication_registry;
         manifest_publication_registry.journal_path = manifest_journal_path;
         manifest_publication_registry.catalog = &immutable_extent_catalog;
         g_immutable_extent_catalog.store(&immutable_extent_catalog, std::memory_order_release);
         g_manifest_publication_registry.store(&manifest_publication_registry, std::memory_order_release);
         if (!shm.is_creator()) {
-            tachyon::worker::manifest_journal::ManifestJournalRecoveryState manifest_recovery_state;
             const auto manifest_recovery = tachyon::worker::manifest_journal::load_manifest_recovery_state(
                 manifest_journal_path,
                 &manifest_recovery_state);
@@ -7920,9 +7921,8 @@ int main() {
                       << " ignored_torn_tail=" << (manifest_recovery.ignored_torn_tail ? 1 : 0)
                       << std::endl;
 
-            manifest_publication_registry.bootstrap_recovery_state = manifest_recovery_state;
-            manifest_publication_registry.has_bootstrap_recovery_state =
-                manifest_recovery_state.has_visible_generation;
+            manifest_publication_registry.bootstrap_recovery_states_by_meta_offset =
+                manifest_recovery_state.visible_heads_by_meta_offset;
 
             const SyncBarrierRecoveryStats barrier_recovery =
                 abort_stale_sync_barriers(shm.get_base(), ECONNRESET);
@@ -7933,15 +7933,17 @@ int main() {
         }
 
         std::cout << "[Worker] Manifest publish state: has_visible_generation="
-                  << (manifest_publication_registry.has_bootstrap_recovery_state ? 1 : 0)
+                  << (!manifest_publication_registry.bootstrap_recovery_states_by_meta_offset.empty() ? 1 : 0)
                   << " visible_generation="
-                  << manifest_publication_registry.bootstrap_recovery_state.visible_generation.generation
+                  << manifest_recovery_state.visible_generation.generation
                   << " visible_parent_generation="
-                  << manifest_publication_registry.bootstrap_recovery_state.visible_generation.parent_generation
+                  << manifest_recovery_state.visible_generation.parent_generation
                   << " visible_file_size="
-                  << manifest_publication_registry.bootstrap_recovery_state.visible_file_size
+                  << manifest_recovery_state.visible_file_size
                   << " visible_extent_count="
-                  << manifest_publication_registry.bootstrap_recovery_state.visible_extent_ids.size()
+                  << manifest_recovery_state.visible_extent_ids.size()
+                  << " recovered_file_heads="
+                  << manifest_publication_registry.bootstrap_recovery_states_by_meta_offset.size()
                   << std::endl;
 
         std::cout << "[Worker] Persistence mode: " << config.persistence_mode << std::endl;
