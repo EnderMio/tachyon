@@ -45,6 +45,27 @@ is_uint() {
   [[ "$1" =~ ^[0-9]+$ ]]
 }
 
+read_env_key() {
+  local env_file="$1"
+  local key="$2"
+  [[ -f "${env_file}" ]] || return 1
+  python3 - "${env_file}" "${key}" <<'PY'
+import pathlib
+import sys
+
+env_path = pathlib.Path(sys.argv[1])
+key = sys.argv[2]
+for raw_line in env_path.read_text(encoding='utf-8').splitlines():
+    if not raw_line or raw_line.startswith('#') or '=' not in raw_line:
+        continue
+    cur_key, value = raw_line.split('=', 1)
+    if cur_key == key:
+        print(value)
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 RUNNER="tests/scripts/run_lt2_w5_longtest.py"
 OUTPUT_DIR=''
 OUTPUT_ROOT="${ROOT_DIR}/.tachyon-validation/longtests/lt2_historical_gate"
@@ -120,11 +141,13 @@ mkdir -p "${SUMMARY_ROOT}"
 SUMMARY_TSV="${SUMMARY_ROOT}/historical_gate_summary.tsv"
 SUMMARY_ENV="${SUMMARY_ROOT}/historical_gate.env"
 
-printf '%s\n' $'run_index\trun_id\trc\tround1_pass\twait_page_ready_timeout_absent\tconnection_timeout_absent\tduration_limit_present\tgate_pass\trun_dir' > "${SUMMARY_TSV}"
+printf '%s\n' $'run_index\trun_id\trc\trunner_status\trun_status\tround1_pass\twait_page_ready_timeout_absent\tconnection_timeout_absent\tduration_limit_present\tgate_pass\trun_dir' > "${SUMMARY_TSV}"
 
 export TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS=30000
 
 pass_count=0
+fail_count=0
+blocked_count=0
 all_pass=1
 
 for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
@@ -156,6 +179,7 @@ for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
   set -e
 
   matrix_stdout_log="${run_dir}/matrix_runner.stdout.log"
+  runner_decision_file="${run_dir}/decision.out"
   bench_log="$(find "${run_dir}/runs" -type f -name 'round_1_single_session_bench.log' | sort | head -n 1 || true)"
 
   round1_pass=0
@@ -163,6 +187,9 @@ for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
   connection_timeout_absent=0
   duration_limit_present=0
   gate_pass=0
+  manifest_truth_ready=0
+  runner_status=''
+  run_status='FAIL'
 
   if [[ -f "${matrix_stdout_log}" ]] && grep -Eq 'round=1 .*result=PASS|result=PASS .*round=1' "${matrix_stdout_log}"; then
     round1_pass=1
@@ -176,19 +203,52 @@ for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
   if [[ -n "${bench_log}" ]] && [[ -f "${bench_log}" ]] && grep -Fq 'termination_reason=duration_limit' "${bench_log}"; then
     duration_limit_present=1
   fi
+  if manifest_truth_status="$(read_env_key "${runner_decision_file}" 'manifest_truth_status' 2>/dev/null || true)"; then
+    if [[ "${manifest_truth_status}" == 'ok' ]]; then
+      manifest_truth_ready=1
+    fi
+  fi
+  runner_status="$(read_env_key "${runner_decision_file}" 'status' 2>/dev/null || true)"
+  if [[ -z "${runner_status}" ]]; then
+    case "${rc}" in
+      0) runner_status='SUCCESS' ;;
+      2) runner_status='BLOCKED_ENV' ;;
+      *) runner_status='FAILED' ;;
+    esac
+  fi
 
   if (( rc == 0 )) && (( round1_pass == 1 )) && (( wait_page_ready_timeout_absent == 1 )) && \
-     (( connection_timeout_absent == 1 )) && (( duration_limit_present == 1 )); then
+     (( connection_timeout_absent == 1 )) && (( duration_limit_present == 1 )) && (( manifest_truth_ready == 1 )); then
     gate_pass=1
+    run_status='PASS'
     pass_count=$((pass_count + 1))
   else
     all_pass=0
+    if [[ "${runner_status}" == 'BLOCKED_ENV' ]] || (( rc == 2 )); then
+      run_status='BLOCKED_ENV'
+      blocked_count=$((blocked_count + 1))
+    else
+      run_status='FAIL'
+      fail_count=$((fail_count + 1))
+    fi
   fi
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "${run_index}" "${run_id}" "${rc}" "${round1_pass}" "${wait_page_ready_timeout_absent}" \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "${run_index}" "${run_id}" "${rc}" "${runner_status}" "${run_status}" "${round1_pass}" "${wait_page_ready_timeout_absent}" \
     "${connection_timeout_absent}" "${duration_limit_present}" "${gate_pass}" "${run_dir}" >> "${SUMMARY_TSV}"
 done
+
+historical_gate_status='PASS'
+historical_gate_rc=0
+if (( all_pass != 1 )); then
+  if (( fail_count > 0 )); then
+    historical_gate_status='FAIL'
+    historical_gate_rc=1
+  else
+    historical_gate_status='BLOCKED_ENV'
+    historical_gate_rc=2
+  fi
+fi
 
 cat > "${SUMMARY_ENV}" <<EOF_SUMMARY
 RUNNER=${RUNNER}
@@ -201,14 +261,14 @@ SAMPLE_INTERVAL_SEC=${SAMPLE_INTERVAL_SEC}
 FD_INTERVAL_SEC=${FD_INTERVAL_SEC}
 TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS=${TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS}
 PASS_COUNT=${pass_count}
+FAIL_COUNT=${fail_count}
+BLOCKED_COUNT=${blocked_count}
+BLOCKED_ENV_COUNT=${blocked_count}
 ALL_PASS=${all_pass}
+HISTORICAL_GATE_STATUS=${historical_gate_status}
+HISTORICAL_GATE_RC=${historical_gate_rc}
 SUMMARY_TSV=${SUMMARY_TSV}
 EOF_SUMMARY
 
-if (( all_pass == 1 )); then
-  log "historical_gate=PASS pass_count=${pass_count}/${REPEAT} summary=${SUMMARY_ENV}"
-  exit 0
-fi
-
-log "historical_gate=FAIL pass_count=${pass_count}/${REPEAT} summary=${SUMMARY_ENV}"
-exit 1
+log "historical_gate=${historical_gate_status} pass_count=${pass_count}/${REPEAT} fail_count=${fail_count} blocked_count=${blocked_count} summary=${SUMMARY_ENV}"
+exit "${historical_gate_rc}"

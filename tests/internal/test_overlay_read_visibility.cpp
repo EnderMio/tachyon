@@ -251,6 +251,120 @@ bool case_overwrite_shadowing_prefers_latest_generation_extent() {
            read_segments[1].extent.extent_id == new_extent;
 }
 
+bool case_append_visibility_reads_existing_then_appended_extent() {
+    const auto journal_path = make_unique_catalog_journal_path("append_visibility");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+
+    uint64_t first_extent = 0;
+    if (!stage_literal(catalog, 64, 0, "abcd", &first_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string error;
+    if (!publication.publish(
+            64,
+            ManifestGenerationId{1, 0},
+            4,
+            ManifestStageBudgetReservation{4, 4, 1, 1, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    uint64_t appended_extent = 0;
+    if (!stage_literal(catalog, 64, 4, "EF", &appended_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    if (!publication.publish(
+            64,
+            ManifestGenerationId{2, 1},
+            6,
+            ManifestStageBudgetReservation{2, 2, 1, 1, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::vector<ManifestReadSegment> read_segments;
+    if (!resolve_read_segments_for_visible_manifest(
+            publication.visible_head(),
+            0,
+            6,
+            &read_segments,
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string materialized;
+    if (!materialize_read_result(read_segments, "", 0, 6, &materialized)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    cleanup_file(journal_path);
+    return materialized == "abcdEF" &&
+           read_segments.size() == 2 &&
+           read_segments[0].source == ManifestReadSource::EXTENT &&
+           read_segments[0].extent.extent_id == first_extent &&
+           read_segments[0].logical_offset == 0 &&
+           read_segments[0].logical_length == 4 &&
+           read_segments[1].source == ManifestReadSource::EXTENT &&
+           read_segments[1].extent.extent_id == appended_extent &&
+           read_segments[1].logical_offset == 4 &&
+           read_segments[1].logical_length == 2;
+}
+
+bool case_sparse_gap_requires_explicit_base_visibility() {
+    const auto journal_path = make_unique_catalog_journal_path("sparse_gap");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+
+    uint64_t left_extent = 0;
+    if (!stage_literal(catalog, 65, 0, "ab", &left_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    uint64_t right_extent = 0;
+    if (!stage_literal(catalog, 65, 4, "XY", &right_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string error;
+    if (!publication.publish(
+            65,
+            ManifestGenerationId{1, 0},
+            6,
+            ManifestStageBudgetReservation{4, 4, 2, 2, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::vector<ManifestReadSegment> read_segments;
+    const bool ok = resolve_read_segments_for_visible_manifest(
+        publication.visible_head(),
+        0,
+        6,
+        &read_segments,
+        &error);
+
+    cleanup_file(journal_path);
+    return !ok &&
+           !publication.visible_head().persisted_base_visible &&
+           error.find("uncovered range") != std::string::npos;
+}
+
 bool case_reader_pin_accounting_tracks_manifest_generation_lifecycle() {
     const auto journal_path = make_unique_catalog_journal_path("reader_pin");
     cleanup_file(journal_path);
@@ -344,6 +458,14 @@ int main() {
     }
     if (!case_overwrite_shadowing_prefers_latest_generation_extent()) {
         std::cerr << "[FAIL] Overlapping extents should resolve by manifest generation precedence." << std::endl;
+        return 1;
+    }
+    if (!case_append_visibility_reads_existing_then_appended_extent()) {
+        std::cerr << "[FAIL] Append visibility should preserve older bytes and expose the appended extent." << std::endl;
+        return 1;
+    }
+    if (!case_sparse_gap_requires_explicit_base_visibility()) {
+        std::cerr << "[FAIL] Sparse gaps should require explicit persisted base visibility." << std::endl;
         return 1;
     }
     if (!case_reader_pin_accounting_tracks_manifest_generation_lifecycle()) {

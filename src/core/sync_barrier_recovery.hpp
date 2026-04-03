@@ -23,6 +23,10 @@ inline bool abort_stale_sync_barrier(FileMeta* meta, int ack_errno = ECONNRESET)
                 req_seq,
                 std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
+            const uint64_t stable_generation =
+                meta->sync_acked_generation.load(std::memory_order_acquire);
+            meta->sync_requested_generation.store(stable_generation, std::memory_order_release);
+            meta->sync_acked_generation.store(stable_generation, std::memory_order_release);
             meta->sync_ack_errno.store(static_cast<int32_t>(ack_errno), std::memory_order_release);
             return true;
         }

@@ -56,6 +56,7 @@ struct ManifestJournalRecoveryState {
     std::vector<uint64_t> retired_extent_ids;
     std::vector<ManifestStagedExtentRecord> visible_extents;
     std::unordered_map<uint32_t, ManifestRecoveredFileState> visible_heads_by_meta_offset;
+    std::unordered_map<uint64_t, ManifestStagedExtentRecord> staged_extents_by_id;
     uint64_t durable_records_replayed{0};
     uint64_t published_generation_records_replayed{0};
 };

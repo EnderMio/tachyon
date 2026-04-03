@@ -4067,7 +4067,6 @@ bool page_range_overlaps_uploaded_part(uint64_t file_offset,
 
 struct ActiveMPUReclaimSnapshot {
     bool has_state = false;
-    bool base_object_ready = false;
     uint64_t part_size = 0;
     std::vector<bool> committed_parts;
 };
@@ -4079,7 +4078,6 @@ ActiveMPUReclaimSnapshot snapshot_active_mpu_reclaim_state(const std::shared_ptr
     }
 
     snapshot.has_state = true;
-    snapshot.base_object_ready = state->base_object_ready.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> guard(state->mutex);
     snapshot.part_size = state->part_size;
     snapshot.committed_parts = state->committed_parts;
@@ -4098,15 +4096,12 @@ bool page_is_runtime_evictable_with_active_mpu(const Page* page,
         snapshot.committed_parts);
     return tachyon::worker::active_mpu_page_runtime_evictable({
         .active_mpu_present = snapshot.has_state,
-        .base_object_ready = snapshot.base_object_ready,
         .overlaps_uploaded_part = overlaps_uploaded_part,
     });
 }
 
 struct ActiveMPUPressureSnapshot {
     bool has_state = false;
-    bool base_object_ready = false;
-    bool has_committed_parts = false;
     bool has_inflight_parts = false;
     uint32_t pending_parts = 0;
 };
@@ -4118,13 +4113,8 @@ ActiveMPUPressureSnapshot snapshot_active_mpu_pressure_state(const std::shared_p
     }
 
     snapshot.has_state = true;
-    snapshot.base_object_ready = state->base_object_ready.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> guard(state->mutex);
     snapshot.pending_parts = state->pending_parts;
-    snapshot.has_committed_parts = std::any_of(
-        state->committed_parts.begin(),
-        state->committed_parts.end(),
-        [](bool committed) { return committed; });
     snapshot.has_inflight_parts = std::any_of(
         state->inflight_parts.begin(),
         state->inflight_parts.end(),
@@ -4138,8 +4128,6 @@ bool active_mpu_needs_pressure_finalize(const ActiveMPUPressureSnapshot& snapsho
                .gate_throttled = true,
                .allow_pending_mpu_work = true,
                .has_pending_mpu_part_work = snapshot.pending_parts > 0 || snapshot.has_inflight_parts,
-               .base_object_ready = snapshot.base_object_ready,
-               .has_committed_parts = snapshot.has_committed_parts,
                .has_inflight_parts = snapshot.has_inflight_parts,
                .pending_parts = snapshot.pending_parts,
                .pinned_pages = 0,
@@ -6554,7 +6542,6 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
             snapshot_active_mpu_reclaim_state(active_state);
         if (tachyon::worker::active_mpu_page_must_stay_resident({
                 .active_mpu_present = reclaim_snapshot.has_state,
-                .base_object_ready = reclaim_snapshot.base_object_ready,
                 .overlaps_uploaded_part = true,
             })) {
             continue;
@@ -6834,8 +6821,6 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
             .gate_throttled = true,
             .allow_pending_mpu_work = allow_pending_mpu_work,
             .has_pending_mpu_part_work = meta_has_pending_mpu_work,
-            .base_object_ready = pressure_snapshot.base_object_ready,
-            .has_committed_parts = pressure_snapshot.has_committed_parts,
             .has_inflight_parts = pressure_snapshot.has_inflight_parts,
             .pending_parts = pressure_snapshot.pending_parts,
             .pinned_pages = pinned_pages,
@@ -6845,8 +6830,6 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
                   << " meta_offset=" << meta_offset
                   << " bucket=" << bucket_name
                   << " gate_throttled=1"
-                  << " base_object_ready=" << (pressure_snapshot.base_object_ready ? 1 : 0)
-                  << " has_committed_parts=" << (pressure_snapshot.has_committed_parts ? 1 : 0)
                   << " has_inflight_parts=" << (pressure_snapshot.has_inflight_parts ? 1 : 0)
                   << " pending_parts=" << pressure_snapshot.pending_parts
                   << " pinned_pages=" << pinned_pages
@@ -6883,8 +6866,6 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
 
         std::cout << "[SPEAR][Evict] Emergency finalize for active MPU file: "
                   << meta->filename
-                  << " base_object_ready=" << (pressure_snapshot.base_object_ready ? 1 : 0)
-                  << " committed_parts=" << (pressure_snapshot.has_committed_parts ? 1 : 0)
                   << " pending_parts=" << pressure_snapshot.pending_parts
                   << " inflight_parts=" << (pressure_snapshot.has_inflight_parts ? 1 : 0)
                   << " pinned_pages=" << pinned_pages

@@ -148,7 +148,11 @@ class LT2MainCapacityWatcherTest(unittest.TestCase):
             repo_root = pathlib.Path(tmp_dir)
             output_dir = repo_root / '.tachyon-validation' / 'lt2-capacity-test'
             output_dir.mkdir(parents=True, exist_ok=True)
-            (repo_root / 'tachyon.env').write_text('export TACHYON_POOL_SIZE="1073741824"\n', encoding='utf-8')
+            (repo_root / 'tachyon.env').write_text(
+                'export TACHYON_POOL_SIZE="1073741824"\n'
+                'export TACHYON_BACKEND_BUDGET_BYTES="2147483648"\n',
+                encoding='utf-8',
+            )
             args = argparse.Namespace(
                 output_root=str(output_dir.parent),
                 output_dir=str(output_dir),
@@ -210,7 +214,11 @@ class LT2MainCapacityWatcherTest(unittest.TestCase):
             repo_root = pathlib.Path(tmp_dir)
             output_dir = repo_root / '.tachyon-validation' / 'lt2-capacity-test'
             output_dir.mkdir(parents=True, exist_ok=True)
-            (repo_root / 'tachyon.env').write_text('export TACHYON_POOL_SIZE="1073741824"\n', encoding='utf-8')
+            (repo_root / 'tachyon.env').write_text(
+                'export TACHYON_POOL_SIZE="1073741824"\n'
+                'export TACHYON_BACKEND_BUDGET_BYTES="2147483648"\n',
+                encoding='utf-8',
+            )
             guard_report_path = output_dir / 'seaweed_runtime_capacity_guard.json'
             longtest_common.write_json(guard_report_path, {
                 'status': 'tripped',

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import csv
 import json
 import os
@@ -329,6 +330,67 @@ def make_run_dir(repo_root: pathlib.Path, args: argparse.Namespace, run_id: str)
     return (root / run_id).resolve()
 
 
+def trim_unquoted_inline_comment(value: str) -> str:
+    hash_index = value.find('#')
+    if hash_index <= 0:
+        return value.strip()
+    prefix = value[:hash_index]
+    if not prefix or not prefix[-1].isspace():
+        return value.strip()
+    return prefix.strip()
+
+
+def eval_shell_arithmetic_literal(value: str) -> Optional[str]:
+    text = value.strip()
+    if not (text.startswith('$((') and text.endswith('))')):
+        return None
+    expr_text = text[3:-2].strip()
+    if not expr_text:
+        return None
+
+    allowed_bin_ops = {
+        ast.Add: lambda a, b: a + b,
+        ast.Sub: lambda a, b: a - b,
+        ast.Mult: lambda a, b: a * b,
+        ast.Div: lambda a, b: a // b,
+        ast.FloorDiv: lambda a, b: a // b,
+        ast.Mod: lambda a, b: a % b,
+        ast.LShift: lambda a, b: a << b,
+        ast.RShift: lambda a, b: a >> b,
+        ast.BitOr: lambda a, b: a | b,
+        ast.BitAnd: lambda a, b: a & b,
+        ast.BitXor: lambda a, b: a ^ b,
+    }
+    allowed_unary_ops = {
+        ast.UAdd: lambda a: +a,
+        ast.USub: lambda a: -a,
+    }
+
+    def eval_node(node: ast.AST) -> int:
+        if isinstance(node, ast.Expression):
+            return eval_node(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+            return int(node.value)
+        if isinstance(node, ast.UnaryOp):
+            op_fn = allowed_unary_ops.get(type(node.op))
+            if op_fn is None:
+                raise ValueError('unsupported_unary_operator')
+            return op_fn(eval_node(node.operand))
+        if isinstance(node, ast.BinOp):
+            op_fn = allowed_bin_ops.get(type(node.op))
+            if op_fn is None:
+                raise ValueError('unsupported_binary_operator')
+            return op_fn(eval_node(node.left), eval_node(node.right))
+        raise ValueError('unsupported_expression')
+
+    try:
+        parsed = ast.parse(expr_text, mode='eval')
+        resolved = eval_node(parsed)
+    except Exception:
+        return None
+    return str(int(resolved))
+
+
 def build_runtime_env(repo_root: pathlib.Path) -> Dict[str, str]:
     env = os.environ.copy()
     try:
@@ -343,9 +405,13 @@ def build_runtime_env(repo_root: pathlib.Path) -> Dict[str, str]:
             line = line[len('export '):].strip()
         key, value = line.split('=', 1)
         key = key.strip()
-        value = value.strip()
+        value = trim_unquoted_inline_comment(value)
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
             value = value[1:-1]
+        else:
+            arithmetic_value = eval_shell_arithmetic_literal(value)
+            if arithmetic_value is not None:
+                value = arithmetic_value
         if key and (key not in env or not str(env.get(key, '')).strip()):
             env[key] = value
     return env
@@ -430,6 +496,37 @@ def derive_shm_janitor_age_sec(profile_target_sec: int, mixed_read_pcts: str, pr
     return max(12 * 60 * 60, estimated_total_sec + 60 * 60)
 
 
+def resolve_effective_backend_budget_bytes(env: Dict[str, str], pool_size_bytes: int) -> tuple[Optional[int], str]:
+    configured = parse_optional_int(env.get('TACHYON_BACKEND_BUDGET_BYTES'))
+    if configured is not None and configured > 0:
+        return configured, 'env'
+    if pool_size_bytes > 0:
+        return pool_size_bytes, 'derived_pool_size'
+    return None, 'unknown'
+
+
+def evaluate_gt_shm_budget_target_mismatch(
+    *,
+    pool_size_bytes: int,
+    gt_shm_ratio_pct: int,
+    profile_scope: str,
+    effective_backend_budget_bytes: Optional[int],
+) -> Optional[Dict[str, int]]:
+    if profile_scope not in {'all', 'gt_shm'}:
+        return None
+    if pool_size_bytes <= 0 or effective_backend_budget_bytes is None or effective_backend_budget_bytes <= 0:
+        return None
+    gt_target_bytes = (pool_size_bytes * max(1, gt_shm_ratio_pct)) // 100
+    if gt_target_bytes <= effective_backend_budget_bytes:
+        return None
+    return {
+        'pool_size_bytes': pool_size_bytes,
+        'gt_shm_ratio_pct': gt_shm_ratio_pct,
+        'gt_shm_target_bytes': gt_target_bytes,
+        'effective_backend_budget_bytes': effective_backend_budget_bytes,
+    }
+
+
 def profile_has_decision(row: Dict[str, Any]) -> bool:
     return str(row.get('decision_present') or '').strip() == '1'
 
@@ -461,9 +558,59 @@ def correctness_clean(row: Dict[str, Any]) -> bool:
     return True
 
 
+def manifest_truth_clean(row: Dict[str, Any]) -> bool:
+    status, _ = classify_manifest_truth_row(row)
+    return status == 'ok'
+
+
+def classify_manifest_truth_row(row: Dict[str, Any]) -> tuple[str, str]:
+    profile = str(row.get('profile') or 'unknown_profile')
+    evidence_status = str(row.get('decision_evidence_status') or '').strip().upper() or 'MISSING'
+    summary = str(row.get('mechanism_consistency_summary') or '').strip() or 'missing'
+    summary_lower = summary.lower()
+    sample_count = parse_optional_int(row.get('mechanism_sample_count'))
+    sample_text = 'NA' if sample_count is None else str(sample_count)
+    if not profile_has_decision(row):
+        return 'incomplete_evidence', (
+            f'{profile}:incomplete_evidence(decision_present=0,decision_evidence_status={evidence_status},'
+            f'samples={sample_text},summary={summary})'
+        )
+    if evidence_status != 'COMPLETE' or sample_count is None or sample_count <= 0:
+        return 'incomplete_evidence', (
+            f'{profile}:incomplete_evidence(decision_evidence_status={evidence_status},'
+            f'samples={sample_text},summary={summary})'
+        )
+    if summary_lower in {'missing', 'na', 'n/a', 'unknown', 'missing_decision', 'missing_status_and_decision', 'insufficient_evidence'}:
+        return 'incomplete_evidence', (
+            f'{profile}:incomplete_evidence(decision_evidence_status={evidence_status},'
+            f'samples={sample_text},summary={summary})'
+        )
+    if summary_lower == 'ok':
+        return 'ok', 'ok'
+    return 'regressed', f'{profile}:{summary}'
+
+
+def summarize_manifest_truth(profile_rows: Sequence[Dict[str, Any]]) -> tuple[str, str]:
+    if not profile_rows:
+        return 'unknown', 'no_profiles'
+    regressions: List[str] = []
+    incomplete: List[str] = []
+    for row in profile_rows:
+        status, summary = classify_manifest_truth_row(row)
+        if status == 'regressed':
+            regressions.append(summary)
+        elif status == 'incomplete_evidence':
+            incomplete.append(summary)
+    if regressions:
+        return 'regressed', ';'.join(regressions)
+    if incomplete:
+        return 'incomplete_evidence', ';'.join(incomplete)
+    return 'ok', 'ok'
+
+
 def profile_ready(row: Dict[str, Any]) -> bool:
     rc = row.get('run_rc')
-    return rc is not None and int(rc) == 0 and recommendation_ready(row) and correctness_clean(row)
+    return rc is not None and int(rc) == 0 and recommendation_ready(row) and correctness_clean(row) and manifest_truth_clean(row)
 
 
 def parse_timeout_ms(raw: Any) -> Optional[int]:
@@ -893,6 +1040,9 @@ def make_base_payload(
         'all_profile_rc_zero': 0,
         'all_profile_recommendations_ready': 0,
         'all_correctness_clean': 0,
+        'all_manifest_truth_clean': 0,
+        'manifest_truth_status': 'unknown',
+        'manifest_truth_summary': 'not_evaluated',
         'max_read_miss_total': None,
         'max_range_get_requests': None,
         'max_queue_depth_peak': None,
@@ -915,6 +1065,11 @@ def make_base_payload(
         'seaweed_runtime_guard_last_sample_epoch': None,
         'seaweed_runtime_guard_last_sample_utc': '',
         'seaweed_runtime_guard_reason': '',
+        'effective_backend_budget_bytes': None,
+        'effective_backend_budget_source': '',
+        'gt_shm_target_bytes': None,
+        'gt_shm_ratio_pct': None,
+        'pool_size_bytes': None,
     }
 
 
@@ -1037,6 +1192,8 @@ def write_lt2_outputs(
             'LT2_MATRIX_RC': payload.get('matrix_rc'),
             'LT2_PROFILE_COUNT': payload.get('profile_count'),
             'LT2_SUCCESSFUL_PROFILES': payload.get('successful_profiles'),
+            'LT2_MANIFEST_TRUTH_STATUS': payload.get('manifest_truth_status'),
+            'LT2_MANIFEST_TRUTH_SUMMARY': payload.get('manifest_truth_summary'),
             'LT2_MAX_READ_MISS_TOTAL': payload.get('max_read_miss_total'),
             'LT2_MAX_RANGE_GET_REQUESTS': payload.get('max_range_get_requests'),
             'LT2_MAX_QUEUE_DEPTH_PEAK': payload.get('max_queue_depth_peak'),
@@ -1058,6 +1215,14 @@ def write_lt2_outputs(
             'LT2_FAILURE_STAGE': payload.get('failure_stage'),
             'LT2_FAILURE_REASON': payload.get('failure_reason', ''),
             'LT2_FAILURE_TRACEBACK_LOG': payload.get('failure_traceback_log', ''),
+        })
+    if payload.get('effective_backend_budget_bytes') is not None:
+        status_payload.update({
+            'LT2_EFFECTIVE_BACKEND_BUDGET_BYTES': payload.get('effective_backend_budget_bytes'),
+            'LT2_EFFECTIVE_BACKEND_BUDGET_SOURCE': payload.get('effective_backend_budget_source', ''),
+            'LT2_GT_SHM_TARGET_BYTES': payload.get('gt_shm_target_bytes'),
+            'LT2_GT_SHM_RATIO_PCT': payload.get('gt_shm_ratio_pct'),
+            'LT2_POOL_SIZE_BYTES': payload.get('pool_size_bytes'),
         })
     if payload.get('matrix_timeout_sec') is not None:
         status_payload['LT2_MATRIX_TIMEOUT_SEC'] = payload.get('matrix_timeout_sec')
@@ -1082,6 +1247,8 @@ def write_lt2_outputs(
             'matrix_summary_tsv': matrix_root / 'matrix_summary.tsv',
             'stability_summary_csv': matrix_root / 'stability_summary.csv',
             'system_timeseries_csv': matrix_root / 'system_timeseries.csv',
+            'manifest_truth_status': payload.get('manifest_truth_status'),
+            'manifest_truth_summary': payload.get('manifest_truth_summary'),
         })
     if payload.get('seaweed_guard_report'):
         decision_payload['seaweed_guard_report'] = payload.get('seaweed_guard_report')
@@ -1093,6 +1260,14 @@ def write_lt2_outputs(
             'failure_stage': payload.get('failure_stage'),
             'failure_reason': payload.get('failure_reason', ''),
             'failure_traceback_log': payload.get('failure_traceback_log', ''),
+        })
+    if payload.get('effective_backend_budget_bytes') is not None:
+        decision_payload.update({
+            'effective_backend_budget_bytes': payload.get('effective_backend_budget_bytes'),
+            'effective_backend_budget_source': payload.get('effective_backend_budget_source', ''),
+            'gt_shm_target_bytes': payload.get('gt_shm_target_bytes'),
+            'gt_shm_ratio_pct': payload.get('gt_shm_ratio_pct'),
+            'pool_size_bytes': payload.get('pool_size_bytes'),
         })
     if payload.get('matrix_timeout_sec') is not None:
         decision_payload['matrix_timeout_sec'] = payload.get('matrix_timeout_sec')
@@ -1162,6 +1337,8 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- all_profile_rc_zero: `{payload['all_profile_rc_zero']}`",
         f"- all_profile_recommendations_ready: `{payload['all_profile_recommendations_ready']}`",
         f"- all_correctness_clean: `{payload['all_correctness_clean']}`",
+        f"- manifest_truth_status: `{payload.get('manifest_truth_status', 'unknown')}`",
+        f"- manifest_truth_summary: `{payload.get('manifest_truth_summary', 'unknown')}`",
         '',
         '## 稳态',
         f"- max_read_miss_total: `{payload.get('max_read_miss_total')}`",
@@ -1178,7 +1355,7 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
     ]
     for row in profile_rows:
         lines.append(
-            f"- `{row['profile']}`: ws_scope=`{row['ws_scope']}` run_rc=`{row['run_rc']}` recommendation=`{row['recommendation']}` read_miss_max=`{row['read_miss_max']}` range_get_requests_max=`{row['range_get_requests_max']}` queue_depth_peak_max=`{row['queue_depth_peak_max']}` oldest_dirty_age_proxy_sec_max=`{row['oldest_dirty_age_proxy_sec_max']}` rss_max_kib=`{row['worker_rss_kib_max']}` fd_max=`{row['worker_fd_count_max']}` correctness=`{row['bench_correctness_summary']}`"
+            f"- `{row['profile']}`: ws_scope=`{row['ws_scope']}` run_rc=`{row['run_rc']}` recommendation=`{row['recommendation']}` read_miss_max=`{row['read_miss_max']}` range_get_requests_max=`{row['range_get_requests_max']}` queue_depth_peak_max=`{row['queue_depth_peak_max']}` oldest_dirty_age_proxy_sec_max=`{row['oldest_dirty_age_proxy_sec_max']}` rss_max_kib=`{row['worker_rss_kib_max']}` fd_max=`{row['worker_fd_count_max']}` correctness=`{row['bench_correctness_summary']}` mechanism_consistency=`{row.get('mechanism_consistency_summary', '')}`"
         )
     lines.extend([
         '',
@@ -1210,6 +1387,13 @@ def main() -> int:
     git_snapshot = capture_git_snapshot(repo_root, matrix_root, env)
 
     pool_size_bytes = parse_optional_int(env.get('TACHYON_POOL_SIZE')) or 0
+    effective_backend_budget_bytes, effective_backend_budget_source = resolve_effective_backend_budget_bytes(env, pool_size_bytes)
+    gt_shm_budget_mismatch = evaluate_gt_shm_budget_target_mismatch(
+        pool_size_bytes=pool_size_bytes,
+        gt_shm_ratio_pct=args.gt_shm_ratio_pct,
+        profile_scope=args.profile_scope,
+        effective_backend_budget_bytes=effective_backend_budget_bytes,
+    )
     estimated_active_bytes = 0
     if pool_size_bytes > 0:
         if args.profile_scope in {'all', 'lt_shm'}:
@@ -1289,6 +1473,15 @@ def main() -> int:
     )
     base_payload.update(shim_wait_config)
     base_payload['shim_wait_config_report'] = str(shim_wait_config_report)
+    base_payload['effective_backend_budget_bytes'] = effective_backend_budget_bytes
+    base_payload['effective_backend_budget_source'] = effective_backend_budget_source
+    if gt_shm_budget_mismatch is not None:
+        base_payload['gt_shm_target_bytes'] = gt_shm_budget_mismatch['gt_shm_target_bytes']
+        base_payload['gt_shm_ratio_pct'] = gt_shm_budget_mismatch['gt_shm_ratio_pct']
+        base_payload['pool_size_bytes'] = gt_shm_budget_mismatch['pool_size_bytes']
+    else:
+        base_payload['gt_shm_ratio_pct'] = args.gt_shm_ratio_pct
+        base_payload['pool_size_bytes'] = pool_size_bytes
     apply_git_snapshot_payload(base_payload, git_snapshot)
     apply_lt2_runtime_capacity_guard_payload(base_payload, runtime_capacity_guard)
     if seaweed_guard_blocks_run(seaweed_pre_cleanup):
@@ -1374,6 +1567,61 @@ def main() -> int:
             'seaweed_runtime_guard_report': payload.get('seaweed_runtime_guard_report'),
             'seaweed_runtime_guard_armed': payload.get('seaweed_runtime_guard_armed'),
             'seaweed_runtime_guard_reason': payload.get('seaweed_runtime_guard_reason'),
+        })
+        write_json(matrix_root / 'manifest.json', manifest)
+        write_lt2_outputs(matrix_root=matrix_root, payload=payload, profile_rows=[], include_matrix_artifacts=False)
+        print(json_dumps(payload))
+        return 2
+
+    if gt_shm_budget_mismatch is not None:
+        shm_janitor_post = safe_run_shm_janitor(
+            repo_root=repo_root,
+            matrix_root=matrix_root,
+            env=env,
+            phase='post',
+            prefixes=shm_janitor_prefixes,
+            age_sec=shm_janitor_age_sec,
+            owner_aware=SHM_JANITOR_OWNER_AWARE,
+        )
+        payload = dict(base_payload)
+        payload.update({
+            'final_status': 'BLOCKED_ENV',
+            'decision': 'FAIL',
+            'failure_stage': 'backend_budget_target_mismatch',
+            'failure_reason': (
+                'gt_shm_target_bytes='
+                f"{gt_shm_budget_mismatch['gt_shm_target_bytes']}"
+                ' exceeds effective_backend_budget_bytes='
+                f"{gt_shm_budget_mismatch['effective_backend_budget_bytes']}"
+                f" (source={effective_backend_budget_source}; gt_shm_ratio_pct={gt_shm_budget_mismatch['gt_shm_ratio_pct']};"
+                f" pool_size_bytes={gt_shm_budget_mismatch['pool_size_bytes']})"
+            ),
+        })
+        apply_seaweed_cleanup_payload(
+            payload,
+            object_prefixes=object_prefixes,
+            required_free_bytes=required_free_bytes,
+            pre_result=seaweed_pre_cleanup,
+            post_result=seaweed_post_cleanup,
+        )
+        apply_shm_janitor_payload(
+            payload,
+            age_sec=shm_janitor_age_sec,
+            prefixes=shm_janitor_prefixes,
+            pre_result=shm_janitor_pre,
+            post_result=shm_janitor_post,
+        )
+        manifest.update({
+            'final_status': payload['final_status'],
+            'decision': payload['decision'],
+            'failure_stage': payload['failure_stage'],
+            'failure_reason': payload['failure_reason'],
+            'seaweed_guard_status': payload.get('seaweed_guard_status'),
+            'effective_backend_budget_bytes': payload.get('effective_backend_budget_bytes'),
+            'effective_backend_budget_source': payload.get('effective_backend_budget_source'),
+            'gt_shm_target_bytes': payload.get('gt_shm_target_bytes'),
+            'gt_shm_ratio_pct': payload.get('gt_shm_ratio_pct'),
+            'pool_size_bytes': payload.get('pool_size_bytes'),
         })
         write_json(matrix_root / 'manifest.json', manifest)
         write_lt2_outputs(matrix_root=matrix_root, payload=payload, profile_rows=[], include_matrix_artifacts=False)
@@ -1524,6 +1772,7 @@ def main() -> int:
             writer = csv.writer(fp)
             writer.writerow([
                 'profile', 'ws_scope', 'run_dir', 'run_rc', 'recommendation', 'bench_correctness_summary',
+                'mechanism_consistency_summary',
                 'decision_present', 'decision_evidence_status', 'mechanism_sample_count',
                 'read_miss_max', 'range_get_requests_max', 'range_get_bytes_max', 'queue_depth_peak_max',
                 'pool_min_free_pages', 'pool_max_dirty_pages', 'pool_max_pinned_pages',
@@ -1541,6 +1790,7 @@ def main() -> int:
                     'run_rc': parse_optional_int(row.get('run_rc')),
                     'recommendation': row.get('recommendation', ''),
                     'bench_correctness_summary': row.get('bench_correctness_summary', ''),
+                    'mechanism_consistency_summary': row.get('mechanism_consistency_summary', ''),
                     'decision_present': parse_optional_int(row.get('decision_present')),
                     'decision_evidence_status': row.get('decision_evidence_status', ''),
                     'mechanism_sample_count': parse_optional_int(row.get('mechanism_sample_count')),
@@ -1556,7 +1806,7 @@ def main() -> int:
                 }
                 profile_rows.append(summary_row)
                 writer.writerow([
-                    summary_row['profile'], summary_row['ws_scope'], summary_row['run_dir'], maybe_int_text(summary_row['run_rc']), summary_row['recommendation'], summary_row['bench_correctness_summary'],
+                    summary_row['profile'], summary_row['ws_scope'], summary_row['run_dir'], maybe_int_text(summary_row['run_rc']), summary_row['recommendation'], summary_row['bench_correctness_summary'], summary_row['mechanism_consistency_summary'],
                     maybe_int_text(summary_row['decision_present']), summary_row['decision_evidence_status'], maybe_int_text(summary_row['mechanism_sample_count']),
                     maybe_int_text(summary_row['read_miss_max']), maybe_int_text(summary_row['range_get_requests_max']), maybe_int_text(summary_row['range_get_bytes_max']), maybe_int_text(summary_row['queue_depth_peak_max']),
                     maybe_int_text(summary_row['pool_min_free_pages']), maybe_int_text(summary_row['pool_max_dirty_pages']), maybe_int_text(summary_row['pool_max_pinned_pages']),
@@ -1590,6 +1840,16 @@ def main() -> int:
             'max_worker_rss_kib': max((row.get('worker_rss_kib_max') or 0) for row in profile_rows) if profile_rows else None,
             'max_worker_fd_count': max((row.get('worker_fd_count_max') or 0) for row in profile_rows) if profile_rows else None,
         })
+        manifest_truth_status, manifest_truth_summary = summarize_manifest_truth(profile_rows)
+        payload['manifest_truth_status'] = manifest_truth_status
+        payload['manifest_truth_summary'] = manifest_truth_summary
+        payload['all_manifest_truth_clean'] = int(manifest_truth_status == 'ok')
+        if not failure_stage and matrix_rc == 0 and manifest_truth_status == 'regressed':
+            failure_stage = 'manifest_truth_regression'
+            failure_reason = manifest_truth_summary
+        elif not failure_stage and matrix_rc == 0 and manifest_truth_status == 'incomplete_evidence':
+            failure_stage = 'manifest_truth_evidence_incomplete'
+            failure_reason = manifest_truth_summary
         payload['final_status'] = 'SUCCESS' if (matrix_rc == 0 and not failure_stage and all(profile_ready(row) for row in profile_rows)) else 'FAILED'
         payload['decision'] = 'PASS' if payload['final_status'] == 'SUCCESS' else 'FAIL'
     except Exception as exc:
@@ -1605,6 +1865,9 @@ def main() -> int:
             'all_profile_rc_zero': int(all(rc_is_zero(row) for row in profile_rows)),
             'all_profile_recommendations_ready': int(all(recommendation_ready(row) for row in profile_rows)),
             'all_correctness_clean': int(all(correctness_clean(row) for row in profile_rows)),
+            'manifest_truth_status': summarize_manifest_truth(profile_rows)[0],
+            'manifest_truth_summary': summarize_manifest_truth(profile_rows)[1],
+            'all_manifest_truth_clean': int(summarize_manifest_truth(profile_rows)[0] == 'ok'),
             'final_status': 'FAILED',
             'decision': 'FAIL',
         })
@@ -1663,6 +1926,8 @@ def main() -> int:
         'matrix_rc': payload.get('matrix_rc'),
         'profile_count': payload.get('profile_count'),
         'successful_profiles': payload.get('successful_profiles'),
+        'manifest_truth_status': payload.get('manifest_truth_status'),
+        'manifest_truth_summary': payload.get('manifest_truth_summary'),
         'seaweed_guard_status': payload.get('seaweed_guard_status'),
         'seaweed_guard_report': payload.get('seaweed_guard_report'),
         'seaweed_runtime_guard_status': payload.get('seaweed_runtime_guard_status'),

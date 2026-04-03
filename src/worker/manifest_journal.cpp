@@ -854,6 +854,7 @@ ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::pa
                 staged.storage_offset = staged_payload.storage_offset;
                 staged.storage_length = staged_payload.storage_length;
                 staged_extents[staged.extent_id] = staged;
+                out_state->staged_extents_by_id[staged.extent_id] = staged;
             } else if (record_header.type == ManifestJournalRecordType::PUBLISHED_GENERATION) {
                 ManifestJournalPublishedGenerationPrefix prefix{};
                 bool persisted_base_visible = false;

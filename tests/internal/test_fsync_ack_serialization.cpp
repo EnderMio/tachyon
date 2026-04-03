@@ -15,6 +15,8 @@ void init_meta(FileMeta* meta) {
     meta->sync_request_seq.store(0, std::memory_order_relaxed);
     meta->sync_ack_seq.store(0, std::memory_order_relaxed);
     meta->sync_ack_errno.store(0, std::memory_order_relaxed);
+    meta->sync_requested_generation.store(0, std::memory_order_relaxed);
+    meta->sync_acked_generation.store(0, std::memory_order_relaxed);
 }
 
 void init_barrier(ManifestBarrierBookkeeping* barrier) {

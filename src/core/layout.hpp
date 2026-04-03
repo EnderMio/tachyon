@@ -142,6 +142,8 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) FileMeta {
     std::atomic<uint32_t> sync_request_seq;
     std::atomic<uint32_t> sync_ack_seq;
     std::atomic<int32_t> sync_ack_errno;
+    std::atomic<uint64_t> sync_requested_generation;
+    std::atomic<uint64_t> sync_acked_generation;
 
     // 文件级 CRC32 元数据 (E4)
     // state: 0=UNKNOWN, 1=VALID

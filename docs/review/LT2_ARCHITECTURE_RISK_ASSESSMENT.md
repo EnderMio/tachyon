@@ -2,142 +2,64 @@
 
 ## 结论摘要
 
-- 当前 LT2 问题不再适合继续以增量式 debug / 局部补丁为主线推进。
-- 过去两周的修复与探针工作已经证明：
-  - stale-read / active MPU uploaded-part reclaim 是真实根因之一；
-  - `READ_MISS` timeout 对齐不是当前主杠杆；
-  - pressure/finalize 仍是剩余风险面，但 fresh probe 暂未复现出自维持死锁；
-  - Seaweed guard/cleanup 已进入长测主流程，但环境层仍不能被绝对排除。
-- 因此当前最合理的动作是：先做一轮**有边界的 LT2 架构评估**，再通过 go/no-go gate 决定是否进入**局部重构**。
+- LT2 manifest-authoritative overlay redesign 已经落地，当前文档不再作为行动计划，而是记录 cutover 后的剩余风险、运行时契约和验收口径。
+- 当前 shipped 模型把 visibility authority 收敛到 manifest generation，并把 immutable extent staging、durable manifest journal recovery、worker-native budget ledger、replay-safe GC 和 generation-linked barrier ACK 一并纳入主线运行时。
+- `base_object_ready`、`committed_parts[]` 和 resident-page 启发式不再是 LT2 可见性或发布 authority，只允许作为兼容观察信号存在。
+- 当前风险主要集中在 recovery、budget/GC、rehydration 和长测环境守卫，而不是“是否还需要先做架构评估”。
 
-## 评估范围
+## 已落地的运行时模型
 
-### 必须纳入首轮评估的生产边界
+### Authority 与 publish
 
-1. `src/shim/shim.cpp`
-   - 评估目标：`READ_MISS` 触发、`FETCHING -> READY` 等待契约、shim 侧 timeout 语义。
-2. `src/core/layout.hpp`
-   - 评估目标：`Page` / `FileMeta` 状态与 active MPU 生命周期的共享元数据契约。
-3. `src/core/shm_manager.hpp`
-   - 评估目标：共享内存数据平面与 worker/shim 对同一页状态的可见性边界。
-4. `src/core/file_registry.hpp`
-   - 评估目标：文件级索引、active MPU state 与 page ownership 的挂接方式。
-5. `src/core/backpressure.hpp`
-   - 评估目标：`OPEN` / `THROTTLED` 状态与 LT2 finalization admission 的契约边界。
-6. `src/worker/s3_worker.cpp`
-   - 评估目标：LT2 核心 fault line。
-   - 必审子图：
-     - `snapshot_active_mpu_reclaim_state()`
-     - `snapshot_active_mpu_pressure_state()`
-     - `active_mpu_needs_pressure_finalize()`
-     - uploaded-part reclaim / runtime evict 保护门
-     - read-miss rehydration 与 active MPU 可见性边界
+- `ManifestPublicationState` 与 durable manifest journal 现在共同定义 visible generation 的唯一 truth。
+- 每次 publish 都基于 immutable staged extents 生成新的 visible head，并把 `persisted_base_visible`、visible extent ids、retired extent ids durable 化。
+- shim 侧 barrier 消费只接受 worker 写入的 `sync_requested_generation` / `sync_acked_generation`，不再在前台合成 generation truth。
 
-### 必须纳入首轮评估的 harness 边界
+### Recovery 与读可见性
 
-1. `tests/scripts/run_lt2_w5_longtest.py`
-   - 评估目标：direct runner 如何定义 LT2 成败、如何暴露 timeout / verify / pressure 信号。
-2. `tests/scripts/run_lt2_historical_gate.sh`
-   - 评估目标：historical wrapper 如何刻画旧 failure shape，是否仍代表 canonical regression gate。
+- `resolve_read_segments_for_visible_manifest(...)` 负责把逻辑读取切分到 manifest extents 和可选 `PERSISTED_BASE` 段。未覆盖区间且 `persisted_base_visible=false` 时必须显式失败。
+- manifest recovery 允许忽略 EOF torn tail，但对完整 framing 的 magic、version、size、checksum、type 破坏保持 fail-fast。
+- durable recovery 必须按 `meta_offset` 重建 visible heads，避免多文件 generation 在重启后被折叠。
 
-## 首轮明确不碰的范围
+### Budget 与 GC
 
-以下模块首轮只读，不进入重构面：
+- `BackendBudgetLedger` 现在是容量 authority，显式跟踪 `staged`、`visible`、`retired`、`orphan` 四类字节，并在 publish 前后执行 admission 与 commit。
+- replay-safe GC 依赖 durable pending queues、reader pin accounting 和 recovery-safe sweep。retired/orphan 回收能延迟，但不能改写 visible generation。
+- Task 11 的最终修复恢复了 adaptive eviction safety，但没有把 legacy authority 输入重新带回 manifest visibility 决策。
 
-- `tests/scripts/longtest_common.py`
-  - 原因：Seaweed guard/cleanup 目前已成为稳定验证面，修改会污染 LT2 本体判断。
-- allocator 与通用回收基础设施
-  - 例如：`src/core/allocator.hpp` / `src/core/allocator.cpp`
-  - 原因：blast radius 过大，且当前证据尚未表明 bug 根因位于通用 allocator 本身。
-- LT1 / 非 LT2 子系统
-  - 原因：首轮评估必须压缩到 LT2 自身数据路径，否则很快失控为全系统 review。
-- shim 的通用拦截语义
-  - 原因：当前证据尚不足以说明需要改 POSIX interception 语义本身。
+## 剩余风险与持续契约
 
-## 当前问题定义
+### 1. Manifest recovery 仍是首要 correctness 风险
 
-基于现有静态与运行时证据，LT2 更准确的问题表述为：
+- journal header 或 record framing 损坏必须在 recovery 时明确暴露为 corruption，而不是静默退回 READY。
+- 兼容旧格式时必须依赖 format version 拦截，不能在不 bump `kManifestJournalFormatVersion` 的前提下偷偷改 record shape。
 
-- 这是一个由 **stale-read correctness** 与 **pressure/finalize liveness risk** 共同构成、并受环境可用性影响的复合故障域；
-- 其中 stale-read 相关的 active MPU uploaded-part reclaim 问题曾真实存在，并已经通过主线保护门被明显围住；
-- pressure/finalize 仍是剩余风险面，但在 fresh guarded probe 中，尚未被证实为当前主线上的稳定死锁主因；
-- 继续 patch 最大的问题不是“修不好”，而是会进一步模糊 LT2 真实契约：究竟谁负责读可见性、谁负责 finalize admission、谁负责 pressure 下的单调前进。
+### 2. Budget/GC 必须继续保持 replay-safe
 
-## 关键证据
+- publish commit、retired enqueue、orphan debt 和 recovery reconciliation 之间仍然存在实现复杂度，任何一步丢 durable state 都会表现为预算泄漏或误拒绝 `backend budget exhausted`。
+- reader pins 只应该延迟 reclaim，不应该阻止新的 visible generation 发布。
 
-### 支持“需要架构评估”的证据
+### 3. 环境守卫仍会影响长测结论
 
-- `LT2_DEBUG.md` 明确记录 stale-read 与 pressure/finalize 是两个真实 bug，而不是同一噪声：
-  - stale-read 修复是真实且必要的；
-  - 后续 narrow pressure-finalize pin guard 又进一步改变了 direct LT2 outcome。
-- `READ_MISS` timeout 单变量 A/B 已补做，但不改变 pass/fail 结论，说明当前主因不是简单 timeout 旋钮。
-- fresh guarded probe 能命中 `THROTTLED + 持续 read-miss`，但仍能恢复前进，说明当前问题不是“稳定死锁”，而是更像契约边界不清导致的条件性退化。
+- `run_lt2_w5_longtest.py`、capacity guard 和 historical gate 仍依赖 Seaweed、shim/worker 进程编排和 output-root 契约。
+- 若 guard/preflight 返回 `RC=77` 或 `BLOCKED_ENV`，需要与产品失败分流记录，不能误报为 runtime correctness 回归。
 
-### 支持“不要直接大重构”的证据
+## 验收与证据面
 
-- `LT2_DEBUG.md` 记录 direct runner 与 historical gate 在最新 repair target 上都曾达到通过。
-- 近期新鲜 probe 通过，说明系统并未表现为全面性、稳定性崩坏。
-- 因此现阶段不支持“推倒重来”，只支持**围绕 LT2 核心数据路径做局部评估与局部重构候选设计**。
+### 必须持续保持 green 的 focused 套件
 
-## 推荐的最小重构候选边界
+- `ctest --test-dir build --output-on-failure -R 'test_layout|test_manifest_layout|test_manifest_journal_recovery|test_immutable_extent_staging|test_overlay_read_visibility|test_manifest_barrier_ack|test_backend_budget_gc|test_fsync_ack_serialization|test_sync_barrier_recovery|test_shm'`
+- `python3 tests/scripts/test_run_lt2_w5_longtest.py`
+- `python3 tests/scripts/test_run_lt2_w5_capacity_guard.py`
+- `LONGTEST_SEAWEED_GUARD_DISABLE=0 LONGTEST_SEAWEED_PRUNE_EMPTY_VOLUMES=1 python3 tests/scripts/run_lt2_w5_longtest.py ...`
+- `bash tests/scripts/run_lt2_historical_gate.sh ...`
 
-如果 go/no-go gate 最终判定进入局部重构，首轮只允许动一个边界：
+### 机器可读证据契约
 
-`src/worker/s3_worker.cpp` 中 **active MPU reclaim / read-miss rehydration / pressure-finalize policy** 这一组交叉逻辑。
+- direct runner 与 historical gate 需要继续产出 `status.env`、`decision.out`、`historical_gate.env`、`historical_gate_summary.tsv`、bench logs 和 worker logs。
+- 最终 handoff bundle 必须记录 `PATCH_APPLIED`、`COMMIT_CREATED`、`COMMIT_HASH`、`SEAL_MODE`、`CARRYOVER_FILES`、`RELEASE_DECISION`，并明确区分 `COMMITTED`、`SEALED_BLOCKED`、`BLOCKED_ENV`、`BLOCKED_SPEC`。
 
-推荐原因：
+## release/tag 状态
 
-- stale-read 与 finalize policy 的 fault line 都在这一组逻辑中汇合；
-- 可以在不改 shim 语义、不改 Seaweed guard、不改 LT1 的前提下单独审视；
-- blast radius 相对可控，且能继续沿用现有 LT2 runner 与 historical gate 做验证。
-
-## Go / No-Go Gate
-
-### Go：进入局部重构
-
-满足以下条件时，允许进入局部重构：
-
-1. 根因被证明主要局限在 LT2 的 read/finalize contract 内。
-2. 不需要改 shim interception 语义。
-3. 不需要改 LT1 或通用 allocator/backpressure 基础设施。
-4. 可以用现有 `run_lt2_w5_longtest.py` 与 `run_lt2_historical_gate.sh` 验证成败。
-5. 可以定义出单一成功标准：
-   - correctness 不再出现 stale-read / mismatch；
-   - direct runner 与 historical gate 连续稳定通过；
-   - 不引入新的环境耦合或 guard 依赖。
-
-### No-Go：升级为更广设计重构
-
-出现以下任一条件时，局部重构应中止，升级为更大 redesign：
-
-1. 要修 LT2 必须同时改 `shim`、`worker`、`allocator/backpressure` 三个以上边界。
-2. stale-read、timeout、finalize gating 在局部改动后只是“换地方出现”。
-3. 无法用现有 LT2 harness 给出清晰回归判定。
-4. 需要引入新的 wrapper / guard / special case 才能维持通过。
-
-## 当前建议
-
-- **停止继续做 symptom-level patch。**
-- **立即进入 LT2 架构评估。**
-- 首轮评估完成前，不再新增 LT2 局部补丁；只允许整理证据、明确契约、定义局部重构边界。
-
-## 继续 patch 的最大风险
-
-如果不先做这轮评估，而是继续 patch，最大风险是：
-
-- 把 LT2 的真实契约继续埋进 guard、wrapper、timeout、special case；
-- 让 stale-read、read-miss、finalize、pressure 的责任边界越来越不可见；
-- 最终使每次“修复”都更难验证，也更容易在别的运行面上回归。
-
-## 评估输出物
-
-本轮架构评估结束时，必须产出以下最小结果：
-
-1. **Contract Map**
-   - 列清 `READ_MISS`、active MPU uploaded parts、base object visibility、finalize admission 的责任边界。
-2. **Risk Decision**
-   - 明确给出 Go / No-Go。
-3. **If Go: Local Refactor Charter**
-   - 仅允许覆盖 LT2 fault line 子图，不得扩到全系统。
-4. **If No-Go: Redesign Charter**
-   - 单独立项，不再继续用 patch 模式消耗时间。
+- 最终 tag `lt2-handoff-ready` 与 `v0.6.0-lt2-overlay-authority` 只应存在于完整 acceptance matrix 绿灯之后。
+- 本次 Task 12 运行没有执行 git commit/tag；handoff bundle 必须明确记录“未创建”，而不是推测或补写 release 状态。

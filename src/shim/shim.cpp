@@ -53,6 +53,65 @@ const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timing();
 void print_shim_lock_timing();
 std::mutex g_deleted_paths_mutex;
 std::unordered_set<std::string> g_deleted_paths;
+constexpr ManifestEventType kReadMissTransportEvent = ManifestEventType::READER_PIN_ACCOUNTING;
+
+bool shim_consume_read_miss_worker_outcome(PageState state,
+                                           int* out_errno,
+                                           bool* out_ready) {
+    if (!out_errno || !out_ready) {
+        return false;
+    }
+
+    switch (state) {
+        case PageState::READY:
+            *out_errno = 0;
+            *out_ready = true;
+            return true;
+        case PageState::FREE:
+            *out_errno = EIO;
+            *out_ready = false;
+            return true;
+        case PageState::ALLOCATED:
+            *out_errno = EAGAIN;
+            *out_ready = false;
+            return true;
+        case PageState::FETCHING:
+            return false;
+    }
+
+    return false;
+}
+
+bool shim_consume_sync_worker_outcome(const FileMeta* meta,
+                                      uint32_t req_seq,
+                                      ManifestBarrierBookkeeping* barrier,
+                                      int* out_sync_errno,
+                                      uint32_t* out_observed_ack_seq) {
+    if (!meta || !barrier || !out_sync_errno || !out_observed_ack_seq) {
+        return false;
+    }
+
+    barrier->request_seq = req_seq;
+
+    const uint32_t ack_seq = meta->sync_ack_seq.load(std::memory_order_acquire);
+    *out_observed_ack_seq = ack_seq;
+    if (ack_seq < req_seq) {
+        return false;
+    }
+
+    const int sync_errno = meta->sync_ack_errno.load(std::memory_order_acquire);
+    const uint64_t requested_generation =
+        meta->sync_requested_generation.load(std::memory_order_acquire);
+    const uint64_t acked_generation =
+        meta->sync_acked_generation.load(std::memory_order_acquire);
+    barrier->ack_seq = ack_seq;
+    barrier->ack_errno = sync_errno;
+    barrier->requested_generation = requested_generation;
+    barrier->acked_generation = acked_generation;
+
+    *out_sync_errno = sync_errno;
+    return true;
+}
 
 bool is_path_tombstoned(const char* normalized_path) {
     if (!normalized_path) {
@@ -77,6 +136,25 @@ void clear_path_tombstoned(const char* normalized_path) {
     std::lock_guard<std::mutex> guard(g_deleted_paths_mutex);
     g_deleted_paths.erase(normalized_path);
 }
+}
+
+extern "C" bool tachyon_test_consume_read_miss_worker_outcome(PageState state,
+                                                                int* out_errno,
+                                                                bool* out_ready) {
+    return shim_consume_read_miss_worker_outcome(state, out_errno, out_ready);
+}
+
+extern "C" bool tachyon_test_consume_sync_worker_outcome(const FileMeta* meta,
+                                                           uint32_t req_seq,
+                                                           ManifestBarrierBookkeeping* barrier,
+                                                           int* out_sync_errno,
+                                                           uint32_t* out_observed_ack_seq) {
+    return shim_consume_sync_worker_outcome(
+        meta,
+        req_seq,
+        barrier,
+        out_sync_errno,
+        out_observed_ack_seq);
 }
 
 // ==========================================
@@ -1316,7 +1394,7 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
     }
     if (queued_read_miss) {
         // 推送事件: arg1=page, arg2=meta
-        while (!ctx.sb->ring_buffer.push(ManifestEventType::READER_PIN_ACCOUNTING, page_offset, meta_offset)) {
+        while (!ctx.sb->ring_buffer.push(kReadMissTransportEvent, page_offset, meta_offset)) {
             SharedMemoryState shm_state = SharedMemoryState::UNKNOWN;
             uint64_t current_session_id = 0;
             if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
@@ -1359,9 +1437,15 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
     // 3. 自旋等待
     while (true) {
         PageState s = page->state.load(std::memory_order_acquire);
-        if (s == PageState::READY) return true;
-        if (s == PageState::FREE) { errno = EIO; return false; } // Download Failed
-        if (s == PageState::ALLOCATED) { errno = EAGAIN; return false; } // Worker rollback
+        int read_miss_errno = 0;
+        bool page_ready = false;
+        if (shim_consume_read_miss_worker_outcome(s, &read_miss_errno, &page_ready)) {
+            if (page_ready) {
+                return true;
+            }
+            errno = read_miss_errno;
+            return false;
+        }
 
         // 熔断与 Epoch 检查
         if (ctx.sb->state.load(std::memory_order_relaxed) == SharedMemoryState::CORRUPTED ||
@@ -1371,9 +1455,13 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             s = page->state.load(std::memory_order_acquire);
-            if (s == PageState::READY) return true;
-            if (s == PageState::FREE) { errno = EIO; return false; }
-            if (s == PageState::ALLOCATED) { errno = EAGAIN; return false; }
+            if (shim_consume_read_miss_worker_outcome(s, &read_miss_errno, &page_ready)) {
+                if (page_ready) {
+                    return true;
+                }
+                errno = read_miss_errno;
+                return false;
+            }
 
             SharedMemoryState shm_state = SharedMemoryState::UNKNOWN;
             uint64_t current_session_id = 0;
@@ -1904,14 +1992,24 @@ static int shim_queue_sync_request_serialized(TachyonHandle* handle,
 static int shim_wait_fsync_ack(TachyonHandle* handle,
                                TachyonShimContext& ctx,
                                uint32_t req_seq) {
+    ManifestBarrierBookkeeping barrier{0, 0, 0, 0, 0, 0};
     const auto& wait_cfg = get_shim_wait_env_config();
     const auto start = std::chrono::steady_clock::now();
     const auto deadline =
         start + std::chrono::milliseconds(wait_cfg.sync_wait_timeout_ms);
     while (true) {
-        const uint32_t ack_seq = handle->meta->sync_ack_seq.load(std::memory_order_acquire);
-        if (ack_seq >= req_seq) {
-            break;
+        int sync_errno = 0;
+        uint32_t observed_ack_seq = 0;
+        if (shim_consume_sync_worker_outcome(handle->meta,
+                                             req_seq,
+                                             &barrier,
+                                             &sync_errno,
+                                             &observed_ack_seq)) {
+            if (sync_errno != 0) {
+                errno = sync_errno;
+                return -1;
+            }
+            return 0;
         }
 
         SharedMemoryState shm_state = SharedMemoryState::UNKNOWN;
@@ -1923,9 +2021,18 @@ static int shim_wait_fsync_ack(TachyonHandle* handle,
 
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
-            const uint32_t latest_ack_seq = handle->meta->sync_ack_seq.load(std::memory_order_acquire);
-            if (latest_ack_seq >= req_seq) {
-                break;
+            int latest_sync_errno = 0;
+            uint32_t latest_ack_seq = 0;
+            if (shim_consume_sync_worker_outcome(handle->meta,
+                                                 req_seq,
+                                                 &barrier,
+                                                 &latest_sync_errno,
+                                                 &latest_ack_seq)) {
+                if (latest_sync_errno != 0) {
+                    errno = latest_sync_errno;
+                    return -1;
+                }
+                return 0;
             }
             if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
                 errno = ECONNRESET;
@@ -1944,14 +2051,6 @@ static int shim_wait_fsync_ack(TachyonHandle* handle,
         }
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
-
-    const int sync_errno = handle->meta->sync_ack_errno.load(std::memory_order_acquire);
-    if (sync_errno != 0) {
-        errno = sync_errno;
-        return -1;
-    }
-
-    return 0;
 }
 
 int shim_fsync_handle(TachyonHandle* handle) {
@@ -1992,7 +2091,6 @@ int shim_fclose(void* cookie) {
     SHIM_EXCEPTION_GUARD_BEGIN
 
     auto* handle = static_cast<TachyonHandle*>(cookie);
-    
     // 1. 获取上下文以访问 RingBuffer 和 SHM 管理器
     auto& ctx = TachyonShimContext::Get();
     int sync_rc = 0;
