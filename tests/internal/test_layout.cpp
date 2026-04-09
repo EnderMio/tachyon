@@ -122,13 +122,20 @@ int main() {
         assert(sizeof(ManifestBarrierBookkeeping) == 32);
         assert(sizeof(ManifestReaderPinAccounting) == 32);
         assert(sizeof(ManifestStageBudgetReservation) == 32);
+        assert(sizeof(PressureAuthorityState) == 56);
         assert(offsetof(PublishedExtentRecord, generation) == 8);
         assert(offsetof(ManifestPublishIntent, staged_bytes_reserved) == 24);
         assert(offsetof(ManifestPublishResult, visible_bytes) == 24);
         assert(offsetof(ManifestBarrierBookkeeping, requested_generation) == 16);
         assert(offsetof(ManifestReaderPinAccounting, pinned_bytes) == 24);
         assert(offsetof(ManifestStageBudgetReservation, retired_extent_count) == 24);
+        assert(offsetof(PressureAuthorityState, episode_id) == 16);
+        assert(offsetof(PressureAuthorityState, original_failure_signature) == 48);
+        assert(offsetof(SuperBlock, pressure_authority) % alignof(uint64_t) == 0);
         assert(static_cast<uint32_t>(ManifestCutoverMode::ONE_SHOT) == 1);
+        assert(static_cast<uint32_t>(PressureAuthorityOwner::WORKER) == 1);
+        assert(static_cast<uint32_t>(PressureAuthorityPhase::TERMINAL) == 2);
+        assert(static_cast<uint32_t>(PressureAuthorityTerminalOutcome::EXPLICIT_FAIL) == 2);
         std::cout << "  -> PASS: Manifest ABI layout is frozen." << std::endl;
 
     } catch (const std::exception& e) {

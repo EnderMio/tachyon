@@ -940,6 +940,21 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
               << " no_op="
               << (pool_stats.backpressure.gate_state == BackpressureGateState::DISABLED ? 1 : 0)
               << std::endl;
+    const PressureAuthoritySnapshot pressure_authority = read_pressure_authority_snapshot(sb);
+    std::cout << "[Stats][PressureAuthority] owner="
+              << pressure_authority_owner_to_cstr(pressure_authority.owner)
+              << " phase=" << pressure_authority_phase_to_cstr(pressure_authority.phase)
+              << " terminal_outcome="
+              << pressure_authority_terminal_outcome_to_cstr(
+                     pressure_authority.terminal_outcome)
+              << " episode_id=" << pressure_authority.episode_id
+              << " lease_deadline_ns=" << pressure_authority.lease_deadline_ns
+              << " terminal_errno=" << pressure_authority.terminal_errno
+              << " original_failure_errno=" << pressure_authority.original_failure_errno
+              << " original_failure_class=" << pressure_authority.original_failure_class
+              << " original_failure_signature="
+              << pressure_authority.original_failure_signature
+              << std::endl;
     std::cout << "[Stats][Owner] pid=" << owner.pid
               << " status=" << shared_memory_owner_status_to_cstr(owner_status)
               << " start_time_ticks=" << owner.start_time_ticks

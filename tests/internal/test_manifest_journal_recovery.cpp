@@ -360,6 +360,87 @@ bool verify_multifile_restart_recovers_independent_heads() {
            recovered_b->second.visible_extent_ids[0] == 5001;
 }
 
+bool verify_missing_persisted_base_flag_does_not_infer_visibility() {
+    const auto journal_path = make_unique_journal_path("missing_persisted_base_flag");
+    cleanup_file(journal_path);
+
+    const int fd = ::open(journal_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    bool ok = false;
+    do {
+        ManifestJournalFileHeader file_header{};
+        file_header.magic = kManifestJournalFileMagic;
+        file_header.version = kManifestJournalFormatVersion;
+        file_header.header_bytes = sizeof(ManifestJournalFileHeader);
+        if (::write(fd, &file_header, sizeof(file_header)) != static_cast<ssize_t>(sizeof(file_header))) {
+            break;
+        }
+
+        ManifestJournalPublishedGenerationPrefix prefix{};
+        prefix.meta_offset = 17;
+        prefix.reserved0 = 0;
+        prefix.generation.generation = 12;
+        prefix.generation.parent_generation = 11;
+        prefix.visible_file_size = 4096;
+        prefix.visible_extent_count = 0;
+        prefix.retired_extent_count = 0;
+
+        std::vector<uint8_t> payload(sizeof(prefix));
+        std::memcpy(payload.data(), &prefix, sizeof(prefix));
+
+        ManifestJournalRecordHeader record_header{};
+        record_header.magic = kManifestJournalRecordMagic;
+        record_header.version = kManifestJournalFormatVersion;
+        record_header.type = ManifestJournalRecordType::PUBLISHED_GENERATION;
+        record_header.payload_bytes = static_cast<uint32_t>(payload.size());
+        record_header.payload_checksum = checksum_payload_for_test(payload);
+        record_header.sequence = sizeof(file_header);
+
+        const uint32_t record_bytes =
+            static_cast<uint32_t>(sizeof(record_header) + payload.size() + sizeof(ManifestJournalRecordFooter));
+        ManifestJournalRecordFooter footer{};
+        footer.magic = kManifestJournalRecordFooterMagic;
+        footer.record_bytes = record_bytes;
+
+        if (::write(fd, &record_header, sizeof(record_header)) != static_cast<ssize_t>(sizeof(record_header))) {
+            break;
+        }
+        if (::write(fd, payload.data(), payload.size()) != static_cast<ssize_t>(payload.size())) {
+            break;
+        }
+        if (::write(fd, &footer, sizeof(footer)) != static_cast<ssize_t>(sizeof(footer))) {
+            break;
+        }
+
+        ok = true;
+    } while (false);
+
+    const bool close_ok = (::close(fd) == 0);
+    if (!(ok && close_ok)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestJournalRecoveryState recovered{};
+    const ManifestJournalLoadResult load_result =
+        load_manifest_recovery_state(journal_path, &recovered);
+    cleanup_file(journal_path);
+
+    const auto recovered_head = recovered.visible_heads_by_meta_offset.find(17);
+    return load_result.status == ManifestJournalLoadStatus::OK &&
+           recovered_head != recovered.visible_heads_by_meta_offset.end() &&
+           recovered_head->second.has_visible_generation &&
+           recovered_head->second.visible_generation.generation == 12 &&
+           recovered_head->second.visible_file_size == 4096 &&
+           recovered_head->second.visible_extent_ids.empty() &&
+           !recovered_head->second.persisted_base_visible &&
+           !recovered.persisted_base_visible;
+}
+
 bool verify_legacy_v2_journal_is_rejected_explicitly() {
     const auto journal_path = make_unique_journal_path("legacy_v2_boundary");
     if (!write_legacy_v2_generation_record(journal_path)) {
@@ -396,6 +477,11 @@ int main() {
 
     if (!verify_multifile_restart_recovers_independent_heads()) {
         std::cerr << "[FAIL] Expected restart recovery to rebuild per-file visible heads." << std::endl;
+        return 1;
+    }
+
+    if (!verify_missing_persisted_base_flag_does_not_infer_visibility()) {
+        std::cerr << "[FAIL] Expected persisted base visibility to require the explicit durable flag." << std::endl;
         return 1;
     }
 

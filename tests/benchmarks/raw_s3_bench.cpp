@@ -127,11 +127,11 @@ void try_abort_upload(Aws::S3::S3Client& s3_client,
 }
 
 int run_benchmark() {
-    const std::string endpoint = get_env_string("S3_ENDPOINT", "http://127.0.0.1:9000");
+    const std::string endpoint = get_env_string("S3_ENDPOINT", "http://127.0.0.1:4566");
     const std::string bucket = get_env_string("S3_BUCKET", "tachyon-data");
     const std::string region = get_env_string("S3_REGION", "us-east-1");
-    const std::string access_key = get_env_string("S3_ACCESS_KEY", "minioadmin");
-    const std::string secret_key = get_env_string("S3_SECRET_KEY", "minioadmin");
+    const std::string access_key = get_env_string("S3_ACCESS_KEY", "test");
+    const std::string secret_key = get_env_string("S3_SECRET_KEY", "test");
     const bool use_virtual_addressing = get_env_bool("S3_VIRTUAL_HOST", false);
 
     const std::size_t total_bytes = get_env_u64("RAW_S3_TOTAL_BYTES", kGiB);

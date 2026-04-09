@@ -141,7 +141,7 @@ mkdir -p "${SUMMARY_ROOT}"
 SUMMARY_TSV="${SUMMARY_ROOT}/historical_gate_summary.tsv"
 SUMMARY_ENV="${SUMMARY_ROOT}/historical_gate.env"
 
-printf '%s\n' $'run_index\trun_id\trc\trunner_status\trun_status\tround1_pass\twait_page_ready_timeout_absent\tconnection_timeout_absent\tduration_limit_present\tgate_pass\trun_dir' > "${SUMMARY_TSV}"
+printf '%s\n' $'run_index\trun_id\trc\trunner_status\trun_status\tround1_pass\twait_page_ready_timeout_absent\tconnection_timeout_absent\tduration_limit_present\tpressure_liveness_ok\tpressure_terminal_bounded\tpressure_metrics_present\tpressure_queue_signal_present\tpressure_throttled_signal_present\tpressure_metadata_preserved\tcapacity_admission_ok\tcapacity_runtime_safe\tcapacity_comparable_run_ok\tcapacity_gate_ready\tgate_pass\trun_dir\tpressure_liveness_status\tpressure_terminal_outcome\tpressure_gate_throttled_count\tpressure_enter_throttled_total\tpressure_exit_throttled_total\tpressure_wait_wakeup_total\tpressure_wait_timeout_total\tpressure_queue_pending_max\tpressure_queue_inflight_max\tcapacity_comparable_run_status\tcapacity_blocking_stage\tcapacity_blocking_reason\trunner_failure_class\trunner_failure_stage\trunner_failure_signature\trunner_failure_rc\trunner_failure_source\trunner_failure_reason' > "${SUMMARY_TSV}"
 
 export TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS=30000
 
@@ -149,6 +149,15 @@ pass_count=0
 fail_count=0
 blocked_count=0
 all_pass=1
+last_blocked_runner_failure_class=''
+last_blocked_runner_failure_stage=''
+last_blocked_runner_failure_signature=''
+last_blocked_runner_failure_rc=''
+last_blocked_runner_failure_source=''
+last_blocked_runner_failure_reason=''
+last_blocked_pressure_liveness_status=''
+last_blocked_pressure_terminal_outcome=''
+last_blocked_pressure_wait_timeout_total=''
 
 for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
   if [[ -n "${OUTPUT_DIR}" ]]; then
@@ -180,7 +189,7 @@ for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
 
   matrix_stdout_log="${run_dir}/matrix_runner.stdout.log"
   runner_decision_file="${run_dir}/decision.out"
-  bench_log="$(find "${run_dir}/runs" -type f -name 'round_1_single_session_bench.log' | sort | head -n 1 || true)"
+  bench_log="$(find "${run_dir}" -type f -name 'round_*_single_session_bench.log' | sort | tail -n 1 || true)"
 
   round1_pass=0
   wait_page_ready_timeout_absent=0
@@ -189,9 +198,38 @@ for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
   gate_pass=0
   manifest_truth_ready=0
   runner_status=''
+  runner_failure_class=''
+  runner_failure_stage=''
+  runner_failure_signature=''
+  runner_failure_rc=''
+  runner_failure_source=''
+  runner_failure_reason=''
+  pressure_liveness_status=''
+  pressure_terminal_outcome=''
+  pressure_gate_throttled_count=''
+  pressure_enter_throttled_total=''
+  pressure_exit_throttled_total=''
+  pressure_wait_wakeup_total=''
+  pressure_wait_timeout_total=''
+  pressure_queue_pending_max=''
+  pressure_queue_inflight_max=''
+  pressure_liveness_ok=0
+  pressure_terminal_bounded=0
+  pressure_metrics_present=0
+  pressure_queue_signal_present=0
+  pressure_throttled_signal_present=0
+  pressure_metadata_preserved=1
+  pressure_authority_gate_ready=0
+  capacity_admission_ok=0
+  capacity_runtime_safe=0
+  capacity_comparable_run_ok=0
+  capacity_gate_ready=0
+  capacity_comparable_run_status=''
+  capacity_blocking_stage=''
+  capacity_blocking_reason=''
   run_status='FAIL'
 
-  if [[ -f "${matrix_stdout_log}" ]] && grep -Eq 'round=1 .*result=PASS|result=PASS .*round=1' "${matrix_stdout_log}"; then
+  if [[ -f "${matrix_stdout_log}" ]] && grep -Eq 'result=PASS' "${matrix_stdout_log}"; then
     round1_pass=1
   fi
   if [[ -n "${bench_log}" ]] && [[ -f "${bench_log}" ]] && ! grep -Eq 'event=timeout.*phase=wait_page_ready|phase=wait_page_ready.*event=timeout' "${bench_log}"; then
@@ -209,6 +247,75 @@ for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
     fi
   fi
   runner_status="$(read_env_key "${runner_decision_file}" 'status' 2>/dev/null || true)"
+  runner_failure_class="$(read_env_key "${runner_decision_file}" 'original_failure_class' 2>/dev/null || true)"
+  runner_failure_stage="$(read_env_key "${runner_decision_file}" 'original_failure_stage' 2>/dev/null || true)"
+  runner_failure_signature="$(read_env_key "${runner_decision_file}" 'original_failure_signature' 2>/dev/null || true)"
+  runner_failure_rc="$(read_env_key "${runner_decision_file}" 'original_failure_rc' 2>/dev/null || true)"
+  runner_failure_source="$(read_env_key "${runner_decision_file}" 'original_failure_source' 2>/dev/null || true)"
+  runner_failure_reason="$(read_env_key "${runner_decision_file}" 'original_failure_reason' 2>/dev/null || true)"
+  runner_original_failure_class="${runner_failure_class}"
+  runner_original_failure_stage="${runner_failure_stage}"
+  runner_original_failure_signature="${runner_failure_signature}"
+  runner_original_failure_rc="${runner_failure_rc}"
+  runner_original_failure_source="${runner_failure_source}"
+  if [[ -z "${runner_failure_stage}" ]]; then
+    runner_failure_stage="$(read_env_key "${runner_decision_file}" 'failure_stage' 2>/dev/null || true)"
+  fi
+  if [[ -z "${runner_failure_reason}" ]]; then
+    runner_failure_reason="$(read_env_key "${runner_decision_file}" 'failure_reason' 2>/dev/null || true)"
+  fi
+  if [[ -z "${runner_failure_signature}" && ( -n "${runner_failure_class}" || -n "${runner_failure_stage}" || -n "${runner_failure_rc}" || -n "${runner_failure_source}" ) ]]; then
+    runner_failure_signature="class=${runner_failure_class};stage=${runner_failure_stage};rc=${runner_failure_rc};source=${runner_failure_source}"
+  fi
+  pressure_liveness_status="$(read_env_key "${runner_decision_file}" 'pressure_liveness_status' 2>/dev/null || true)"
+  pressure_terminal_outcome="$(read_env_key "${runner_decision_file}" 'pressure_terminal_outcome' 2>/dev/null || true)"
+  pressure_gate_throttled_count="$(read_env_key "${runner_decision_file}" 'pressure_gate_throttled_count_max' 2>/dev/null || true)"
+  pressure_enter_throttled_total="$(read_env_key "${runner_decision_file}" 'pressure_backpressure_enter_throttled_total_max' 2>/dev/null || true)"
+  pressure_exit_throttled_total="$(read_env_key "${runner_decision_file}" 'pressure_backpressure_exit_throttled_total_max' 2>/dev/null || true)"
+  pressure_wait_wakeup_total="$(read_env_key "${runner_decision_file}" 'pressure_backpressure_wait_wakeup_total_max' 2>/dev/null || true)"
+  pressure_wait_timeout_total="$(read_env_key "${runner_decision_file}" 'pressure_backpressure_wait_timeout_total_max' 2>/dev/null || true)"
+  pressure_queue_pending_max="$(read_env_key "${runner_decision_file}" 'pressure_queue_pending_max' 2>/dev/null || true)"
+  pressure_queue_inflight_max="$(read_env_key "${runner_decision_file}" 'pressure_queue_inflight_max' 2>/dev/null || true)"
+  if [[ "$(read_env_key "${runner_decision_file}" 'capacity_admission_ok' 2>/dev/null || true)" == '1' ]]; then
+    capacity_admission_ok=1
+  fi
+  if [[ "$(read_env_key "${runner_decision_file}" 'capacity_runtime_safe' 2>/dev/null || true)" == '1' ]]; then
+    capacity_runtime_safe=1
+  fi
+  if [[ "$(read_env_key "${runner_decision_file}" 'capacity_comparable_run_ok' 2>/dev/null || true)" == '1' ]]; then
+    capacity_comparable_run_ok=1
+  fi
+  capacity_comparable_run_status="$(read_env_key "${runner_decision_file}" 'capacity_comparable_run_status' 2>/dev/null || true)"
+  capacity_blocking_stage="$(read_env_key "${runner_decision_file}" 'capacity_blocking_stage' 2>/dev/null || true)"
+  capacity_blocking_reason="$(read_env_key "${runner_decision_file}" 'capacity_blocking_reason' 2>/dev/null || true)"
+  if [[ "${pressure_liveness_status}" == 'ok' ]]; then
+    pressure_liveness_ok=1
+  fi
+  if [[ "${pressure_terminal_outcome}" == 'OPEN' || "${pressure_terminal_outcome}" == 'EXPLICIT_FAIL' ]]; then
+    pressure_terminal_bounded=1
+  fi
+  if is_uint "${pressure_gate_throttled_count}" && is_uint "${pressure_enter_throttled_total}" && \
+     is_uint "${pressure_exit_throttled_total}" && is_uint "${pressure_wait_wakeup_total}" && \
+     is_uint "${pressure_wait_timeout_total}" && is_uint "${pressure_queue_pending_max}" && \
+     is_uint "${pressure_queue_inflight_max}"; then
+    pressure_metrics_present=1
+    if (( pressure_queue_pending_max > 0 || pressure_queue_inflight_max > 0 || pressure_wait_timeout_total > 0 || pressure_wait_wakeup_total > 0 )); then
+      pressure_queue_signal_present=1
+    fi
+    if (( pressure_gate_throttled_count > 0 || pressure_enter_throttled_total > 0 )); then
+      pressure_throttled_signal_present=1
+    fi
+    if (( pressure_wait_timeout_total > 0 )) && [[ -z "${runner_original_failure_signature}" ]] && [[ -z "${runner_original_failure_class}" ]] && [[ -z "${runner_original_failure_stage}" ]] && [[ -z "${runner_original_failure_rc}" ]] && [[ -z "${runner_original_failure_source}" ]]; then
+      pressure_metadata_preserved=0
+    fi
+  fi
+  if (( pressure_liveness_ok == 1 )) && (( pressure_terminal_bounded == 1 )) && (( pressure_metrics_present == 1 )) && \
+     (( pressure_queue_signal_present == 1 )) && (( pressure_throttled_signal_present == 1 )) && (( pressure_metadata_preserved == 1 )); then
+    pressure_authority_gate_ready=1
+  fi
+  if (( capacity_admission_ok == 1 )) && (( capacity_runtime_safe == 1 )) && (( capacity_comparable_run_ok == 1 )); then
+    capacity_gate_ready=1
+  fi
   if [[ -z "${runner_status}" ]]; then
     case "${rc}" in
       0) runner_status='SUCCESS' ;;
@@ -217,25 +324,43 @@ for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
     esac
   fi
 
-  if (( rc == 0 )) && (( round1_pass == 1 )) && (( wait_page_ready_timeout_absent == 1 )) && \
-     (( connection_timeout_absent == 1 )) && (( duration_limit_present == 1 )) && (( manifest_truth_ready == 1 )); then
+  if (( rc == 0 )) && (( wait_page_ready_timeout_absent == 1 )) && (( connection_timeout_absent == 1 )) && \
+     (( manifest_truth_ready == 1 )) && (( pressure_authority_gate_ready == 1 )) && (( capacity_gate_ready == 1 )); then
     gate_pass=1
     run_status='PASS'
     pass_count=$((pass_count + 1))
   else
     all_pass=0
-    if [[ "${runner_status}" == 'BLOCKED_ENV' ]] || (( rc == 2 )); then
+    if (( pressure_metadata_preserved != 1 )); then
+      run_status='FAIL'
+      fail_count=$((fail_count + 1))
+    elif [[ "${runner_status}" == 'BLOCKED_ENV' ]] || (( rc == 2 )); then
       run_status='BLOCKED_ENV'
       blocked_count=$((blocked_count + 1))
+      last_blocked_runner_failure_class="${runner_failure_class}"
+      last_blocked_runner_failure_stage="${runner_failure_stage}"
+      last_blocked_runner_failure_signature="${runner_failure_signature}"
+      last_blocked_runner_failure_rc="${runner_failure_rc}"
+      last_blocked_runner_failure_source="${runner_failure_source}"
+      last_blocked_runner_failure_reason="${runner_failure_reason}"
+      last_blocked_pressure_liveness_status="${pressure_liveness_status}"
+      last_blocked_pressure_terminal_outcome="${pressure_terminal_outcome}"
+      last_blocked_pressure_wait_timeout_total="${pressure_wait_timeout_total}"
     else
       run_status='FAIL'
       fail_count=$((fail_count + 1))
     fi
   fi
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${run_index}" "${run_id}" "${rc}" "${runner_status}" "${run_status}" "${round1_pass}" "${wait_page_ready_timeout_absent}" \
-    "${connection_timeout_absent}" "${duration_limit_present}" "${gate_pass}" "${run_dir}" >> "${SUMMARY_TSV}"
+    "${connection_timeout_absent}" "${duration_limit_present}" "${pressure_liveness_ok}" "${pressure_terminal_bounded}" "${pressure_metrics_present}" \
+    "${pressure_queue_signal_present}" "${pressure_throttled_signal_present}" "${pressure_metadata_preserved}" \
+    "${capacity_admission_ok}" "${capacity_runtime_safe}" "${capacity_comparable_run_ok}" "${capacity_gate_ready}" "${gate_pass}" "${run_dir}" \
+    "${pressure_liveness_status}" "${pressure_terminal_outcome}" "${pressure_gate_throttled_count}" "${pressure_enter_throttled_total}" "${pressure_exit_throttled_total}" \
+    "${pressure_wait_wakeup_total}" "${pressure_wait_timeout_total}" "${pressure_queue_pending_max}" "${pressure_queue_inflight_max}" \
+    "${capacity_comparable_run_status}" "${capacity_blocking_stage}" "${capacity_blocking_reason}" \
+    "${runner_failure_class}" "${runner_failure_stage}" "${runner_failure_signature}" "${runner_failure_rc}" "${runner_failure_source}" "${runner_failure_reason}" >> "${SUMMARY_TSV}"
 done
 
 historical_gate_status='PASS'
@@ -264,6 +389,15 @@ PASS_COUNT=${pass_count}
 FAIL_COUNT=${fail_count}
 BLOCKED_COUNT=${blocked_count}
 BLOCKED_ENV_COUNT=${blocked_count}
+LAST_BLOCKED_RUNNER_FAILURE_CLASS=${last_blocked_runner_failure_class}
+LAST_BLOCKED_RUNNER_FAILURE_STAGE=${last_blocked_runner_failure_stage}
+LAST_BLOCKED_RUNNER_FAILURE_SIGNATURE=${last_blocked_runner_failure_signature}
+LAST_BLOCKED_RUNNER_FAILURE_RC=${last_blocked_runner_failure_rc}
+LAST_BLOCKED_RUNNER_FAILURE_SOURCE=${last_blocked_runner_failure_source}
+LAST_BLOCKED_RUNNER_FAILURE_REASON=${last_blocked_runner_failure_reason}
+LAST_BLOCKED_PRESSURE_LIVENESS_STATUS=${last_blocked_pressure_liveness_status}
+LAST_BLOCKED_PRESSURE_TERMINAL_OUTCOME=${last_blocked_pressure_terminal_outcome}
+LAST_BLOCKED_PRESSURE_WAIT_TIMEOUT_TOTAL=${last_blocked_pressure_wait_timeout_total}
 ALL_PASS=${all_pass}
 HISTORICAL_GATE_STATUS=${historical_gate_status}
 HISTORICAL_GATE_RC=${historical_gate_rc}

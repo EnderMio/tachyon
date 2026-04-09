@@ -64,6 +64,7 @@ add_executable(
 
 target_link_libraries(tachyon_worker PRIVATE 
     tachyon_core 
+    aws-cpp-sdk-core
     ${CMAKE_DL_LIBS}
 )
 
@@ -76,6 +77,7 @@ add_executable(tachyon_recover tools/tachyon_recover.cpp core/config.cpp)
 
 target_link_libraries(tachyon_recover PRIVATE 
     tachyon_core 
+    aws-cpp-sdk-core
     ${CMAKE_DL_LIBS}
 )
 

@@ -231,6 +231,12 @@ W5_KE7_PLANNED_PROFILES=${PLANNED_PROFILES}
 W5_KE7_EXECUTED_PROFILES=${EXECUTED_PROFILES}
 W5_KE7_SUCCESSFUL_PROFILES=${SUCCESSFUL_PROFILES}
 W5_KE7_OVERALL_RC=${OVERALL_RC}
+W5_KE7_ORIGINAL_FAILURE_CLASS=${MATRIX_ORIGINAL_FAILURE_CLASS}
+W5_KE7_ORIGINAL_FAILURE_STAGE=${MATRIX_ORIGINAL_FAILURE_STAGE}
+W5_KE7_ORIGINAL_FAILURE_SIGNATURE=${MATRIX_ORIGINAL_FAILURE_SIGNATURE}
+W5_KE7_ORIGINAL_FAILURE_RC=${MATRIX_ORIGINAL_FAILURE_RC}
+W5_KE7_ORIGINAL_FAILURE_SOURCE=${MATRIX_ORIGINAL_FAILURE_SOURCE}
+W5_KE7_ORIGINAL_FAILURE_REASON=${MATRIX_ORIGINAL_FAILURE_REASON}
 LAST_EVENT=${last_event}
 EOF
   mv "${STATUS_FILE}.tmp" "${STATUS_FILE}"
@@ -254,6 +260,12 @@ W5_KE7_EXECUTED_PROFILES=${EXECUTED_PROFILES}
 W5_KE7_SUCCESSFUL_PROFILES=${SUCCESSFUL_PROFILES}
 W5_KE7_OVERALL_RC=${OVERALL_RC}
 W5_KE7_RECOMMENDATION=$([[ "${status}" == 'SUCCESS' || "${status}" == 'DRY_RUN_READY' ]] && echo READY || echo KEEP_BLOCKED)
+original_failure_class=${MATRIX_ORIGINAL_FAILURE_CLASS}
+original_failure_stage=${MATRIX_ORIGINAL_FAILURE_STAGE}
+original_failure_signature=${MATRIX_ORIGINAL_FAILURE_SIGNATURE}
+original_failure_rc=${MATRIX_ORIGINAL_FAILURE_RC}
+original_failure_source=${MATRIX_ORIGINAL_FAILURE_SOURCE}
+original_failure_reason=${MATRIX_ORIGINAL_FAILURE_REASON}
 EOF
 }
 
@@ -385,7 +397,7 @@ compute_target_bytes() {
 }
 
 write_index_header() {
-  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	bp_high_pages	bp_low_pages	bp_wait_timeout_ms	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	decision_present	decision_evidence_status	mechanism_sample_count	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync	bench_seq_read_ops_total	bench_rand_read_ops_total	bench_hot_write_ops_total	bench_cold_write_ops_total	bench_mixed_split_summary	bench_mixed_read_verify_ok_total	bench_mixed_read_verify_samples_total	bench_mixed_read_verify_mismatches_total	bench_mixed_read_verify_sample_stride_max	bench_mixed_read_verify_expected_tag_bytes_max	bench_correctness_summary	mechanism_file_dirty_pages_max	mechanism_file_pinned_pages_max	mechanism_queue_depth_samples_max	mechanism_queue_depth_sum_max	mechanism_queue_pending_max	mechanism_queue_inflight_max	mechanism_queue_pending_peak_max	mechanism_queue_inflight_peak_max	mechanism_queue_depth_nonzero_samples_max	mechanism_queue_depth_ge_2_samples_max	mechanism_queue_depth_ge_4_samples_max	mechanism_backpressure_notify_open_total_max	mechanism_backpressure_enter_throttled_total_max	mechanism_backpressure_exit_throttled_total_max	mechanism_backpressure_wait_wakeup_total_max	mechanism_backpressure_wait_timeout_total_max	mechanism_dirty_pinned_summary	mechanism_queue_backpressure_summary	mechanism_consistency_summary' > "${INDEX_FILE}"
+  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	bp_high_pages	bp_low_pages	bp_wait_timeout_ms	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	decision_present	decision_evidence_status	mechanism_sample_count	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync	bench_seq_read_ops_total	bench_rand_read_ops_total	bench_hot_write_ops_total	bench_cold_write_ops_total	bench_mixed_split_summary	bench_mixed_read_verify_ok_total	bench_mixed_read_verify_samples_total	bench_mixed_read_verify_mismatches_total	bench_mixed_read_verify_sample_stride_max	bench_mixed_read_verify_expected_tag_bytes_max	bench_correctness_summary	mechanism_file_dirty_pages_max	mechanism_file_pinned_pages_max	mechanism_queue_depth_samples_max	mechanism_queue_depth_sum_max	mechanism_queue_pending_max	mechanism_queue_inflight_max	mechanism_queue_pending_peak_max	mechanism_queue_inflight_peak_max	mechanism_queue_depth_nonzero_samples_max	mechanism_queue_depth_ge_2_samples_max	mechanism_queue_depth_ge_4_samples_max	mechanism_backpressure_notify_open_total_max	mechanism_backpressure_enter_throttled_total_max	mechanism_backpressure_exit_throttled_total_max	mechanism_backpressure_wait_wakeup_total_max	mechanism_backpressure_wait_timeout_total_max	mechanism_dirty_pinned_summary	mechanism_queue_backpressure_summary	mechanism_consistency_summary	original_failure_class	original_failure_stage	original_failure_signature	original_failure_rc	original_failure_source	original_failure_reason' > "${INDEX_FILE}"
 }
 
 append_index_row() {
@@ -452,23 +464,45 @@ build_profile_shm_janitor_prefixes() {
     "tachyon_read_miss_probe_${run_id}_"
 }
 
-run_post_profile_seaweed_cleanup() {
+run_post_profile_backend_cleanup() {
   local profile_run_id="$1"
-  local cleanup_output_dir="${LAST_RUN_DIR}/seaweed_cleanup_post_profile"
-  local cleanup_run_id="${profile_run_id}_seaweed_cleanup_post_profile"
+  local cleanup_output_dir="${LAST_RUN_DIR}/backend_cleanup_post_profile"
+  local cleanup_run_id="${profile_run_id}_backend_cleanup_post_profile"
+  local backend_kind
   local cleanup_rc
 
+  backend_kind="$(resolve_post_profile_backend_kind)"
   mkdir -p "${cleanup_output_dir}"
-  log "seaweed_cleanup phase=post_profile run_id=${cleanup_run_id} output_dir=${cleanup_output_dir}"
-  python3 "${ROOT_DIR}/tests/scripts/cleanup_seaweed_s3.py" \
+  log "backend_cleanup phase=post_profile run_id=${cleanup_run_id} output_dir=${cleanup_output_dir} backend_kind=${backend_kind}"
+  python3 "${ROOT_DIR}/tests/scripts/cleanup_backend_s3.py" \
     --output-dir "${cleanup_output_dir}" \
     --run-id "${cleanup_run_id}" \
-    --required-free-gib 0
+    --required-free-gib 0 \
+    --backend-kind "${backend_kind}"
   cleanup_rc=$?
   if (( cleanup_rc != 0 )); then
-    echo "[W5KE7] ERROR: post-profile Seaweed cleanup failed (profile_run_id=${profile_run_id}; output_dir=${cleanup_output_dir}; rc=${cleanup_rc})." >&2
+    echo "[W5KE7] ERROR: post-profile backend cleanup failed (profile_run_id=${profile_run_id}; output_dir=${cleanup_output_dir}; rc=${cleanup_rc})." >&2
   fi
   return "${cleanup_rc}"
+}
+
+resolve_post_profile_backend_kind() {
+  local explicit_backend_kind="${LT2_BACKEND_KIND:-${LONGTEST_LT2_BACKEND_KIND:-${TACHYON_LT2_BACKEND_KIND:-}}}"
+  local runtime_roots="${LT2_RUNTIME_ROOTS:-${LONGTEST_RUNTIME_ROOTS:-${TACHYON_RUNTIME_ROOTS:-}}}"
+
+  if [[ -n "${explicit_backend_kind}" ]]; then
+    printf '%s\n' "${explicit_backend_kind}"
+    return 0
+  fi
+  if [[ -n "${LOCALSTACK_VOLUME_DIR:-}" ]]; then
+    printf '%s\n' 'localstack_s3'
+    return 0
+  fi
+  if [[ -n "${runtime_roots}" ]]; then
+    printf '%s\n' 'generic_s3'
+    return 0
+  fi
+  printf '%s\n' 'generic_s3'
 }
 
 run_profile() {
@@ -501,6 +535,8 @@ run_profile() {
   local mechanism_backpressure_notify_open_total_max mechanism_backpressure_enter_throttled_total_max
   local mechanism_backpressure_exit_throttled_total_max mechanism_backpressure_wait_wakeup_total_max mechanism_backpressure_wait_timeout_total_max
   local mechanism_dirty_pinned_summary mechanism_queue_backpressure_summary mechanism_consistency_summary
+  local original_failure_class original_failure_stage original_failure_signature
+  local original_failure_rc original_failure_source original_failure_reason
   local -a run_env
   local effective_bp_high_pages effective_bp_low_pages
   local effective_bp_high_pages_summary effective_bp_low_pages_summary
@@ -598,6 +634,11 @@ run_profile() {
     mechanism_dirty_pinned_summary="$(read_key "${decision_file}" 'H6B2_MECHANISM_DIRTY_PINNED_SUMMARY' 'NA')"
     mechanism_queue_backpressure_summary="$(read_key "${decision_file}" 'H6B2_MECHANISM_QUEUE_BACKPRESSURE_SUMMARY' 'NA')"
     mechanism_consistency_summary="$(read_key "${decision_file}" 'H6B2_MECHANISM_CONSISTENCY_SUMMARY' 'NA')"
+    original_failure_class="$(read_key "${decision_file}" 'original_failure_class' "$(read_key "${status_file}" 'ORIGINAL_FAILURE_CLASS' "$(read_key "${decision_file}" 'H6B2_LAST_CLASS' "$(read_key "${status_file}" 'LAST_CLASS' '')")")")"
+    original_failure_stage="$(read_key "${decision_file}" 'original_failure_stage' "$(read_key "${status_file}" 'ORIGINAL_FAILURE_STAGE' "$(read_key "${status_file}" 'LAST_CASE' '')")")"
+    original_failure_rc="$(read_key "${decision_file}" 'original_failure_rc' "$(read_key "${status_file}" 'ORIGINAL_FAILURE_RC' "$(read_key "${status_file}" 'LAST_RC' "${run_rc}")")")"
+    original_failure_source="$(read_key "${decision_file}" 'original_failure_source' "$(read_key "${status_file}" 'ORIGINAL_FAILURE_SOURCE' "$(read_key "${status_file}" 'LAST_LOG' "${status_file}")")")"
+    original_failure_reason="$(read_key "${decision_file}" 'original_failure_reason' "$(read_key "${status_file}" 'ORIGINAL_FAILURE_REASON' "$(read_key "${decision_file}" 'failure_reason' "$(read_key "${status_file}" 'WORKER_EXIT_REASON' '')")")")"
   elif [[ -r "${status_file}" ]]; then
     recommendation='MISSING_DECISION'
     decision_present='0'
@@ -645,6 +686,11 @@ run_profile() {
     mechanism_dirty_pinned_summary='NA'
     mechanism_queue_backpressure_summary='NA'
     mechanism_consistency_summary='MISSING_DECISION'
+    original_failure_class="$(read_key "${status_file}" 'ORIGINAL_FAILURE_CLASS' "$(read_key "${status_file}" 'LAST_CLASS' '')")"
+    original_failure_stage="$(read_key "${status_file}" 'ORIGINAL_FAILURE_STAGE' "$(read_key "${status_file}" 'LAST_CASE' '')")"
+    original_failure_rc="$(read_key "${status_file}" 'ORIGINAL_FAILURE_RC' "$(read_key "${status_file}" 'LAST_RC' "${run_rc}")")"
+    original_failure_source="$(read_key "${status_file}" 'ORIGINAL_FAILURE_SOURCE' "$(read_key "${status_file}" 'LAST_LOG' "${status_file}")")"
+    original_failure_reason="$(read_key "${status_file}" 'ORIGINAL_FAILURE_REASON' "$(read_key "${status_file}" 'WORKER_EXIT_REASON' '')")"
   else
     recommendation='MISSING_STATUS_AND_DECISION'
     decision_present='0'
@@ -692,12 +738,28 @@ run_profile() {
     mechanism_dirty_pinned_summary='NA'
     mechanism_queue_backpressure_summary='NA'
     mechanism_consistency_summary='MISSING_STATUS_AND_DECISION'
+    original_failure_class=''
+    original_failure_stage=''
+    original_failure_rc=''
+    original_failure_source=''
+    original_failure_reason=''
+  fi
+
+  original_failure_signature="$(read_key "${decision_file}" 'original_failure_signature' '')"
+  if [[ -z "${original_failure_signature}" && ( -n "${original_failure_class}" || -n "${original_failure_stage}" || -n "${original_failure_rc}" || -n "${original_failure_source}" ) ]]; then
+    original_failure_signature="class=${original_failure_class};stage=${original_failure_stage};rc=${original_failure_rc};source=${original_failure_source}"
   fi
 
   LAST_PROFILE_RECOMMENDATION="${recommendation}"
   LAST_PROFILE_DECISION_PRESENT="${decision_present}"
   LAST_PROFILE_EVIDENCE_STATUS="${decision_evidence_status}"
   LAST_PROFILE_BENCH_CORRECTNESS_SUMMARY="${bench_correctness_summary}"
+  LAST_PROFILE_ORIGINAL_FAILURE_CLASS="${original_failure_class}"
+  LAST_PROFILE_ORIGINAL_FAILURE_STAGE="${original_failure_stage}"
+  LAST_PROFILE_ORIGINAL_FAILURE_SIGNATURE="${original_failure_signature}"
+  LAST_PROFILE_ORIGINAL_FAILURE_RC="${original_failure_rc}"
+  LAST_PROFILE_ORIGINAL_FAILURE_SOURCE="${original_failure_source}"
+  LAST_PROFILE_ORIGINAL_FAILURE_REASON="${original_failure_reason}"
 
   append_index_row \
     "${profile_label}" \
@@ -768,7 +830,13 @@ run_profile() {
     "${mechanism_backpressure_wait_timeout_total_max}" \
     "${mechanism_dirty_pinned_summary}" \
     "${mechanism_queue_backpressure_summary}" \
-    "${mechanism_consistency_summary}"
+    "${mechanism_consistency_summary}" \
+    "${original_failure_class}" \
+    "${original_failure_stage}" \
+    "${original_failure_signature}" \
+    "${original_failure_rc}" \
+    "${original_failure_source}" \
+    "${original_failure_reason}"
 
   return "${run_rc}"
 }
@@ -803,6 +871,14 @@ execute_profile() {
   fi
   if (( profile_ready == 0 )); then
     OVERALL_RC=1
+    if [[ -z "${MATRIX_ORIGINAL_FAILURE_CLASS}" && -n "${LAST_PROFILE_ORIGINAL_FAILURE_CLASS:-}" ]]; then
+      MATRIX_ORIGINAL_FAILURE_CLASS="${LAST_PROFILE_ORIGINAL_FAILURE_CLASS}"
+      MATRIX_ORIGINAL_FAILURE_STAGE="${LAST_PROFILE_ORIGINAL_FAILURE_STAGE:-}"
+      MATRIX_ORIGINAL_FAILURE_SIGNATURE="${LAST_PROFILE_ORIGINAL_FAILURE_SIGNATURE:-}"
+      MATRIX_ORIGINAL_FAILURE_RC="${LAST_PROFILE_ORIGINAL_FAILURE_RC:-}"
+      MATRIX_ORIGINAL_FAILURE_SOURCE="${LAST_PROFILE_ORIGINAL_FAILURE_SOURCE:-}"
+      MATRIX_ORIGINAL_FAILURE_REASON="${LAST_PROFILE_ORIGINAL_FAILURE_REASON:-}"
+    fi
   fi
 
   janitor_report="${LAST_RUN_DIR}/${SHM_JANITOR_POST_REPORT_NAME}"
@@ -814,7 +890,7 @@ execute_profile() {
     OVERALL_RC=1
     return 1
   fi
-  if ! run_post_profile_seaweed_cleanup "${profile_run_id}"; then
+  if ! run_post_profile_backend_cleanup "${profile_run_id}"; then
     OVERALL_RC=1
     return 1
   fi
@@ -1025,6 +1101,12 @@ PLANNED_PROFILES=$(( ${#READ_PCTS[@]} * profiles_per_ratio ))
 EXECUTED_PROFILES=0
 SUCCESSFUL_PROFILES=0
 OVERALL_RC=0
+MATRIX_ORIGINAL_FAILURE_CLASS=''
+MATRIX_ORIGINAL_FAILURE_STAGE=''
+MATRIX_ORIGINAL_FAILURE_SIGNATURE=''
+MATRIX_ORIGINAL_FAILURE_RC=''
+MATRIX_ORIGINAL_FAILURE_SOURCE=''
+MATRIX_ORIGINAL_FAILURE_REASON=''
 
 mkdir -p "${MATRIX_ROOT}" "${RUNS_ROOT}" "$(dirname "${INDEX_FILE}")"
 write_index_header

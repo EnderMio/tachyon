@@ -76,10 +76,6 @@ for round in $(seq 1 "${ROUNDS}"); do
   if grep -Fq "[ReadMiss-Rollback] PASS" "${round_log}"; then
     pass_line_ok=1
     pass_line_source="canonical"
-  elif grep -Fq "READ_MISS rollback validation: PASS" "${round_log}"; then
-    # Backward-compatible PASS marker while upstream marker wording converges.
-    pass_line_ok=1
-    pass_line_source="legacy"
   fi
 
   if [[ "${rc}" -eq 77 ]]; then

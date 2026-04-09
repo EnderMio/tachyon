@@ -336,13 +336,8 @@ bool decode_published_generation_payload(const std::vector<uint8_t>& payload,
         std::memcpy(retired_extent_ids->data(), payload.data() + cursor, bytes);
     }
 
-    const bool explicit_base_visibility =
+    *persisted_base_visible =
         (prefix->reserved0 & kPublishedGenerationFlagPersistedBaseVisible) != 0;
-    const bool compatibility_base_visibility =
-        !explicit_base_visibility &&
-        prefix->visible_file_size > 0 &&
-        prefix->visible_extent_count == 0;
-    *persisted_base_visible = explicit_base_visibility || compatibility_base_visibility;
 
     return true;
 }

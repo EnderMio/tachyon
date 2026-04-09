@@ -18,6 +18,10 @@
 #include <unistd.h>
 #include <fcntl.h>
 
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
+#endif
+
 // 引入核心组件
 #include "core/config.hpp"
 #include "core/shm_manager.hpp"
@@ -49,11 +53,27 @@
 extern "C" {
 
 namespace {
-const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timing();
-void print_shim_lock_timing();
+extern "C++" const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timing();
+extern "C++" void print_shim_lock_timing();
 std::mutex g_deleted_paths_mutex;
 std::unordered_set<std::string> g_deleted_paths;
+struct ConsumedPressureOpenCursor {
+    uint64_t session_id = 0;
+    uint32_t transition_seq = 0;
+    uint64_t episode_id = 0;
+    uint64_t lease_deadline_ns = 0;
+};
+std::mutex g_consumed_pressure_open_mutex;
+std::unordered_map<const SuperBlock*, ConsumedPressureOpenCursor> g_consumed_pressure_open;
 constexpr ManifestEventType kReadMissTransportEvent = ManifestEventType::READER_PIN_ACCOUNTING;
+
+void erase_consumed_pressure_open_cursor(const SuperBlock* sb) {
+    if (!sb) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(g_consumed_pressure_open_mutex);
+    g_consumed_pressure_open.erase(sb);
+}
 
 bool shim_consume_read_miss_worker_outcome(PageState state,
                                            int* out_errno,
@@ -113,6 +133,70 @@ bool shim_consume_sync_worker_outcome(const FileMeta* meta,
     return true;
 }
 
+bool shim_consume_pressure_authority_outcome(const SuperBlock* sb,
+                                             PressureAuthoritySnapshot* out_snapshot,
+                                             int* out_errno) {
+    if (!sb || !out_snapshot || !out_errno) {
+        return false;
+    }
+
+    const PressureAuthoritySnapshot snapshot = read_pressure_authority_snapshot(sb);
+    if (snapshot.owner != PressureAuthorityOwner::WORKER ||
+        !pressure_authority_has_terminal_outcome(snapshot)) {
+        erase_consumed_pressure_open_cursor(sb);
+        return false;
+    }
+
+    *out_snapshot = snapshot;
+    switch (snapshot.terminal_outcome) {
+        case PressureAuthorityTerminalOutcome::OPEN:
+            {
+                const uint64_t current_session_id = sb->session_id.load(std::memory_order_acquire);
+                std::lock_guard<std::mutex> guard(g_consumed_pressure_open_mutex);
+                auto& cursor = g_consumed_pressure_open[sb];
+                if (cursor.session_id != current_session_id) {
+                    cursor = ConsumedPressureOpenCursor{current_session_id, 0, 0, 0};
+                }
+                if (cursor.transition_seq == snapshot.transition_seq &&
+                    cursor.episode_id == snapshot.episode_id &&
+                    cursor.lease_deadline_ns == snapshot.lease_deadline_ns) {
+                    return false;
+                }
+                cursor.session_id = current_session_id;
+                cursor.transition_seq = snapshot.transition_seq;
+                cursor.episode_id = snapshot.episode_id;
+                cursor.lease_deadline_ns = snapshot.lease_deadline_ns;
+            }
+            *out_errno = 0;
+            return true;
+        case PressureAuthorityTerminalOutcome::EXPLICIT_FAIL:
+            erase_consumed_pressure_open_cursor(sb);
+            *out_errno = snapshot.terminal_errno != 0
+                             ? snapshot.terminal_errno
+                             : (snapshot.original_failure_errno != 0 ? snapshot.original_failure_errno
+                                                                     : EIO);
+            return true;
+        case PressureAuthorityTerminalOutcome::NONE:
+            return false;
+    }
+
+    return false;
+}
+
+bool shim_consume_read_miss_pressure_outcome(const SuperBlock* sb,
+                                             PressureAuthoritySnapshot* out_snapshot,
+                                             int* out_errno) {
+    if (!out_snapshot || !out_errno) {
+        return false;
+    }
+
+    if (!shim_consume_pressure_authority_outcome(sb, out_snapshot, out_errno)) {
+        return false;
+    }
+
+    return out_snapshot->terminal_outcome == PressureAuthorityTerminalOutcome::EXPLICIT_FAIL;
+}
+
 bool is_path_tombstoned(const char* normalized_path) {
     if (!normalized_path) {
         return false;
@@ -145,16 +229,58 @@ extern "C" bool tachyon_test_consume_read_miss_worker_outcome(PageState state,
 }
 
 extern "C" bool tachyon_test_consume_sync_worker_outcome(const FileMeta* meta,
-                                                           uint32_t req_seq,
-                                                           ManifestBarrierBookkeeping* barrier,
-                                                           int* out_sync_errno,
-                                                           uint32_t* out_observed_ack_seq) {
+                                                            uint32_t req_seq,
+                                                            ManifestBarrierBookkeeping* barrier,
+                                                            int* out_sync_errno,
+                                                            uint32_t* out_observed_ack_seq) {
     return shim_consume_sync_worker_outcome(
         meta,
         req_seq,
         barrier,
         out_sync_errno,
         out_observed_ack_seq);
+}
+
+extern "C" bool tachyon_test_consume_pressure_authority_outcome(const SuperBlock* sb,
+                                                                    int* out_errno,
+                                                                    uint32_t* out_failure_class,
+                                                                    uint64_t* out_failure_signature,
+                                                                    uint64_t* out_episode_id) {
+    PressureAuthoritySnapshot snapshot;
+    if (!shim_consume_pressure_authority_outcome(sb, &snapshot, out_errno)) {
+        return false;
+    }
+    if (out_failure_class) {
+        *out_failure_class = snapshot.original_failure_class;
+    }
+    if (out_failure_signature) {
+        *out_failure_signature = snapshot.original_failure_signature;
+    }
+    if (out_episode_id) {
+        *out_episode_id = snapshot.episode_id;
+    }
+    return true;
+}
+
+extern "C" bool tachyon_test_consume_read_miss_pressure_outcome(const SuperBlock* sb,
+                                                                     int* out_errno,
+                                                                     uint32_t* out_failure_class,
+                                                                     uint64_t* out_failure_signature,
+                                                                     uint64_t* out_episode_id) {
+    PressureAuthoritySnapshot snapshot;
+    if (!shim_consume_read_miss_pressure_outcome(sb, &snapshot, out_errno)) {
+        return false;
+    }
+    if (out_failure_class) {
+        *out_failure_class = snapshot.original_failure_class;
+    }
+    if (out_failure_signature) {
+        *out_failure_signature = snapshot.original_failure_signature;
+    }
+    if (out_episode_id) {
+        *out_episode_id = snapshot.episode_id;
+    }
+    return true;
 }
 
 // ==========================================
@@ -186,6 +312,7 @@ struct TachyonShimContext {
             }
 
             sb = static_cast<SuperBlock*>(shm->get_base());
+            erase_consumed_pressure_open_cursor(sb);
 
             registry = std::make_unique<FileRegistry>(shm->get_base());
             allocator = std::make_unique<PageAllocator>(shm->get_base());
@@ -197,6 +324,10 @@ struct TachyonShimContext {
             fprintf(stderr, "[Tachyon] Failed to initialize shim context: %s\n", e.what());
             ready = false;
         }
+    }
+
+    ~TachyonShimContext() {
+        erase_consumed_pressure_open_cursor(sb);
     }
     
     // 辅助：将偏移量转为指针
@@ -448,6 +579,34 @@ void log_read_miss_wait_timeout(const char* phase,
         shim_handle_path_for_log(handle));
 }
 
+void log_read_miss_pressure_authority_fail(const char* wait_phase,
+                                           TachyonHandle* handle,
+                                           Page* page,
+                                           uint32_t page_offset,
+                                           uint32_t meta_offset,
+                                           const PressureAuthoritySnapshot& authority_snapshot,
+                                           int authority_errno) {
+    const uint64_t file_offset = page ? static_cast<uint64_t>(page->file_offset) : 0;
+    std::fprintf(
+        stderr,
+        "[Shim][ReadMissWait] event=authority_fail wait_phase=%s episode_id=%llu owner=%s authority_phase=%s terminal_outcome=%s terminal_errno=%d authority_errno=%d original_failure_errno=%d original_failure_class=%u original_failure_signature=%llu page_offset=%u meta_offset=%u cursor=%zu file_offset=%llu path=%s\n",
+        wait_phase ? wait_phase : "<null>",
+        static_cast<unsigned long long>(authority_snapshot.episode_id),
+        pressure_authority_owner_to_cstr(authority_snapshot.owner),
+        pressure_authority_phase_to_cstr(authority_snapshot.phase),
+        pressure_authority_terminal_outcome_to_cstr(authority_snapshot.terminal_outcome),
+        authority_snapshot.terminal_errno,
+        authority_errno,
+        authority_snapshot.original_failure_errno,
+        authority_snapshot.original_failure_class,
+        static_cast<unsigned long long>(authority_snapshot.original_failure_signature),
+        page_offset,
+        meta_offset,
+        static_cast<size_t>(handle ? handle->cursor : 0),
+        static_cast<unsigned long long>(file_offset),
+        shim_handle_path_for_log(handle));
+}
+
 void log_sync_wait_timeout(const char* wait_name,
                            TachyonHandle* handle,
                            uint64_t timeout_ms,
@@ -471,11 +630,11 @@ void log_sync_wait_timeout(const char* wait_name,
                  shim_handle_path_for_log(handle));
 }
 
-const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timing() {
+extern "C++" const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timing() {
     return PerFileLockTuning::ShimRuntime();
 }
 
-void print_shim_lock_timing() {
+extern "C++" void print_shim_lock_timing() {
     const auto& timing = shim_lock_timing();
     fprintf(stderr,
             "[Shim][PerFileLock] component=shim timeout_ms=%llu lease_ms=%llu source=%s\n",
@@ -525,6 +684,7 @@ bool acquire_per_file_write_guard(PerFileRWLockTable* lock_table,
                                   uint32_t meta_offset,
                                   PerFileWriteGuard* out_guard);
 bool wait_until_ready(TachyonShimContext& ctx);
+bool wait_for_backpressure_gate_open(TachyonShimContext& ctx);
 void unpin_page_for_io(Page* page);
 
 uint32_t get_page_for_cursor(TachyonHandle* handle,
@@ -541,11 +701,80 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
                                 uint32_t page_offset,
                                 uint32_t meta_offset);
 
-void wait_for_page_reclaim_retry(int retry_count) {
+uint64_t shim_bounded_retry_timeout_ms() {
+    const char* raw = std::getenv("TACHYON_BP_WAIT_TIMEOUT_MS");
+    if (!raw || raw[0] == '\0') {
+        return std::max<uint64_t>(kDefaultBackpressureWaitTimeoutMs, 1ULL);
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(raw, &end, 10);
+    if (errno != 0 || !end || *end != '\0') {
+        errno = 0;
+        return std::max<uint64_t>(kDefaultBackpressureWaitTimeoutMs, 1ULL);
+    }
+    return std::max<uint64_t>(static_cast<uint64_t>(parsed), 1ULL);
+}
+
+bool shim_retry_budget_exhausted(const char* event_name,
+                                 int retry_count,
+                                 const std::chrono::steady_clock::time_point& start,
+                                 uint64_t timeout_ms) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - start < std::chrono::milliseconds(timeout_ms)) {
+        return false;
+    }
+
+    std::fprintf(stderr,
+                 "[Shim][Backpressure] event=%s retry_count=%d wait_timeout_ms=%llu classification=transport_retry retry_errno=%d action=fail_wait\n",
+                 event_name,
+                 retry_count,
+                 static_cast<unsigned long long>(timeout_ms),
+                 EAGAIN);
+    errno = EAGAIN;
+    return true;
+}
+
+bool wait_for_page_reclaim_retry(TachyonShimContext& ctx,
+                                 int retry_count,
+                                 const char* event_name,
+                                 const std::chrono::steady_clock::time_point& start) {
+    if (!wait_for_backpressure_gate_open(ctx)) {
+        return false;
+    }
+
+    const uint64_t timeout_ms = shim_bounded_retry_timeout_ms();
+    if (shim_retry_budget_exhausted(event_name, retry_count, start, timeout_ms)) {
+        return false;
+    }
+
     if (retry_count % 200 == 0) {
         fprintf(stderr, "[Tachyon-Shim] Memory Pool Full! Blocking application to wait for reclaim...\n");
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return true;
+}
+
+bool shim_push_ring_event_bounded(TachyonShimContext& ctx,
+                                  ManifestEventType event_type,
+                                  uint32_t arg0,
+                                  uint32_t arg1,
+                                  const char* event_name) {
+    const auto start = std::chrono::steady_clock::now();
+    const uint64_t timeout_ms = shim_bounded_retry_timeout_ms();
+    int retries = 0;
+    while (!ctx.sb->ring_buffer.push(event_type, arg0, arg1)) {
+        if (shim_retry_budget_exhausted(event_name, retries, start, timeout_ms)) {
+            return false;
+        }
+        if (++retries % 100 == 0) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+    return true;
 }
 
 bool resolve_readonly_meta_presence(TachyonShimContext& ctx, FileMeta* meta) {
@@ -566,6 +795,7 @@ bool resolve_readonly_meta_presence(TachyonShimContext& ctx, FileMeta* meta) {
 
     PerFileRWLockTable lock_table(ctx.shm->get_base());
     int allocation_retry_count = 0;
+    const auto retry_start = std::chrono::steady_clock::now();
     while (true) {
         PerFileReadGuard read_guard;
         if (!acquire_per_file_read_guard(&lock_table, &probe_handle, meta_offset, &read_guard)) {
@@ -603,7 +833,12 @@ bool resolve_readonly_meta_presence(TachyonShimContext& ctx, FileMeta* meta) {
             errno = ENOMEM;
             return false;
         }
-        wait_for_page_reclaim_retry(allocation_retry_count);
+        if (!wait_for_page_reclaim_retry(ctx,
+                                         allocation_retry_count,
+                                         "readonly_probe_reclaim_retry",
+                                         retry_start)) {
+            return false;
+        }
         allocation_retry_count += 1;
     }
 }
@@ -797,7 +1032,7 @@ struct ShimWaitEnvConfig {
     uint64_t sync_wait_timeout_ms = kDefaultShimSyncWaitTimeoutMs;
 };
 
-const ShimWaitEnvConfig& get_shim_wait_env_config() {
+extern "C++" const ShimWaitEnvConfig& get_shim_wait_env_config() {
     static const ShimWaitEnvConfig config = []() {
         ShimWaitEnvConfig cfg;
         cfg.read_miss_timeout_ms = parse_shim_wait_timeout_ms_or_default(
@@ -829,7 +1064,7 @@ struct ShimBackpressureEnvConfig {
     const char* mode_source = "default_auto";
 };
 
-const ShimBackpressureEnvConfig& get_shim_backpressure_env_config() {
+extern "C++" const ShimBackpressureEnvConfig& get_shim_backpressure_env_config() {
     static const ShimBackpressureEnvConfig config = []() {
         ShimBackpressureEnvConfig cfg;
         cfg.wait_timeout_ms =
@@ -884,7 +1119,7 @@ uint32_t clamp_backpressure_watermark(uint32_t total_pages, uint32_t desired_pag
     return std::min(std::max<uint32_t>(desired_pages, 1U), total_pages);
 }
 
-ResolvedShimBackpressureConfig resolve_shim_backpressure_config(TachyonShimContext& ctx) {
+extern "C++" ResolvedShimBackpressureConfig resolve_shim_backpressure_config(TachyonShimContext& ctx) {
     ResolvedShimBackpressureConfig resolved;
     if (!ctx.sb) {
         return resolved;
@@ -938,12 +1173,16 @@ ResolvedShimBackpressureConfig resolve_shim_backpressure_config(TachyonShimConte
     return resolved;
 }
 
-uint32_t read_used_pages_with_allocator_lock(TachyonShimContext& ctx) {
-    if (!ctx.sb) {
+extern "C++" uint32_t read_used_pages_from_superblock_with_allocator_lock(SuperBlock* sb) {
+    if (!sb) {
         return 0;
     }
-    ShimAllocatorLockGuard guard(ctx.sb->allocator_lock);
-    return ctx.sb->used_pages;
+    ShimAllocatorLockGuard guard(sb->allocator_lock);
+    return sb->used_pages;
+}
+
+extern "C++" uint32_t read_used_pages_with_allocator_lock(TachyonShimContext& ctx) {
+    return read_used_pages_from_superblock_with_allocator_lock(ctx.sb);
 }
 
 void maybe_apply_backpressure_env_config(TachyonShimContext& ctx) {
@@ -999,23 +1238,78 @@ void maybe_apply_backpressure_env_config(TachyonShimContext& ctx) {
     });
 }
 
-bool wait_for_backpressure_gate_open(TachyonShimContext& ctx) {
-    if (!ctx.sb) {
+bool handle_wait_budget_exhausted_without_terminal_outcome(uint32_t used_pages,
+                                                           const BackpressureSnapshot& snapshot,
+                                                           BackpressureGateState observed_state,
+                                                           uint64_t wait_timeout_ms) {
+    errno = EAGAIN;
+    std::fprintf(stderr,
+                 "[Shim][Backpressure] event=wait_budget_exhausted used_pages=%u high_pages=%u low_pages=%u "
+                 "wait_timeout_ms=%llu gate_state=%s classification=transport_retry retry_errno=%d action=fail_wait\n",
+                 used_pages,
+                 snapshot.high_watermark_pages,
+                 snapshot.low_watermark_pages,
+                 static_cast<unsigned long long>(wait_timeout_ms),
+                 backpressure_gate_state_to_cstr(observed_state),
+                 EAGAIN);
+    return false;
+}
+
+using WaitForBackpressureReadUsedPagesFn = uint32_t (*)(void*);
+
+extern "C++" uint32_t read_used_pages_from_context_arg(void* arg) {
+    return arg ? read_used_pages_with_allocator_lock(*static_cast<TachyonShimContext*>(arg)) : 0;
+}
+
+extern "C++" uint32_t read_used_pages_from_value_arg(void* arg) {
+    return arg ? *static_cast<uint32_t*>(arg) : 0;
+}
+
+extern "C++" bool wait_for_backpressure_gate_open_impl(
+    SuperBlock* sb,
+    uint64_t wait_timeout_ms,
+    WaitForBackpressureReadUsedPagesFn read_used_pages_fn,
+    void* read_used_pages_arg) {
+    if (!sb) {
         return true;
     }
 
-    maybe_apply_backpressure_env_config(ctx);
-    const ShimBackpressureEnvConfig& env_cfg = get_shim_backpressure_env_config();
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(env_cfg.wait_timeout_ms);
+    const auto configured_wait_timeout =
+        std::chrono::milliseconds(std::max<uint64_t>(wait_timeout_ms, 1ULL));
+    auto deadline = std::chrono::steady_clock::now() + configured_wait_timeout;
 
     while (true) {
-        const BackpressureSnapshot snapshot = read_backpressure_snapshot(ctx.sb);
+        const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
         if (snapshot.gate_state == BackpressureGateState::DISABLED) {
             return true;
         }
 
-        const uint32_t used_pages = read_used_pages_with_allocator_lock(ctx);
+        PressureAuthoritySnapshot authority_snapshot;
+        int authority_errno = 0;
+        const bool have_authority_terminal = shim_consume_pressure_authority_outcome(sb,
+                                                                                      &authority_snapshot,
+                                                                                      &authority_errno);
+        const bool have_authority_open = have_authority_terminal &&
+                                         authority_snapshot.terminal_outcome ==
+                                             PressureAuthorityTerminalOutcome::OPEN;
+        if (have_authority_terminal && !have_authority_open) {
+            errno = authority_errno;
+            fprintf(stderr,
+                    "[Shim][Backpressure] event=authority_fail episode_id=%llu owner=%s phase=%s terminal_outcome=%s terminal_errno=%d original_failure_errno=%d original_failure_class=%u original_failure_signature=%llu\n",
+                    static_cast<unsigned long long>(authority_snapshot.episode_id),
+                    pressure_authority_owner_to_cstr(authority_snapshot.owner),
+                    pressure_authority_phase_to_cstr(authority_snapshot.phase),
+                    pressure_authority_terminal_outcome_to_cstr(
+                        authority_snapshot.terminal_outcome),
+                    authority_snapshot.terminal_errno,
+                    authority_snapshot.original_failure_errno,
+                    authority_snapshot.original_failure_class,
+                    static_cast<unsigned long long>(
+                        authority_snapshot.original_failure_signature));
+            return false;
+        }
+
+        const uint32_t used_pages = read_used_pages_fn ? read_used_pages_fn(read_used_pages_arg) : 0;
         BackpressureGateState observed_state = snapshot.gate_state;
         BackpressureGateState desired_state = observed_state;
 
@@ -1028,17 +1322,16 @@ bool wait_for_backpressure_gate_open(TachyonShimContext& ctx) {
         }
 
         if (desired_state != observed_state) {
-            if (ctx.sb->backpressure_gate_state.compare_exchange_strong(observed_state,
-                                                                        desired_state,
-                                                                        std::memory_order_acq_rel,
-                                                                        std::memory_order_acquire)) {
-                uint32_t wakeup_seq = read_backpressure_wakeup_seq(ctx.sb);
+            if (sb->backpressure_gate_state.compare_exchange_strong(observed_state,
+                                                                    desired_state,
+                                                                    std::memory_order_acq_rel,
+                                                                    std::memory_order_acquire)) {
+                uint32_t wakeup_seq = read_backpressure_wakeup_seq(sb);
                 if (desired_state == BackpressureGateState::OPEN) {
-                    wakeup_seq = notify_backpressure_waiters(ctx.sb);
+                    wakeup_seq = notify_backpressure_waiters(sb);
                 }
                 fprintf(stderr,
-                        "[Shim][Backpressure] event=%s used_pages=%u high_pages=%u low_pages=%u "
-                        "wakeup_seq=%u gate_state=%s\n",
+                        "[Shim][Backpressure] event=%s used_pages=%u high_pages=%u low_pages=%u wakeup_seq=%u gate_state=%s\n",
                         desired_state == BackpressureGateState::THROTTLED ? "enter_throttled"
                                                                           : "exit_throttled",
                         used_pages,
@@ -1050,21 +1343,47 @@ bool wait_for_backpressure_gate_open(TachyonShimContext& ctx) {
             continue;
         }
 
+        if (have_authority_open) {
+            if (observed_state == BackpressureGateState::OPEN) {
+                fprintf(stderr,
+                        "[Shim][Backpressure] event=authority_open episode_id=%llu owner=%s phase=%s terminal_outcome=%s used_pages=%u high_pages=%u low_pages=%u gate_state=%s\n",
+                        static_cast<unsigned long long>(authority_snapshot.episode_id),
+                        pressure_authority_owner_to_cstr(authority_snapshot.owner),
+                        pressure_authority_phase_to_cstr(authority_snapshot.phase),
+                        pressure_authority_terminal_outcome_to_cstr(
+                            authority_snapshot.terminal_outcome),
+                        used_pages,
+                        snapshot.high_watermark_pages,
+                        snapshot.low_watermark_pages,
+                        backpressure_gate_state_to_cstr(observed_state));
+                return true;
+            }
+
+            fprintf(stderr,
+                    "[Shim][Backpressure] event=authority_open_recheck_retry episode_id=%llu owner=%s phase=%s terminal_outcome=%s used_pages=%u high_pages=%u low_pages=%u gate_state=%s\n",
+                    static_cast<unsigned long long>(authority_snapshot.episode_id),
+                    pressure_authority_owner_to_cstr(authority_snapshot.owner),
+                    pressure_authority_phase_to_cstr(authority_snapshot.phase),
+                    pressure_authority_terminal_outcome_to_cstr(
+                        authority_snapshot.terminal_outcome),
+                    used_pages,
+                    snapshot.high_watermark_pages,
+                    snapshot.low_watermark_pages,
+                    backpressure_gate_state_to_cstr(observed_state));
+        }
+
         if (observed_state == BackpressureGateState::OPEN) {
             return true;
         }
 
         if (std::chrono::steady_clock::now() >= deadline) {
-            errno = ETIMEDOUT;
-            fprintf(stderr,
-                    "[Shim][Backpressure] event=timeout used_pages=%u high_pages=%u low_pages=%u "
-                    "wait_timeout_ms=%llu gate_state=%s\n",
-                    used_pages,
-                    snapshot.high_watermark_pages,
-                    snapshot.low_watermark_pages,
-                    static_cast<unsigned long long>(env_cfg.wait_timeout_ms),
-                    backpressure_gate_state_to_cstr(observed_state));
-            return false;
+            if (!handle_wait_budget_exhausted_without_terminal_outcome(used_pages,
+                                                                       snapshot,
+                                                                       observed_state,
+                                                                       wait_timeout_ms)) {
+                return false;
+            }
+            deadline = std::chrono::steady_clock::now() + configured_wait_timeout;
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -1072,12 +1391,11 @@ bool wait_for_backpressure_gate_open(TachyonShimContext& ctx) {
         const auto wait_budget =
             std::min(std::chrono::duration_cast<std::chrono::milliseconds>(remaining),
                      std::chrono::milliseconds(5));
-        const uint32_t observed_wakeup_seq = read_backpressure_wakeup_seq(ctx.sb);
-        if (wait_for_backpressure_wakeup(ctx.sb, observed_wakeup_seq, wait_budget)) {
-            const uint32_t new_wakeup_seq = read_backpressure_wakeup_seq(ctx.sb);
+        const uint32_t observed_wakeup_seq = read_backpressure_wakeup_seq(sb);
+        if (wait_for_backpressure_wakeup(sb, observed_wakeup_seq, wait_budget)) {
+            const uint32_t new_wakeup_seq = read_backpressure_wakeup_seq(sb);
             fprintf(stderr,
-                    "[Shim][Backpressure] event=wakeup used_pages=%u high_pages=%u low_pages=%u "
-                    "wakeup_seq=%u gate_state=%s\n",
+                    "[Shim][Backpressure] event=wakeup used_pages=%u high_pages=%u low_pages=%u wakeup_seq=%u gate_state=%s\n",
                     used_pages,
                     snapshot.high_watermark_pages,
                     snapshot.low_watermark_pages,
@@ -1085,6 +1403,52 @@ bool wait_for_backpressure_gate_open(TachyonShimContext& ctx) {
                     backpressure_gate_state_to_cstr(observed_state));
         }
     }
+}
+
+bool wait_for_backpressure_gate_open(TachyonShimContext& ctx) {
+    if (!ctx.sb) {
+        return true;
+    }
+
+    maybe_apply_backpressure_env_config(ctx);
+    const ShimBackpressureEnvConfig& env_cfg = get_shim_backpressure_env_config();
+    return wait_for_backpressure_gate_open_impl(ctx.sb,
+                                                env_cfg.wait_timeout_ms,
+                                                read_used_pages_from_context_arg,
+                                                &ctx);
+}
+
+extern "C" bool tachyon_test_handle_wait_budget_exhausted_without_terminal_outcome(int* out_errno) {
+    errno = 0;
+    const BackpressureSnapshot snapshot{
+        .high_watermark_pages = 100,
+        .low_watermark_pages = 80,
+        .gate_state = BackpressureGateState::THROTTLED,
+    };
+    const bool retryable_without_terminal_outcome =
+        handle_wait_budget_exhausted_without_terminal_outcome(100,
+                                                              snapshot,
+                                                              BackpressureGateState::THROTTLED,
+                                                              3000);
+    if (out_errno) {
+        *out_errno = errno;
+    }
+    return retryable_without_terminal_outcome;
+}
+
+extern "C" bool tachyon_test_wait_for_backpressure_gate_open(SuperBlock* sb,
+                                                              uint32_t used_pages,
+                                                              uint64_t wait_timeout_ms,
+                                                              int* out_errno) {
+    errno = 0;
+    const bool gate_open = wait_for_backpressure_gate_open_impl(sb,
+                                                                wait_timeout_ms,
+                                                                read_used_pages_from_value_arg,
+                                                                &used_pages);
+    if (out_errno) {
+        *out_errno = errno;
+    }
+    return gate_open;
 }
 } // namespace
 
@@ -1350,7 +1714,9 @@ uint32_t try_get_page_for_cursor(TachyonHandle* handle,
 }
 
 uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Page** out_page, size_t* out_offset_in_page) {
+    auto& ctx = TachyonShimContext::Get();
     int retry_count = 0;
+    const auto retry_start = std::chrono::steady_clock::now();
     while (true) {
         bool allocation_failed = false;
         const uint32_t page_offset = try_get_page_for_cursor(
@@ -1362,7 +1728,12 @@ uint32_t get_page_for_cursor(TachyonHandle* handle, bool allocate_if_missing, Pa
         if (page_offset != TachyonConfig::NULL_OFFSET || !allocate_if_missing || !allocation_failed) {
             return page_offset;
         }
-        wait_for_page_reclaim_retry(retry_count);
+        if (!wait_for_page_reclaim_retry(ctx,
+                                         retry_count,
+                                         "page_lookup_reclaim_retry",
+                                         retry_start)) {
+            return TachyonConfig::NULL_OFFSET;
+        }
         retry_count += 1;
     }
 }
@@ -1401,6 +1772,23 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
                 errno = ECONNRESET;
                 return false;
             }
+
+            PressureAuthoritySnapshot authority_snapshot;
+            int authority_errno = 0;
+            if (shim_consume_read_miss_pressure_outcome(ctx.sb,
+                                                        &authority_snapshot,
+                                                        &authority_errno)) {
+                errno = authority_errno;
+                log_read_miss_pressure_authority_fail("queue_read_miss",
+                                                      handle,
+                                                      page,
+                                                      page_offset,
+                                                      meta_offset,
+                                                      authority_snapshot,
+                                                      authority_errno);
+                return false;
+            }
+
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
                 if (shim_wait_detect_connection_reset(handle, ctx, &shm_state, &current_session_id)) {
@@ -1444,6 +1832,22 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
                 return true;
             }
             errno = read_miss_errno;
+            return false;
+        }
+
+        PressureAuthoritySnapshot authority_snapshot;
+        int authority_errno = 0;
+        if (shim_consume_read_miss_pressure_outcome(ctx.sb,
+                                                    &authority_snapshot,
+                                                    &authority_errno)) {
+            errno = authority_errno;
+            log_read_miss_pressure_authority_fail("wait_page_ready",
+                                                  handle,
+                                                  page,
+                                                  page_offset,
+                                                  meta_offset,
+                                                  authority_snapshot,
+                                                  authority_errno);
             return false;
         }
 
@@ -1529,6 +1933,7 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         size_t offset_in_page = 0;
         uint32_t page_addr_offset = TachyonConfig::NULL_OFFSET;
         int allocation_retry_count = 0;
+        const auto allocation_retry_start = std::chrono::steady_clock::now();
         PerFileWriteGuard write_guard;
         while (true) {
             if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
@@ -1550,7 +1955,12 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
             if (!allocation_failed) {
                 break;
             }
-            wait_for_page_reclaim_retry(allocation_retry_count);
+            if (!wait_for_page_reclaim_retry(ctx,
+                                             allocation_retry_count,
+                                             "write_alloc_reclaim_retry",
+                                             allocation_retry_start)) {
+                return bytes_written > 0 ? static_cast<ssize_t>(bytes_written) : -1;
+            }
             allocation_retry_count += 1;
         }
 
@@ -1627,9 +2037,13 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         page_state = page->state.load(std::memory_order_acquire);
         if (page_state != PageState::READY) {
             if (page->state.compare_exchange_strong(page_state, PageState::READY, std::memory_order_acquire)) {
-                int retries = 0;
-                while (!ctx.sb->ring_buffer.push(ManifestEventType::PUBLISH_INTENT, page_addr_offset, meta_offset)) {
-                    if (++retries % 100 == 0) std::this_thread::yield();
+                if (!shim_push_ring_event_bounded(ctx,
+                                                  ManifestEventType::PUBLISH_INTENT,
+                                                  page_addr_offset,
+                                                  meta_offset,
+                                                  "publish_intent_retry")) {
+                    unpin_page_for_io(page);
+                    return bytes_written > 0 ? static_cast<ssize_t>(bytes_written) : -1;
                 }
             }
         }
@@ -1706,6 +2120,7 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
         size_t offset_in_page = 0;
         uint32_t page_addr = TachyonConfig::NULL_OFFSET;
         int allocation_retry_count = 0;
+        const auto allocation_retry_start = std::chrono::steady_clock::now();
         while (true) {
             bool allocation_failed = false;
             page_addr = try_get_page_for_cursor(
@@ -1722,7 +2137,15 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
             if (!allocation_failed) {
                 break;
             }
-            wait_for_page_reclaim_retry(allocation_retry_count);
+            if (!wait_for_page_reclaim_retry(ctx,
+                                             allocation_retry_count,
+                                             "read_alloc_reclaim_retry",
+                                             allocation_retry_start)) {
+                if (bytes_read > 0) {
+                    return bytes_read;
+                }
+                return -1;
+            }
             allocation_retry_count += 1;
             if (!acquire_per_file_read_guard(&lock_table, handle, meta_offset, &read_guard)) {
                 if (bytes_read > 0) {
@@ -1889,11 +2312,12 @@ static int shim_queue_sync_request_locked(TachyonHandle* handle,
     const uint32_t req_seq =
         handle->meta->sync_request_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
 
-    int retries = 0;
-    while (!ctx.sb->ring_buffer.push(event_type, meta_offset, req_seq)) {
-        if (++retries % 100 == 0) {
-            std::this_thread::yield();
-        }
+    if (!shim_push_ring_event_bounded(ctx,
+                                      event_type,
+                                      meta_offset,
+                                      req_seq,
+                                      "sync_request_retry")) {
+        return -1;
     }
 
     *out_req_seq = req_seq;

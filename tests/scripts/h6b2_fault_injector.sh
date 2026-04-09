@@ -106,7 +106,7 @@ preflight_runtime_netem() {
   FAULT_STAGE='runtime'
   FAULT_HINT='tc_netem_runtime_blackhole'
   NETEM_BEHAVIOR='blackhole'
-  FAULT_TARGET_ENDPOINT="${H6B2_FAULT_ENDPOINT:-${S3_ENDPOINT:-http://127.0.0.1:9000}}"
+  FAULT_TARGET_ENDPOINT="${H6B2_FAULT_ENDPOINT:-${S3_ENDPOINT:-http://127.0.0.1:4566}}"
   endpoint="${FAULT_TARGET_ENDPOINT}"
 
   if ! command -v tc >/dev/null 2>&1; then

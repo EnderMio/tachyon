@@ -967,7 +967,6 @@ for suite in "${SELECTED_SUITES[@]}"; do
         "${THESIS_RUNNER}"
         --run-id "${RUN_ID}"
         --output-dir "${thesis_output_dir}"
-        --output "${thesis_output_dir}/legacy_results.csv"
         --warmup-runs "${WARMUP_RUNS}"
         --repeat "${REPEAT}"
         "${CLEANUP_TARGETS_FLAG}"

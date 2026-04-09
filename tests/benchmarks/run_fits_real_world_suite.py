@@ -48,24 +48,6 @@ MIB_BYTES = 1024 * 1024
 DEFAULT_IMAGE_WIDTH = 16384
 DEFAULT_IMAGE_HEIGHT = 8192
 DEFAULT_FLUSH_INTERVAL_ROWS = 0
-LEGACY_LABEL_BY_BACKEND = {
-    "native_posix": "NativeDisk",
-    "shm_only": "Tachyon",
-    "tachyon": "Tachyon",
-}
-LEGACY_RESULT_RE = re.compile(
-    r"^\[FITS-Bench\]\[(?P<label>[^\]]+)\] "
-    r"image=(?P<image_mib>\d+(?:\.\d+)?) MiB, "
-    r"write=(?P<write_seconds>\d+(?:\.\d+)?) s, "
-    r"read\+transform=(?P<read_transform_seconds>\d+(?:\.\d+)?) s, "
-    r"total=(?P<elapsed_seconds>\d+(?:\.\d+)?) s, "
-    r"pipeline-throughput=(?P<throughput_mib_per_s>\d+(?:\.\d+)?) MiB/s, "
-    r"checksum=(?P<checksum>\d+)$"
-)
-LEGACY_SPEEDUP_RE = re.compile(
-    r"^\[FITS-Bench\] Relative speedup \(Native/Tachyon\): "
-    r"(?P<relative_speedup>\d+(?:\.\d+)?)x$"
-)
 WORKER_ARTIFACT_FIELD_NAMES = (
     "flush_trigger_reason",
     "object_putobject_calls",
@@ -698,7 +680,7 @@ def verify_tachyon_object_barrier(repo_root: pathlib.Path, target_path: str) -> 
     env["TACHYON_VERIFY_TMP"] = str(probe_path)
     env["TACHYON_VERIFY_RANGE_LAST"] = "4095"
     script = r'''source tachyon.env >/dev/null 2>&1 || exit 91
-endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
+endpoint="${S3_ENDPOINT:-http://127.0.0.1:4566}"
 bucket="${S3_BUCKET:-tachyon-data}"
 object_key="${TACHYON_VERIFY_OBJECT_KEY}"
 probe_tmp="${TACHYON_VERIFY_TMP}"
@@ -1168,14 +1150,6 @@ def row_to_csv(row: ResultRow) -> List[Any]:
     ]
 
 
-def maybe_write_legacy_csv(output_path: Optional[pathlib.Path], rows: List[ResultRow], canonical_csv: pathlib.Path) -> None:
-    if output_path is None:
-        return
-    if output_path.resolve() == canonical_csv.resolve():
-        return
-    write_csv(output_path, rows)
-
-
 def first_present_int(parsed: Dict[str, str], *keys: str) -> Optional[int]:
     for key in keys:
         value = parse_optional_int(parsed, key)
@@ -1230,41 +1204,6 @@ def parse_result_line_for_case(stdout: str, backend: str, workload: str) -> Opti
             return parsed
 
     return first_match
-
-
-def parse_legacy_speedup(stdout: str) -> Optional[float]:
-    for line in stdout.splitlines():
-        match = LEGACY_SPEEDUP_RE.match(line.strip())
-        if match:
-            return float(match.group("relative_speedup"))
-    return None
-
-
-def parse_legacy_stdout(stdout: str, backend: str, workload: str) -> Optional[Dict[str, str]]:
-    target_label = LEGACY_LABEL_BY_BACKEND[backend]
-    for line in stdout.splitlines():
-        match = LEGACY_RESULT_RE.match(line.strip())
-        if match is None or match.group("label") != target_label:
-            continue
-        parsed = {
-            "backend": backend,
-            "workload": workload,
-            "mode": workload,
-            "image_mib": match.group("image_mib"),
-            "write_seconds": match.group("write_seconds"),
-            "read_transform_seconds": match.group("read_transform_seconds"),
-            "elapsed_seconds": match.group("elapsed_seconds"),
-            "throughput_mib_per_s": match.group("throughput_mib_per_s"),
-            "checksum": match.group("checksum"),
-        }
-        image_bytes = int(round(float(match.group("image_mib")) * MIB_BYTES))
-        parsed["logical_write_bytes"] = str(image_bytes)
-        parsed["transfer_bytes"] = str(image_bytes * 3)
-        relative_speedup = parse_legacy_speedup(stdout)
-        if relative_speedup is not None and backend in ("tachyon", "shm_only"):
-            parsed["relative_speedup"] = f"{relative_speedup:.6f}"
-        return parsed
-    return None
 
 
 def bench_command(
@@ -1514,7 +1453,6 @@ def write_manifest(
             "output_dir": str(artifacts.output_dir),
             "result_csv": str(artifacts.result_csv),
             "aggregate_summary_path": str(artifacts.aggregate_summary_path),
-            "legacy_output_csv": None if artifacts.legacy_output_csv is None else str(artifacts.legacy_output_csv),
             "manifest_path": str(path),
             "decision_path": str(artifacts.decision_path),
             "env_summary_path": str(artifacts.env_summary_path),
@@ -1540,7 +1478,6 @@ def write_manifest(
             "planned_sample_count": len(planned_cases(backends, workloads, artifacts.run_id, args.target_root)) * (args.warmup_runs + args.repeat),
             "result_parser_contract": {
                 "preferred": "RESULT key=value ...",
-                "fallback": "legacy FITS-Bench stdout parser",
             },
             "total_cases": len(rows),
             "failed_cases": sum(1 for row in rows if row.status == "failed"),
@@ -1663,10 +1600,6 @@ def run_single(
             parsed = parse_result_line_for_case(proc.stdout, backend, workload)
             if parsed is not None:
                 result_parser = "result_line"
-            else:
-                parsed = parse_legacy_stdout(proc.stdout, backend, workload)
-                if parsed is not None:
-                    result_parser = "legacy_stdout"
 
             if proc.returncode != 0:
                 row = failed_row(
@@ -1688,7 +1621,7 @@ def run_single(
                     backend,
                     workload,
                     paths,
-                    f"missing RESULT line and legacy FITS-Bench line; stdout={proc.stdout[-400:]}",
+                    f"missing RESULT line; stdout={proc.stdout[-400:]}",
                     width=width,
                     height=height,
                     flush_interval_rows=flush_interval_rows,
@@ -1940,10 +1873,6 @@ def parse_args() -> argparse.Namespace:
         help=f"Flush every N written rows. Defaults to {DEFAULT_FLUSH_INTERVAL_ROWS}.",
     )
     parser.add_argument(
-        "--output",
-        help="Optional legacy CSV copy path in addition to <output-dir>/results.csv.",
-    )
-    parser.add_argument(
         "--output-dir",
         help="Explicit run artifact directory. Defaults to tests/benchmarks/runs/<run_id>.",
     )
@@ -2153,7 +2082,6 @@ def main() -> int:
     finally:
         ended_at = utc_iso()
         write_csv(artifacts.result_csv, rows)
-        maybe_write_legacy_csv(artifacts.legacy_output_csv, rows, artifacts.result_csv)
         aggregate_summary = build_aggregate_summary_payload(
             suite_name="fits_real_world_suite",
             run_id=artifacts.run_id,
@@ -2208,8 +2136,6 @@ def main() -> int:
 
     print(f"Results written to: {artifacts.result_csv}")
     print(f"Aggregate summary written to: {artifacts.aggregate_summary_path}")
-    if artifacts.legacy_output_csv is not None and artifacts.legacy_output_csv != artifacts.result_csv:
-        print(f"Legacy CSV copy written to: {artifacts.legacy_output_csv}")
     print(f"Manifest written to: {artifacts.manifest_path}")
     print(f"Decision written to: {artifacts.decision_path}")
     for line in format_aggregate_summary_lines(

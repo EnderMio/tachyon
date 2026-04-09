@@ -6,7 +6,33 @@
 enable_testing()
 include(GoogleTest)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(CFITSIO REQUIRED IMPORTED_TARGET cfitsio)
+
+set(TACHYON_LOCAL_CFITSIO_PREFIX "${CMAKE_SOURCE_DIR}/.deps/cfitsio-install")
+set(TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR "")
+
+if(EXISTS "${TACHYON_LOCAL_CFITSIO_PREFIX}/lib/pkgconfig/cfitsio.pc")
+    set(TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR "${TACHYON_LOCAL_CFITSIO_PREFIX}/lib/pkgconfig")
+elseif(EXISTS "${TACHYON_LOCAL_CFITSIO_PREFIX}/lib64/pkgconfig/cfitsio.pc")
+    set(TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR "${TACHYON_LOCAL_CFITSIO_PREFIX}/lib64/pkgconfig")
+endif()
+
+if(TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR)
+    if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
+        set(ENV{PKG_CONFIG_PATH}
+            "${TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR}:$ENV{PKG_CONFIG_PATH}")
+    else()
+        set(ENV{PKG_CONFIG_PATH} "${TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR}")
+    endif()
+endif()
+
+pkg_check_modules(CFITSIO QUIET IMPORTED_TARGET cfitsio)
+set(TACHYON_HAVE_CFITSIO ${CFITSIO_FOUND})
+
+if(TACHYON_HAVE_CFITSIO)
+    message(STATUS "CFITSIO found; enabling CFITSIO integration targets")
+else()
+    message(WARNING "CFITSIO not found; skipping CFITSIO integration targets (demo_cfitsio, fits_real_world_bench)")
+endif()
 
 # =========================================================
 # 1. 标准单元测试 (Unit Tests - 使用 GoogleTest)
@@ -66,6 +92,8 @@ tachyon_add_standalone_test(test_manifest_layout internal/test_manifest_layout.c
 # 分配器逻辑验证
 tachyon_add_standalone_test(test_alloc internal/test_alloc.cpp)
 
+tachyon_add_standalone_test(test_config_s3_endpoint_guard internal/test_config_s3_endpoint_guard.cpp)
+
 # 并发压力测试
 tachyon_add_standalone_test(test_concurrency internal/test_concurrency.cpp)
 
@@ -108,6 +136,43 @@ target_link_libraries(test_active_mpu_policy PRIVATE
 )
 target_include_directories(test_active_mpu_policy PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_active_mpu_policy COMMAND test_active_mpu_policy)
+
+tachyon_add_standalone_test(test_pressure_authority_state_machine internal/test_pressure_authority_state_machine.cpp)
+
+add_executable(test_pressure_reclaim_ledger
+    internal/test_pressure_reclaim_ledger.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/active_mpu_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+)
+target_link_libraries(test_pressure_reclaim_ledger PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_pressure_reclaim_ledger PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_pressure_reclaim_ledger COMMAND test_pressure_reclaim_ledger)
+
+add_executable(test_pressure_authority_integration
+    internal/test_pressure_authority_integration.cpp
+)
+target_link_libraries(test_pressure_authority_integration PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+    tachyon_shim
+)
+target_include_directories(test_pressure_authority_integration PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_pressure_authority_integration COMMAND test_pressure_authority_integration)
+
+add_executable(test_shim_pressure_outcome
+    internal/test_shim_pressure_outcome.cpp
+)
+target_link_libraries(test_shim_pressure_outcome PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+    tachyon_shim
+)
+target_include_directories(test_shim_pressure_outcome PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_shim_pressure_outcome COMMAND test_shim_pressure_outcome)
 
 add_executable(test_immutable_extent_staging
     internal/test_immutable_extent_staging.cpp
@@ -157,21 +222,29 @@ endif()
 tachyon_add_standalone_test(demo_main integration/demo_main.cpp)
 tachyon_add_standalone_test(demo_main_large integration/demo_main_large.cpp)
 tachyon_add_standalone_test(demo_large_file integration/demo_large_file.cpp)
-add_executable(demo_cfitsio integration/demo_cfitsio.cpp)
-target_link_libraries(demo_cfitsio PRIVATE
-    tachyon_core
-    ${CMAKE_DL_LIBS}
-    PkgConfig::CFITSIO
-)
-target_include_directories(demo_cfitsio PRIVATE ${CMAKE_SOURCE_DIR}/src)
-add_test(NAME demo_cfitsio COMMAND demo_cfitsio)
-add_executable(fits_real_world_bench benchmarks/fits_real_world_bench.cpp)
-target_link_libraries(fits_real_world_bench PRIVATE
-    tachyon_core
-    ${CMAKE_DL_LIBS}
-    PkgConfig::CFITSIO
-)
-target_include_directories(fits_real_world_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(TACHYON_HAVE_CFITSIO)
+    add_executable(demo_cfitsio integration/demo_cfitsio.cpp)
+    target_link_libraries(demo_cfitsio PRIVATE
+        tachyon_core
+        ${CMAKE_DL_LIBS}
+        PkgConfig::CFITSIO
+    )
+    target_include_directories(demo_cfitsio PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    add_test(
+        NAME demo_cfitsio
+        COMMAND demo_cfitsio
+            --path "${CMAKE_CURRENT_BINARY_DIR}/demo_cfitsio_ctest.fits"
+            --post-close-sleep-ms 0
+    )
+
+    add_executable(fits_real_world_bench benchmarks/fits_real_world_bench.cpp)
+    target_link_libraries(fits_real_world_bench PRIVATE
+        tachyon_core
+        ${CMAKE_DL_LIBS}
+        PkgConfig::CFITSIO
+    )
+    target_include_directories(fits_real_world_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
+endif()
 tachyon_add_standalone_test(demo_read_simple integration/demo_read_simple.cpp)
 tachyon_add_standalone_test(demo_write_simple integration/demo_write_simple.cpp)
 tachyon_add_standalone_test(demo_crash integration/demo_crash.cpp)
@@ -187,7 +260,7 @@ tachyon_add_standalone_test(bench_throughput benchmarks/bench_throughput.cpp)
 tachyon_add_standalone_test(bench_overflow benchmarks/bench_overflow.cpp)
 
 add_executable(raw_s3_bench benchmarks/raw_s3_bench.cpp)
-target_link_libraries(raw_s3_bench PRIVATE aws-cpp-sdk-s3 ${CMAKE_DL_LIBS} zstd)
+target_link_libraries(raw_s3_bench PRIVATE aws-cpp-sdk-s3 aws-cpp-sdk-core ${CMAKE_DL_LIBS} zstd)
 if(UNIX AND NOT APPLE)
     target_link_options(raw_s3_bench PRIVATE -Wl,--no-as-needed)
 endif()
