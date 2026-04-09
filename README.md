@@ -26,7 +26,7 @@ Tachyon is a user-space storage gateway designed to accelerate legacy scientific
 - **Asynchronous Persistence**:
   - Decouples compute latency from object-store latency.
   - Uses an SPSC lock-free ring buffer to hand off persistence work to a background worker.
-- **S3 Native**: Built-in support for AWS S3 and MinIO through AWS SDK for C++.
+- **S3 Native**: Built-in support for AWS S3 and local path-style S3 backends through AWS SDK for C++.
 - **Sparse File Support**: Handles large FITS files with non-contiguous writes through a virtual page table.
 
 ## Architecture
@@ -46,7 +46,7 @@ graph TD
         RingBuffer -->|Pop| Worker["Async S3 Worker"]
     end
 
-    Worker -->|PutObject| S3["Object Storage\n(AWS S3 / MinIO)"]
+    Worker -->|PutObject| S3["Object Storage\n(AWS S3 / LocalStack S3)"]
 ```
 
 ## Build & Install
@@ -76,10 +76,10 @@ You don't need to rebuild the target application. Preload the library and provid
 ### 1. Configuration
 
 ```bash
-export TACHYON_S3_ENDPOINT="http://127.0.0.1:9000"
-export TACHYON_S3_BUCKET="my-science-data"
-export TACHYON_ACCESS_KEY="minioadmin"
-export TACHYON_SECRET_KEY="minioadmin"
+export S3_ENDPOINT="http://127.0.0.1:4566"
+export S3_BUCKET="my-science-data"
+export S3_ACCESS_KEY="test"
+export S3_SECRET_KEY="test"
 ```
 
 ### 2. Run Your Application

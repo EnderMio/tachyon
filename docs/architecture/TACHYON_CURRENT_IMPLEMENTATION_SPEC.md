@@ -19,7 +19,7 @@ flowchart LR
     Shim -->|intercepted path| Shm[POSIX shared memory data plane]
     Shim -->|non-intercept path| Host[host libc / kernel VFS]
     Shm --> Worker[tachyon_worker]
-    Worker --> S3[(S3 / MinIO)]
+    Worker --> S3[(S3-compatible object store)]
     Recover[tachyon_recover] --> Shm
     Recover --> S3
     CTest[ctest + scripts + benchmarks + formal checker] --> Shim
@@ -83,6 +83,10 @@ flowchart LR
 - `resolve_read_segments_for_visible_manifest(...)` 负责把逻辑读请求切分为 manifest extent 段和可选 `PERSISTED_BASE` 段。若 visible head 没有覆盖完整区间且 `persisted_base_visible=false`，读取必须 fail-fast，而不是回落到旧的 dual-truth 推断。
 - `BackendBudgetLedger` 是 worker-native 的容量 authority。它显式跟踪 `staged`、`visible`、`retired`、`orphan` 四类字节，并在 publish 前后执行 admission、commit、abort 与 reclaim。
 - replay-safe GC 通过 durable retired-orphan 队列和 reader pin accounting 推进。reader pin 只阻止仍被旧 generation 引用的 extent 提前回收，不改变哪一代对前台可见。
+- LT2 当前还把 `PressureAuthorityState` 作为独立于 manifest-visible truth 的 control-plane authority。它只回答 `THROTTLED` episode 如何收敛，字段由 worker 单写，记录 owner、lease deadline、terminal outcome、`original_failure_*` provenance 和当前 episode id；shim 只消费，不写 terminal state。
+- 这里要显式区分两类 authority。manifest-visible authority 回答“什么内容对 reader 可见”，pressure authority 回答“当前 `THROTTLED` 是否还能通过 `RECLAIM` 或 `FINALIZE` 走向有界 terminal outcome”。前者决定读可见性，后者决定压力下的进展与失败分类。
+- `reclaimability` 也与 visibility 分离。worker 会跟踪 reader-visible extents、active MPU non-visible extents、reclaimable uploaded-clean residency 和 reclaim-blocked residency，但这些字段都不能反向成为 `ManifestVisibleHead` 的第二真相源。
+- active MPU parts 在 `CompleteMultipartUpload` 之前仍然不是 reader-visible object state。pressure rescue 可以利用 reclaimability metadata 判断页或 extent 是否可回收、是否必须 finalize、或是否只能显式失败，但不能把 active MPU 中间态提前暴露给读路径。
 
 ### 4.4 `tachyon_recover` 与工具面
 
@@ -151,7 +155,7 @@ flowchart LR
     I --> J[stage immutable extents + publish manifest generation]
     J --> K[PutObject or Multipart Upload]
     K --> L[update ack seq or generation / CRC publish / budget ledger]
-    L --> M[(S3 / MinIO)]
+    L --> M[(S3-compatible object store)]
 ```
 
 主约束如下。
@@ -207,7 +211,7 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     Runtime[Runtime surfaces] --> SHM[shared memory metadata]
-    Runtime --> S3[(S3 / MinIO)]
+    Runtime --> S3[(S3-compatible object store)]
     Recover[tachyon_recover] --> SHM
     Recover --> S3
 
@@ -286,7 +290,9 @@ flowchart TD
 
 - 当前主骨架是单个共享内存池、单消费者 ring buffer 和单个 `tachyon_worker` 进程模型。
 - 背压在当前实现里主要承担观测和门状态表达角色，覆盖面聚焦于受控等待与唤醒契约。
-- 当前 LT2 复杂度主要集中在 manifest publish、read-miss rehydration、budget admission 与 replay-safe GC 的交界处，但 authority 已经统一收敛到 manifest generation，不再存在 shipped dual-truth 模型。
+- 前一轮 authoritative-overlay redesign 已经解决 authority correctness，做法是把 reader-visible truth 收敛到 manifest generation，并清退 shipped dual-truth visibility 模型。
+- 这条 recurrence path 之所以仍能出现，根因不是 authority correctness 回退，而是 pressure-liveness closure 缺口。`THROTTLED` 可以由 transport/backpressure 观测到，但旧模型没有单一 owner 对 episode 的 terminal outcome 负责，结果是 shim wait timeout 会退化成事实上的终态仲裁。
+- 当前 LT2 复杂度主要集中在 manifest publish、read-miss rehydration、budget admission 与 replay-safe GC 的交界处。新的 closure layer 是 worker-owned pressure authority + reclaimability-vs-visibility separation + wrapper failure preservation，它补的是压力控制面收敛，不是再次改写 visible truth。
 - 恢复工具建立在 Linux 进程可见性和对象存储对比之上，作用域限定在当前节点的恢复与收敛。
 
 ### 10.2 作用域限定
@@ -317,13 +323,14 @@ flowchart TD
 - `matrix_summary.tsv`：看失败是否只集中在 `>SHM+read50_write50`，以及 `read_miss_max`、`range_get_requests_max`、`queue_depth_peak_max`、`mechanism_last_gate_state` 等聚合指标。
 - `runs/*/round_1_single_session_bench.log`：看 app 侧失败形态，是 `verify`、`read errno=110`、还是 `wait_page_ready timeout`。
 - `runs/*/single_session_worker.log`：看 worker 是否已经完成 `dispatcher_pop -> pool_dequeue -> get_done -> ready`，以及 pressure/finalize 是否持续推进。
-- `shim_wait_config.env`、Seaweed cleanup / runtime guard 报告：用于先排除 timeout 配置漂移、容量守卫与环境阻塞。
+- `shim_wait_config.env`、backend cleanup / runtime guard 报告：用于先排除 timeout 配置漂移、容量守卫与环境阻塞。
 
 ### 11.3 先做哪种故障分型
 
 - 若 bench 日志是 `phase=steady_state_failed stage=verify` 且出现 `mixed_read_data_mismatch`，优先怀疑 manifest visible head 与 read segment 解析不一致、retired extent 过早回收、或 `persisted_base_visible` 判定漂移。
 - 若 bench 日志是 `phase=steady_state_failed stage=read errno=110` 或 `event=timeout phase=wait_page_ready`，优先看 `READ_MISS` 事件是否被 worker 持续消费、页是否卡在 `FETCHING`、以及 queue/backpressure 指标是否显示 liveness 退化。
 - 若 worker 反复进入 `THROTTLED`、publish 被 `backend budget exhausted` 拒绝或 GC 长期不前进，优先看 budget ledger totals、retired/orphan pending 队列和 reader pin accounting 是否卡住回收。
+- 若 worker 反复进入 `THROTTLED`，还要检查 pressure authority 是否给出有界 terminal outcome。合法终态只有 `OPEN` 或 `EXPLICIT_FAIL`，shim 本地 wait timeout 不再是首要终态解释。
 - 若 `status.env` / `decision.out` 直接落到 `BLOCKED_ENV`，先停在 preflight/guard 层，不要直接往 worker 正确性里钻。
 
 ### 11.4 最小定位顺序
@@ -337,8 +344,18 @@ flowchart TD
 ### 11.5 当前最小判断框架
 
 - LT2 当前不是“谁是 authority”不清的问题，当前 authority 已统一为 manifest generation；剩余验证重点是 publish、rehydration、budget、GC 四者在异常与压力下是否继续保持单调一致。
+- 更具体地说，reader-visible authority 已闭合，但 pressure authority 现在是另一条必须单独验收的 runtime 契约。需要同时验证 reclaimability 不会污染 visibility，且每个 `THROTTLED` episode 都会在 worker control plane 下走到 bounded terminal outcome。
 - 当前最值得优先验证的 seam 是 `manifest publish / read-miss rehydration / backend budget GC` 三者的交界。
 - 在缺少明确证据前，不应把 LT2 失败直接归因到 allocator、通用 backpressure 基础设施或非 LT2 子系统。
+
+### 11.6 Pressure-liveness 验收命令
+
+- 针对 pressure authority closure 的 focused validation，当前计划固定使用以下命令：
+- `ctest --test-dir build --output-on-failure -R 'test_pressure_authority_state_machine|test_pressure_reclaim_ledger|test_pressure_authority_integration|test_shim_pressure_outcome|test_active_mpu_policy|test_overlay_read_visibility|test_adaptive_eviction_throttled_clean_reclaim|test_layout|test_manifest_journal_recovery'`
+- `python3 tests/scripts/test_run_lt2_w5_longtest.py`
+- `python3 tests/scripts/test_run_lt2_w5_capacity_guard.py`
+- `bash tests/scripts/run_lt2_historical_gate.sh --output-dir ".tachyon-validation/longtests/lt2_pressure_authority_gate" --run-id-prefix "lt2_pressure_authority_gate" --repeat 1 --profile-target-sec 300`
+- `python3 tests/scripts/run_lt2_w5_longtest.py --output-dir ".tachyon-validation/longtests/lt2_gt_shm_pressure_authority_smoke" --run-id "lt2_gt_shm_pressure_authority_smoke" --profile-scope gt_shm --profile-target-sec 300 --mixed-read-pcts 50 --gt-shm-ratio-pct 150 --bp-wait-timeout-ms 30000`
 
 ## 12. 与图示文档的关系
 

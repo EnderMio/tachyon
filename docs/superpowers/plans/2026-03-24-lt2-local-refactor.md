@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED: Use superpowers:subagent-driven-development (if subagents available) or superpowers:executing-plans to implement this plan. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Refactor the LT2 active-MPU reclaim / read-miss visibility / pressure-finalize contract into a small, testable worker boundary without changing shim semantics, Seaweed guard behavior, or unrelated subsystems.
+**Goal:** Refactor the LT2 active-MPU reclaim / read-miss visibility / pressure-finalize contract into a small, testable worker boundary without changing shim semantics, runtime/backend guard behavior, or unrelated subsystems.
 
 **Architecture:** Keep the change local to `src/worker/`. First freeze a baseline using the current guarded LT2 runner and historical gate. Then extract the policy seam now buried inside `s3_worker.cpp` into a dedicated helper with standalone internal tests that model the contract directly. Finally reconnect the worker to the new seam and verify that both the direct LT2 smoke path and the historical wrapper still pass unchanged.
 
@@ -46,7 +46,6 @@ Expected: the current worker and adjacent internal regression targets build clea
 Use this command shape unchanged during verification:
 
 ```bash
-export LONGTEST_SEAWEED_GUARD_DISABLE=0 LONGTEST_SEAWEED_PRUNE_EMPTY_VOLUMES=1
 python3 tests/scripts/run_lt2_w5_longtest.py \
   --output-dir ".tachyon-validation/longtests/lt2_local_refactor_smoke" \
   --run-id "lt2_local_refactor_smoke" \
@@ -161,7 +160,7 @@ Rules to encode:
 - active MPU + overlapping uploaded part ⇒ page is not runtime-evictable until visible through base object
 - pressure finalize escape hatch is allowed only when `gate_throttled=true` and either pending MPU work exists or the narrow residual-pin case is satisfied
 
-Expected: the core LT2 contract becomes explicit and independently testable without touching shim or Seaweed guard code.
+Expected: the core LT2 contract becomes explicit and independently testable without touching shim or runtime/backend guard code.
 
 - [ ] **Step 5: Run the new internal test and make it pass**
 
@@ -224,7 +223,7 @@ Run exactly the baseline command from Task 1 Step 3.
 Expected:
 - runner exits `0`
 - `summary.json` reports `decision=PASS` or the same success semantics as the pre-refactor baseline
-- Seaweed pre/post cleanup status is `ok`
+- backend pre/post cleanup status is `ok`
 
 - [ ] **Step 2: Run the single-repeat historical gate after the refactor**
 
@@ -240,7 +239,7 @@ Expected:
 Run:
 
 ```bash
-rg -n "decision|seaweed_pre_cleanup_status|seaweed_post_cleanup_status|shim_wait_timeout_warning" \
+rg -n "decision|backend_pre_cleanup_status|backend_post_cleanup_status|shim_wait_timeout_warning" \
   ".tachyon-validation/longtests/lt2_local_refactor_smoke" \
   ".tachyon-validation/longtests/lt2_local_refactor_gate"
 ```
@@ -267,7 +266,7 @@ Expected: the local refactor stays behavior-preserving and bounded.
 Required exit criteria:
 - `test_active_mpu_policy` passes
 - adjacent internal regressions pass
-- direct LT2 smoke remains green under Seaweed guard
+- direct LT2 smoke remains green under runtime/backend guard
 - historical gate remains green
 - no new shim timeout failure shape appears in artifacts
 

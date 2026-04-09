@@ -91,7 +91,7 @@ Expected: three comparable `gt_shm` calibration runs under the fixed 30-minute b
 For each Phase 0 run, inspect the wrapper outputs and confirm:
 
 ```bash
-rg -n "seaweed_guard_status|seaweed_pre_cleanup_status|seaweed_post_cleanup_status|run_id|profile_scope" \
+rg -n "backend_guard_status|backend_pre_cleanup_status|backend_post_cleanup_status|run_id|profile_scope" \
   ".tachyon-validation/experiments/lt2_gt_shm_ab/phase0/a_run_1"
 ```
 
@@ -282,7 +282,7 @@ Expected: the trace exists, while `part_size`, request semantics, and retry poli
 Inspect:
 
 ```bash
-rg -n "seaweed_guard_status|seaweed_pre_cleanup_status|seaweed_post_cleanup_status|run_id" \
+rg -n "backend_guard_status|backend_pre_cleanup_status|backend_post_cleanup_status|run_id" \
   ".tachyon-validation/experiments/lt2_gt_shm_ab/smoke_a"
 ```
 
@@ -338,7 +338,7 @@ Expected: exactly `3` B-arm runs with the same workload and runner settings.
 For all six runs, inspect:
 
 ```bash
-rg -n "seaweed_guard_status|seaweed_pre_cleanup_status|seaweed_post_cleanup_status|run_id|profile_scope" \
+rg -n "backend_guard_status|backend_pre_cleanup_status|backend_post_cleanup_status|run_id|profile_scope" \
   ".tachyon-validation/experiments/lt2_gt_shm_ab/arm_a" \
   ".tachyon-validation/experiments/lt2_gt_shm_ab/arm_b"
 ```

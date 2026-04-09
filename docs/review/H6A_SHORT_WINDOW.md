@@ -30,7 +30,7 @@
 - 构建结果: 成功（`/tmp/h6a_build.out`）
 - 最小回归脚本返回码: 5/5 成功（全部 rc=0）
 - 关键 PASS marker:
-  - `READ_MISS rollback validation: PASS`
+  - `[ReadMiss-Rollback] PASS`
   - `__STRESS_PASS=10`, `__STRESS_FAIL=0`
   - `[Recovery-Auto] PASS`
   - `[CRC32-Guard] PASS`

@@ -863,7 +863,7 @@ Artifacts:
 
 - `.tachyon-validation/longtests/lt2_bg_defer_120s_r1/status.env`
 - `.tachyon-validation/longtests/lt2_bg_defer_120s_r1/report.md`
-- `.tachyon-validation/longtests/lt2_bg_defer_120s_r1/seaweed_s3_cleanup_pre.json`
+- `.tachyon-validation/longtests/lt2_bg_defer_120s_r1/backend_s3_cleanup_pre.json`
 
 Observed:
 
@@ -877,7 +877,7 @@ Observed:
 Interpretation:
 
 - This result says nothing about whether the background-flush deferral patch helps LT2.
-- The current environment cannot currently reach the configured Seaweed/S3 endpoint, so any LT2 result here would be an environment false negative.
+- The current environment cannot currently reach the configured S3-compatible endpoint, so any LT2 result here would be an environment false negative.
 - Do not attribute `lt2_bg_defer_120s_r1` to LT2 logic; it is purely `BLOCKED_ENV`.
 3. Which resident pages at `used_pages=216` are actually blocking forward progress after part-aware eviction is in place?
 4. Can shim backpressure be released earlier when worker proves reclaimable uploaded-clean capacity exists?
