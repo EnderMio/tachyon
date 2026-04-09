@@ -53,6 +53,7 @@ docs/slides
 .worktrees/
 .sisyphus/
 .tachyon-validation/
+.deps/
 
 .DS_Store
 
