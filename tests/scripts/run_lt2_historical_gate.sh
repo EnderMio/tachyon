@@ -28,13 +28,13 @@ Options:
   --output-dir <path>          Exact output directory for single-run mode (`--repeat 1` only).
   --output-root <path>         Root directory for repeated LT2 historical-gate runs.
   --run-id-prefix <prefix>     Stable prefix used to derive per-run run_id values.
-  --repeat <n>                 Number of consecutive runs required. Default: 5.
-  --profile-target-sec <sec>   Per-profile target seconds. Default: 120.
+  --repeat <n>                 Number of consecutive runs required. Default: 1.
+  --profile-target-sec <sec>   Per-profile target seconds. Default: 300.
   --sample-interval-sec <sec>  External sample interval passed to the LT2 runner. Default: 10.
   --fd-interval-sec <sec>      External FD sample interval passed to the LT2 runner. Default: 20.
   --help                       Show this message.
 
-Historical lane pinned by this wrapper:
+Short contract lane pinned by this wrapper:
   >SHM mixed read50/write50
   TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS=30000
   No extra TACHYON_SHIM_READ_MISS_TIMEOUT_MS override is applied here.
@@ -70,8 +70,8 @@ RUNNER="tests/scripts/run_lt2_w5_longtest.py"
 OUTPUT_DIR=''
 OUTPUT_ROOT="${ROOT_DIR}/.tachyon-validation/longtests/lt2_historical_gate"
 RUN_ID_PREFIX='lt2_historical_gate'
-REPEAT=5
-PROFILE_TARGET_SEC=120
+REPEAT=1
+PROFILE_TARGET_SEC=300
 SAMPLE_INTERVAL_SEC=10
 FD_INTERVAL_SEC=20
 

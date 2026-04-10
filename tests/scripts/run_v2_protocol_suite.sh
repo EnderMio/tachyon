@@ -1189,11 +1189,12 @@ for suite in "${SELECTED_SUITES[@]}"; do
         --output-dir "${lt2_gate_output_dir}"
         --run-id-prefix "${RUN_ID}"
         --repeat 1
+        --profile-target-sec 300
       )
       if (( DRY_RUN == 1 )); then
         run_invocation \
           'lt2_gate' \
-          'lt2_governance' \
+          'lt2_contract_gate' \
           'suite' \
           '0' \
           '0' \
@@ -1210,7 +1211,7 @@ for suite in "${SELECTED_SUITES[@]}"; do
       else
         run_invocation \
           'lt2_gate' \
-          'lt2_governance' \
+          'lt2_contract_gate' \
           'suite' \
           '0' \
           '0' \

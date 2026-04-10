@@ -275,6 +275,55 @@ class LT2PressureLivenessTest(unittest.TestCase):
         self.assertEqual(observed, 0)
 
 
+class LT2ProfileAggregationContractTest(unittest.TestCase):
+    def test_observed_profile_count_ignores_latest_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            matrix_root = pathlib.Path(tmp_dir)
+            runs_root = matrix_root / 'runs'
+            run_dir = runs_root / 'lt2_acceptance_live_r1_gt_shm_read50_write50'
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (runs_root / 'latest').symlink_to(run_dir, target_is_directory=True)
+
+            observed = run_lt2_w5_longtest.observed_profile_count(
+                matrix_root=matrix_root,
+                profile_rows=[],
+                profile_rows_input=[],
+            )
+
+        self.assertEqual(observed, 1)
+
+    def test_profile_ready_rejects_conflicting_bench_failure_provenance(self) -> None:
+        row = {
+            'profile': '>SHM+read50_write50',
+            'ws_scope': '>SHM',
+            'run_rc': 0,
+            'recommendation': 'COMPLETED',
+            'decision_present': '1',
+            'decision_evidence_status': 'COMPLETE',
+            'decision_evidence_missing_items': 'NONE',
+            'mechanism_sample_count': '7',
+            'bench_correctness_summary': (
+                'status=insufficient_evidence;read_verify_ok_total=0;'
+                'read_verify_samples_total=0;read_verify_mismatches_total=0'
+            ),
+            'mechanism_consistency_summary': 'ok',
+            'original_failure_class': 'CASE_FAIL',
+            'original_failure_stage': 'single_session_bench',
+            'original_failure_signature': 'class=CASE_FAIL;stage=single_session_bench;rc=124;source=/tmp/bench.log',
+            'original_failure_rc': '124',
+            'original_failure_source': '/tmp/bench.log',
+            'original_failure_reason': 'timeout',
+        }
+
+        self.assertTrue(run_lt2_w5_longtest.has_conflicting_bench_failure_provenance(row))
+        self.assertFalse(run_lt2_w5_longtest.recommendation_ready(row))
+        self.assertFalse(run_lt2_w5_longtest.profile_ready(row))
+
+        conflicts = run_lt2_w5_longtest.list_concrete_bench_failure_profiles([row])
+
+        self.assertEqual(conflicts, ['>SHM+read50_write50:single_session_bench_case_fail(rc=124)'])
+
+
 class LT2RuntimeGuardContractTest(unittest.TestCase):
     def test_backend_guard_disabled_does_not_block_run(self) -> None:
         self.assertFalse(

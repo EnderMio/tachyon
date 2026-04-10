@@ -2843,7 +2843,14 @@ def observed_profile_count(
     observed = max(len(profile_rows), len(profile_rows_input))
     runs_root = matrix_root / 'runs'
     try:
-        run_dirs = sum(1 for child in runs_root.iterdir() if child.is_dir())
+        # `runs/latest` is a convenience symlink to the newest real run dir.
+        # Count only materialized directories so summary/profile_count matches
+        # the executed profile set instead of counting the alias twice.
+        run_dirs = sum(
+            1
+            for child in runs_root.iterdir()
+            if child.is_dir() and not child.is_symlink()
+        )
     except OSError:
         run_dirs = 0
     return max(observed, run_dirs)
