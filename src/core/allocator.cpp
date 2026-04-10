@@ -83,6 +83,7 @@ void format_shared_memory(void* base_ptr) {
     sb->backpressure_low_watermark_pages.store(sb->total_pages, std::memory_order_relaxed);
     sb->backpressure_gate_state.store(BackpressureGateState::DISABLED, std::memory_order_relaxed);
     sb->backpressure_wakeup_seq.store(0, std::memory_order_relaxed);
+    initialize_pressure_authority_state(&sb->pressure_authority);
     sb->owner_pid.store(0, std::memory_order_relaxed);
     sb->owner_metadata_reserved = 0;
     sb->owner_start_time_ticks.store(0, std::memory_order_relaxed);
@@ -120,6 +121,8 @@ void format_shared_memory(void* base_ptr) {
         metas[i].sync_request_seq.store(0, std::memory_order_relaxed);
         metas[i].sync_ack_seq.store(0, std::memory_order_relaxed);
         metas[i].sync_ack_errno.store(0, std::memory_order_relaxed);
+        metas[i].sync_requested_generation.store(0, std::memory_order_relaxed);
+        metas[i].sync_acked_generation.store(0, std::memory_order_relaxed);
         reset_file_crc32_metadata(&metas[i]);
         std::memset(metas[i].filename, 0, sizeof(metas[i].filename));
     }

@@ -871,7 +871,7 @@ bool trigger_recovery(SuperBlock* sb, FileMeta* metas, uint32_t target_id) {
 
     const size_t meta_offset = sb->meta_area_offset + (target_id * sizeof(FileMeta));
     int retries = 0;
-    while (!sb->ring_buffer.push(EventType::FILE_CLOSE, static_cast<uint32_t>(meta_offset))) {
+    while (!sb->ring_buffer.push(ManifestEventType::PUBLISH_RESULT, static_cast<uint32_t>(meta_offset))) {
         if (++retries > 100) {
             std::cerr << "Error: Ring Buffer Full! Is the Worker running?" << std::endl;
             return false;
@@ -939,6 +939,21 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
               << " gate_state_code=" << static_cast<uint32_t>(pool_stats.backpressure.gate_state)
               << " no_op="
               << (pool_stats.backpressure.gate_state == BackpressureGateState::DISABLED ? 1 : 0)
+              << std::endl;
+    const PressureAuthoritySnapshot pressure_authority = read_pressure_authority_snapshot(sb);
+    std::cout << "[Stats][PressureAuthority] owner="
+              << pressure_authority_owner_to_cstr(pressure_authority.owner)
+              << " phase=" << pressure_authority_phase_to_cstr(pressure_authority.phase)
+              << " terminal_outcome="
+              << pressure_authority_terminal_outcome_to_cstr(
+                     pressure_authority.terminal_outcome)
+              << " episode_id=" << pressure_authority.episode_id
+              << " lease_deadline_ns=" << pressure_authority.lease_deadline_ns
+              << " terminal_errno=" << pressure_authority.terminal_errno
+              << " original_failure_errno=" << pressure_authority.original_failure_errno
+              << " original_failure_class=" << pressure_authority.original_failure_class
+              << " original_failure_signature="
+              << pressure_authority.original_failure_signature
               << std::endl;
     std::cout << "[Stats][Owner] pid=" << owner.pid
               << " status=" << shared_memory_owner_status_to_cstr(owner_status)

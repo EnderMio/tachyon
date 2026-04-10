@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from longtest_common import (
     append_jsonl,
+    build_repo_runtime_env,
     default_run_id,
     ensure_dir,
     json_dumps,
@@ -31,7 +32,7 @@ from longtest_common import (
     process_alive,
     resolve_path,
     run_capture,
-    run_longtest_s3_capacity_guard,
+    run_longtest_backend_s3_cleanup,
     sample_pid_fd_count,
     sample_pid_rss_kib,
     shell_join,
@@ -887,13 +888,15 @@ def main() -> int:
     worker_control_lock = threading.Lock()
 
     guard_required_free_bytes = max(args.path_slot_count * args.image_bytes * 2, 24 * GIB)
-    guard = run_longtest_s3_capacity_guard(
+    guard = run_longtest_backend_s3_cleanup(
         repo_root=repo_root,
         output_dir=run_dir,
         env=runtime_env,
         current_run_tokens=[run_id],
         object_prefixes=tachyon_test_object_prefixes(['tachyon/lt1_']),
         required_free_bytes=guard_required_free_bytes,
+        report_name='backend_s3_guard.json',
+        backend_kind='generic_s3',
     )
     if guard.get('guard_status') != 'ok':
         payload = {
@@ -941,23 +944,23 @@ def main() -> int:
             'final_status': 'BLOCKED_ENV',
             'decision': 'FAIL',
             'elapsed_wall_seconds': 0.0,
-            'seaweed_guard_status': guard.get('guard_status'),
-            'seaweed_guard_blocked_reason': guard.get('blocked_reason', ''),
-            'seaweed_guard_report': str(run_dir / 'seaweed_s3_guard.json'),
+            'backend_guard_status': guard.get('guard_status'),
+            'backend_guard_blocked_reason': guard.get('blocked_reason', ''),
+            'backend_guard_report': str(run_dir / 'backend_s3_guard.json'),
         }
         write_json(run_dir / 'summary.json', payload)
         write_env_file(run_dir / 'status.env', {
             'LT1_RUN_ID': run_id,
             'LT1_STATUS': payload['final_status'],
             'LT1_DECISION': payload['decision'],
-            'LT1_SEAWEED_GUARD_STATUS': payload['seaweed_guard_status'],
-            'LT1_SEAWEED_GUARD_REASON': payload['seaweed_guard_blocked_reason'],
-            'LT1_SEAWEED_GUARD_REPORT': payload['seaweed_guard_report'],
+            'LT1_BACKEND_GUARD_STATUS': payload['backend_guard_status'],
+            'LT1_BACKEND_GUARD_REASON': payload['backend_guard_blocked_reason'],
+            'LT1_BACKEND_GUARD_REPORT': payload['backend_guard_report'],
         })
         write_env_file(run_dir / 'decision.out', {
             'recommendation': payload['decision'],
             'status': payload['final_status'],
-            'seaweed_guard_report': payload['seaweed_guard_report'],
+            'backend_guard_report': payload['backend_guard_report'],
         })
         render_report(run_dir / 'report.md', payload)
         print(json_dumps(payload))

@@ -19,7 +19,7 @@ flowchart LR
     Shim -->|intercepted path| Shm[POSIX shared memory data plane]
     Shim -->|non-intercept path| Host[host libc / kernel VFS]
     Shm --> Worker[tachyon_worker]
-    Worker --> S3[(S3 / MinIO)]
+    Worker --> S3[(S3-compatible object store)]
     Recover[tachyon_recover] --> Shm
     Recover --> S3
     CTest[ctest + scripts + benchmarks + formal checker] --> Shim
@@ -33,14 +33,14 @@ flowchart LR
 
 - `src/core/` 提供共享内存 ABI、布局、页分配器、ring buffer、CRC 辅助、per-file 锁和背压原语。
 - `src/shim/` 提供 `LD_PRELOAD` 拦截层、路径规范化、虚拟 FD 池、前台读写语义和 read-miss 协调。
-- `src/worker/` 提供 `tachyon_worker`，消费 ring buffer 事件，负责异步上传、read-miss 拉取、active MPU 策略、eviction 和后台维护。
+- `src/worker/` 提供 `tachyon_worker`，消费 ring buffer 事件，负责 immutable extent staging、manifest generation publish/recovery、read-miss 拉取、backend budget ledger 与 replay-safe GC。
 - `src/tools/` 提供 `tachyon_recover` 与 `tachyon_crc_tamper` 等运维工具，其中恢复路径负责 orphan 收敛、共享内存 owner 检查和一致性修复辅助。
 
 ### 3.2 构建产物映射
 
 - `tachyon_core` 是静态核心库，链接 AWS S3 依赖和共享内存相关核心实现。
 - `tachyon_shim` 是 `SHARED` 库，对应 `LD_PRELOAD` 入口。
-- `tachyon_worker` 是后台可执行程序，和 `active_mpu_policy.cpp` 一起组成对象存储数据面。
+- `tachyon_worker` 是后台可执行程序；manifest publish、journal recovery、budget ledger 与 GC 组成当前对象存储数据面，`active_mpu_policy.cpp` 只保留兼容/守卫用途，不是 visibility authority。
 - `tachyon_recover`、`tachyon_crc_tamper` 是运维与诊断工具，位于 steady-state I/O 热路径之外。
 
 ### 3.3 验证树映射
@@ -78,10 +78,15 @@ flowchart LR
 
 - `tachyon_worker` 是 ring buffer 的单消费者，也是对象存储交互主入口。
 - 它链接 AWS SDK，并显式维护上传重试、后台 flush 线程池、multipart part size、并行度和 S3 client 连接数等运行参数。
-- worker 同时承担几类职责，异步上传脏页，处理 `READ_MISS` 回填，管理 active MPU 生命周期，按内存压力做 eviction 或 emergency flush，维护背压观测计数。
-- `active_mpu_policy.cpp` 把一部分决策抽成纯策略函数：`active_mpu_page_must_stay_resident()` 只在“存在 active MPU、页覆盖已上传 part、base object 尚未 ready”时返回真；`active_mpu_page_runtime_evictable()` 只在 active MPU 不存在，或 base object 已 ready 且页不覆盖已上传 part 时允许运行期驱逐。
-- 压力下 finalize 的判定同样被显式编码：`active_mpu_can_force_finalize_under_pressure()` 首先要求 gate 已经进入 `THROTTLED`，随后要求至少命中一项 finalize 需求（`base_object_ready=false`、已有 committed parts、已有 inflight parts、`pending_parts>0`）。若 `allow_pending_mpu_work=false`，判定进一步收紧为 `pinned_pages==0`；若允许 pending MPU work，则接受 `pinned_pages<=1`、`pending_parts>0`、`has_inflight_parts` 或 `has_pending_mpu_part_work` 任一成立。
-- 风险评估文档把 `active MPU reclaim / read-miss rehydration / pressure-finalize policy` 交叉区域标记为当前实现的高风险区；这属于活动参考结论，不等于独立产品子系统边界。
+- 当前 LT2 运行时以 manifest generation 为唯一可见性 authority。worker 先把写入内容 materialize 成 `ImmutableExtentCatalog` 中的 staged extent，再由 `ManifestPublicationState` 生成新的 visible head，并把发布结果 durable 到 manifest journal。
+- `ManifestVisibleHead` 携带 `generation`、`file_size`、visible extents、`persisted_base_visible` 与 retired extent 集。shim 与 worker 的读写协调只消费这份 manifest truth，不再以 `base_object_ready`、`committed_parts[]` 或 resident-page 启发式决定可见性。
+- `resolve_read_segments_for_visible_manifest(...)` 负责把逻辑读请求切分为 manifest extent 段和可选 `PERSISTED_BASE` 段。若 visible head 没有覆盖完整区间且 `persisted_base_visible=false`，读取必须 fail-fast，而不是回落到旧的 dual-truth 推断。
+- `BackendBudgetLedger` 是 worker-native 的容量 authority。它显式跟踪 `staged`、`visible`、`retired`、`orphan` 四类字节，并在 publish 前后执行 admission、commit、abort 与 reclaim。
+- replay-safe GC 通过 durable retired-orphan 队列和 reader pin accounting 推进。reader pin 只阻止仍被旧 generation 引用的 extent 提前回收，不改变哪一代对前台可见。
+- LT2 当前还把 `PressureAuthorityState` 作为独立于 manifest-visible truth 的 control-plane authority。它只回答 `THROTTLED` episode 如何收敛，字段由 worker 单写，记录 owner、lease deadline、terminal outcome、`original_failure_*` provenance 和当前 episode id；shim 只消费，不写 terminal state。
+- 这里要显式区分两类 authority。manifest-visible authority 回答“什么内容对 reader 可见”，pressure authority 回答“当前 `THROTTLED` 是否还能通过 `RECLAIM` 或 `FINALIZE` 走向有界 terminal outcome”。前者决定读可见性，后者决定压力下的进展与失败分类。
+- `reclaimability` 也与 visibility 分离。worker 会跟踪 reader-visible extents、active MPU non-visible extents、reclaimable uploaded-clean residency 和 reclaim-blocked residency，但这些字段都不能反向成为 `ManifestVisibleHead` 的第二真相源。
+- active MPU parts 在 `CompleteMultipartUpload` 之前仍然不是 reader-visible object state。pressure rescue 可以利用 reclaimability metadata 判断页或 extent 是否可回收、是否必须 finalize、或是否只能显式失败，但不能把 active MPU 中间态提前暴露给读路径。
 
 ### 4.4 `tachyon_recover` 与工具面
 
@@ -109,8 +114,15 @@ flowchart LR
 ### 5.3 `FileMeta`
 
 - `FileMeta` 是文件级稳定元数据槽位，核心字段包括 `id`、页链首尾 offset、`file_size`、`filename[256]` 和 `is_valid`。
-- 当前实现已把以下控制信息并入 `FileMeta`，`sync_request_seq`、`sync_ack_seq`、`sync_ack_errno`、SPEAR 线性步长预测字段、CRC32 值、CRC 对应文件长度和 CRC 状态。
+- 当前实现已把以下控制信息并入 `FileMeta`，`sync_request_seq`、`sync_ack_seq`、`sync_ack_errno`、`sync_requested_generation`、`sync_acked_generation`、SPEAR 线性步长预测字段、CRC32 值、CRC 对应文件长度和 CRC 状态。
 - `FileRegistry::create_or_get()` 会显式初始化这些字段。`release_file()` 会清零敏感字段、重置 CRC，并把槽位头插回 free list。
+
+### 5.6 Manifest authority 契约
+
+- 当前 LT2 cutover 后，manifest journal 是可恢复的 durable authority，`ManifestPublicationState` 是运行时 publish surface，`ManifestVisibleHead` 是 shim/read path 消费的唯一可见视图。
+- 每个 `meta_offset` 都有独立的 visible head、published generation 序列和 retired extent 集。恢复时必须按 `meta_offset` 重建 `visible_heads_by_meta_offset`，不能把多个文件折叠成单一 head。
+- `ManifestPublishedGenerationRecord` 把 `persisted_base_visible`、visible extent ids、retired extent ids 作为 durable payload。EOF torn tail 可以忽略，但完整 framing 下的 magic、version、size、checksum、type 破坏都必须把恢复结果标记为 corruption 并阻止 READY。
+- immutable extent 一旦 staged 完成，上传请求体就不再依赖 live SHM page residency。runtime 可以在 publish/GC 维度管理 extent 生命周期，而不是把前台页当作长期 authority。
 
 ### 5.4 `Page`
 
@@ -140,19 +152,20 @@ flowchart LR
     F --> G[invalidate file CRC metadata]
     G --> H[ring_buffer push WRITE_PAGE or FSYNC or FILE_CLOSE]
     H --> I[tachyon_worker pop event]
-    I --> J[read resident pages / active MPU policy]
+    I --> J[stage immutable extents + publish manifest generation]
     J --> K[PutObject or Multipart Upload]
-    K --> L[update committed_epoch / ack seq / CRC publish]
-    L --> M[(S3 / MinIO)]
+    K --> L[update ack seq or generation / CRC publish / budget ledger]
+    L --> M[(S3-compatible object store)]
 ```
 
 主约束如下。
 
 - 前台写路径优先写共享内存页和文件元数据，不直接把网络调用塞进热路径。
+- worker 在消费写路径事件后，先把要发布的范围固定成 immutable extents，再通过 `ManifestPublicationState::publish(...)` 生成新的 visible generation，并把结果 durable 到 manifest journal。
 - `FSYNC` 和 `FILE_CLOSE` 事件是 ring buffer 上的显式同步屏障请求。
-- `sync_request_seq` 和 `sync_ack_seq` 组成文件级 barrier ACK 契约，用于 `fsync`、`fclose` 和 crash-recovery stale barrier 回归验证。
+- `sync_request_seq` / `sync_ack_seq` 仍提供文件级 barrier ACK 契约，而 `sync_requested_generation` / `sync_acked_generation` 负责把 ACK 显式绑定到 worker 写入的 authoritative generation，避免 shim 自行合成可见性状态。
 - shim 侧的 `shim_queue_sync_request_serialized()` 会先等待“没有更早的 fsync in flight”，再拿 per-file write guard，随后递增 `sync_request_seq`，把 `(meta_offset, req_seq)` 压入 ring buffer。
-- worker 侧的 `acknowledge_sync_request()` 用 CAS 把 `sync_ack_seq` 推进到不小于 `req_seq`，并同步写入 `sync_ack_errno`；shim 侧随后用 `shim_wait_fsync_ack()` 轮询 ACK，期间还会检测共享内存连接重置并把异常映射为 `ECONNRESET` 或 `ETIMEDOUT`。
+- worker 侧的 barrier 完成逻辑会在 `ack_seq >= req_seq` 的同时写入 `sync_acked_generation` 与 `sync_ack_errno`；shim 侧随后用 `shim_wait_fsync_ack()` 轮询 ACK，期间还会检测共享内存连接重置并把异常映射为 `ECONNRESET` 或 `ETIMEDOUT`。
 - 发生异常时要 fail-fast 暴露错误，不允许静默掩盖共享内存损坏或队列协议破坏。
 
 ```mermaid
@@ -178,15 +191,17 @@ sequenceDiagram
 
 ### 6.2 read-miss 路径
 
-- 前台只读路径先依赖本地元数据和驻留页判断是否可满足读取。
-- 对已确认存在、但本地页未驻留的对象，shim 通过 `READ_MISS` 事件把工作下发给 worker。
-- 缺页期间页状态进入 `FETCHING`，完成后进入 `READY`。风险评估文档明确指出，`FETCHING -> READY` 等待契约和 read-miss rehydration 可见性属于活动风险面。
-- `READ_MISS` 负责拉取大小和内容，不负责替代存在性判定。活动设计约束禁止把真实缺失对象伪装成“未知大小但存在”。
+- 前台只读路径先查询当前 visible manifest generation，并通过 `resolve_read_segments_for_visible_manifest(...)` 计算本次逻辑读取需要的 extent 段、base 段或 fail-fast 结果。
+- 对已在 visible head 中声明、但本地页未驻留的 extent，shim 通过 `READ_MISS` 事件把工作下发给 worker。
+- 缺页期间页状态进入 `FETCHING`，完成后进入 `READY`。这些状态只描述本地 rehydration 进度，不再决定对象 truth。
+- `READ_MISS` 负责按 manifest truth 拉取大小和内容，不负责替代存在性判定，也不能把 manifest 未覆盖的洞区伪装成“未知大小但存在”。
 
 ### 6.3 恢复与 orphan 收敛路径
 
 - 恢复入口与 steady-state worker 分离，由 `tachyon_recover` 在共享内存 owner 异常终止后执行。
 - recover 首先判断共享内存 owner 是 `alive`、`dead`、`reused_pid` 还是 `unknown`，再决定是否进入接管或保守退出。
+- manifest recovery 会从 durable journal 重建每个 `meta_offset` 的 visible head、`persisted_base_visible`、retired extent 集和最近已发布 generation；EOF torn tail 允许忽略，但完整记录损坏必须中止 READY。
+- budget/GC 恢复会基于 durable manifest 与 GC pending 状态重建 `BackendBudgetLedger` 的 `visible`、`retired`、`orphan` totals，再继续 incremental reclaim，避免 publish 已提交但回收队列未落盘时永久泄漏预算。
 - 恢复过程复用 per-file 锁、CRC 元数据和对象存储对比，但不重写前台 POSIX 语义。
 - 恢复提交允许有限 retry，且 formal spec 明确要求 retry 只在 `ETIMEDOUT` 分支生效。
 - 当前 recover 常量把 owner takeover 阈值固定在 `5s`，recover-orphans commit retry 默认上限是 `2` 次，基础 backoff 是 `25ms`；这些值共同定义了恢复面当前的保守接管窗口。
@@ -196,7 +211,7 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     Runtime[Runtime surfaces] --> SHM[shared memory metadata]
-    Runtime --> S3[(S3 / MinIO)]
+    Runtime --> S3[(S3-compatible object store)]
     Recover[tachyon_recover] --> SHM
     Recover --> S3
 
@@ -236,7 +251,7 @@ flowchart TD
 
 - `unit_tests` 通过 `gtest_discover_tests()` 自动注册。
 - standalone 测试通过 `tachyon_add_standalone_test()` 统一挂到 `add_test()`，只要求进程返回码为 `0`。
-- 当前显式注册的白盒回归覆盖 layout、allocator、concurrency、`fsync` ACK 串行化、sync barrier recovery、active MPU policy、remote-base fetch guard 等边界。
+- 当前显式注册的白盒回归覆盖 layout、allocator、concurrency、`fsync` ACK 串行化、sync barrier recovery、manifest/barrier/budget 边界，以及 `active MPU policy` 兼容守卫（非 authority）和 remote-base fetch guard。
 - integration 和 benchmark 可执行程序也挂在同一棵测试树下，说明当前仓库把功能、语义和性能入口放在同一个 CTest 编排层。
 
 ### 8.3 脚本与长测面
@@ -245,7 +260,7 @@ flowchart TD
 - 根协作约定把 `decision.out`、`status.env`、`manifest.json`、`protocol_summary.*` 和 `__KEY=` marker 定义为活动 machine-readable 契约，用于 CI、审计和脚本间传递结果。
 - 当前脚本面还保留严格 preflight：`tachyon.env`、`aws`、`timeout`、`pkill`、`tc`、`python3` 和已构建二进制都可能是必需前提。
 - 脚本返回码语义也属于契约面：`status.env` 和 `decision.out` 采用 `key=value` env 文件格式，`manifest.json` 承载更丰富的结构化字段，`__KEY=` marker 通过 stdout/stderr 暴露给外层 harness；`RC=77` 用于 skip 或外部环境阻塞分流，`BLOCKED_ENV` 是结果层分类，它们都与普通断言失败分开表达。与此同时，output-root 不能落到 tmpfs、ramfs 或其他 memory-backed 根。
-- `run_lt2_w5_longtest.py` 与 `run_lt2_historical_gate.sh` 是当前 review 材料里的高价值回归样本，承担脚本验证入口角色。
+- `run_lt2_w5_longtest.py`、`run_lt2_historical_gate.sh` 与 `run_lt2_acceptance_live.sh` 是当前 review 材料里的高价值回归样本，分别承担 direct runner、short contract gate 和 long-window acceptance live 入口角色。
 - 这层脚本面也负责把 `decision.out`、`status.env`、`manifest.json` 与 runner stdout/stderr 组织成可归档证据，供 review 文档和历史 gate 消费。
 
 ### 8.4 benchmark 面
@@ -275,7 +290,9 @@ flowchart TD
 
 - 当前主骨架是单个共享内存池、单消费者 ring buffer 和单个 `tachyon_worker` 进程模型。
 - 背压在当前实现里主要承担观测和门状态表达角色，覆盖面聚焦于受控等待与唤醒契约。
-- `READ_MISS`、active MPU reclaim、pressure-finalize policy 的交界处仍是已识别但未被抽象掉的实现复杂区；LT2 review 只是当前把这块风险暴露得最明显的一组验证样本。
+- 前一轮 authoritative-overlay redesign 已经解决 authority correctness，做法是把 reader-visible truth 收敛到 manifest generation，并清退 shipped dual-truth visibility 模型。
+- 这条 recurrence path 之所以仍能出现，根因不是 authority correctness 回退，而是 pressure-liveness closure 缺口。`THROTTLED` 可以由 transport/backpressure 观测到，但旧模型没有单一 owner 对 episode 的 terminal outcome 负责，结果是 shim wait timeout 会退化成事实上的终态仲裁。
+- 当前 LT2 复杂度主要集中在 manifest publish、read-miss rehydration、budget admission 与 replay-safe GC 的交界处。新的 closure layer 是 worker-owned pressure authority + reclaimability-vs-visibility separation + wrapper failure preservation，它补的是压力控制面收敛，不是再次改写 visible truth。
 - 恢复工具建立在 Linux 进程可见性和对象存储对比之上，作用域限定在当前节点的恢复与收敛。
 
 ### 10.2 作用域限定
@@ -285,18 +302,19 @@ flowchart TD
 - `READ_MISS` 的职责集中在已确认对象的大小与内容回填；恢复专用原语集中在 recover 路径。
 - ABI 稳定性、锁序纪律、CRC 可见性和 fail-fast 语义属于长期硬约束。
 
-## 11. LT2 故障分析入口
+## 11. LT2 运行时验收入口
 
-如果目标不是“理解 Tachyon 大体架构”，而是“分析 LT2 为什么不过”，当前仓库里最有价值的入口不是泛读所有模块，而是沿着固定边界收缩搜索面。
+如果目标不是“理解 Tachyon 大体架构”，而是“验证 manifest-authoritative overlay runtime 是否仍然满足 LT2 契约”，当前仓库里最有价值的入口不是泛读所有模块，而是沿着固定 authority、恢复和 oracle 边界收缩搜索面。
 
 ### 11.1 首批必看边界
 
 - `tests/scripts/run_lt2_w5_longtest.py`：direct runner，负责定义 LT2 的当前 matrix、artifact 布局、`status.env` / `decision.out` / `report.md` 写法，以及 failure stage 分类。
-- `tests/scripts/run_lt2_historical_gate.sh`：historical wrapper，负责把旧 failure shape 固化成 `5/5` gate、`round1_pass`、`wait_page_ready_timeout_absent`、`connection_timeout_absent` 这类回归口径。
-- `src/worker/s3_worker.cpp`：LT2 当前最密集的 fault line，重点是 `READ_MISS` 回填、active MPU uploaded-part reclaim、pressure-finalize、`acknowledge_sync_request()` 和 worker-side owner/heartbeat 更新。
-- `src/worker/active_mpu_policy.cpp`：把 uploaded-part 可见性、运行期驱逐和压力下 finalize 判定压成纯策略函数，适合先做“规则对不对”的静态排查。
-- `src/shim/shim.cpp`：看 `READ_MISS` 投递、`shim_queue_sync_request_serialized()`、`shim_wait_fsync_ack()`、backpressure wait 以及 `wait_page_ready` 相关 timeout 语义。
-- `src/core/layout.hpp` / `src/core/file_registry.hpp` / `src/core/backpressure.hpp`：看 `PageState=FETCHING/READY`、`FileMeta` 同步序列、backpressure gate/wakeup 和 file slot 生命周期。
+- `tests/scripts/run_lt2_historical_gate.sh`：short contract gate wrapper，负责把固定 `>SHM mixed50/50` lane 压成一个短窗治理/合同检查，并要求 `manifest_truth_status=ok`。
+- `tests/scripts/run_lt2_acceptance_live.sh`：long-window acceptance wrapper，负责把 LT2 主放行门固定为单次 `gt_shm` live run，而不是重复短窗 gate。
+- `src/worker/manifest_journal.cpp` / `src/worker/immutable_extent_catalog.cpp`：看 durable publish、recovery、extent staging、reader pin 与 read segment 解析。
+- `src/worker/backend_budget_ledger.cpp` / `src/worker/backend_budget_gc.cpp`：看 publish admission、retired/orphan 计量与 replay-safe reclaim。
+- `src/shim/shim.cpp`：看 `READ_MISS` 投递、`shim_queue_sync_request_serialized()`、`shim_wait_fsync_ack()` 与 generation-linked barrier ACK 消费。
+- `src/core/layout.hpp` / `src/core/file_registry.hpp` / `src/core/backpressure.hpp`：看 `PageState=FETCHING/READY`、`FileMeta` generation/ACK 字段、backpressure gate/wakeup 和 file slot 生命周期。
 
 ### 11.2 先读哪些证据文件
 
@@ -306,28 +324,40 @@ flowchart TD
 - `matrix_summary.tsv`：看失败是否只集中在 `>SHM+read50_write50`，以及 `read_miss_max`、`range_get_requests_max`、`queue_depth_peak_max`、`mechanism_last_gate_state` 等聚合指标。
 - `runs/*/round_1_single_session_bench.log`：看 app 侧失败形态，是 `verify`、`read errno=110`、还是 `wait_page_ready timeout`。
 - `runs/*/single_session_worker.log`：看 worker 是否已经完成 `dispatcher_pop -> pool_dequeue -> get_done -> ready`，以及 pressure/finalize 是否持续推进。
-- `shim_wait_config.env`、Seaweed cleanup / runtime guard 报告：用于先排除 timeout 配置漂移、容量守卫与环境阻塞。
+- `shim_wait_config.env`、backend cleanup / runtime guard 报告：用于先排除 timeout 配置漂移、容量守卫与环境阻塞。
 
 ### 11.3 先做哪种故障分型
 
-- 若 bench 日志是 `phase=steady_state_failed stage=verify` 且出现 `mixed_read_data_mismatch`，优先怀疑 stale-read、uploaded-part reclaim 过早释放、或 read side 读到了 base object 而非 active MPU 可见数据。
+- 若 bench 日志是 `phase=steady_state_failed stage=verify` 且出现 `mixed_read_data_mismatch`，优先怀疑 manifest visible head 与 read segment 解析不一致、retired extent 过早回收、或 `persisted_base_visible` 判定漂移。
 - 若 bench 日志是 `phase=steady_state_failed stage=read errno=110` 或 `event=timeout phase=wait_page_ready`，优先看 `READ_MISS` 事件是否被 worker 持续消费、页是否卡在 `FETCHING`、以及 queue/backpressure 指标是否显示 liveness 退化。
-- 若 worker 反复进入 `THROTTLED`、`EMERGENCY_FINALIZE` 稀少或长期无 safe finalize candidate，优先看 `active_mpu_can_force_finalize_under_pressure()` 输入条件是否一直不成立。
+- 若 worker 反复进入 `THROTTLED`、publish 被 `backend budget exhausted` 拒绝或 GC 长期不前进，优先看 budget ledger totals、retired/orphan pending 队列和 reader pin accounting 是否卡住回收。
+- 若 worker 反复进入 `THROTTLED`，还要检查 pressure authority 是否给出有界 terminal outcome。合法终态只有 `OPEN` 或 `EXPLICIT_FAIL`，shim 本地 wait timeout 不再是首要终态解释。
 - 若 `status.env` / `decision.out` 直接落到 `BLOCKED_ENV`，先停在 preflight/guard 层，不要直接往 worker 正确性里钻。
 
 ### 11.4 最小定位顺序
 
 1. 先从 `status.env` / `decision.out` 把失败分成 `BLOCKED_ENV`、correctness、read timeout、pressure/finalize、还是 harness 级失败。
-2. 再确定失败只出现在 direct runner、historical gate，还是两者同时命中。
-3. 如果 direct runner 已经能复现，先沿 `run_lt2_w5_longtest.py -> worker log -> bench log -> active_mpu_policy.cpp / s3_worker.cpp` 这条最短路径排查，不要一开始就扩大到 allocator 或通用 shim 语义。
+2. 再确定失败只出现在 direct runner、short contract gate、acceptance live，还是多条入口同时命中。
+3. 如果 direct runner 已经能复现，先沿 `run_lt2_w5_longtest.py -> worker log -> manifest journal or budget evidence -> bench log` 这条最短路径排查，不要一开始就扩大到 allocator 或通用 shim 语义。
 4. 只有在 direct runner 与 worker 日志无法解释故障时，才回到 `layout.hpp`、`file_registry.hpp`、`backpressure.hpp` 检查共享元数据契约是否被破坏。
 5. 每轮排查都保留 `status.env`、`decision.out`、`matrix_summary.tsv`、bench log、worker log 和 guard 报告；这些文件一起才构成可复查的 LT2 证据面。
 
 ### 11.5 当前最小判断框架
 
-- LT2 问题当前不是单一 timeout 旋钮问题，而是 read 可见性、active MPU 生命周期、pressure/finalize 推进与环境守卫共同作用的复合故障域。
-- 当前最值得优先验证的 seam 仍是 `active MPU reclaim / read-miss rehydration / pressure-finalize policy`。
+- LT2 当前不是“谁是 authority”不清的问题，当前 authority 已统一为 manifest generation；剩余验证重点是 publish、rehydration、budget、GC 四者在异常与压力下是否继续保持单调一致。
+- 更具体地说，reader-visible authority 已闭合，但 pressure authority 现在是另一条必须单独验收的 runtime 契约。需要同时验证 reclaimability 不会污染 visibility，且每个 `THROTTLED` episode 都会在 worker control plane 下走到 bounded terminal outcome。
+- 当前最值得优先验证的 seam 是 `manifest publish / read-miss rehydration / backend budget GC` 三者的交界。
 - 在缺少明确证据前，不应把 LT2 失败直接归因到 allocator、通用 backpressure 基础设施或非 LT2 子系统。
+
+### 11.6 Pressure-liveness 验收命令
+
+- 针对 pressure authority closure 的 focused validation，当前计划固定使用以下命令：
+- `ctest --test-dir build --output-on-failure -R 'test_pressure_authority_state_machine|test_pressure_reclaim_ledger|test_pressure_authority_integration|test_shim_pressure_outcome|test_active_mpu_policy|test_overlay_read_visibility|test_adaptive_eviction_throttled_clean_reclaim|test_layout|test_manifest_journal_recovery'`
+- `python3 tests/scripts/test_run_lt2_w5_longtest.py`
+- `python3 tests/scripts/test_run_lt2_w5_capacity_guard.py`
+- `bash tests/scripts/run_lt2_historical_gate.sh --output-dir ".tachyon-validation/longtests/lt2_pressure_authority_gate" --run-id-prefix "lt2_pressure_authority_gate" --repeat 1 --profile-target-sec 300`
+- `python3 tests/scripts/run_lt2_w5_longtest.py --output-dir ".tachyon-validation/longtests/lt2_gt_shm_pressure_authority_smoke" --run-id "lt2_gt_shm_pressure_authority_smoke" --profile-scope gt_shm --profile-target-sec 300 --mixed-read-pcts 50 --gt-shm-ratio-pct 150 --bp-wait-timeout-ms 30000`
+- `bash tests/scripts/run_lt2_acceptance_live.sh --output-dir ".tachyon-validation/longtests/lt2_pressure_authority_acceptance" --run-id "lt2_pressure_authority_acceptance" --profile-target-sec 7200`
 
 ## 12. 与图示文档的关系
 

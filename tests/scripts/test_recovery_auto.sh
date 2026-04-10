@@ -634,7 +634,7 @@ extract_output_excerpt() {
 
 effective_s3_endpoint() {
   local stage="$1"
-  local endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
+  local endpoint="${S3_ENDPOINT:-http://127.0.0.1:4566}"
   if fault_active_for_stage "${stage}" && [[ -n "${RECOVERY_AUTO_FAULT_ENDPOINT}" ]]; then
     endpoint="${RECOVERY_AUTO_FAULT_ENDPOINT}"
   fi

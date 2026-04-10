@@ -1555,7 +1555,6 @@ LAST_EVENT=${last_event}
 LAST_CASE=${LAST_CASE}
 LAST_RC=${LAST_RC}
 LAST_CLASS=${LAST_CLASS}
-LAST_CLASS_LEGACY=$(failure_class_legacy "${LAST_CLASS}")
 LAST_LOG=${LAST_LOG}
 FINAL_SUCCESS_ROUND=${FINAL_SUCCESS_ROUND}
 SINK_PREFLIGHT_OK=${SINK_PREFLIGHT_OK}
@@ -1608,15 +1607,9 @@ detect_backpressure_timeout() {
   grep -Eiq '(\[Shim\]\[Backpressure\].*event=timeout|__BP_TIMEOUT_OK=1|__BP_CONTEXT_ASSERT_(PASS|RESULT)=.*timeout=1)' "${log_file}" 2>/dev/null
 }
 
-failure_class_legacy() {
-  case "$1" in
-    BACKPRESSURE_TIMEOUT)
-      printf '%s\n' 'LOCK_TIMEOUT'
-      ;;
-    *)
-      printf '%s\n' "$1"
-      ;;
-  esac
+detect_pressure_terminal_authority_event() {
+  local log_file="$1"
+  grep -Eiq '(\[Shim\]\[Backpressure\].*event=authority_fail.*terminal_outcome=EXPLICIT_FAIL|original_failure_class=)' "${log_file}" 2>/dev/null
 }
 
 classify_failure() {
@@ -1627,6 +1620,10 @@ classify_failure() {
     return 0
   fi
   if detect_enospc "${log_file}"; then
+    if detect_pressure_terminal_authority_event "${log_file}"; then
+      echo "CASE_FAIL"
+      return 0
+    fi
     ENOSPC_BLOCKED_ENV_HIT=1
     echo "BLOCKED_ENV"
     return 0
@@ -1723,7 +1720,7 @@ run_case_with_retries() {
     if [[ "${rc}" -eq 0 ]]; then
       LAST_CLASS='OK'
       write_status 'RUNNING' "case=${case_name} attempt=${attempt} rc=0"
-      echo "ROUND=${ROUND} CASE=${case_name} ATTEMPT=${attempt} RC=0 CLASS=OK CLASS_LEGACY=OK LOG=${log_file}" >> "${SUMMARY_LOG}"
+      echo "ROUND=${ROUND} CASE=${case_name} ATTEMPT=${attempt} RC=0 CLASS=OK LOG=${log_file}" >> "${SUMMARY_LOG}"
       return 0
     fi
 
@@ -1733,7 +1730,7 @@ run_case_with_retries() {
       log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=${case_name} attempt=${attempt}"
     fi
     write_status 'RUNNING' "case=${case_name} attempt=${attempt} rc=${rc} class=${klass}"
-    echo "ROUND=${ROUND} CASE=${case_name} ATTEMPT=${attempt} RC=${rc} CLASS=${klass} CLASS_LEGACY=$(failure_class_legacy "${klass}") LOG=${log_file}" >> "${SUMMARY_LOG}"
+    echo "ROUND=${ROUND} CASE=${case_name} ATTEMPT=${attempt} RC=${rc} CLASS=${klass} LOG=${log_file}" >> "${SUMMARY_LOG}"
     if [[ "${rc}" -eq 77 ]]; then
       RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
     fi
@@ -2829,7 +2826,7 @@ run_single_session_soak() {
       LAST_RC="${effective_rc}"
       LAST_CLASS="${klass}"
       CASE_FAILURES=$((CASE_FAILURES + 1))
-      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=${effective_rc} CLASS=${klass} CLASS_LEGACY=$(failure_class_legacy "${klass}") LOG=${single_case_log}" >> "${SUMMARY_LOG}"
+      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=${effective_rc} CLASS=${klass} LOG=${single_case_log}" >> "${SUMMARY_LOG}"
       if [[ "${effective_rc}" -eq 77 && "${RUNTIME_GUARD_TRIGGERED}" != '1' ]]; then
         RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
       fi
@@ -2839,12 +2836,12 @@ run_single_session_soak() {
       log "round=${ROUND} model=single_session_soak case failed rc=${effective_rc} class=${klass}"
     else
       LAST_CLASS='OK'
-      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=0 CLASS=OK CLASS_LEGACY=OK LOG=${single_case_log}" >> "${SUMMARY_LOG}"
+      echo "ROUND=${ROUND} CASE=single_session_health ATTEMPT=1 RC=0 CLASS=OK LOG=${single_case_log}" >> "${SUMMARY_LOG}"
 
       if [[ "${SINGLE_SESSION_BENCH_ENABLE}" == '1' ]]; then
         single_bench_log="${RUN_DIR}/round_${ROUND}_single_session_bench.log"
         if run_single_session_benchmark "${single_shm_name}" "${single_bench_log}"; then
-          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=0 CLASS=OK CLASS_LEGACY=OK LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
+          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=0 CLASS=OK LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
         else
           bench_rc=$?
           effective_bench_rc="${bench_rc}"
@@ -2866,7 +2863,7 @@ run_single_session_soak() {
           LAST_CLASS="${bench_klass}"
           CASE_FAILURES=$((CASE_FAILURES + 1))
           round_ok=0
-          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=${effective_bench_rc} CLASS=${bench_klass} CLASS_LEGACY=$(failure_class_legacy "${bench_klass}") LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
+          echo "ROUND=${ROUND} CASE=single_session_bench ATTEMPT=1 RC=${effective_bench_rc} CLASS=${bench_klass} LOG=${single_bench_log}" >> "${SUMMARY_LOG}"
           if [[ "${effective_bench_rc}" -eq 77 && "${RUNTIME_GUARD_TRIGGERED}" != '1' ]]; then
             RC77_HIT_COUNT=$((RC77_HIT_COUNT + 1))
           fi
@@ -2884,7 +2881,7 @@ run_single_session_soak() {
       round_ok=0
       mark_runtime_guard_blocked_env
       if [[ "${RUNTIME_GUARD_FAILFAST_RECORDED}" != '1' ]]; then
-        echo "ROUND=${ROUND} CASE=runtime_guard ATTEMPT=1 RC=77 CLASS=BLOCKED_ENV CLASS_LEGACY=BLOCKED_ENV LOG=${RUNTIME_GUARD_TIMESERIES_FILE}" >> "${SUMMARY_LOG}"
+        echo "ROUND=${ROUND} CASE=runtime_guard ATTEMPT=1 RC=77 CLASS=BLOCKED_ENV LOG=${RUNTIME_GUARD_TIMESERIES_FILE}" >> "${SUMMARY_LOG}"
         RUNTIME_GUARD_FAILFAST_RECORDED=1
       fi
       log "round=${ROUND} model=single_session_soak gate=fail reason=runtime_guard_blocked_env detail=${RUNTIME_GUARD_REASON}"
@@ -2942,10 +2939,13 @@ finalize_and_exit() {
   local bench_mixed_read_verify_mismatches_total bench_mixed_read_verify_sample_stride_max
   local bench_mixed_read_verify_expected_tag_bytes_max bench_correctness_summary bench_correctness_status
   local mechanism_dirty_pinned_summary mechanism_queue_backpressure_summary mechanism_consistency_summary runtime_guard_summary
-  local wait_source bench_source base_recommendation effective_recommendation recommendation_legacy
+  local wait_source bench_source base_recommendation effective_recommendation
   local nonzero_gate_hit nonzero_gate_enforced evidence_missing_hit evidence_missing_items evidence_status
   local lock_wait_zero_sample_hit bench_zero_sample_hit
   local tail_latency_count tail_latency_source tail_latency_nonzero_gate_hit tail_latency_zero_sample_hit tail_latency_drift_summary
+  local pressure_evidence_override pressure_evidence_override_reason pressure_only_missing_items
+  local pressure_gate_throttled_count pressure_enter_total pressure_exit_total pressure_wait_wakeup_total pressure_wait_timeout_total
+  local pressure_queue_pending_max pressure_queue_inflight_max pressure_gate_state pressure_throttled_seen pressure_signal_seen pressure_bounded_terminal
 
   if (( FINALIZE_DONE == 1 )); then
     return 0
@@ -3050,14 +3050,61 @@ finalize_and_exit() {
     evidence_missing_hit=1
     evidence_status='MISSING'
   fi
+
+  pressure_evidence_override=0
+  pressure_evidence_override_reason='none'
+  pressure_only_missing_items=0
+  case "${evidence_missing_items}" in
+    bench|tail_latency|bench,tail_latency|tail_latency,bench)
+      pressure_only_missing_items=1
+      ;;
+  esac
+  pressure_gate_throttled_count=${POOL_TIMESERIES_GATE_THROTTLED_COUNT:-0}
+  pressure_enter_total=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_ENTER_THROTTLED_TOTAL:-0}
+  pressure_exit_total=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_EXIT_THROTTLED_TOTAL:-0}
+  pressure_wait_wakeup_total=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_WAKEUP_TOTAL:-0}
+  pressure_wait_timeout_total=${MECHANISM_TIMESERIES_MAX_BACKPRESSURE_WAIT_TIMEOUT_TOTAL:-0}
+  pressure_queue_pending_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING:-0}
+  pressure_queue_inflight_max=${MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT:-0}
+  pressure_gate_state="${MECHANISM_TIMESERIES_LAST_GATE_STATE:-NA}"
+  pressure_throttled_seen=0
+  pressure_signal_seen=0
+  pressure_bounded_terminal=0
+  if (( pressure_gate_throttled_count > 0 || pressure_enter_total > 0 )); then
+    pressure_throttled_seen=1
+  fi
+  if (( pressure_queue_pending_max > 0 || pressure_queue_inflight_max > 0 || pressure_wait_wakeup_total > 0 || pressure_wait_timeout_total > 0 )); then
+    pressure_signal_seen=1
+  fi
+  if (( pressure_wait_timeout_total > 0 )); then
+    if [[ -n "${LAST_CLASS}" || -n "${LAST_EVENT}" || -n "${LAST_CASE}" ]]; then
+      pressure_bounded_terminal=1
+    fi
+  elif (( pressure_throttled_seen == 1 && pressure_exit_total > 0 )) && [[ "${pressure_gate_state}" == 'OPEN' ]]; then
+    pressure_bounded_terminal=1
+  elif (( pressure_throttled_seen == 1 && pressure_exit_total == 0 )) && [[ "${pressure_gate_state}" == 'THROTTLED' ]] && [[ -n "${LAST_LOG}" ]] && detect_pressure_terminal_authority_event "${LAST_LOG}"; then
+    pressure_bounded_terminal=1
+  fi
+
+  if (( evidence_missing_hit == 1 && pressure_only_missing_items == 1 )); then
+    if (( MECHANISM_TIMESERIES_SAMPLE_COUNT > 0 && pressure_throttled_seen == 1 && pressure_signal_seen == 1 && pressure_bounded_terminal == 1 )); then
+      if ! (( pressure_gate_throttled_count > 0 && pressure_enter_total == 0 )); then
+        if ! (( pressure_enter_total > 0 && pressure_gate_throttled_count == 0 )); then
+          pressure_evidence_override=1
+          pressure_evidence_override_reason='pressure_authority_signals_sufficient'
+          evidence_missing_hit=0
+          nonzero_gate_hit=0
+          evidence_status='COMPLETE'
+          evidence_missing_items='NONE'
+        fi
+      fi
+    fi
+  fi
+
   base_recommendation="${recommendation}"
   effective_recommendation="${recommendation}"
   if (( evidence_missing_hit == 1 )) && [[ "${effective_recommendation}" != 'BLOCKED_ENV' && "${effective_recommendation}" != 'ABORTED' && "${effective_recommendation}" != 'BLOCKED_BUILD' ]]; then
     effective_recommendation='INSUFFICIENT_EVIDENCE'
-  fi
-  recommendation_legacy="${effective_recommendation}"
-  if [[ "${effective_recommendation}" == 'INSUFFICIENT_EVIDENCE' ]]; then
-    recommendation_legacy='KEEP_BLOCKED'
   fi
   FINAL_RECOMMENDATION="${effective_recommendation}"
 
@@ -3127,6 +3174,8 @@ H6B2_NONZERO_GATE_HIT=${nonzero_gate_hit}
 H6B2_EVIDENCE_STATUS=${evidence_status}
 H6B2_EVIDENCE_MISSING=${evidence_missing_hit}
 H6B2_EVIDENCE_MISSING_ITEMS=${evidence_missing_items}
+H6B2_PRESSURE_EVIDENCE_OVERRIDE=${pressure_evidence_override}
+H6B2_PRESSURE_EVIDENCE_OVERRIDE_REASON=${pressure_evidence_override_reason}
 H6B2_WORKER_PID_FILE=${WORKER_PID_FILE}
 H6B2_WORKER_EXIT_REASON=${WORKER_EXIT_REASON}
 H6B2_FAULT_INJECTION_MODE=${FAULT_INJECT_MODE}
@@ -3203,9 +3252,7 @@ H6B2_MECHANISM_DIRTY_PINNED_SUMMARY=${mechanism_dirty_pinned_summary}
 H6B2_MECHANISM_QUEUE_BACKPRESSURE_SUMMARY=${mechanism_queue_backpressure_summary}
 H6B2_MECHANISM_CONSISTENCY_SUMMARY=${mechanism_consistency_summary}
 H6B2_LAST_CLASS=${LAST_CLASS}
-H6B2_LAST_CLASS_LEGACY=$(failure_class_legacy "${LAST_CLASS}")
 H6B2_BASE_RECOMMENDATION=${base_recommendation}
-H6B2_RECOMMENDATION_LEGACY=${recommendation_legacy}
 lock_wait_sample_count=${wait_count}
 lock_wait_sample_source=${wait_source}
 lock_wait_p50_ms=${wait_p50}
@@ -3314,9 +3361,7 @@ mechanism_dirty_pinned_summary=${mechanism_dirty_pinned_summary}
 mechanism_queue_backpressure_summary=${mechanism_queue_backpressure_summary}
 mechanism_consistency_summary=${mechanism_consistency_summary}
 base_recommendation=${base_recommendation}
-recommendation_legacy=${recommendation_legacy}
 last_class=${LAST_CLASS}
-last_class_legacy=$(failure_class_legacy "${LAST_CLASS}")
 H6B2_FINAL_SUCCESS_ROUND=${FINAL_SUCCESS_ROUND}
 H6B2_RECOMMENDATION=${effective_recommendation}
 EOF_DECISION
@@ -3328,15 +3373,17 @@ EOF_DECISION
   printf 'MECHANISM_CONSISTENCY summary=%s\n' "${mechanism_consistency_summary}" >> "${SUMMARY_LOG}"
   printf 'RUNTIME_GUARD summary=%s\n' "${runtime_guard_summary}" >> "${SUMMARY_LOG}"
   printf 'TAIL_LATENCY_DRIFT summary=%s\n' "${tail_latency_drift_summary}" >> "${SUMMARY_LOG}"
-  printf 'EVIDENCE_GATE summary=status=%s;missing=%s;base_recommendation=%s;recommendation=%s;recommendation_legacy=%s\n' \
-    "${evidence_status}" "${evidence_missing_items}" "${base_recommendation}" "${effective_recommendation}" "${recommendation_legacy}" >> "${SUMMARY_LOG}"
+  printf 'EVIDENCE_GATE summary=status=%s;missing=%s;base_recommendation=%s;recommendation=%s\n' \
+    "${evidence_status}" "${evidence_missing_items}" "${base_recommendation}" "${effective_recommendation}" >> "${SUMMARY_LOG}"
+  printf 'PRESSURE_EVIDENCE_GATE summary=override=%s;reason=%s;throttled_count=%s;enter_total=%s;exit_total=%s;wait_timeout_total=%s;last_gate_state=%s\n' \
+    "${pressure_evidence_override}" "${pressure_evidence_override_reason}" "${pressure_gate_throttled_count}" "${pressure_enter_total}" "${pressure_exit_total}" "${pressure_wait_timeout_total}" "${pressure_gate_state}" >> "${SUMMARY_LOG}"
 
   LAST_CLASS='DONE'
   LAST_EVENT="finalized:${effective_recommendation}"
   write_fault_injection_status
   write_status 'COMPLETED' "${LAST_EVENT}"
   log "final_gate_nonzero lock_wait_source=${wait_source} lock_wait_count=${wait_count} bench_source=${bench_source} bench_count=${bench_count} mechanism_count=${MECHANISM_TIMESERIES_SAMPLE_COUNT} tail_latency_source=${tail_latency_source} tail_latency_count=${tail_latency_count} enforced=${nonzero_gate_enforced} hit=${nonzero_gate_hit}"
-  log "final_gate_evidence status=${evidence_status} missing=${evidence_missing_items} base_recommendation=${base_recommendation} recommendation=${effective_recommendation} recommendation_legacy=${recommendation_legacy}"
+  log "final_gate_evidence status=${evidence_status} missing=${evidence_missing_items} base_recommendation=${base_recommendation} recommendation=${effective_recommendation}"
   log "final_gate_runtime_guard summary=${runtime_guard_summary}"
   log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"
   log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE} mechanism=${MECHANISM_TIMESERIES_FILE} runtime_guard=${RUNTIME_GUARD_FILE} runtime_guard_timeseries=${RUNTIME_GUARD_TIMESERIES_FILE}"

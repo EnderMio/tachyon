@@ -30,7 +30,7 @@ flowchart LR
     F --> J[Page[]]
     H -->|WRITE_PAGE/FSYNC/FILE_CLOSE/READ_MISS| K[S3 Worker]
 
-    K -->|PutObject/GetObject/Multipart| L[(S3 / MinIO)]
+    K -->|PutObject/GetObject/Multipart| L[(S3-compatible object store)]
     M[tachyon_recover] -->|stats/recover-orphans| D
     M -->|verify & recover| L
 
@@ -47,7 +47,7 @@ left to right direction
 actor "Legacy App\n(CFITSIO)" as App
 actor "Operator" as Ops
 actor "CI/Review" as CI
-actor "S3/MinIO" as S3
+actor "S3-compatible object store" as S3
 
 rectangle "Tachyon" {
   usecase "Transparent POSIX\nI/O Interception" as UC1

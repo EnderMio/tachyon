@@ -20,18 +20,47 @@ endif()
 # ==========================================
 # 寻找 AWS SDK
 find_package(ZLIB REQUIRED)
+
+set(TACHYON_LOCAL_AWSSDK_PREFIX "${CMAKE_SOURCE_DIR}/.deps/aws-sdk-install")
+set(TACHYON_LOCAL_AWSSDK_DIR "")
+
+if(EXISTS "${TACHYON_LOCAL_AWSSDK_PREFIX}/lib/cmake/AWSSDK/AWSSDKConfig.cmake")
+    set(TACHYON_LOCAL_AWSSDK_DIR "${TACHYON_LOCAL_AWSSDK_PREFIX}/lib/cmake/AWSSDK")
+elseif(EXISTS "${TACHYON_LOCAL_AWSSDK_PREFIX}/lib64/cmake/AWSSDK/AWSSDKConfig.cmake")
+    set(TACHYON_LOCAL_AWSSDK_DIR "${TACHYON_LOCAL_AWSSDK_PREFIX}/lib64/cmake/AWSSDK")
+endif()
+
+if(TACHYON_LOCAL_AWSSDK_DIR)
+    list(PREPEND CMAKE_PREFIX_PATH
+        "${TACHYON_LOCAL_AWSSDK_PREFIX}"
+        "${TACHYON_LOCAL_AWSSDK_PREFIX}/lib/cmake"
+        "${TACHYON_LOCAL_AWSSDK_PREFIX}/lib64/cmake"
+    )
+
+    if(NOT DEFINED AWSSDK_DIR OR AWSSDK_DIR MATCHES "-NOTFOUND$")
+        set(AWSSDK_DIR "${TACHYON_LOCAL_AWSSDK_DIR}" CACHE PATH "Repo-local AWSSDK package path" FORCE)
+    endif()
+endif()
+
 find_package(AWSSDK REQUIRED COMPONENTS s3 transfer)
 
-# 引入 GTest (建议使用 FetchContent 自动下载，保持环境一致性)
-include(FetchContent)
-FetchContent_Declare(
-  googletest
-  URL https://github.com/google/googletest/archive/refs/heads/main.zip
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-# For ease of use
-set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(googletest)
+# 引入 GTest。优先使用 repo-local checkout，其次回退到 FetchContent。
+set(TACHYON_LOCAL_GTEST_DIR "${CMAKE_SOURCE_DIR}/.deps/googletest")
+
+if(EXISTS "${TACHYON_LOCAL_GTEST_DIR}/CMakeLists.txt")
+    message(STATUS "Using repo-local googletest from ${TACHYON_LOCAL_GTEST_DIR}")
+    add_subdirectory("${TACHYON_LOCAL_GTEST_DIR}" "${CMAKE_BINARY_DIR}/_deps/googletest-build" EXCLUDE_FROM_ALL)
+else()
+    include(FetchContent)
+    FetchContent_Declare(
+      googletest
+      URL https://github.com/google/googletest/archive/refs/heads/main.zip
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    # For ease of use
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
+endif()
 
 enable_testing()
 option(TACHYON_ENABLE_S3_TESTS "Enable S3 integration script tests" OFF)

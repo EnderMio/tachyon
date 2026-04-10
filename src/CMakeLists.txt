@@ -53,10 +53,18 @@ target_compile_definitions(tachyon_shim PRIVATE TACHYON_BUILD_SHIM)
 # ==========================================
 # 3. S3 异步上传 Worker
 # ==========================================
-add_executable(tachyon_worker worker/s3_worker.cpp worker/active_mpu_policy.cpp core/config.cpp)
+add_executable(
+    tachyon_worker
+    worker/s3_worker.cpp
+    worker/active_mpu_policy.cpp
+    worker/immutable_extent_catalog.cpp
+    worker/manifest_journal.cpp
+    core/config.cpp
+)
 
 target_link_libraries(tachyon_worker PRIVATE 
     tachyon_core 
+    aws-cpp-sdk-core
     ${CMAKE_DL_LIBS}
 )
 
@@ -69,6 +77,7 @@ add_executable(tachyon_recover tools/tachyon_recover.cpp core/config.cpp)
 
 target_link_libraries(tachyon_recover PRIVATE 
     tachyon_core 
+    aws-cpp-sdk-core
     ${CMAKE_DL_LIBS}
 )
 

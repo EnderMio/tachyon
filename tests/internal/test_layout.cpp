@@ -1,10 +1,12 @@
 #include <iostream>
 #include <cassert>
+#include <cstddef>
 #include <string>
 #include "core/shm_manager.hpp"
 #include "core/layout.hpp"
 #include "core/allocator.hpp"
 #include "core/config.hpp"
+#include "core/per_file_rwlock.hpp"
 
 int main() {
     // --- 1. 环境配置 ---
@@ -12,6 +14,7 @@ int main() {
     setenv("TACHYON_PAGE_SIZE", "4096", 1);
     setenv("TACHYON_POOL_SIZE", "1048576", 1);
     setenv("TACHYON_MAX_FILES", "1024", 1);
+    setenv("TACHYON_PERSISTENCE_MODE", "shm_only", 1);
     
     // 强制重载配置并打印
     TachyonConfig::Reload();
@@ -42,19 +45,23 @@ int main() {
         // 计算预期页面数量
         size_t unit_size = sizeof(Page) + config.page_size;
         size_t meta_region_size = config.max_files * sizeof(FileMeta);
+        size_t lock_region_size = config.max_files * sizeof(PerFileRWLock);
         
         // 补上漏掉的 Index 区域 (MaxFiles * 2 * 4 bytes)
         size_t index_region_size = (config.max_files * 2) * sizeof(uint32_t);
 
         // 更新总开销计算
-        size_t static_overhead = sizeof(SuperBlock) + meta_region_size + index_region_size;
+        size_t static_overhead = sizeof(SuperBlock) + meta_region_size + lock_region_size + index_region_size;
         
         size_t usable_size = config.pool_size - static_overhead;
         size_t expected_pages = usable_size / unit_size;
 
         std::cout << "[Check] Total Pages: " << sb->total_pages << std::endl;
         std::cout << "  [Debug] Static Overhead: " << static_overhead 
-                  << " (SB: " << sizeof(SuperBlock) << " + Meta: " << meta_region_size << ")" << std::endl;
+                  << " (SB: " << sizeof(SuperBlock)
+                  << " + Meta: " << meta_region_size
+                  << " + Locks: " << lock_region_size
+                  << " + Index: " << index_region_size << ")" << std::endl;
         
         if (sb->total_pages == expected_pages) {
             std::cout << "  -> PASS: Total pages match calculation (" << expected_pages << ")." << std::endl;
@@ -106,6 +113,30 @@ int main() {
              std::cerr << "  -> FAIL: Chain broken. Expected " << sb->total_pages << " pages, but only found " << count << std::endl;
              return 1;
         }
+
+        std::cout << "[Check] Manifest ABI layout..." << std::endl;
+        assert(sizeof(ManifestGenerationId) == 16);
+        assert(sizeof(PublishedExtentRecord) == 56);
+        assert(sizeof(ManifestPublishIntent) == 48);
+        assert(sizeof(ManifestPublishResult) == 48);
+        assert(sizeof(ManifestBarrierBookkeeping) == 32);
+        assert(sizeof(ManifestReaderPinAccounting) == 32);
+        assert(sizeof(ManifestStageBudgetReservation) == 32);
+        assert(sizeof(PressureAuthorityState) == 56);
+        assert(offsetof(PublishedExtentRecord, generation) == 8);
+        assert(offsetof(ManifestPublishIntent, staged_bytes_reserved) == 24);
+        assert(offsetof(ManifestPublishResult, visible_bytes) == 24);
+        assert(offsetof(ManifestBarrierBookkeeping, requested_generation) == 16);
+        assert(offsetof(ManifestReaderPinAccounting, pinned_bytes) == 24);
+        assert(offsetof(ManifestStageBudgetReservation, retired_extent_count) == 24);
+        assert(offsetof(PressureAuthorityState, episode_id) == 16);
+        assert(offsetof(PressureAuthorityState, original_failure_signature) == 48);
+        assert(offsetof(SuperBlock, pressure_authority) % alignof(uint64_t) == 0);
+        assert(static_cast<uint32_t>(ManifestCutoverMode::ONE_SHOT) == 1);
+        assert(static_cast<uint32_t>(PressureAuthorityOwner::WORKER) == 1);
+        assert(static_cast<uint32_t>(PressureAuthorityPhase::TERMINAL) == 2);
+        assert(static_cast<uint32_t>(PressureAuthorityTerminalOutcome::EXPLICIT_FAIL) == 2);
+        std::cout << "  -> PASS: Manifest ABI layout is frozen." << std::endl;
 
     } catch (const std::exception& e) {
         std::cerr << "Exception occurred: " << e.what() << std::endl;

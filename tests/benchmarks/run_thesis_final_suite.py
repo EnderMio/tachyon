@@ -376,7 +376,6 @@ class RunArtifacts:
     decision_path: pathlib.Path
     env_summary_path: pathlib.Path
     logs_dir: pathlib.Path
-    legacy_output_csv: Optional[pathlib.Path]
 
 
 @dataclass(frozen=True)
@@ -422,7 +421,6 @@ def build_artifacts(repo_root: pathlib.Path, args: argparse.Namespace, run_id: s
         output_dir = (repo_root / DEFAULT_OUTPUT_ROOT / run_id).resolve()
 
     result_csv = output_dir / "results.csv"
-    legacy_output_csv = resolve_path(repo_root, args.output) if args.output else None
     return RunArtifacts(
         run_id=run_id,
         output_dir=output_dir,
@@ -432,7 +430,6 @@ def build_artifacts(repo_root: pathlib.Path, args: argparse.Namespace, run_id: s
         decision_path=output_dir / "decision.out",
         env_summary_path=output_dir / "env_summary.json",
         logs_dir=output_dir / "logs",
-        legacy_output_csv=legacy_output_csv,
     )
 
 
@@ -688,7 +685,6 @@ def write_env_summary(
         "python_executable": sys.executable,
         "python_version": sys.version,
         "bench_entry": str(resolve_path(repo_root, args.bench_bin)),
-        "legacy_output_csv": None if artifacts.legacy_output_csv is None else str(artifacts.legacy_output_csv),
         "result_csv": str(artifacts.result_csv),
         "output_dir": str(artifacts.output_dir),
         "trace_replay": trace_replay,
@@ -1732,7 +1728,7 @@ def verify_tachyon_object_barrier(repo_root: pathlib.Path, target_path: str) -> 
     env["TACHYON_VERIFY_TMP"] = str(probe_path)
     env["TACHYON_VERIFY_RANGE_LAST"] = "4095"
     script = r'''source tachyon.env >/dev/null 2>&1 || exit 91
-endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
+endpoint="${S3_ENDPOINT:-http://127.0.0.1:4566}"
 bucket="${S3_BUCKET:-tachyon-data}"
 object_key="${TACHYON_VERIFY_OBJECT_KEY}"
 probe_tmp="${TACHYON_VERIFY_TMP}"
@@ -2512,14 +2508,6 @@ def write_csv(output_path: pathlib.Path, rows: List[ResultRow]) -> None:
             writer.writerow(row_to_csv(row))
 
 
-def maybe_write_legacy_csv(output_path: Optional[pathlib.Path], rows: List[ResultRow], canonical_csv: pathlib.Path) -> None:
-    if output_path is None:
-        return
-    if output_path.resolve() == canonical_csv.resolve():
-        return
-    write_csv(output_path, rows)
-
-
 def write_manifest(
     path: pathlib.Path,
     artifacts: RunArtifacts,
@@ -2547,7 +2535,6 @@ def write_manifest(
         "output_dir": str(artifacts.output_dir),
         "result_csv": str(artifacts.result_csv),
         "aggregate_summary_path": str(artifacts.aggregate_summary_path),
-        "legacy_output_csv": None if artifacts.legacy_output_csv is None else str(artifacts.legacy_output_csv),
         "manifest_path": str(path),
         "env_summary_path": str(artifacts.env_summary_path),
         "logs_dir": str(artifacts.logs_dir),
@@ -2717,11 +2704,6 @@ def parse_args() -> argparse.Namespace:
         "--bench-bin",
         default="build/tests/thesis_io_workload",
         help="Path to thesis workload benchmark binary.",
-    )
-    parser.add_argument(
-        "--output",
-        default="tests/benchmarks/thesis_final_results.csv",
-        help="Optional legacy CSV copy path in addition to <output-dir>/results.csv.",
     )
     parser.add_argument(
         "--output-dir",
@@ -2905,7 +2887,6 @@ def main() -> int:
     finally:
         ended_at = utc_iso()
         write_csv(artifacts.result_csv, rows)
-        maybe_write_legacy_csv(artifacts.legacy_output_csv, rows, artifacts.result_csv)
         aggregate_summary = build_aggregate_summary_payload(
             suite_name="thesis_final_suite",
             run_id=artifacts.run_id,
@@ -2961,8 +2942,6 @@ def main() -> int:
 
     print(f"Results written to: {artifacts.result_csv}")
     print(f"Aggregate summary written to: {artifacts.aggregate_summary_path}")
-    if artifacts.legacy_output_csv is not None and artifacts.legacy_output_csv != artifacts.result_csv:
-        print(f"Legacy CSV copy written to: {artifacts.legacy_output_csv}")
     print(f"Manifest written to: {artifacts.manifest_path}")
     print(f"Decision written to: {artifacts.decision_path}")
     for line in format_aggregate_summary_lines(

@@ -21,7 +21,6 @@ from run_thesis_final_suite import (
     build_aggregate_summary_payload,
     build_artifacts,
     ensure_run_layout,
-    maybe_write_legacy_csv,
     parse_optional_float,
     parse_optional_int,
     parse_result_line,
@@ -1420,7 +1419,7 @@ def verify_tachyon_object_barrier(repo_root: pathlib.Path, target_path: str) -> 
     env['TACHYON_VERIFY_TMP'] = str(probe_path)
     env['TACHYON_VERIFY_RANGE_LAST'] = '4095'
     script = r'''source tachyon.env >/dev/null 2>&1 || exit 91
-endpoint="${S3_ENDPOINT:-http://127.0.0.1:9000}"
+endpoint="${S3_ENDPOINT:-http://127.0.0.1:4566}"
 bucket="${S3_BUCKET:-tachyon-data}"
 object_key="${TACHYON_VERIFY_OBJECT_KEY}"
 probe_tmp="${TACHYON_VERIFY_TMP}"
@@ -2645,7 +2644,6 @@ def write_manifest(
             "output_dir": str(artifacts.output_dir),
             "result_csv": str(artifacts.result_csv),
             "aggregate_summary_path": str(artifacts.aggregate_summary_path),
-            "legacy_output_csv": None if artifacts.legacy_output_csv is None else str(artifacts.legacy_output_csv),
             "manifest_path": str(path),
             "env_summary_path": str(artifacts.env_summary_path),
             "logs_dir": str(artifacts.logs_dir),
@@ -2769,10 +2767,6 @@ def parse_args() -> argparse.Namespace:
         "--bench-bin",
         default="build/tests/demo_cfitsio",
         help="Path to the CFITSIO benchmark binary.",
-    )
-    parser.add_argument(
-        "--output",
-        help="Optional legacy CSV copy path in addition to <output-dir>/results.csv.",
     )
     parser.add_argument(
         "--output-dir",
@@ -2965,7 +2959,6 @@ def main() -> int:
     finally:
         ended_at = utc_iso()
         write_csv(artifacts.result_csv, rows)
-        maybe_write_legacy_csv(artifacts.legacy_output_csv, rows, artifacts.result_csv)
         write_json(
             artifacts.aggregate_summary_path,
             build_aggregate_summary(

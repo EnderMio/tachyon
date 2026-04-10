@@ -638,5 +638,4 @@ fi
 echo "__CMP_OK=1"
 
 echo "[ReadMiss-Rollback] PASS"
-echo "READ_MISS rollback validation: PASS"
 print_worker_tail

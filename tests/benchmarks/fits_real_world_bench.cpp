@@ -220,7 +220,6 @@ std::string with_suffix(const std::string& path, const char* suffix) {
 void print_usage(const char* argv0) {
     std::cerr
         << "Usage (single-case): " << argv0 << " --single-case [options]\n"
-        << "       (legacy compare): " << argv0 << " [native_source] [tachyon_source]\n"
         << "Options:\n"
         << "  --single-case\n"
         << "  --label <text>\n"
@@ -612,23 +611,6 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, 
     return out_result->ok;
 }
 
-void print_legacy_result(const BenchResult& result) {
-    const double image_mib = static_cast<double>(result.image_bytes) / (1024.0 * 1024.0);
-    const double pipeline_mib = static_cast<double>(result.pipeline_bytes) / (1024.0 * 1024.0);
-    const double throughput = (result.total_seconds > 0.0) ? (pipeline_mib / result.total_seconds) : 0.0;
-
-    std::cout << std::fixed << std::setprecision(3)
-              << "[FITS-Bench][" << result.label << "] "
-              << "image=" << image_mib << " MiB, "
-              << "write=" << result.write_seconds << " s, "
-              << "read+transform=" << result.read_transform_seconds << " s, "
-              << "verify=" << result.verify_seconds << " s, "
-              << "total=" << result.total_seconds << " s, "
-              << "pipeline-throughput=" << throughput << " MiB/s, "
-              << "checksum=" << result.checksum
-              << std::endl;
-}
-
 void print_result_line(const SingleCaseOptions& options, const BenchResult& result) {
     std::cout << std::fixed << std::setprecision(6)
         << "RESULT"
@@ -660,63 +642,12 @@ void print_result_line(const SingleCaseOptions& options, const BenchResult& resu
         << std::endl;
 }
 
-bool run_legacy_compare(int argc, char** argv) {
-    const std::string native_source = (argc >= 2) ? argv[1] : kDefaultNativeSource;
-    const std::string tachyon_source = (argc >= 3) ? argv[2] : kDefaultTachyonSource;
-
-    const SingleCaseOptions native_options{
-        .label = "NativeDisk",
-        .source_path = native_source,
-        .transformed_path = with_suffix(native_source, ".xform.fits"),
-        .event_log_path = "",
-        .width = kDefaultImageWidth,
-        .height = kDefaultImageHeight,
-        .flush_interval_rows = 0,
-        .skip_transform_write = false,
-    };
-    const SingleCaseOptions tachyon_options{
-        .label = "Tachyon",
-        .source_path = tachyon_source,
-        .transformed_path = with_suffix(tachyon_source, ".xform.fits"),
-        .event_log_path = "",
-        .width = kDefaultImageWidth,
-        .height = kDefaultImageHeight,
-        .flush_interval_rows = 0,
-        .skip_transform_write = false,
-    };
-
-    std::cout << "[FITS-Bench] Workload: 512 MiB FITS image ("
-              << kDefaultImageWidth << "x" << kDefaultImageHeight << ", 32-bit int pixels)" << std::endl;
-
-    BenchResult native_result;
-    if (!run_single_case(native_options, &native_result)) {
-        return false;
-    }
-    print_legacy_result(native_result);
-
-    BenchResult tachyon_result;
-    if (!run_single_case(tachyon_options, &tachyon_result)) {
-        return false;
-    }
-    print_legacy_result(tachyon_result);
-
-    if (native_result.checksum != tachyon_result.checksum || native_result.verify_checksum != tachyon_result.verify_checksum) {
-        std::cerr << "[FITS-Bench] Checksum mismatch between Native and Tachyon runs." << std::endl;
-        return false;
-    }
-
-    const double speedup =
-        (tachyon_result.total_seconds > 0.0) ? (native_result.total_seconds / tachyon_result.total_seconds) : 0.0;
-    std::cout << std::fixed << std::setprecision(3)
-              << "[FITS-Bench] Relative speedup (Native/Tachyon): " << speedup << "x" << std::endl;
-    return true;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
     if (!has_flag_args(argc, argv)) {
-        return run_legacy_compare(argc, argv) ? 0 : 1;
+        print_usage(argv[0]);
+        return 1;
     }
 
     SingleCaseOptions options;

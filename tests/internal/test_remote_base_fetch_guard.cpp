@@ -52,6 +52,20 @@ bool forbids_short_circuit_when_reprobe_is_required() {
         true);
 }
 
+bool allows_short_circuit_when_remote_base_is_known_ready() {
+    return tachyon::worker::remote_base_probe_cache_can_short_circuit(
+        true,
+        false,
+        true);
+}
+
+bool allows_short_circuit_for_stable_negative_probe() {
+    return tachyon::worker::remote_base_probe_cache_can_short_circuit(
+        false,
+        true,
+        false);
+}
+
 int main() {
     if (!treats_no_such_key_as_retryable_remote_base_miss()) {
         std::cerr << "[FAIL] NoSuchKey must be treated as retryable remote base miss." << std::endl;
@@ -79,6 +93,14 @@ int main() {
     }
     if (!forbids_short_circuit_when_reprobe_is_required()) {
         std::cerr << "[FAIL] Reprobe-required state must bypass cached probe short-circuit." << std::endl;
+        return 1;
+    }
+    if (!allows_short_circuit_when_remote_base_is_known_ready()) {
+        std::cerr << "[FAIL] Known-ready remote base should allow probe short-circuit." << std::endl;
+        return 1;
+    }
+    if (!allows_short_circuit_for_stable_negative_probe()) {
+        std::cerr << "[FAIL] Stable negative probe should allow cached short-circuit." << std::endl;
         return 1;
     }
     return 0;

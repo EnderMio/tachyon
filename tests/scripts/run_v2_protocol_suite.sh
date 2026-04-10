@@ -967,7 +967,6 @@ for suite in "${SELECTED_SUITES[@]}"; do
         "${THESIS_RUNNER}"
         --run-id "${RUN_ID}"
         --output-dir "${thesis_output_dir}"
-        --output "${thesis_output_dir}/legacy_results.csv"
         --warmup-runs "${WARMUP_RUNS}"
         --repeat "${REPEAT}"
         "${CLEANUP_TARGETS_FLAG}"
@@ -1190,11 +1189,12 @@ for suite in "${SELECTED_SUITES[@]}"; do
         --output-dir "${lt2_gate_output_dir}"
         --run-id-prefix "${RUN_ID}"
         --repeat 1
+        --profile-target-sec 300
       )
       if (( DRY_RUN == 1 )); then
         run_invocation \
           'lt2_gate' \
-          'lt2_governance' \
+          'lt2_contract_gate' \
           'suite' \
           '0' \
           '0' \
@@ -1211,7 +1211,7 @@ for suite in "${SELECTED_SUITES[@]}"; do
       else
         run_invocation \
           'lt2_gate' \
-          'lt2_governance' \
+          'lt2_contract_gate' \
           'suite' \
           '0' \
           '0' \

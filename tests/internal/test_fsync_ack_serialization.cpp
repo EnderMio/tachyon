@@ -15,6 +15,15 @@ void init_meta(FileMeta* meta) {
     meta->sync_request_seq.store(0, std::memory_order_relaxed);
     meta->sync_ack_seq.store(0, std::memory_order_relaxed);
     meta->sync_ack_errno.store(0, std::memory_order_relaxed);
+    meta->sync_requested_generation.store(0, std::memory_order_relaxed);
+    meta->sync_acked_generation.store(0, std::memory_order_relaxed);
+}
+
+void init_barrier(ManifestBarrierBookkeeping* barrier) {
+    if (!barrier) {
+        return;
+    }
+    *barrier = ManifestBarrierBookkeeping{0, 0, 0, 0, 0, 0};
 }
 
 void model_acknowledge_sync_request(FileMeta* meta, uint32_t req_seq, int ack_errno) {
@@ -127,11 +136,46 @@ bool demonstrate_serialized_queue_avoids_smear() {
     return !queued_before_ack1 && req1_errno == 0 && req2_errno == EIO;
 }
 
+void model_acknowledge_published_generation(ManifestBarrierBookkeeping* barrier,
+                                            uint32_t req_seq,
+                                            uint64_t requested_generation,
+                                            int ack_errno) {
+    if (!barrier) {
+        return;
+    }
+    barrier->request_seq = req_seq;
+    barrier->requested_generation = requested_generation;
+    barrier->ack_seq = req_seq;
+    barrier->ack_errno = ack_errno;
+    if (ack_errno == 0) {
+        barrier->acked_generation = requested_generation;
+    }
+}
+
+bool demonstrate_generation_ack_advances_only_on_successful_publish() {
+    ManifestBarrierBookkeeping barrier{};
+    init_barrier(&barrier);
+    barrier.ack_seq = 7;
+    barrier.acked_generation = 41;
+
+    model_acknowledge_published_generation(&barrier, 8, 42, EIO);
+    if (barrier.ack_seq != 8 || barrier.requested_generation != 42 || barrier.acked_generation != 41) {
+        return false;
+    }
+
+    model_acknowledge_published_generation(&barrier, 9, 43, 0);
+    return barrier.ack_seq == 9 &&
+           barrier.requested_generation == 43 &&
+           barrier.ack_errno == 0 &&
+           barrier.acked_generation == 43;
+}
+
 }  // namespace
 
 int main() {
     const bool smear_reproduced = demonstrate_old_two_inflight_errno_smear();
     const bool serialization_ok = demonstrate_serialized_queue_avoids_smear();
+    const bool generation_ack_ok = demonstrate_generation_ack_advances_only_on_successful_publish();
 
     if (!smear_reproduced) {
         std::cerr << "[FAIL] Expected to reproduce old two-inflight errno smear model." << std::endl;
@@ -141,7 +185,11 @@ int main() {
         std::cerr << "[FAIL] Serialized queue model did not preserve per-request errno." << std::endl;
         return 1;
     }
+    if (!generation_ack_ok) {
+        std::cerr << "[FAIL] Generation-linked ack model advanced visibility on failed publish." << std::endl;
+        return 1;
+    }
 
-    std::cout << "[PASS] fsync ack serialization model: bug reproduced and serialization prevents it." << std::endl;
+    std::cout << "[PASS] fsync ack serialization model preserves per-request errno and generation visibility." << std::endl;
     return 0;
 }

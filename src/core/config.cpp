@@ -1,4 +1,6 @@
 #include "core/config.hpp"
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -65,6 +67,35 @@ static void normalize_s3_endpoint(std::string* endpoint, bool* force_http_scheme
     }
 }
 
+static std::string normalize_s3_endpoint_alias_for_compare(std::string endpoint) {
+    while (!endpoint.empty() && std::isspace(static_cast<unsigned char>(endpoint.front()))) {
+        endpoint.erase(endpoint.begin());
+    }
+    while (!endpoint.empty() && std::isspace(static_cast<unsigned char>(endpoint.back()))) {
+        endpoint.pop_back();
+    }
+    std::transform(endpoint.begin(), endpoint.end(), endpoint.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (endpoint.rfind("http://", 0) == 0) {
+        endpoint.erase(0, std::strlen("http://"));
+    } else if (endpoint.rfind("https://", 0) == 0) {
+        endpoint.erase(0, std::strlen("https://"));
+    }
+    const size_t slash_pos = endpoint.find('/');
+    if (slash_pos != std::string::npos) {
+        endpoint.erase(slash_pos);
+    }
+    while (!endpoint.empty() && endpoint.back() == '/') {
+        endpoint.pop_back();
+    }
+    return endpoint;
+}
+
+static bool is_deprecated_s3_endpoint_alias(const std::string& endpoint) {
+    return normalize_s3_endpoint_alias_for_compare(endpoint) == "host.orb.internal:9000";
+}
+
 // 构造函数：真正的初始化逻辑
 TachyonConfig::TachyonConfig() {
     // 1. 基础配置
@@ -92,6 +123,11 @@ TachyonConfig::TachyonConfig() {
         s3_endpoint = get_required_env_string("S3_ENDPOINT");
         s3_access_key = get_required_env_string("S3_ACCESS_KEY");
         s3_secret_key = get_required_env_string("S3_SECRET_KEY");
+        if (is_deprecated_s3_endpoint_alias(s3_endpoint)) {
+            std::cerr << "[Config] FATAL: Deprecated S3_ENDPOINT alias '" << s3_endpoint
+                      << "' is blocked. Use 'http://127.0.0.1:4566'." << std::endl;
+            std::abort();
+        }
     }
 
     s3_force_http_scheme = false;

@@ -25,6 +25,23 @@ enum class BackpressureGateState : uint32_t {
     THROTTLED = 2  // backpressure enabled, writes throttled
 };
 
+enum class PressureAuthorityOwner : uint32_t {
+    NONE = 0,
+    WORKER = 1,
+};
+
+enum class PressureAuthorityPhase : uint32_t {
+    IDLE = 0,
+    THROTTLED = 1,
+    TERMINAL = 2,
+};
+
+enum class PressureAuthorityTerminalOutcome : uint32_t {
+    NONE = 0,
+    OPEN = 1,
+    EXPLICIT_FAIL = 2,
+};
+
 // 页面状态枚举
 enum class PageState : uint32_t {
     FREE = 0,       // 未分配，在 FreeList 中
@@ -42,6 +59,103 @@ enum class TachyonError : uint32_t {
     WORKER_CRASHED = 2001,
     VERSION_MISMATCH = 3001
 };
+
+enum class ManifestCutoverMode : uint32_t {
+    UNKNOWN = 0,
+    ONE_SHOT = 1
+};
+
+enum class ManifestPublishOutcome : uint32_t {
+    UNKNOWN = 0,
+    PENDING = 1,
+    PUBLISHED = 2,
+    REJECTED = 3,
+    FAILED = 4
+};
+
+struct alignas(8) ManifestGenerationId {
+    uint64_t generation;
+    uint64_t parent_generation;
+};
+
+struct alignas(8) PublishedExtentRecord {
+    uint64_t extent_id;
+    ManifestGenerationId generation;
+    uint64_t logical_offset;
+    uint64_t logical_length;
+    uint64_t storage_offset;
+    uint64_t storage_length;
+};
+
+struct alignas(8) ManifestPublishIntent {
+    ManifestGenerationId generation;
+    uint64_t staged_extent_count;
+    uint64_t staged_bytes_reserved;
+    ManifestCutoverMode cutover_mode;
+    uint32_t file_meta_offset;
+    uint32_t barrier_request_seq;
+    uint32_t reserved0;
+};
+
+struct alignas(8) ManifestPublishResult {
+    ManifestGenerationId generation;
+    uint64_t published_extent_count;
+    uint64_t visible_bytes;
+    ManifestPublishOutcome outcome;
+    int32_t publish_errno;
+    uint32_t barrier_ack_seq;
+    uint32_t reserved0;
+};
+
+struct alignas(8) ManifestBarrierBookkeeping {
+    uint32_t request_seq;
+    uint32_t ack_seq;
+    int32_t ack_errno;
+    uint32_t reader_pins_observed;
+    uint64_t requested_generation;
+    uint64_t acked_generation;
+};
+
+struct alignas(8) ManifestReaderPinAccounting {
+    uint64_t visible_generation;
+    uint64_t oldest_reader_generation;
+    uint32_t pinned_reader_count;
+    uint32_t pinned_extent_count;
+    uint64_t pinned_bytes;
+};
+
+struct alignas(8) ManifestStageBudgetReservation {
+    uint64_t reserved_bytes;
+    uint64_t validated_bytes;
+    uint32_t reserved_extent_count;
+    uint32_t staged_extent_count;
+    uint32_t retired_extent_count;
+    uint32_t reclaimable_extent_count;
+};
+
+static_assert(sizeof(ManifestGenerationId) == 16, "ManifestGenerationId must stay 16 bytes");
+static_assert(sizeof(PublishedExtentRecord) == 56, "PublishedExtentRecord must stay 56 bytes");
+static_assert(sizeof(ManifestPublishIntent) == 48, "ManifestPublishIntent must stay 48 bytes");
+static_assert(sizeof(ManifestPublishResult) == 48, "ManifestPublishResult must stay 48 bytes");
+static_assert(sizeof(ManifestBarrierBookkeeping) == 32, "ManifestBarrierBookkeeping must stay 32 bytes");
+static_assert(sizeof(ManifestReaderPinAccounting) == 32, "ManifestReaderPinAccounting must stay 32 bytes");
+static_assert(sizeof(ManifestStageBudgetReservation) == 32, "ManifestStageBudgetReservation must stay 32 bytes");
+
+struct alignas(8) PressureAuthorityState {
+    std::atomic<uint32_t> transition_seq;
+    std::atomic<PressureAuthorityOwner> owner;
+    std::atomic<PressureAuthorityPhase> phase;
+    std::atomic<PressureAuthorityTerminalOutcome> terminal_outcome;
+    std::atomic<uint64_t> episode_id;
+    std::atomic<uint64_t> lease_deadline_ns;
+    std::atomic<int32_t> terminal_errno;
+    std::atomic<int32_t> original_failure_errno;
+    std::atomic<uint32_t> original_failure_class;
+    uint32_t reserved0;
+    std::atomic<uint64_t> original_failure_signature;
+};
+
+static_assert(sizeof(PressureAuthorityState) == 56, "PressureAuthorityState must stay 56 bytes");
 
 // 这是一个简单的定长结构，用于在共享内存中记录“在这个池子里打开过哪些文件”
 struct alignas(TACHYON_CACHE_LINE_SIZE) FileMeta {
@@ -61,6 +175,8 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) FileMeta {
     std::atomic<uint32_t> sync_request_seq;
     std::atomic<uint32_t> sync_ack_seq;
     std::atomic<int32_t> sync_ack_errno;
+    std::atomic<uint64_t> sync_requested_generation;
+    std::atomic<uint64_t> sync_acked_generation;
 
     // 文件级 CRC32 元数据 (E4)
     // state: 0=UNKNOWN, 1=VALID
@@ -142,6 +258,7 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
     std::atomic<uint32_t> backpressure_low_watermark_pages;
     std::atomic<BackpressureGateState> backpressure_gate_state;
     std::atomic<uint32_t> backpressure_wakeup_seq;
+    PressureAuthorityState pressure_authority;
 
     // SHM owner 元数据（用于保守接管判定与排障）
     std::atomic<uint32_t> owner_pid;
@@ -149,7 +266,7 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
     std::atomic<uint64_t> owner_start_time_ticks;
     std::atomic<uint64_t> owner_heartbeat_ns;
 
-    SharedRingBuffer<4096> ring_buffer;
+    ManifestRingBuffer<4096> ring_buffer;
     
     // uint8_t _padding[84];
 };
@@ -157,5 +274,10 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {
 static_assert(sizeof(SuperBlock) % TACHYON_CACHE_LINE_SIZE == 0, "SuperBlock descriptor size must be 128 bytes");
 static_assert(sizeof(std::atomic<SharedMemoryState>) == 4, "Atomic SharedMemoryState must be 4 bytes");
 static_assert(sizeof(std::atomic<BackpressureGateState>) == 4, "Atomic BackpressureGateState must be 4 bytes");
+static_assert(sizeof(std::atomic<PressureAuthorityOwner>) == 4, "Atomic PressureAuthorityOwner must be 4 bytes");
+static_assert(sizeof(std::atomic<PressureAuthorityPhase>) == 4, "Atomic PressureAuthorityPhase must be 4 bytes");
+static_assert(sizeof(std::atomic<PressureAuthorityTerminalOutcome>) == 4, "Atomic PressureAuthorityTerminalOutcome must be 4 bytes");
+static_assert(sizeof(std::atomic<ManifestCutoverMode>) == 4, "Atomic ManifestCutoverMode must be 4 bytes");
+static_assert(sizeof(std::atomic<ManifestPublishOutcome>) == 4, "Atomic ManifestPublishOutcome must be 4 bytes");
 static_assert(sizeof(std::atomic<uint32_t>) == 4, "Atomic uint32_t must be 4 bytes");
 static_assert(sizeof(std::atomic<uint64_t>) == 8, "Atomic uint64_t must be 8 bytes");

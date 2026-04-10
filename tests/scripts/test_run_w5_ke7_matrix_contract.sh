@@ -24,7 +24,8 @@ eval "$(extract_function recommendation_is_ready)"
 eval "$(extract_function correctness_summary_is_clean)"
 eval "$(extract_function profile_contract_is_ready)"
 eval "$(extract_function build_profile_shm_janitor_prefixes)"
-eval "$(extract_function run_post_profile_seaweed_cleanup)"
+eval "$(extract_function resolve_post_profile_backend_kind)"
+eval "$(extract_function run_post_profile_backend_cleanup)"
 eval "$(extract_function execute_profile)"
 
 TEST_TMPDIR="$(mktemp -d)"
@@ -125,7 +126,7 @@ rm -f "${ENSURE_OUTPUT_ROOT_CALLS_FILE}"
 
 reset_execute_profile_state
 if ! execute_profile '<SHM' 'lt_shm_read30_write70' '123' '30'; then
-  echo '[W5KE7-Test] execute_profile should succeed when post-profile janitor and Seaweed cleanup both succeed.' >&2
+  echo '[W5KE7-Test] execute_profile should succeed when post-profile janitor and backend cleanup both succeed.' >&2
   exit 1
 fi
 if ! run_profile_line="$(line_number_for 'run_profile <SHM lt_shm_read30_write70 123 30')"; then
@@ -136,42 +137,59 @@ if ! run_shm_janitor_line="$(line_number_for 'run_shm_janitor post_profile_fresh
   echo '[W5KE7-Test] expected execute_profile to call post-profile SHM janitor on the success path.' >&2
   exit 1
 fi
-if ! seaweed_cleanup_line="$(line_number_for 'python3 ')"; then
-  echo '[W5KE7-Test] expected execute_profile to call post-profile Seaweed cleanup on the success path.' >&2
+if ! backend_cleanup_line="$(line_number_for 'python3 ')"; then
+  echo '[W5KE7-Test] expected execute_profile to call post-profile backend cleanup on the success path.' >&2
   exit 1
 fi
 if (( run_shm_janitor_line <= run_profile_line )); then
   echo '[W5KE7-Test] post-profile SHM janitor must run after the profile body.' >&2
   exit 1
 fi
-if (( seaweed_cleanup_line <= run_shm_janitor_line )); then
-  echo '[W5KE7-Test] post-profile Seaweed cleanup must run after the post-profile SHM janitor.' >&2
+if (( backend_cleanup_line <= run_shm_janitor_line )); then
+  echo '[W5KE7-Test] post-profile backend cleanup must run after the post-profile SHM janitor.' >&2
   exit 1
 fi
 
 reset_execute_profile_state
 TEST_PYTHON3_RC=9
 if execute_profile '<SHM' 'lt_shm_read50_write50' '456' '50' 2>"${TEST_TMPDIR}/expected-cleanup-failure.stderr"; then
-  echo '[W5KE7-Test] execute_profile must stop when post-profile Seaweed cleanup fails.' >&2
+  echo '[W5KE7-Test] execute_profile must stop when post-profile backend cleanup fails.' >&2
   exit 1
 fi
 if (( OVERALL_RC != 1 )); then
-  echo '[W5KE7-Test] Seaweed cleanup failure must set OVERALL_RC=1.' >&2
+  echo '[W5KE7-Test] backend cleanup failure must set OVERALL_RC=1.' >&2
   exit 1
 fi
 
 reset_execute_profile_state
 LAST_RUN_DIR="${TEST_TMPDIR}/runs/helper-profile"
 mkdir -p "${LAST_RUN_DIR}"
-if ! run_post_profile_seaweed_cleanup 'matrix-run_helper-profile'; then
-  echo '[W5KE7-Test] post-profile Seaweed cleanup helper should succeed when cleanup_seaweed_s3.py succeeds.' >&2
+LT2_BACKEND_KIND='generic_s3'
+if ! run_post_profile_backend_cleanup 'matrix-run_helper-profile'; then
+  echo '[W5KE7-Test] post-profile backend cleanup helper should succeed when cleanup_backend_s3.py succeeds.' >&2
   exit 1
 fi
-expected_cleanup_output_dir="${LAST_RUN_DIR}/seaweed_cleanup_post_profile"
-if ! grep -Fq -- "${ROOT_DIR}/tests/scripts/cleanup_seaweed_s3.py --output-dir ${expected_cleanup_output_dir} --run-id matrix-run_helper-profile_seaweed_cleanup_post_profile --required-free-gib 0" "${CALL_SEQUENCE_FILE}"; then
-  echo '[W5KE7-Test] post-profile Seaweed cleanup helper must use the profile-local output dir, stable run-id, and best-effort free-space floor.' >&2
+expected_cleanup_output_dir="${LAST_RUN_DIR}/backend_cleanup_post_profile"
+if ! grep -Fq -- "${ROOT_DIR}/tests/scripts/cleanup_backend_s3.py --output-dir ${expected_cleanup_output_dir} --run-id matrix-run_helper-profile_backend_cleanup_post_profile --required-free-gib 0 --backend-kind generic_s3" "${CALL_SEQUENCE_FILE}"; then
+  echo '[W5KE7-Test] post-profile backend cleanup helper must use the profile-local output dir, stable run-id, best-effort free-space floor, and resolved backend kind.' >&2
   exit 1
 fi
+
+reset_execute_profile_state
+LAST_RUN_DIR="${TEST_TMPDIR}/runs/helper-profile-localstack"
+mkdir -p "${LAST_RUN_DIR}"
+unset LT2_BACKEND_KIND
+LOCALSTACK_VOLUME_DIR="${TEST_TMPDIR}/localstack-volume"
+if ! run_post_profile_backend_cleanup 'matrix-run_helper-profile-localstack'; then
+  echo '[W5KE7-Test] post-profile backend cleanup helper should infer localstack_s3 from runtime-root hints.' >&2
+  exit 1
+fi
+expected_cleanup_output_dir="${LAST_RUN_DIR}/backend_cleanup_post_profile"
+if ! grep -Fq -- "${ROOT_DIR}/tests/scripts/cleanup_backend_s3.py --output-dir ${expected_cleanup_output_dir} --run-id matrix-run_helper-profile-localstack_backend_cleanup_post_profile --required-free-gib 0 --backend-kind localstack_s3" "${CALL_SEQUENCE_FILE}"; then
+  echo '[W5KE7-Test] post-profile backend cleanup helper must infer localstack_s3 when LOCALSTACK_VOLUME_DIR is set.' >&2
+  exit 1
+fi
+unset LOCALSTACK_VOLUME_DIR
 ENSURE_OUTPUT_ROOT_CALLS_FILE="$(mktemp)"
 matrix_root="$(resolve_matrix_root '/safe/log-root' '/unsafe/override-root' 'run-id')"
 if [[ "${matrix_root}" != '/unsafe/override-root' ]]; then
