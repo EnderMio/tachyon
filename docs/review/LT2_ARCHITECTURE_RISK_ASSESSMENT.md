@@ -55,7 +55,7 @@
 
 ### 3. 环境守卫仍会影响长测结论
 
-- `run_lt2_w5_longtest.py`、runtime guard 和 historical gate 仍依赖本地 S3 backend、shim/worker 进程编排和 output-root 契约。
+- `run_lt2_w5_longtest.py`、runtime guard、short contract gate 和 acceptance live wrapper 仍依赖本地 S3 backend、shim/worker 进程编排和 output-root 契约。
 - 若 guard/preflight 返回 `RC=77` 或 `BLOCKED_ENV`，需要与产品失败分流记录，不能误报为 runtime correctness 回归。
 - wrappers 现在还承担 failure-class preservation 契约。即使顶层结果被额外标记为 `BLOCKED_ENV` 或 gate block，也不能擦掉原始 product failure metadata，尤其不能把 pressure authority 的 terminal failure 重新折叠成纯 timeout 噪音。
 
@@ -69,10 +69,11 @@
 - `python3 tests/scripts/test_run_lt2_w5_capacity_guard.py`
 - `bash tests/scripts/run_lt2_historical_gate.sh --output-dir ".tachyon-validation/longtests/lt2_pressure_authority_gate" --run-id-prefix "lt2_pressure_authority_gate" --repeat 1 --profile-target-sec 300`
 - `python3 tests/scripts/run_lt2_w5_longtest.py --output-dir ".tachyon-validation/longtests/lt2_gt_shm_pressure_authority_smoke" --run-id "lt2_gt_shm_pressure_authority_smoke" --profile-scope gt_shm --profile-target-sec 300 --mixed-read-pcts 50 --gt-shm-ratio-pct 150 --bp-wait-timeout-ms 30000`
+- `bash tests/scripts/run_lt2_acceptance_live.sh --output-dir ".tachyon-validation/longtests/lt2_pressure_authority_acceptance" --run-id "lt2_pressure_authority_acceptance" --profile-target-sec 7200`
 
 ### 机器可读证据契约
 
-- direct runner 与 historical gate 需要继续产出 `status.env`、`decision.out`、`historical_gate.env`、`historical_gate_summary.tsv`、bench logs 和 worker logs。
+- direct runner、short contract gate 与 acceptance live 需要继续产出 `status.env`、`decision.out`、`historical_gate.env`、`historical_gate_summary.tsv`、bench logs 和 worker logs；其中 acceptance live 继续复用 direct runner 的 `status.env` / `decision.out` 契约。
 - 最终 handoff bundle 必须记录 `PATCH_APPLIED`、`COMMIT_CREATED`、`COMMIT_HASH`、`SEAL_MODE`、`CARRYOVER_FILES`、`RELEASE_DECISION`，并明确区分 `COMMITTED`、`SEALED_BLOCKED`、`BLOCKED_ENV`、`BLOCKED_SPEC`。
 
 ## release/tag 状态

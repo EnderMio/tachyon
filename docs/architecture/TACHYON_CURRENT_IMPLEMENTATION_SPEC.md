@@ -260,7 +260,7 @@ flowchart TD
 - 根协作约定把 `decision.out`、`status.env`、`manifest.json`、`protocol_summary.*` 和 `__KEY=` marker 定义为活动 machine-readable 契约，用于 CI、审计和脚本间传递结果。
 - 当前脚本面还保留严格 preflight：`tachyon.env`、`aws`、`timeout`、`pkill`、`tc`、`python3` 和已构建二进制都可能是必需前提。
 - 脚本返回码语义也属于契约面：`status.env` 和 `decision.out` 采用 `key=value` env 文件格式，`manifest.json` 承载更丰富的结构化字段，`__KEY=` marker 通过 stdout/stderr 暴露给外层 harness；`RC=77` 用于 skip 或外部环境阻塞分流，`BLOCKED_ENV` 是结果层分类，它们都与普通断言失败分开表达。与此同时，output-root 不能落到 tmpfs、ramfs 或其他 memory-backed 根。
-- `run_lt2_w5_longtest.py` 与 `run_lt2_historical_gate.sh` 是当前 review 材料里的高价值回归样本，承担脚本验证入口角色。
+- `run_lt2_w5_longtest.py`、`run_lt2_historical_gate.sh` 与 `run_lt2_acceptance_live.sh` 是当前 review 材料里的高价值回归样本，分别承担 direct runner、short contract gate 和 long-window acceptance live 入口角色。
 - 这层脚本面也负责把 `decision.out`、`status.env`、`manifest.json` 与 runner stdout/stderr 组织成可归档证据，供 review 文档和历史 gate 消费。
 
 ### 8.4 benchmark 面
@@ -309,7 +309,8 @@ flowchart TD
 ### 11.1 首批必看边界
 
 - `tests/scripts/run_lt2_w5_longtest.py`：direct runner，负责定义 LT2 的当前 matrix、artifact 布局、`status.env` / `decision.out` / `report.md` 写法，以及 failure stage 分类。
-- `tests/scripts/run_lt2_historical_gate.sh`：historical wrapper，负责把旧 failure shape 映射到当前 manifest-truth gate，并要求 `manifest_truth_status=ok`。
+- `tests/scripts/run_lt2_historical_gate.sh`：short contract gate wrapper，负责把固定 `>SHM mixed50/50` lane 压成一个短窗治理/合同检查，并要求 `manifest_truth_status=ok`。
+- `tests/scripts/run_lt2_acceptance_live.sh`：long-window acceptance wrapper，负责把 LT2 主放行门固定为单次 `gt_shm` live run，而不是重复短窗 gate。
 - `src/worker/manifest_journal.cpp` / `src/worker/immutable_extent_catalog.cpp`：看 durable publish、recovery、extent staging、reader pin 与 read segment 解析。
 - `src/worker/backend_budget_ledger.cpp` / `src/worker/backend_budget_gc.cpp`：看 publish admission、retired/orphan 计量与 replay-safe reclaim。
 - `src/shim/shim.cpp`：看 `READ_MISS` 投递、`shim_queue_sync_request_serialized()`、`shim_wait_fsync_ack()` 与 generation-linked barrier ACK 消费。
@@ -336,7 +337,7 @@ flowchart TD
 ### 11.4 最小定位顺序
 
 1. 先从 `status.env` / `decision.out` 把失败分成 `BLOCKED_ENV`、correctness、read timeout、pressure/finalize、还是 harness 级失败。
-2. 再确定失败只出现在 direct runner、historical gate，还是两者同时命中。
+2. 再确定失败只出现在 direct runner、short contract gate、acceptance live，还是多条入口同时命中。
 3. 如果 direct runner 已经能复现，先沿 `run_lt2_w5_longtest.py -> worker log -> manifest journal or budget evidence -> bench log` 这条最短路径排查，不要一开始就扩大到 allocator 或通用 shim 语义。
 4. 只有在 direct runner 与 worker 日志无法解释故障时，才回到 `layout.hpp`、`file_registry.hpp`、`backpressure.hpp` 检查共享元数据契约是否被破坏。
 5. 每轮排查都保留 `status.env`、`decision.out`、`matrix_summary.tsv`、bench log、worker log 和 guard 报告；这些文件一起才构成可复查的 LT2 证据面。
@@ -356,6 +357,7 @@ flowchart TD
 - `python3 tests/scripts/test_run_lt2_w5_capacity_guard.py`
 - `bash tests/scripts/run_lt2_historical_gate.sh --output-dir ".tachyon-validation/longtests/lt2_pressure_authority_gate" --run-id-prefix "lt2_pressure_authority_gate" --repeat 1 --profile-target-sec 300`
 - `python3 tests/scripts/run_lt2_w5_longtest.py --output-dir ".tachyon-validation/longtests/lt2_gt_shm_pressure_authority_smoke" --run-id "lt2_gt_shm_pressure_authority_smoke" --profile-scope gt_shm --profile-target-sec 300 --mixed-read-pcts 50 --gt-shm-ratio-pct 150 --bp-wait-timeout-ms 30000`
+- `bash tests/scripts/run_lt2_acceptance_live.sh --output-dir ".tachyon-validation/longtests/lt2_pressure_authority_acceptance" --run-id "lt2_pressure_authority_acceptance" --profile-target-sec 7200`
 
 ## 12. 与图示文档的关系
 
