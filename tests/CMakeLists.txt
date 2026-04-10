@@ -9,6 +9,21 @@ find_package(PkgConfig REQUIRED)
 
 set(TACHYON_LOCAL_CFITSIO_PREFIX "${CMAKE_SOURCE_DIR}/.deps/cfitsio-install")
 set(TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR "")
+set(TACHYON_LOCAL_CFITSIO_INCLUDE_DIR "")
+set(TACHYON_CFITSIO_TARGET "")
+
+if(EXISTS "${TACHYON_LOCAL_CFITSIO_PREFIX}/include/fitsio.h")
+    set(TACHYON_LOCAL_CFITSIO_INCLUDE_DIR "${TACHYON_LOCAL_CFITSIO_PREFIX}/include")
+endif()
+
+find_library(
+    TACHYON_LOCAL_CFITSIO_LIBRARY
+    NAMES cfitsio
+    PATHS
+        "${TACHYON_LOCAL_CFITSIO_PREFIX}/lib"
+        "${TACHYON_LOCAL_CFITSIO_PREFIX}/lib64"
+    NO_DEFAULT_PATH
+)
 
 if(EXISTS "${TACHYON_LOCAL_CFITSIO_PREFIX}/lib/pkgconfig/cfitsio.pc")
     set(TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR "${TACHYON_LOCAL_CFITSIO_PREFIX}/lib/pkgconfig")
@@ -16,22 +31,35 @@ elseif(EXISTS "${TACHYON_LOCAL_CFITSIO_PREFIX}/lib64/pkgconfig/cfitsio.pc")
     set(TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR "${TACHYON_LOCAL_CFITSIO_PREFIX}/lib64/pkgconfig")
 endif()
 
-if(TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR)
-    if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
-        set(ENV{PKG_CONFIG_PATH}
-            "${TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR}:$ENV{PKG_CONFIG_PATH}")
-    else()
-        set(ENV{PKG_CONFIG_PATH} "${TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR}")
-    endif()
-endif()
-
-pkg_check_modules(CFITSIO QUIET IMPORTED_TARGET cfitsio)
-set(TACHYON_HAVE_CFITSIO ${CFITSIO_FOUND})
-
-if(TACHYON_HAVE_CFITSIO)
-    message(STATUS "CFITSIO found; enabling CFITSIO integration targets")
+if(TACHYON_LOCAL_CFITSIO_INCLUDE_DIR AND TACHYON_LOCAL_CFITSIO_LIBRARY)
+    add_library(tachyon_repo_local_cfitsio INTERFACE)
+    target_include_directories(tachyon_repo_local_cfitsio INTERFACE
+        "${TACHYON_LOCAL_CFITSIO_INCLUDE_DIR}"
+    )
+    target_link_libraries(tachyon_repo_local_cfitsio INTERFACE
+        "${TACHYON_LOCAL_CFITSIO_LIBRARY}"
+    )
+    set(TACHYON_HAVE_CFITSIO ON)
+    set(TACHYON_CFITSIO_TARGET tachyon_repo_local_cfitsio)
+    message(STATUS "CFITSIO found via repo-local prefix; enabling CFITSIO integration targets")
 else()
-    message(WARNING "CFITSIO not found; skipping CFITSIO integration targets (demo_cfitsio, fits_real_world_bench)")
+    if(TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR)
+        if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
+            set(ENV{PKG_CONFIG_PATH}
+                "${TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR}:$ENV{PKG_CONFIG_PATH}")
+        else()
+            set(ENV{PKG_CONFIG_PATH} "${TACHYON_LOCAL_CFITSIO_PKGCONFIG_DIR}")
+        endif()
+    endif()
+
+    pkg_check_modules(CFITSIO QUIET IMPORTED_TARGET cfitsio)
+    set(TACHYON_HAVE_CFITSIO ${CFITSIO_FOUND})
+    if(TACHYON_HAVE_CFITSIO)
+        set(TACHYON_CFITSIO_TARGET PkgConfig::CFITSIO)
+        message(STATUS "CFITSIO found via pkg-config; enabling CFITSIO integration targets")
+    else()
+        message(WARNING "CFITSIO not found; skipping CFITSIO integration targets (demo_cfitsio, fits_real_world_bench)")
+    endif()
 endif()
 
 # =========================================================
@@ -227,7 +255,7 @@ if(TACHYON_HAVE_CFITSIO)
     target_link_libraries(demo_cfitsio PRIVATE
         tachyon_core
         ${CMAKE_DL_LIBS}
-        PkgConfig::CFITSIO
+        ${TACHYON_CFITSIO_TARGET}
     )
     target_include_directories(demo_cfitsio PRIVATE ${CMAKE_SOURCE_DIR}/src)
     add_test(
@@ -241,7 +269,7 @@ if(TACHYON_HAVE_CFITSIO)
     target_link_libraries(fits_real_world_bench PRIVATE
         tachyon_core
         ${CMAKE_DL_LIBS}
-        PkgConfig::CFITSIO
+        ${TACHYON_CFITSIO_TARGET}
     )
     target_include_directories(fits_real_world_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
 endif()

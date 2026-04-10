@@ -119,9 +119,14 @@ SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT="${H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_
 SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES="${H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES:-}"
 FAULT_INJECT_MODE="${H6B2_FAULT_INJECT_MODE:-none}" # none|kill_worker
 SHM_PREFLIGHT_HEADROOM_PCT="${H6B2_SHM_PREFLIGHT_HEADROOM_PCT:-125}"
-WORKER_BIN_RAW="${H6B2_WORKER_BIN:-./build/src/tachyon_worker}"
+BUILD_DIR_RAW="${TACHYON_BUILD_DIR:-./build}"
+BUILD_DIR="$(resolve_path "${BUILD_DIR_RAW}")"
+RECOVER_BIN="${BUILD_DIR}/src/tachyon_recover"
+SHIM_LIB="${BUILD_DIR}/src/libtachyon_shim.so"
+BENCH_BIN="${BUILD_DIR}/tests/thesis_io_workload"
+WORKER_BIN_RAW="${H6B2_WORKER_BIN:-${BUILD_DIR}/src/tachyon_worker}"
 WORKER_BIN="$(resolve_path "${WORKER_BIN_RAW}")"
-WORKER_PKILL_PATTERN="${H6B2_WORKER_PKILL_PATTERN:-/build/src/tachyon_worker}"
+WORKER_PKILL_PATTERN="${H6B2_WORKER_PKILL_PATTERN:-${BUILD_DIR}/src/tachyon_worker}"
 
 if [[ "${EXEC_MODEL}" == "single_session_soak" ]]; then
   export TACHYON_LOCK_TIMEOUT_MS_SHIM="${TACHYON_LOCK_TIMEOUT_MS_SHIM:-1000}"
@@ -531,7 +536,11 @@ pid_file_value() {
   local fallback="${2:-}"
   local value
 
-  value="$(tr -d '[:space:]' < "${file}" 2>/dev/null || true)"
+  if [[ -f "${file}" ]]; then
+    value="$(tr -d '[:space:]' < "${file}" 2>/dev/null || true)"
+  else
+    value=''
+  fi
   if [[ -z "${value}" ]]; then
     value="${fallback}"
   fi
@@ -551,6 +560,8 @@ runtime_guard_summary_value() {
 }
 
 write_runtime_guard_state() {
+  local runtime_guard_pid_value
+  runtime_guard_pid_value="$(pid_file_value "${RUNTIME_GUARD_PID_FILE}" "${RUNTIME_GUARD_PID}")"
   cat > "${RUNTIME_GUARD_FILE}.tmp" <<EOF_RUNTIME_GUARD
 RUN_ID=${RUN_ID}
 RUN_DIR=${RUN_DIR}
@@ -587,7 +598,7 @@ LAST_BENCH_BP_TIMEOUT_DELTA=${RUNTIME_GUARD_LAST_BENCH_BP_TIMEOUT_DELTA}
 REASON=${RUNTIME_GUARD_REASON}
 TIMESERIES_FILE=${RUNTIME_GUARD_TIMESERIES_FILE}
 PID_FILE=${RUNTIME_GUARD_PID_FILE}
-PID=${RUNTIME_GUARD_PID}
+PID=${runtime_guard_pid_value}
 WORKER_PID_FILE=${WORKER_PID_FILE}
 SUMMARY=$(runtime_guard_summary_value)
 EOF_RUNTIME_GUARD
@@ -597,6 +608,7 @@ EOF_RUNTIME_GUARD
 sync_runtime_guard_state() {
   RUNTIME_GUARD_ENABLED="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'ENABLED' "${RUNTIME_GUARD_ENABLED}")"
   RUNTIME_GUARD_STATUS="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'STATUS' "${RUNTIME_GUARD_STATUS}")"
+  RUNTIME_GUARD_PID="$(pid_file_value "${RUNTIME_GUARD_PID_FILE}" "$(read_kv_file "${RUNTIME_GUARD_FILE}" 'PID' "${RUNTIME_GUARD_PID}")")"
   RUNTIME_GUARD_SAMPLE_COUNT="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'SAMPLE_COUNT' "${RUNTIME_GUARD_SAMPLE_COUNT}")"
   RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'CONSECUTIVE_ABNORMAL_SAMPLES' "${RUNTIME_GUARD_CONSECUTIVE_ABNORMAL_SAMPLES}")"
   RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE="$(read_kv_file "${RUNTIME_GUARD_FILE}" 'LAST_ABNORMAL_SAMPLE' "${RUNTIME_GUARD_LAST_ABNORMAL_SAMPLE}")"
@@ -1201,7 +1213,7 @@ append_pool_timeseries_sample() {
 ' "${sample_epoch}" >> "${POOL_TIMESERIES_LOG}"
     return 0
   fi
-  sample_output="$(timeout "${POOL_SAMPLE_TIMEOUT_SEC}" bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && if [[ -f '${POOL_TIMESERIES_SHM_NAME_FILE}' ]]; then source '${POOL_TIMESERIES_SHM_NAME_FILE}' >/dev/null 2>&1; fi; ./build/src/tachyon_recover stats" 2>&1)"
+  sample_output="$(timeout "${POOL_SAMPLE_TIMEOUT_SEC}" bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && if [[ -f '${POOL_TIMESERIES_SHM_NAME_FILE}' ]]; then source '${POOL_TIMESERIES_SHM_NAME_FILE}' >/dev/null 2>&1; fi; '${RECOVER_BIN}' stats" 2>&1)"
   sample_rc=$?
   pool_line="$(printf '%s\n' "${sample_output}" | grep -F '[Stats][PoolGlobal]' | tail -n 1 || true)"
 
@@ -1752,7 +1764,7 @@ collect_wait_samples() {
   source_tag='recover_stats'
   : > "${sample_file}"
 
-  timeout 30 bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && ./build/src/tachyon_recover stats" > "${stats_file}" 2>&1
+  timeout 30 bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && '${RECOVER_BIN}' stats" > "${stats_file}" 2>&1
 
   grep -Eo 'wait_ms=[0-9]+' "${stats_file}" 2>/dev/null \
     | sed -E 's/wait_ms=([0-9]+)/\1/' >> "${sample_file}" || true
@@ -2516,7 +2528,7 @@ wait_for_worker_ready_single_session() {
       continue
     fi
 
-    timeout 10 bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && ./build/src/tachyon_recover stats" > "${RUN_DIR}/single_session_ready_stats.out" 2>&1
+    timeout 10 bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && '${RECOVER_BIN}' stats" > "${RUN_DIR}/single_session_ready_stats.out" 2>&1
     stats="$(cat "${RUN_DIR}/single_session_ready_stats.out" 2>/dev/null || true)"
     state="$(printf '%s\n' "${stats}" \
       | sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' \
@@ -2551,7 +2563,7 @@ run_single_session_benchmark() {
   bench_target_file="/tachyon/h6b2_single_bench_${RUN_ID}.dat"
   : > "${bench_log}"
 
-  bench_cmd=(./run_shim.sh ./build/tests/thesis_io_workload "${bench_target_file}" "${SINGLE_SESSION_BENCH_WORKLOAD}" "${SINGLE_SESSION_BENCH_TOTAL_BYTES}" "${ROUND}")
+  bench_cmd=("${BENCH_BIN}" "${bench_target_file}" "${SINGLE_SESSION_BENCH_WORKLOAD}" "${SINGLE_SESSION_BENCH_TOTAL_BYTES}" "${ROUND}")
   if [[ -n "${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}" ]]; then
     bench_cmd+=(--io-size-bytes "${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}")
   fi
@@ -2585,6 +2597,8 @@ run_single_session_benchmark() {
     set +e
     cd "${ROOT_DIR}"
     source tachyon.env >/dev/null 2>&1
+    export TACHYON_BUILD_DIR="${BUILD_DIR}"
+    export LD_PRELOAD="${SHIM_LIB}"
     export TACHYON_SHM_NAME="${single_shm_name}"
     timeout "${SINGLE_SESSION_BENCH_TIMEOUT}" "${bench_cmd[@]}"
   ) >"${bench_log}" 2>&1
@@ -2665,21 +2679,19 @@ run_single_session_benchmark() {
 }
 
 run_single_session_soak() {
-  local shim_lib='./build/src/libtachyon_shim.so'
-  local bench_bin='./build/tests/thesis_io_workload'
   local worker_log="${RUN_DIR}/single_session_worker.log"
   local single_case_log single_bench_log rc klass bench_rc bench_klass
   local single_shm_name single_shm_path
   local effective_rc effective_bench_rc
   local worker_pid=''
 
-  if [[ ! -x "${shim_lib}" ]]; then
-    log "single_session missing shim library: ${shim_lib}"
+  if [[ ! -x "${SHIM_LIB}" ]]; then
+    log "single_session missing shim library: ${SHIM_LIB}"
     LAST_CLASS='BLOCKED_ENV'
     return 1
   fi
-  if [[ "${SINGLE_SESSION_BENCH_ENABLE}" == '1' ]] && [[ ! -x "${bench_bin}" ]]; then
-    log "single_session missing benchmark binary: ${bench_bin}"
+  if [[ "${SINGLE_SESSION_BENCH_ENABLE}" == '1' ]] && [[ ! -x "${BENCH_BIN}" ]]; then
+    log "single_session missing benchmark binary: ${BENCH_BIN}"
     LAST_CLASS='BLOCKED_ENV'
     return 1
   fi
@@ -2803,7 +2815,7 @@ run_single_session_soak() {
     write_status 'RUNNING' "round=${ROUND}:single_session:start"
     emit_tmp_usage_markers "single_session_round_${ROUND}"
 
-    timeout "${SINGLE_SESSION_CASE_TIMEOUT}" bash -lc "set -u -o pipefail; set +e; cd '${ROOT_DIR}'; source tachyon.env >/dev/null 2>&1; export TACHYON_SHM_NAME='${single_shm_name}'; export TACHYON_LOCK_OBS_ENABLE=1; ./build/src/tachyon_recover stats" \
+    timeout "${SINGLE_SESSION_CASE_TIMEOUT}" bash -lc "set -u -o pipefail; set +e; cd '${ROOT_DIR}'; source tachyon.env >/dev/null 2>&1; export TACHYON_SHM_NAME='${single_shm_name}'; export TACHYON_LOCK_OBS_ENABLE=1; '${RECOVER_BIN}' stats" \
       >"${single_case_log}" 2>&1
     rc=$?
 
@@ -3483,15 +3495,15 @@ write_bootstrap_status 'PRECHECK' 'heartbeat_started'
 launch_watchdog
 write_bootstrap_status 'PRECHECK' 'watchdog_started'
 
-if [[ ! -x "${WORKER_BIN}" || ! -x './build/src/tachyon_recover' ]]; then
-  echo "[H6B2] ERROR: required binaries missing (need worker='${WORKER_BIN}' and ./build/src/tachyon_recover)." >&2
+if [[ ! -x "${WORKER_BIN}" || ! -x "${RECOVER_BIN}" ]]; then
+  echo "[H6B2] ERROR: required binaries missing (need worker='${WORKER_BIN}' and recover='${RECOVER_BIN}')." >&2
   exit 1
 fi
 
 if [[ "${AUTO_BUILD}" == '1' ]]; then
   write_bootstrap_status 'PRECHECK' 'build_started'
-  log "preflight build start: cmake --build build -j${BUILD_JOBS}"
-  cmake --build build -j"${BUILD_JOBS}" > "${RUN_DIR}/preflight_build.out" 2>&1
+  log "preflight build start: cmake --build ${BUILD_DIR} -j${BUILD_JOBS}"
+  cmake --build "${BUILD_DIR}" -j"${BUILD_JOBS}" > "${RUN_DIR}/preflight_build.out" 2>&1
   build_rc=$?
   if [[ "${build_rc}" -ne 0 ]]; then
     log "preflight build failed rc=${build_rc} (see ${RUN_DIR}/preflight_build.out)"

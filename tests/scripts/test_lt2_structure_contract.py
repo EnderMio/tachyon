@@ -2,10 +2,26 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
 import unittest
 
 
 class LT2StructureContractTest(unittest.TestCase):
+    def test_h6b2_window_resolves_binaries_from_tachyon_build_dir(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        script_text = (repo_root / 'tests' / 'scripts' / 'run_h6b2_10h_window.sh').read_text(encoding='utf-8')
+
+        self.assertIn('BUILD_DIR_RAW="${TACHYON_BUILD_DIR:-./build}"', script_text)
+        self.assertIn('RECOVER_BIN="${BUILD_DIR}/src/tachyon_recover"', script_text)
+        self.assertIn('SHIM_LIB="${BUILD_DIR}/src/libtachyon_shim.so"', script_text)
+        self.assertIn('BENCH_BIN="${BUILD_DIR}/tests/thesis_io_workload"', script_text)
+        self.assertIn('cmake --build "${BUILD_DIR}"', script_text)
+
+        self.assertNotIn('./build/src/tachyon_recover', script_text)
+        self.assertNotIn('./build/src/libtachyon_shim.so', script_text)
+        self.assertNotIn('./build/tests/thesis_io_workload', script_text)
+        self.assertNotIn('cmake --build build', script_text)
+
     def test_historical_gate_defaults_to_single_300s_contract_run(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[2]
         script_text = (repo_root / 'tests' / 'scripts' / 'run_lt2_historical_gate.sh').read_text(encoding='utf-8')
@@ -34,6 +50,70 @@ class LT2StructureContractTest(unittest.TestCase):
         self.assertIn("'lt2_contract_gate' \\", script_text)
         self.assertIn('--repeat 1', script_text)
         self.assertIn('--profile-target-sec 300', script_text)
+
+    def test_tachyon_env_preserves_explicit_tachyon_build_dir(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            [
+                'bash',
+                '-lc',
+                'export TACHYON_BUILD_DIR=build-clean-lt2; source tachyon.env >/dev/null 2>&1; printf "%s" "${TACHYON_BUILD_DIR}"',
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(result.stdout, 'build-clean-lt2')
+
+    def test_tachyon_env_defaults_tachyon_build_dir_when_unset(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            [
+                'bash',
+                '-lc',
+                'unset TACHYON_BUILD_DIR; source tachyon.env >/dev/null 2>&1; printf "%s" "${TACHYON_BUILD_DIR}"',
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(result.stdout, './build')
+
+    def test_tests_cmakelists_prefers_repo_local_cfitsio_without_pkgconfig_only_dependency(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        cmake_text = (repo_root / 'tests' / 'CMakeLists.txt').read_text(encoding='utf-8')
+
+        self.assertIn('find_library(', cmake_text)
+        self.assertIn('TACHYON_LOCAL_CFITSIO_LIBRARY', cmake_text)
+        self.assertIn('set(TACHYON_CFITSIO_TARGET tachyon_repo_local_cfitsio)', cmake_text)
+        self.assertIn('target_link_libraries(demo_cfitsio PRIVATE', cmake_text)
+        self.assertIn('${TACHYON_CFITSIO_TARGET}', cmake_text)
+
+    def test_h6b2_pid_reader_guards_missing_runtime_guard_pid_file(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        script_text = (repo_root / 'tests' / 'scripts' / 'run_h6b2_10h_window.sh').read_text(encoding='utf-8')
+
+        self.assertIn('if [[ -f "${file}" ]]; then', script_text)
+        self.assertIn('value="$(tr -d \'[:space:]\' < "${file}" 2>/dev/null || true)"', script_text)
+
+    def test_h6b2_runtime_guard_sync_restores_last_known_pid_for_artifacts(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        script_text = (repo_root / 'tests' / 'scripts' / 'run_h6b2_10h_window.sh').read_text(encoding='utf-8')
+
+        self.assertIn(
+            'RUNTIME_GUARD_PID="$(pid_file_value "${RUNTIME_GUARD_PID_FILE}" "$(read_kv_file "${RUNTIME_GUARD_FILE}" \'PID\' "${RUNTIME_GUARD_PID}")")"',
+            script_text,
+        )
+        self.assertIn(
+            'runtime_guard_pid_value="$(pid_file_value "${RUNTIME_GUARD_PID_FILE}" "${RUNTIME_GUARD_PID}")"',
+            script_text,
+        )
 
 
 if __name__ == '__main__':
