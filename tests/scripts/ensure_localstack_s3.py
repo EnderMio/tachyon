@@ -93,7 +93,7 @@ def wait_for_localstack_s3(endpoint: str, *, timeout_sec: int) -> Dict[str, Any]
             if str(services.get('s3') or '').strip().lower() in {'available', 'running', 'enabled'}:
                 return {'status': 'ok', 'detail': payload, 'health_url': health_url}
             last_error = f"s3_service_state={services.get('s3')}"
-        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError, ConnectionResetError) as exc:
             last_error = f'{type(exc).__name__}:{exc}'
         time.sleep(1)
     return {'status': 'blocked', 'blocked_reason': f'localstack_health_timeout:{last_error}', 'health_url': health_url}
@@ -164,8 +164,11 @@ def ensure_container_running(
         '-e', 'PERSISTENCE=1',
         '-e', f'LOCALSTACK_VOLUME_DIR=/var/lib/localstack',
         '-v', f'{runtime_root}:/var/lib/localstack',
-        image,
     ]
+    auth_token = str(env.get('LOCALSTACK_AUTH_TOKEN') or '').strip()
+    if auth_token:
+        run_cmd.extend(['-e', f'LOCALSTACK_AUTH_TOKEN={auth_token}'])
+    run_cmd.append(image)
     run_proc = run_capture(run_cmd, cwd=repo_root, env=env, timeout=120)
     if run_proc.returncode == 0:
         return {'status': 'ok', 'started': 1, 'reused_container': 0}

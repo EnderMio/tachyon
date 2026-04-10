@@ -173,6 +173,108 @@ class LT2RuntimeEnvTest(unittest.TestCase):
         self.assertEqual(env.get('TACHYON_POOL_SIZE'), '1073741824')
 
 
+class LT2ShimWaitConfigTest(unittest.TestCase):
+    def test_resolve_shim_wait_config_aligns_read_miss_with_sync_wait_by_default(self) -> None:
+        env: dict[str, str] = {}
+
+        config = run_lt2_w5_longtest.resolve_shim_wait_config(
+            env,
+            default_sync_wait_timeout_ms=30000,
+            default_sync_wait_source='bp_wait_timeout_cli',
+        )
+
+        self.assertEqual(config['shim_sync_wait_timeout_ms'], 30000)
+        self.assertEqual(config['shim_read_miss_timeout_ms'], 30000)
+        self.assertEqual(config['shim_sync_wait_timeout_source'], 'bp_wait_timeout_cli')
+        self.assertEqual(config['shim_read_miss_timeout_source'], 'bp_wait_timeout_cli')
+        self.assertEqual(config['shim_wait_timeouts_match'], 1)
+        self.assertEqual(config['shim_wait_timeout_warning'], '')
+        self.assertEqual(env['TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS'], '30000')
+        self.assertEqual(env['TACHYON_SHIM_READ_MISS_TIMEOUT_MS'], '30000')
+
+
+class LT2PressureLivenessTest(unittest.TestCase):
+    def make_pressure_row(self, **overrides: object) -> dict[str, object]:
+        row: dict[str, object] = {
+            'profile': 'gt_shm_read50_write50',
+            'ws_scope': '>SHM',
+            'decision_present': '1',
+            'decision_evidence_status': 'COMPLETE',
+            'decision_evidence_missing_items': 'NONE',
+            'mechanism_sample_count': '41',
+            'pool_gate_throttled_count': '50',
+            'mechanism_last_gate_state': 'THROTTLED',
+            'mechanism_backpressure_enter_throttled_total_max': '41',
+            'mechanism_backpressure_exit_throttled_total_max': '40',
+            'mechanism_backpressure_wait_wakeup_total_max': '40',
+            'mechanism_backpressure_wait_timeout_total_max': '0',
+            'mechanism_queue_pending_max': '133',
+            'mechanism_queue_inflight_max': '10',
+            'pressure_authority_terminal_open_after_sample': '0',
+        }
+        row.update(overrides)
+        return row
+
+    def test_classify_pressure_liveness_accepts_authority_open_after_stale_throttled_sample(self) -> None:
+        row = self.make_pressure_row(
+            pressure_authority_terminal_open_after_sample='1',
+        )
+
+        status, summary, terminal_outcome, metrics = run_lt2_w5_longtest.classify_pressure_liveness_row(row)
+
+        self.assertEqual(status, 'ok')
+        self.assertEqual(summary, 'ok')
+        self.assertEqual(terminal_outcome, 'OPEN')
+        self.assertEqual(metrics['mechanism_backpressure_enter_throttled_total_max'], 41)
+        self.assertEqual(metrics['mechanism_backpressure_exit_throttled_total_max'], 40)
+
+    def test_classify_pressure_liveness_keeps_unbounded_when_no_authority_open_override(self) -> None:
+        row = self.make_pressure_row()
+
+        status, summary, terminal_outcome, _ = run_lt2_w5_longtest.classify_pressure_liveness_row(row)
+
+        self.assertEqual(status, 'regressed')
+        self.assertIn('unbounded_throttled_without_terminal_outcome', summary)
+        self.assertEqual(terminal_outcome, 'UNBOUNDED')
+
+    def test_scan_pressure_authority_terminal_open_after_sample_detects_tail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            run_dir = pathlib.Path(tmp_dir)
+            worker_log = run_dir / 'single_session_worker.log'
+            worker_log.write_text(
+                '\n'.join([
+                    'bench_q3_v1 result=success backpressure_gate_state=THROTTLED backpressure_enter_throttled_total=41 backpressure_exit_throttled_total=40',
+                    '[Worker][PressureAuthority] event=terminal_open source=adaptive_emergency_finalize owner=WORKER phase=TERMINAL terminal_outcome=OPEN episode_id=28',
+                    '[Worker][Backpressure] event=notify_open source=adaptive_emergency_finalize used_pages=74 high_pages=216 low_pages=178 wakeup_seq=41 notify_open_total=28 gate_state=OPEN',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+
+            observed = run_lt2_w5_longtest.scan_pressure_authority_terminal_open_after_sample(run_dir)
+
+        self.assertEqual(observed, 1)
+
+    def test_scan_pressure_authority_terminal_open_after_sample_rejects_reentered_throttle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            run_dir = pathlib.Path(tmp_dir)
+            worker_log = run_dir / 'single_session_worker.log'
+            worker_log.write_text(
+                '\n'.join([
+                    'bench_q3_v1 result=success backpressure_gate_state=THROTTLED backpressure_enter_throttled_total=41 backpressure_exit_throttled_total=40',
+                    '[Worker][PressureAuthority] event=terminal_open source=adaptive_emergency_finalize owner=WORKER phase=TERMINAL terminal_outcome=OPEN episode_id=28',
+                    '[Worker][Backpressure] event=notify_open source=adaptive_emergency_finalize used_pages=74 high_pages=216 low_pages=178 wakeup_seq=41 notify_open_total=28 gate_state=OPEN',
+                    '[Worker][PressureAuthority] event=enter_throttled source=transport_enter owner=WORKER phase=THROTTLED episode_id=29 lease_deadline_ns=1',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+
+            observed = run_lt2_w5_longtest.scan_pressure_authority_terminal_open_after_sample(run_dir)
+
+        self.assertEqual(observed, 0)
+
+
 class LT2RuntimeGuardContractTest(unittest.TestCase):
     def test_backend_guard_disabled_does_not_block_run(self) -> None:
         self.assertFalse(

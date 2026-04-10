@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import pathlib
+import re
 import signal
 import threading
 import time
@@ -81,6 +82,9 @@ DEFAULT_LOCALSTACK_ENDPOINT = 'http://127.0.0.1:4566'
 DEFAULT_LOCALSTACK_VOLUME_DIR_NAME = '.localstack-volume'
 DEFAULT_LOCALSTACK_ACCESS_KEY = 'test'
 DEFAULT_LOCALSTACK_SECRET_KEY = 'test'
+PRESSURE_TERMINAL_OPEN_RE = re.compile(r'\bterminal_outcome=OPEN\b')
+PRESSURE_NOTIFY_OPEN_RE = re.compile(r'\bevent=notify_open\b.*\bgate_state=OPEN\b')
+PRESSURE_ENTER_THROTTLED_RE = re.compile(r'\bevent=enter_throttled\b')
 
 
 def clamp_int(value: int, lower: int, upper: int) -> int:
@@ -1495,6 +1499,35 @@ def evidence_missing_items_set(row: Dict[str, Any]) -> set[str]:
     }
 
 
+def scan_pressure_authority_terminal_open_after_sample(run_dir: pathlib.Path) -> int:
+    worker_log = run_dir / 'single_session_worker.log'
+    if not worker_log.is_file():
+        return 0
+
+    try:
+        lines = worker_log.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return 0
+
+    last_bench_idx = -1
+    for idx, line in enumerate(lines):
+        if 'bench_q3_v1' in line:
+            last_bench_idx = idx
+    if last_bench_idx < 0:
+        return 0
+
+    saw_terminal_open = False
+    saw_notify_open = False
+    for line in lines[last_bench_idx + 1:]:
+        if PRESSURE_ENTER_THROTTLED_RE.search(line):
+            return 0
+        if PRESSURE_TERMINAL_OPEN_RE.search(line):
+            saw_terminal_open = True
+        if PRESSURE_NOTIFY_OPEN_RE.search(line):
+            saw_notify_open = True
+    return 1 if saw_terminal_open and saw_notify_open else 0
+
+
 def has_conflicting_bench_failure_provenance(row: Dict[str, Any]) -> bool:
     failure_class = str(row.get('original_failure_class') or '').strip().upper()
     failure_stage = str(row.get('original_failure_stage') or '').strip().lower()
@@ -1719,6 +1752,7 @@ def classify_pressure_liveness_row(row: Dict[str, Any]) -> tuple[str, str, str, 
     wait_timeout_total = int(metrics['mechanism_backpressure_wait_timeout_total_max'] or 0)
     queue_pending_max = int(metrics['mechanism_queue_pending_max'] or 0)
     queue_inflight_max = int(metrics['mechanism_queue_inflight_max'] or 0)
+    authority_terminal_open_after_sample = parse_optional_int(row.get('pressure_authority_terminal_open_after_sample')) == 1
     original_failure = extract_original_failure_metadata(row)
     metadata_present = any(
         original_failure.get(field, '').strip()
@@ -1770,6 +1804,8 @@ def classify_pressure_liveness_row(row: Dict[str, Any]) -> tuple[str, str, str, 
     if throttled_seen:
         if exit_total <= 0 and gate_state == 'THROTTLED' and metadata_present:
             return 'ok', 'ok', 'EXPLICIT_FAIL', metrics
+        if gate_state == 'THROTTLED' and authority_terminal_open_after_sample:
+            return 'ok', 'ok', 'OPEN', metrics
         if exit_total <= 0 or gate_state == 'THROTTLED':
             return 'regressed', (
                 f'{profile}:unbounded_throttled_without_terminal_outcome('
@@ -1969,9 +2005,9 @@ def resolve_shim_wait_config(
     read_miss_timeout_ms, read_miss_timeout_source = resolve_effective_timeout_ms(
         env,
         'TACHYON_SHIM_READ_MISS_TIMEOUT_MS',
-        default_timeout_ms=DEFAULT_SHIM_READ_MISS_TIMEOUT_MS,
-        default_source='shim_default',
-        export_default=False,
+        default_timeout_ms=sync_wait_timeout_ms,
+        default_source=sync_wait_timeout_source,
+        export_default=True,
     )
     wait_timeouts_match = 1 if sync_wait_timeout_ms == read_miss_timeout_ms else 0
 
@@ -3756,6 +3792,7 @@ def main() -> int:
                         'H6B2_EVIDENCE_MISSING_ITEMS',
                         profile_decision_env.get('evidence_missing_items', ''),
                     ),
+                    'pressure_authority_terminal_open_after_sample': scan_pressure_authority_terminal_open_after_sample(run_dir),
                     'mechanism_sample_count': parse_optional_int(row.get('mechanism_sample_count')),
                     'read_miss_max': parse_optional_int(row.get('read_miss_max')),
                     'range_get_requests_max': parse_optional_int(row.get('range_get_requests_max')),
