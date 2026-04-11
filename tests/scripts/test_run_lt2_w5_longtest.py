@@ -324,6 +324,46 @@ class LT2ProfileAggregationContractTest(unittest.TestCase):
         self.assertEqual(conflicts, ['>SHM+read50_write50:single_session_bench_case_fail(rc=124)'])
 
 
+class LT2CapacityComparableRunTest(unittest.TestCase):
+    def test_evaluate_capacity_comparable_run_prefers_artifact_adjusted_peak_drop(self) -> None:
+        payload = {
+            'capacity_admission_ok': 1,
+            'runtime_guard_tripped': 0,
+            'runtime_guard_status': 'stopped',
+            'runtime_guard_peak_drop_bytes': 1500,
+            'runtime_guard_artifact_adjusted_peak_drop_bytes': 300,
+            'pool_size_bytes': 1024,
+            'min_free_pages': 32,
+            'max_queue_depth_peak': 20,
+            'profile_count': 1,
+            'pressure_liveness_status': 'ok',
+            'pressure_terminal_outcome': 'OPEN',
+            'pressure_gate_throttled_count_max': 8,
+            'pressure_backpressure_enter_throttled_total_max': 8,
+            'pressure_queue_pending_max': 12,
+            'pressure_queue_inflight_max': 4,
+            'pressure_backpressure_wait_wakeup_total_max': 3,
+            'pressure_backpressure_wait_timeout_total_max': 0,
+        }
+        capacity_plan = {
+            'selected_target_bytes': 1536,
+            'pool_total_pages': 256,
+            'upload_parallelism': 10,
+            'planned_peak_extra_bytes': 512,
+            'backpressure_low_pages': 100,
+        }
+
+        verdict = run_lt2_w5_longtest.evaluate_capacity_comparable_run(
+            payload,
+            capacity_plan=capacity_plan,
+        )
+
+        self.assertEqual(verdict['capacity_comparable_run_ok'], 1)
+        self.assertEqual(verdict['capacity_comparable_run_status'], 'ok')
+        self.assertEqual(verdict['normalized_metrics_summary']['peak_drop_bytes'], 300)
+        self.assertAlmostEqual(verdict['normalized_metrics_summary']['free_drop_vs_plan'], 300 / 512)
+
+
 class LT2RuntimeGuardContractTest(unittest.TestCase):
     def test_backend_guard_disabled_does_not_block_run(self) -> None:
         self.assertFalse(

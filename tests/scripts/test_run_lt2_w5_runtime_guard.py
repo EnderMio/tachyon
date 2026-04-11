@@ -79,6 +79,51 @@ class LT2RuntimeCapacityWatcherConfigTest(unittest.TestCase):
             self.assertEqual(config['poll_interval_sec'], 2.5)
             self.assertEqual(config['consecutive_breach_samples'], 4)
 
+    def test_resolve_config_preserves_snapshot_st_dev_for_runtime_watcher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            matrix_root = root / 'matrix'
+            runtime_root = root / 'runtime-root'
+            matrix_root.mkdir()
+            runtime_root.mkdir()
+            snapshot = run_lt2_w5_longtest.capture_filesystem_identity(runtime_root)
+            capacity_plan = {
+                'host_reserve_bytes': 3 * 1024 ** 3,
+                'host_snapshots': [
+                    dict(
+                        snapshot,
+                        host_reserve_bytes=3 * 1024 ** 3,
+                        admission_required_free_bytes=4 * 1024 ** 3,
+                    )
+                ],
+                'host_snapshot': dict(
+                    snapshot,
+                    host_reserve_bytes=3 * 1024 ** 3,
+                    admission_required_free_bytes=4 * 1024 ** 3,
+                ),
+            }
+
+            config = run_lt2_w5_longtest.resolve_lt2_runtime_capacity_guard_config(
+                {},
+                matrix_root=matrix_root,
+                volume_dir=runtime_root,
+                capacity_plan=capacity_plan,
+            )
+            watcher = run_lt2_w5_longtest.LT2RuntimeCapacityWatcher(
+                matrix_root=matrix_root,
+                volume_dir=runtime_root,
+                free_bytes_threshold=int(config['threshold_free_bytes']),
+                poll_interval_sec=float(config['poll_interval_sec']),
+                consecutive_breach_samples=int(config['consecutive_breach_samples']),
+                proc=mock.Mock(),
+                stderr_fp=io.StringIO(),
+                guard_roots=config['root_reports'],
+                sample_volume_stats=run_lt2_w5_longtest.stat_path_capacity,
+            )
+
+            self.assertEqual(config['root_reports'][0]['st_dev'], runtime_root.stat().st_dev)
+            self.assertEqual(watcher.artifact_roots[0]['same_filesystem'], 1)
+
 
 class LT2RuntimeCapacityWatcherTest(unittest.TestCase):
     def test_watcher_trips_after_consecutive_low_free_space_samples(self) -> None:
@@ -151,6 +196,46 @@ class LT2RuntimeCapacityWatcherTest(unittest.TestCase):
             self.assertEqual(third['tripped'], 1)
             self.assertIn('root=root-b', third['reason'])
             self.assertEqual(len(terminate_calls), 1)
+
+    def test_watcher_subtracts_same_filesystem_artifact_growth_from_peak_drop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            matrix_root = root / 'artifacts'
+            volume_dir = root / 'backend'
+            matrix_root.mkdir()
+            volume_dir.mkdir()
+            st_dev = volume_dir.stat().st_dev
+            free_samples = iter([5000, 3500])
+            artifact_size_samples = iter([0, 0, 1200])
+
+            watcher = run_lt2_w5_longtest.LT2RuntimeCapacityWatcher(
+                matrix_root=matrix_root,
+                volume_dir=None,
+                free_bytes_threshold=1000,
+                poll_interval_sec=0.01,
+                consecutive_breach_samples=2,
+                proc=mock.Mock(),
+                stderr_fp=io.StringIO(),
+                guard_roots=[
+                    {
+                        'volume_dir': str(volume_dir),
+                        'probe_path': str(volume_dir),
+                        'threshold_free_bytes': 1000,
+                        'st_dev': st_dev,
+                    }
+                ],
+                sample_free_bytes=lambda _: next(free_samples),
+                sample_tree_bytes=lambda _: next(artifact_size_samples),
+                terminate_fn=lambda proc, *, stderr_fp, reason: None,
+            )
+
+            first = watcher.sample_once()
+            second = watcher.sample_once()
+
+            self.assertEqual(first['aggregate_peak_drop_bytes'], 0)
+            self.assertEqual(second['aggregate_peak_drop_bytes'], 1500)
+            self.assertEqual(second['artifact_same_fs_growth_bytes'], 1200)
+            self.assertEqual(second['artifact_adjusted_peak_drop_bytes'], 300)
 
 
 class LT2MainRuntimeGuardTest(unittest.TestCase):

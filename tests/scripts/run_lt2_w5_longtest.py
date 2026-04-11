@@ -263,6 +263,44 @@ def stat_path_capacity(path: Optional[pathlib.Path]) -> Dict[str, Any]:
     }
 
 
+def stat_tree_size_bytes(path: Optional[pathlib.Path]) -> int:
+    if path is None:
+        return 0
+    try:
+        root = path.resolve()
+    except OSError:
+        root = path
+    if not root.exists():
+        return 0
+
+    total_bytes = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            if current.is_symlink():
+                continue
+            if current.is_file():
+                total_bytes += current.stat(follow_symlinks=False).st_size
+                continue
+            if not current.is_dir():
+                continue
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(pathlib.Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total_bytes += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total_bytes
+
+
 def capture_filesystem_identity(path: Optional[pathlib.Path]) -> Dict[str, Any]:
     capacity = stat_path_capacity(path)
     mountpoint = ''
@@ -752,7 +790,9 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
         stderr_fp: Any,
         threshold_source: str = '',
         guard_roots: Optional[Sequence[Dict[str, Any]]] = None,
+        artifact_paths: Optional[Sequence[pathlib.Path]] = None,
         sample_free_bytes: Any = stat_path_free_bytes,
+        sample_tree_bytes: Optional[Any] = None,
         sample_volume_stats: Optional[Any] = None,
         terminate_fn: Optional[Any] = None,
     ) -> None:
@@ -765,6 +805,7 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
         self.proc = proc
         self.stderr_fp = stderr_fp
         self.sample_free_bytes = sample_free_bytes
+        self.sample_tree_bytes = stat_tree_size_bytes if sample_tree_bytes is None else sample_tree_bytes
         self.sample_volume_stats = sample_volume_stats
         self.terminate_fn = terminate_process_group if terminate_fn is None else terminate_fn
         self.stop_event = threading.Event()
@@ -778,8 +819,13 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
             volume_dir=volume_dir,
             free_bytes_threshold=self.free_bytes_threshold,
         )
+        self.artifact_roots = self._normalize_artifact_roots(artifact_paths=artifact_paths)
         primary_root = self._select_primary_root(self.guard_roots)
         aggregate_snapshot = self._summarize_roots(self.guard_roots)
+        artifact_snapshot = self._summarize_artifact_roots(self.artifact_roots)
+        adjusted_initial_free_bytes = aggregate_snapshot.get('aggregate_free_bytes')
+        if adjusted_initial_free_bytes is not None:
+            adjusted_initial_free_bytes += artifact_snapshot.get('same_fs_growth_bytes', 0)
         self._report: Dict[str, Any] = {
             'status': 'armed' if self.guard_roots else 'volume_dir_missing',
             'armed': 1 if self.guard_roots else 0,
@@ -805,6 +851,13 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
             'aggregate_total_bytes': aggregate_snapshot.get('aggregate_total_bytes'),
             'aggregate_free_pct': aggregate_snapshot.get('aggregate_free_pct'),
             'aggregate_peak_drop_bytes': aggregate_snapshot.get('aggregate_peak_drop_bytes'),
+            'artifact_root_reports': [dict(root) for root in self.artifact_roots],
+            'artifact_same_fs_growth_bytes': artifact_snapshot.get('same_fs_growth_bytes'),
+            'artifact_same_fs_peak_growth_bytes': artifact_snapshot.get('same_fs_peak_growth_bytes'),
+            'artifact_adjusted_initial_free_bytes': adjusted_initial_free_bytes,
+            'artifact_adjusted_last_free_bytes': adjusted_initial_free_bytes,
+            'artifact_adjusted_min_free_bytes': adjusted_initial_free_bytes,
+            'artifact_adjusted_peak_drop_bytes': 0,
             'tripped_root_paths': [],
             'runtime_safe': 1 if self.guard_roots else 0,
             'last_sample_epoch': None,
@@ -851,6 +904,7 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
                     1,
                     int(parse_optional_int(root.get('threshold_free_bytes')) or free_bytes_threshold),
                 )
+                root['st_dev'] = parse_optional_int(root.get('st_dev'))
                 root['host_reserve_bytes'] = parse_optional_int(root.get('host_reserve_bytes'))
                 root['last_free_bytes'] = parse_optional_int(root.get('last_free_bytes'))
                 root['last_free_pct'] = parse_optional_float(root.get('last_free_pct'))
@@ -867,6 +921,7 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
                 'volume_dir': str(volume_dir),
                 'probe_path': str(probe_path),
                 'threshold_free_bytes': free_bytes_threshold,
+                'st_dev': parse_optional_int(stat_path_capacity(probe_path).get('st_dev')),
                 'host_reserve_bytes': free_bytes_threshold,
                 'last_free_bytes': None,
                 'last_free_pct': None,
@@ -886,6 +941,37 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
                 root['min_free_bytes'] = stats.get('free_bytes')
                 root['min_free_pct'] = stats.get('free_pct')
                 root['initial_free_bytes'] = stats.get('free_bytes')
+        return roots
+
+    def _normalize_artifact_roots(
+        self,
+        *,
+        artifact_paths: Optional[Sequence[pathlib.Path]],
+    ) -> List[Dict[str, Any]]:
+        candidates = list(artifact_paths) if artifact_paths is not None else [self.matrix_root]
+        guard_st_devs = {
+            int(st_dev)
+            for st_dev in (
+                parse_optional_int(root.get('st_dev'))
+                for root in self.guard_roots
+            )
+            if st_dev is not None
+        }
+        roots: List[Dict[str, Any]] = []
+        for candidate in candidates:
+            capacity = stat_path_capacity(candidate)
+            st_dev = parse_optional_int(capacity.get('st_dev'))
+            same_filesystem = 1 if st_dev is not None and st_dev in guard_st_devs else 0
+            initial_bytes = self.sample_tree_bytes(candidate) if same_filesystem else 0
+            roots.append({
+                'path': str(candidate),
+                'st_dev': st_dev,
+                'same_filesystem': same_filesystem,
+                'initial_bytes': initial_bytes,
+                'last_bytes': initial_bytes,
+                'growth_bytes': 0,
+                'peak_growth_bytes': 0,
+            })
         return roots
 
     def _read_root_stats(self, root: Dict[str, Any]) -> Dict[str, Any]:
@@ -957,6 +1043,39 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
             'aggregate_peak_drop_bytes': aggregate_peak_drop_bytes,
         }
 
+    def _summarize_artifact_roots(self, roots: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        same_fs_growth_bytes = 0
+        same_fs_peak_growth_bytes = 0
+        for root in roots:
+            if int(root.get('same_filesystem') or 0) != 1:
+                continue
+            same_fs_growth_bytes += int(parse_optional_int(root.get('growth_bytes')) or 0)
+            same_fs_peak_growth_bytes += int(parse_optional_int(root.get('peak_growth_bytes')) or 0)
+        return {
+            'same_fs_growth_bytes': same_fs_growth_bytes,
+            'same_fs_peak_growth_bytes': same_fs_peak_growth_bytes,
+        }
+
+    def _sample_artifact_roots(self, previous_roots: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        sampled: List[Dict[str, Any]] = []
+        for previous_root in previous_roots:
+            current_root = dict(previous_root)
+            if int(current_root.get('same_filesystem') or 0) == 1:
+                current_bytes = int(self.sample_tree_bytes(pathlib.Path(str(current_root.get('path') or self.matrix_root))))
+                initial_bytes = int(parse_optional_int(current_root.get('initial_bytes')) or 0)
+                growth_bytes = max(0, current_bytes - initial_bytes)
+                peak_growth_bytes = max(
+                    int(parse_optional_int(current_root.get('peak_growth_bytes')) or 0),
+                    growth_bytes,
+                )
+                current_root.update({
+                    'last_bytes': current_bytes,
+                    'growth_bytes': growth_bytes,
+                    'peak_growth_bytes': peak_growth_bytes,
+                })
+            sampled.append(current_root)
+        return sampled
+
     def _append_runtime_sample(self, sample: Dict[str, Any]) -> None:
         with self.runtime_samples_path.open('a', encoding='utf-8') as fp:
             fp.write(json_dumps(sample) + '\n')
@@ -971,6 +1090,10 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
             str(root.get('volume_dir') or ''): dict(root)
             for root in (previous.get('root_reports') or [])
         }
+        previous_artifact_roots = [
+            dict(root)
+            for root in (previous.get('artifact_root_reports') or self.artifact_roots)
+        ]
         root_reports: List[Dict[str, Any]] = []
         tripped_root_paths: List[str] = []
         for root in self.guard_roots:
@@ -1021,6 +1144,24 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
             root_reports.append(current_root)
         primary_root = self._select_primary_root(root_reports)
         aggregate_snapshot = self._summarize_roots(root_reports)
+        artifact_root_reports = self._sample_artifact_roots(previous_artifact_roots)
+        artifact_snapshot = self._summarize_artifact_roots(artifact_root_reports)
+        adjusted_free_bytes = aggregate_snapshot.get('aggregate_free_bytes')
+        if adjusted_free_bytes is not None:
+            adjusted_free_bytes = int(adjusted_free_bytes) + int(artifact_snapshot.get('same_fs_growth_bytes') or 0)
+        adjusted_initial_free_bytes = parse_optional_int(previous.get('artifact_adjusted_initial_free_bytes'))
+        if adjusted_initial_free_bytes is None and adjusted_free_bytes is not None:
+            adjusted_initial_free_bytes = adjusted_free_bytes
+        adjusted_min_free_bytes = parse_optional_int(previous.get('artifact_adjusted_min_free_bytes'))
+        if adjusted_free_bytes is not None:
+            if adjusted_min_free_bytes is None or adjusted_free_bytes < adjusted_min_free_bytes:
+                adjusted_min_free_bytes = adjusted_free_bytes
+        adjusted_peak_drop_bytes = parse_optional_int(previous.get('artifact_adjusted_peak_drop_bytes')) or 0
+        if adjusted_initial_free_bytes is not None and adjusted_min_free_bytes is not None:
+            adjusted_peak_drop_bytes = max(
+                adjusted_peak_drop_bytes,
+                max(0, int(adjusted_initial_free_bytes) - int(adjusted_min_free_bytes)),
+            )
         breach_streak = max((int(root.get('breach_streak') or 0) for root in root_reports), default=0)
         if tripped:
             status = 'tripped'
@@ -1037,6 +1178,10 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
             'free_bytes': aggregate_snapshot.get('aggregate_free_bytes'),
             'total_bytes': aggregate_snapshot.get('aggregate_total_bytes'),
             'free_pct': aggregate_snapshot.get('aggregate_free_pct'),
+            'artifact_same_fs_growth_bytes': artifact_snapshot.get('same_fs_growth_bytes'),
+            'artifact_same_fs_peak_growth_bytes': artifact_snapshot.get('same_fs_peak_growth_bytes'),
+            'artifact_adjusted_free_bytes': adjusted_free_bytes,
+            'artifact_adjusted_peak_drop_bytes': adjusted_peak_drop_bytes,
             'host_reserve_bytes': sum(
                 int(parse_optional_int(root.get('threshold_free_bytes')) or 0)
                 for root in root_reports
@@ -1071,6 +1216,13 @@ class LT2RuntimeCapacityWatcher(threading.Thread):
             volume_dirs=[root.get('volume_dir', '') for root in root_reports],
             root_count=len(root_reports),
             root_reports=root_reports,
+            artifact_root_reports=artifact_root_reports,
+            artifact_same_fs_growth_bytes=artifact_snapshot.get('same_fs_growth_bytes'),
+            artifact_same_fs_peak_growth_bytes=artifact_snapshot.get('same_fs_peak_growth_bytes'),
+            artifact_adjusted_initial_free_bytes=adjusted_initial_free_bytes,
+            artifact_adjusted_last_free_bytes=adjusted_free_bytes,
+            artifact_adjusted_min_free_bytes=adjusted_min_free_bytes,
+            artifact_adjusted_peak_drop_bytes=adjusted_peak_drop_bytes,
             threshold_free_bytes=primary_root.get('threshold_free_bytes'),
             host_reserve_bytes=primary_root.get('host_reserve_bytes'),
             last_free_bytes=primary_root.get('last_free_bytes'),
@@ -1175,6 +1327,7 @@ def resolve_lt2_runtime_capacity_guard_config(
             'volume_dir': volume_dir_realpath,
             'probe_path': probe_path,
             'threshold_free_bytes': max(1, root_threshold),
+            'st_dev': parse_optional_int(snapshot.get('st_dev')),
             'host_reserve_bytes': parse_optional_int(snapshot.get('host_reserve_bytes')) or host_reserve_bytes,
             'total_bytes': snapshot.get('total_bytes'),
             'last_free_bytes': snapshot.get('free_before_bytes'),
@@ -2437,6 +2590,9 @@ def make_base_payload(
         'runtime_guard_min_free_bytes': None,
         'runtime_guard_min_free_pct': None,
         'runtime_guard_peak_drop_bytes': None,
+        'runtime_guard_artifact_same_fs_growth_bytes': None,
+        'runtime_guard_artifact_same_fs_peak_growth_bytes': None,
+        'runtime_guard_artifact_adjusted_peak_drop_bytes': None,
         'runtime_guard_aggregate_free_bytes': None,
         'runtime_guard_aggregate_total_bytes': None,
         'runtime_guard_aggregate_free_pct': None,
@@ -2531,6 +2687,9 @@ def apply_lt2_runtime_capacity_guard_payload(payload: Dict[str, Any], guard_repo
         'runtime_guard_min_free_bytes': guard_report.get('min_free_bytes'),
         'runtime_guard_min_free_pct': guard_report.get('min_free_pct'),
         'runtime_guard_peak_drop_bytes': guard_report.get('aggregate_peak_drop_bytes', guard_report.get('peak_drop_bytes')),
+        'runtime_guard_artifact_same_fs_growth_bytes': guard_report.get('artifact_same_fs_growth_bytes'),
+        'runtime_guard_artifact_same_fs_peak_growth_bytes': guard_report.get('artifact_same_fs_peak_growth_bytes'),
+        'runtime_guard_artifact_adjusted_peak_drop_bytes': guard_report.get('artifact_adjusted_peak_drop_bytes'),
         'runtime_guard_aggregate_free_bytes': guard_report.get('aggregate_free_bytes'),
         'runtime_guard_aggregate_total_bytes': guard_report.get('aggregate_total_bytes'),
         'runtime_guard_aggregate_free_pct': guard_report.get('aggregate_free_pct'),
@@ -2623,7 +2782,14 @@ def evaluate_capacity_comparable_run(
     queue_depth_vs_parallelism = None
     if upload_parallelism > 0:
         queue_depth_vs_parallelism = queue_depth_peak / upload_parallelism
-    peak_drop_bytes = parse_optional_int(payload.get('runtime_guard_peak_drop_bytes')) or 0
+    raw_peak_drop_bytes = parse_optional_int(payload.get('runtime_guard_peak_drop_bytes')) or 0
+    artifact_adjusted_peak_drop_bytes = parse_optional_int(payload.get('runtime_guard_artifact_adjusted_peak_drop_bytes'))
+    artifact_same_fs_growth_bytes = parse_optional_int(payload.get('runtime_guard_artifact_same_fs_growth_bytes'))
+    peak_drop_bytes = (
+        artifact_adjusted_peak_drop_bytes
+        if artifact_adjusted_peak_drop_bytes is not None
+        else raw_peak_drop_bytes
+    )
     planned_peak_extra_bytes = parse_optional_int(capacity_plan.get('planned_peak_extra_bytes')) or 0
     free_drop_vs_plan = None
     if planned_peak_extra_bytes > 0:
@@ -2657,6 +2823,8 @@ def evaluate_capacity_comparable_run(
         'used_pages_ratio': used_pages_ratio,
         'queue_depth_vs_parallelism': queue_depth_vs_parallelism,
         'peak_drop_bytes': peak_drop_bytes,
+        'raw_peak_drop_bytes': raw_peak_drop_bytes,
+        'artifact_same_fs_growth_bytes': artifact_same_fs_growth_bytes,
         'free_drop_vs_plan': free_drop_vs_plan,
     }
 
@@ -2914,6 +3082,9 @@ def append_runtime_guard_env(mapping: Dict[str, Any], payload: Dict[str, Any], p
         f'{prefix}_RUNTIME_GUARD_MIN_FREE_BYTES': payload.get('runtime_guard_min_free_bytes'),
         f'{prefix}_RUNTIME_GUARD_MIN_FREE_PCT': payload.get('runtime_guard_min_free_pct'),
         f'{prefix}_RUNTIME_GUARD_PEAK_DROP_BYTES': payload.get('runtime_guard_peak_drop_bytes'),
+        f'{prefix}_RUNTIME_GUARD_ARTIFACT_SAME_FS_GROWTH_BYTES': payload.get('runtime_guard_artifact_same_fs_growth_bytes'),
+        f'{prefix}_RUNTIME_GUARD_ARTIFACT_SAME_FS_PEAK_GROWTH_BYTES': payload.get('runtime_guard_artifact_same_fs_peak_growth_bytes'),
+        f'{prefix}_RUNTIME_GUARD_ARTIFACT_ADJUSTED_PEAK_DROP_BYTES': payload.get('runtime_guard_artifact_adjusted_peak_drop_bytes'),
         f'{prefix}_RUNTIME_GUARD_AGGREGATE_FREE_BYTES': payload.get('runtime_guard_aggregate_free_bytes'),
         f'{prefix}_RUNTIME_GUARD_AGGREGATE_TOTAL_BYTES': payload.get('runtime_guard_aggregate_total_bytes'),
         f'{prefix}_RUNTIME_GUARD_AGGREGATE_FREE_PCT': payload.get('runtime_guard_aggregate_free_pct'),
@@ -3171,7 +3342,7 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- volume_dir: `{payload.get('runtime_guard_volume_dir', '')}`",
         f"- threshold_free_bytes: `{payload.get('runtime_guard_threshold_free_bytes')}` source=`{payload.get('runtime_guard_threshold_source', '')}` poll_interval_sec=`{payload.get('runtime_guard_poll_interval_sec')}` consecutive_breach_samples=`{payload.get('runtime_guard_consecutive_breach_samples')}`",
         f"- last_free_bytes: `{payload.get('runtime_guard_last_free_bytes')}` last_free_pct=`{payload.get('runtime_guard_last_free_pct')}` breach_streak=`{payload.get('runtime_guard_breach_streak')}` sample_utc=`{payload.get('runtime_guard_last_sample_utc', '')}`",
-        f"- min_free_bytes: `{payload.get('runtime_guard_min_free_bytes')}` min_free_pct=`{payload.get('runtime_guard_min_free_pct')}` peak_drop_bytes=`{payload.get('runtime_guard_peak_drop_bytes')}` runtime_safe=`{payload.get('runtime_guard_runtime_safe')}`",
+        f"- min_free_bytes: `{payload.get('runtime_guard_min_free_bytes')}` min_free_pct=`{payload.get('runtime_guard_min_free_pct')}` peak_drop_bytes=`{payload.get('runtime_guard_peak_drop_bytes')}` artifact_same_fs_growth_bytes=`{payload.get('runtime_guard_artifact_same_fs_growth_bytes')}` artifact_adjusted_peak_drop_bytes=`{payload.get('runtime_guard_artifact_adjusted_peak_drop_bytes')}` runtime_safe=`{payload.get('runtime_guard_runtime_safe')}`",
         f"- reason: `{payload.get('runtime_guard_reason', '') or 'none'}`",
         f"- report: `{payload.get('runtime_guard_report', '')}`",
         '',
