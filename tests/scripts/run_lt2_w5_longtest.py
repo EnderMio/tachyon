@@ -97,6 +97,7 @@ build_capacity_plan = lt2_capacity.build_capacity_plan
 update_capacity_plan_free_before_bytes = lt2_capacity.update_capacity_plan_free_before_bytes
 LT2RuntimeCapacityWatcher = lt2_capacity.LT2RuntimeCapacityWatcher
 resolve_lt2_runtime_capacity_guard_config = lt2_capacity.resolve_lt2_runtime_capacity_guard_config
+clamp_int = lt2_capacity.clamp_int
 make_base_payload = lt2_outputs.make_base_payload
 apply_shm_janitor_payload = lt2_outputs.apply_shm_janitor_payload
 apply_git_snapshot_payload = lt2_outputs.apply_git_snapshot_payload
@@ -124,6 +125,12 @@ summarize_pressure_liveness = lt2_verdicts.summarize_pressure_liveness
 profile_ready = lt2_verdicts.profile_ready
 evaluate_capacity_comparable_run = lt2_verdicts.evaluate_capacity_comparable_run
 extract_original_failure_metadata = lt2_verdicts.extract_original_failure_metadata
+
+
+def ceil_div_int(numerator: int, denominator: int) -> int:
+    if denominator <= 0:
+        return 0
+    return (max(0, int(numerator)) + int(denominator) - 1) // int(denominator)
 
 
 def update_capacity_admission_payload(
