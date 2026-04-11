@@ -1,5 +1,7 @@
 # H6.a Short-Window Stability Audit
 
+> Historical record from an earlier H6 review cycle. Keep this file for audit context only; it is not active contributor guidance or a current execution checklist.
+
 ## 执行面说明
 - 执行时间: 2026-03-06
 - 执行目录: `/Users/ender/Workspace/Tachyon`

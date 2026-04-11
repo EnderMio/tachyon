@@ -3,7 +3,7 @@
 ![Build Status](https://img.shields.io/badge/build-passing-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)
-![Standard](https://img.shields.io/badge/C%2B%2B-17%2F20-blue)
+![Standard](https://img.shields.io/badge/C%2B%2B-20-blue)
 
 > **An LD_PRELOAD based RAMFS-to-S3 Shim for High-Performance Scientific Computing.**
 
@@ -46,7 +46,7 @@ graph TD
         RingBuffer -->|Pop| Worker["Async S3 Worker"]
     end
 
-    Worker -->|PutObject| S3["Object Storage\n(AWS S3 / LocalStack S3)"]
+    Worker -->|PutObject| S3["Object Storage\n(AWS S3 / Local S3-Compatible Backend)"]
 ```
 
 ## Build & Install
@@ -67,11 +67,11 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-This produces `libtachyon.so` under `build/lib/`.
+This produces the preload shim at `build/src/libtachyon_shim.so`, plus `tachyon_worker` and `tachyon_recover` under `build/src/`.
 
 ## Quick Start
 
-You don't need to rebuild the target application. Preload the library and provide the storage configuration.
+You don't need to rebuild the target application. Preload the shim and provide the storage configuration.
 
 ### 1. Configuration
 
@@ -82,10 +82,12 @@ export S3_ACCESS_KEY="test"
 export S3_SECRET_KEY="test"
 ```
 
+For local LT2 and smoke validation, the repository currently defaults to a LocalStack-backed S3-compatible endpoint rather than a Seaweed-specific path.
+
 ### 2. Run Your Application
 
 ```bash
-LD_PRELOAD=./build/lib/libtachyon.so ./bin/process_fits_image data.fits
+LD_PRELOAD=./build/src/libtachyon_shim.so ./bin/process_fits_image data.fits
 ```
 
 The application continues to use normal file APIs while Tachyon buffers writes in memory and streams them to the configured object store.
@@ -108,6 +110,14 @@ Tachyon performance is bounded by memory bandwidth, not disk or network I/O.
 - `src/shim/`: `LD_PRELOAD` interception path and read or write coordination
 - `src/worker/`, `src/tools/`: background worker and recovery or utility tools
 - `tests/`: unit, script, benchmark, and formal validation assets
+
+## Current Validation Entry Points
+
+- `tests/scripts/run_lt2_w5_longtest.py`: direct LT2 runner and capacity or artifact writer
+- `tests/scripts/run_lt2_acceptance_live.sh`: single-run LT2 acceptance wrapper
+- `docs/architecture/TACHYON_CURRENT_IMPLEMENTATION_SPEC.md`: current runtime model and authority boundaries
+- `docs/review/LT2_DEBUG_RECORD.md`: LT2 debugging record
+- `docs/review/LT2_ARTIFACT_DICTIONARY.md`: LT2 artifact and field dictionary
 
 ## License
 

@@ -1,6 +1,6 @@
 # H6.b.1 H6-Equivalent 1h Audit
 
-> Historical record from an earlier H6 review cycle. Keep this file for audit context only, it is not active contributor guidance or a current execution checklist.
+> Historical record from an earlier H6 review cycle. Keep this file for audit context only; it is not active contributor guidance or a current execution checklist.
 
 ## 提权执行面说明
 - 执行时间（UTC）: 2026-03-07T05:48:23Z ~ 2026-03-07T05:54:47Z

@@ -1,5 +1,7 @@
 # H5.h Test Review Report
 
+> Historical record from an earlier H5 review cycle. Keep this file for audit context only; it is not current contributor workflow guidance.
+
 ## 审查范围与方法
 - 范围：`tests/scripts/*.sh` 与 `tests/formal/*`，重点覆盖以下关键脚本：
   - `tests/scripts/test_read_miss_rollback.sh`
@@ -96,4 +98,3 @@
   1. 完成 P0 两项修复并通过对应脚本回归。
   2. 至少完成 1 项 P1（推荐优先 `test_read_miss_rollback_stress.sh` 的 per-round marker 校验），降低误判概率。
   3. 保持 `bash -n` 语法校验 5/5 通过。
-
