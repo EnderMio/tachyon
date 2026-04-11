@@ -62,7 +62,6 @@ class NoLegacyBackendMarkerTest(unittest.TestCase):
                 repo_root / 'docs' / 'architecture' / 'TACHYON_CURRENT_IMPLEMENTATION_SPEC.md',
                 repo_root / 'docs' / 'architecture' / 'TACHYON_SYSTEM_DIAGRAMS.md',
                 repo_root / 'docs' / 'review' / 'LT2_ARCHITECTURE_RISK_ASSESSMENT.md',
-                repo_root / 'LT2_DEBUG.md',
             ],
             flags=['-i'],
         )

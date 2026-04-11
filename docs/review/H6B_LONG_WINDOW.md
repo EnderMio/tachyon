@@ -277,7 +277,7 @@
 - 对齐后（本轮）：
   - 以当前工作区快照重建 `git_status_pre/post` 与 `diff_name_pre/post`；
   - 重新固定补丁范围文件清单，显式包含 `src/shim/shim.cpp`、`src/worker/s3_worker.cpp`、`docs/review/H6B_LONG_WINDOW.md`；
-  - 在 `TASK.md` 反馈区回填 `CARRYOVER_FILES/HUNK_OWNERSHIP`，覆盖最终补丁集。
+  - 在对应封板记录中回填 `CARRYOVER_FILES/HUNK_OWNERSHIP`，覆盖最终补丁集。
 
 ### 最终补丁范围（封板口径）
 - `src/shim/shim.cpp`

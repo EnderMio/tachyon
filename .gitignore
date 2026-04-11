@@ -41,6 +41,7 @@
 *.dwo
 
 build/
+build-*/
 
 .cache/
 __pycache__/
@@ -54,6 +55,7 @@ docs/slides
 .sisyphus/
 .tachyon-validation/
 .deps/
+.localstack-volume/
 
 .DS_Store
 
