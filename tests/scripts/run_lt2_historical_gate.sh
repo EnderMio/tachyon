@@ -66,6 +66,23 @@ raise SystemExit(1)
 PY
 }
 
+publish_file_atomically() {
+  local src="$1"
+  local dest="$2"
+  local tmp="${dest}.tmp.$$"
+  cp "${src}" "${tmp}"
+  mv -f "${tmp}" "${dest}"
+}
+
+publish_symlink_atomically() {
+  local target="$1"
+  local link_path="$2"
+  local tmp_link="${link_path}.tmp.$$"
+  rm -f "${tmp_link}"
+  ln -s "${target}" "${tmp_link}"
+  mv -Tf "${tmp_link}" "${link_path}"
+}
+
 RUNNER="tests/scripts/run_lt2_w5_longtest.py"
 OUTPUT_DIR=''
 OUTPUT_ROOT="${ROOT_DIR}/.tachyon-validation/longtests/lt2_historical_gate"
@@ -133,15 +150,36 @@ if [[ -n "${OUTPUT_DIR}" ]] && (( REPEAT != 1 )); then
   fail "--output-dir only supports --repeat 1"
 fi
 
-SUMMARY_ROOT="${OUTPUT_ROOT}"
-if [[ -n "${OUTPUT_DIR}" ]]; then
-  SUMMARY_ROOT="${OUTPUT_DIR}"
-fi
-mkdir -p "${SUMMARY_ROOT}"
-SUMMARY_TSV="${SUMMARY_ROOT}/historical_gate_summary.tsv"
-SUMMARY_ENV="${SUMMARY_ROOT}/historical_gate.env"
+ARTIFACT_LAYOUT='direct'
+SESSION_ROOT=''
+WORK_SUMMARY_ROOT=''
+WORK_SUMMARY_TSV=''
+WORK_SUMMARY_ENV=''
+PUBLISHED_SUMMARY_TSV=''
+PUBLISHED_SUMMARY_ENV=''
+LATEST_LINK=''
 
-printf '%s\n' $'run_index\trun_id\trc\trunner_status\trun_status\tround1_pass\twait_page_ready_timeout_absent\tconnection_timeout_absent\tduration_limit_present\tpressure_liveness_ok\tpressure_terminal_bounded\tpressure_metrics_present\tpressure_queue_signal_present\tpressure_throttled_signal_present\tpressure_metadata_preserved\tcapacity_admission_ok\tcapacity_runtime_safe\tcapacity_comparable_run_ok\tcapacity_gate_ready\tgate_pass\trun_dir\tpressure_liveness_status\tpressure_terminal_outcome\tpressure_gate_throttled_count\tpressure_enter_throttled_total\tpressure_exit_throttled_total\tpressure_wait_wakeup_total\tpressure_wait_timeout_total\tpressure_queue_pending_max\tpressure_queue_inflight_max\tcapacity_comparable_run_status\tcapacity_blocking_stage\tcapacity_blocking_reason\trunner_failure_class\trunner_failure_stage\trunner_failure_signature\trunner_failure_rc\trunner_failure_source\trunner_failure_reason' > "${SUMMARY_TSV}"
+if [[ -n "${OUTPUT_DIR}" ]]; then
+  WORK_SUMMARY_ROOT="${OUTPUT_DIR}"
+  PUBLISHED_SUMMARY_TSV="${OUTPUT_DIR}/historical_gate_summary.tsv"
+  PUBLISHED_SUMMARY_ENV="${OUTPUT_DIR}/historical_gate.env"
+  WORK_SUMMARY_TSV="${PUBLISHED_SUMMARY_TSV}"
+  WORK_SUMMARY_ENV="${PUBLISHED_SUMMARY_ENV}"
+else
+  ARTIFACT_LAYOUT='sessionized'
+  mkdir -p "${OUTPUT_ROOT}" "${OUTPUT_ROOT}/sessions"
+  session_stamp="$(date -u '+%Y%m%dT%H%M%SZ')"
+  SESSION_ROOT="$(mktemp -d "${OUTPUT_ROOT}/sessions/${RUN_ID_PREFIX}_${session_stamp}_XXXXXX")"
+  WORK_SUMMARY_ROOT="${SESSION_ROOT}"
+  WORK_SUMMARY_TSV="${SESSION_ROOT}/historical_gate_summary.tsv"
+  WORK_SUMMARY_ENV="${SESSION_ROOT}/historical_gate.env"
+  PUBLISHED_SUMMARY_TSV="${OUTPUT_ROOT}/historical_gate_summary.tsv"
+  PUBLISHED_SUMMARY_ENV="${OUTPUT_ROOT}/historical_gate.env"
+  LATEST_LINK="${OUTPUT_ROOT}/latest"
+fi
+mkdir -p "${WORK_SUMMARY_ROOT}"
+
+printf '%s\n' $'run_index\trun_id\trc\trunner_status\trun_status\tround1_pass\twait_page_ready_timeout_absent\tconnection_timeout_absent\tduration_limit_present\tpressure_liveness_ok\tpressure_terminal_bounded\tpressure_metrics_present\tpressure_queue_signal_present\tpressure_throttled_signal_present\tpressure_metadata_preserved\tcapacity_admission_ok\tcapacity_runtime_safe\tcapacity_comparable_run_ok\tcapacity_gate_ready\tgate_pass\trun_dir\tpressure_liveness_status\tpressure_terminal_outcome\tpressure_gate_throttled_count\tpressure_enter_throttled_total\tpressure_exit_throttled_total\tpressure_wait_wakeup_total\tpressure_wait_timeout_total\tpressure_queue_pending_max\tpressure_queue_inflight_max\tcapacity_comparable_run_status\tcapacity_blocking_stage\tcapacity_blocking_reason\trunner_failure_class\trunner_failure_stage\trunner_failure_signature\trunner_failure_rc\trunner_failure_source\trunner_failure_reason' > "${WORK_SUMMARY_TSV}"
 
 export TACHYON_SHIM_SYNC_WAIT_TIMEOUT_MS=30000
 
@@ -166,7 +204,7 @@ for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
   else
     printf -v run_suffix '%02d' "${run_index}"
     run_id="${RUN_ID_PREFIX}_${run_suffix}"
-    run_dir="${OUTPUT_ROOT}/${run_id}"
+    run_dir="${WORK_SUMMARY_ROOT}/${run_id}"
   fi
   stdout_log="${run_dir}.wrapper.stdout.log"
   stderr_log="${run_dir}.wrapper.stderr.log"
@@ -360,7 +398,7 @@ for (( run_index = 1; run_index <= REPEAT; run_index++ )); do
     "${pressure_liveness_status}" "${pressure_terminal_outcome}" "${pressure_gate_throttled_count}" "${pressure_enter_throttled_total}" "${pressure_exit_throttled_total}" \
     "${pressure_wait_wakeup_total}" "${pressure_wait_timeout_total}" "${pressure_queue_pending_max}" "${pressure_queue_inflight_max}" \
     "${capacity_comparable_run_status}" "${capacity_blocking_stage}" "${capacity_blocking_reason}" \
-    "${runner_failure_class}" "${runner_failure_stage}" "${runner_failure_signature}" "${runner_failure_rc}" "${runner_failure_source}" "${runner_failure_reason}" >> "${SUMMARY_TSV}"
+    "${runner_failure_class}" "${runner_failure_stage}" "${runner_failure_signature}" "${runner_failure_rc}" "${runner_failure_source}" "${runner_failure_reason}" >> "${WORK_SUMMARY_TSV}"
 done
 
 historical_gate_status='PASS'
@@ -375,7 +413,7 @@ if (( all_pass != 1 )); then
   fi
 fi
 
-cat > "${SUMMARY_ENV}" <<EOF_SUMMARY
+cat > "${WORK_SUMMARY_ENV}" <<EOF_SUMMARY
 RUNNER=${RUNNER}
 OUTPUT_DIR=${OUTPUT_DIR}
 OUTPUT_ROOT=${OUTPUT_ROOT}
@@ -401,8 +439,20 @@ LAST_BLOCKED_PRESSURE_WAIT_TIMEOUT_TOTAL=${last_blocked_pressure_wait_timeout_to
 ALL_PASS=${all_pass}
 HISTORICAL_GATE_STATUS=${historical_gate_status}
 HISTORICAL_GATE_RC=${historical_gate_rc}
-SUMMARY_TSV=${SUMMARY_TSV}
+SUMMARY_ROOT=${WORK_SUMMARY_ROOT}
+SUMMARY_TSV=${WORK_SUMMARY_TSV}
+ARTIFACT_LAYOUT=${ARTIFACT_LAYOUT}
+SESSION_ROOT=${SESSION_ROOT}
 EOF_SUMMARY
 
-log "historical_gate=${historical_gate_status} pass_count=${pass_count}/${REPEAT} fail_count=${fail_count} blocked_count=${blocked_count} summary=${SUMMARY_ENV}"
+if [[ -n "${OUTPUT_DIR}" ]]; then
+  PUBLISHED_SUMMARY_TSV="${WORK_SUMMARY_TSV}"
+  PUBLISHED_SUMMARY_ENV="${WORK_SUMMARY_ENV}"
+else
+  publish_file_atomically "${WORK_SUMMARY_TSV}" "${PUBLISHED_SUMMARY_TSV}"
+  publish_file_atomically "${WORK_SUMMARY_ENV}" "${PUBLISHED_SUMMARY_ENV}"
+  publish_symlink_atomically "${WORK_SUMMARY_ROOT}" "${LATEST_LINK}"
+fi
+
+log "historical_gate=${historical_gate_status} pass_count=${pass_count}/${REPEAT} fail_count=${fail_count} blocked_count=${blocked_count} summary=${PUBLISHED_SUMMARY_ENV}"
 exit "${historical_gate_rc}"
