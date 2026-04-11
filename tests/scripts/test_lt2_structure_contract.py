@@ -115,6 +115,23 @@ class LT2StructureContractTest(unittest.TestCase):
             script_text,
         )
 
+    def test_h6b2_window_compacts_worker_and_bench_logs_before_persisting(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        script_text = (repo_root / 'tests' / 'scripts' / 'run_h6b2_10h_window.sh').read_text(encoding='utf-8')
+
+        self.assertIn("tests/scripts/compact_h6b2_log.py", script_text)
+        self.assertIn("--mode worker", script_text)
+        self.assertIn("--mode bench", script_text)
+        self.assertIn('> >(python3', script_text)
+
+    def test_h6b2_finalize_does_not_retrigger_runtime_guard_after_round_verdict(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        script_text = (repo_root / 'tests' / 'scripts' / 'run_h6b2_10h_window.sh').read_text(encoding='utf-8')
+
+        self.assertIn("stop_runtime_guard_sidecar", script_text)
+        self.assertNotIn("append_runtime_guard_sample", script_text.split("stop_runtime_guard_sidecar", 1)[1])
+        self.assertIn("RUNTIME_GUARD_STATUS='STOPPED'", script_text)
+
 
 if __name__ == '__main__':
     raise SystemExit(unittest.main())

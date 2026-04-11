@@ -124,6 +124,7 @@ BUILD_DIR="$(resolve_path "${BUILD_DIR_RAW}")"
 RECOVER_BIN="${BUILD_DIR}/src/tachyon_recover"
 SHIM_LIB="${BUILD_DIR}/src/libtachyon_shim.so"
 BENCH_BIN="${BUILD_DIR}/tests/thesis_io_workload"
+COMPACT_LOG_FILTER_BIN="${ROOT_DIR}/tests/scripts/compact_h6b2_log.py"
 WORKER_BIN_RAW="${H6B2_WORKER_BIN:-${BUILD_DIR}/src/tachyon_worker}"
 WORKER_BIN="$(resolve_path "${WORKER_BIN_RAW}")"
 WORKER_PKILL_PATTERN="${H6B2_WORKER_PKILL_PATTERN:-${BUILD_DIR}/src/tachyon_worker}"
@@ -921,6 +922,11 @@ stop_runtime_guard_sidecar() {
   guard_pid="$(pid_file_value "${RUNTIME_GUARD_PID_FILE}" "${RUNTIME_GUARD_PID:-}")"
   terminate_pid_and_children "${guard_pid}" 'runtime_guard' 2
   RUNTIME_GUARD_PID='UNSET'
+  if [[ "${RUNTIME_GUARD_TRIGGERED}" != '1' ]]; then
+    RUNTIME_GUARD_STATUS='STOPPED'
+    RUNTIME_GUARD_REASON='not_triggered'
+  fi
+  write_runtime_guard_state
 }
 
 mark_runtime_guard_blocked_env() {
@@ -2601,7 +2607,7 @@ run_single_session_benchmark() {
     export LD_PRELOAD="${SHIM_LIB}"
     export TACHYON_SHM_NAME="${single_shm_name}"
     timeout "${SINGLE_SESSION_BENCH_TIMEOUT}" "${bench_cmd[@]}"
-  ) >"${bench_log}" 2>&1
+  ) > >(python3 -u "${COMPACT_LOG_FILTER_BIN}" --mode bench >"${bench_log}") 2>&1
   bench_rc=$?
   if [[ "${bench_rc}" -ne 0 ]]; then
     log "round=${ROUND} single_session_bench source=single_session_bench rc=${bench_rc} status=failed"
@@ -2730,7 +2736,7 @@ run_single_session_soak() {
   fi
 
   log "single_session launching worker bin=${WORKER_BIN}"
-  "${WORKER_BIN}" >"${worker_log}" 2>&1 &
+  "${WORKER_BIN}" > >(python3 -u "${COMPACT_LOG_FILTER_BIN}" --mode worker >"${worker_log}") 2>&1 &
   worker_pid="$!"
   WORKER_PID="${worker_pid}"
   WORKER_EXIT_REASON='RUNNING'
@@ -2969,9 +2975,6 @@ finalize_and_exit() {
   sync_runtime_guard_state
   if (( POOL_TIMESERIES_ACTIVE == 1 )); then
     append_pool_timeseries_sample
-    if [[ "${RUNTIME_GUARD_ENABLED}" == '1' ]]; then
-      append_runtime_guard_sample
-    fi
     stop_pool_timeseries_sidecar
   fi
   sync_runtime_guard_state
@@ -3428,6 +3431,7 @@ require_cmd() {
 }
 
 require_cmd bash
+require_cmd python3
 require_cmd timeout
 require_cmd grep
 require_cmd sed
@@ -3437,6 +3441,11 @@ require_cmd du
 require_cmd awk
 require_cmd sort
 require_cmd readlink
+
+if [[ ! -f "${COMPACT_LOG_FILTER_BIN}" ]]; then
+  echo "[H6B2] ERROR: compact log filter not found: ${COMPACT_LOG_FILTER_BIN}" >&2
+  exit 1
+fi
 
 record_sink_preflight
 write_fault_injection_status
