@@ -2329,11 +2329,45 @@ select_mechanism_sample_line() {
   local sample_file="$1"
   local selection_mode="${2:-default}"
   local terminal_pattern='(^|[[:space:]])result=(success|failure)([[:space:]]|$)'
+  local non_cleanup_terminal_line
   local terminal_line
 
-  if [[ "${selection_mode}" == 'runtime_guard_live' ]] && grep -Eqv "${terminal_pattern}" "${sample_file}" 2>/dev/null; then
-    aggregate_mechanism_sample_lines <(grep -Ev "${terminal_pattern}" "${sample_file}" 2>/dev/null)
-    return $?
+  if [[ "${selection_mode}" == 'runtime_guard_live' ]]; then
+    non_cleanup_terminal_line="$(
+      grep -E "${terminal_pattern}" "${sample_file}" 2>/dev/null | awk '
+        function kv(key, fallback,    idx, parts) {
+          for (idx = 1; idx <= NF; ++idx) {
+            split($idx, parts, "=")
+            if (parts[1] == key) {
+              return parts[2]
+            }
+          }
+          return fallback
+        }
+
+        {
+          reason_tag = kv("reason_tag", "")
+          if (reason_tag != "FSYNC" && reason_tag != "FILE_CLOSE") {
+            last_line = $0
+          }
+        }
+
+        END {
+          if (last_line != "") {
+            print last_line
+          }
+        }
+      '
+    )"
+    if [[ -n "${non_cleanup_terminal_line}" ]]; then
+      printf '%s\n' "${non_cleanup_terminal_line}"
+      return 0
+    fi
+
+    if grep -Eqv "${terminal_pattern}" "${sample_file}" 2>/dev/null; then
+      aggregate_mechanism_sample_lines <(grep -Ev "${terminal_pattern}" "${sample_file}" 2>/dev/null)
+      return $?
+    fi
   fi
 
   terminal_line="$(grep -E "${terminal_pattern}" "${sample_file}" 2>/dev/null | tail -n 1 || true)"
