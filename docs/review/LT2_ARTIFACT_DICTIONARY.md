@@ -612,7 +612,11 @@ LT2 产物是分层的，不是一堆平铺文件。
 - `upload_part_requests`
   - multipart part 请求数。
 - `write_amplification`
-  - 写放大。
+  - file-scope 写放大，也就是 `upload_bytes / logical_file_bytes`。
+- `reason_tag`
+  - 这一条机制样本对应的触发原因，常见值如 `EMERGENCY_FINALIZE`、`FSYNC`、`FILE_CLOSE`、`AGGREGATED_NONTERMINAL`。
+- `dirty_write_amplification`
+  - dirty-scope 写放大，也就是 `upload_bytes / logical_dirty_bytes`。
 - `emergency_finalize_total`
   - 紧急 finalize 次数。
 - `read_miss_pool_pending` / `read_miss_pool_inflight`
@@ -627,6 +631,14 @@ LT2 产物是分层的，不是一堆平铺文件。
   - close 总耗时峰值。
 - `dispatcher_eviction_pressure_ms_max`
   - eviction pressure 峰值。
+
+补充理解：
+
+- `write_amplification` 和 `dirty_write_amplification` 不是同一个口径。
+- `write_amplification` 用来看 run 级、file-scope 的稳定成本。
+- `dirty_write_amplification` 用来看某一次 finalize / fsync 面对“当前剩余脏区”时的局部成本。
+- 终态 `FSYNC` 样本可能出现很高的 `dirty_write_amplification`，因为这时分母只剩最后一小段脏区，但分子仍然是当前 MPU 生命周期累计成功上传字节。
+- 如果你看到 `dirty_write_amplification=192` 而 `write_amplification=1.000000`，意思不是 run 级放大到了 `192x`，而是“整文件已经累计上传完，只剩最后 `8 MiB` 脏区在做终态收口”。
 
 ### 4.5 `tail_latency_timeseries.csv`
 
@@ -944,11 +956,13 @@ LT2 产物是分层的，不是一堆平铺文件。
 
 关键列：
 
+- `mechanism_reason_tag`
 - `guard_enabled`
 - `inputs_ready`
 - `free_pages`
 - `mpu_queue_pending`
 - `write_amplification`
+- `dirty_write_amplification`
 - `upload_part_requests_delta`
 - `emergency_finalize_total_delta`
 - `range_get_requests_delta`
@@ -960,6 +974,12 @@ LT2 产物是分层的，不是一堆平铺文件。
 - `consecutive_abnormal_samples`
 - `triggered`
 - `reason`
+
+补充理解：
+
+- `mechanism_reason_tag` 是 runtime guard 当前消费到的机制样本原因。
+- 现在 guard 会显式忽略 `FSYNC` 和 `FILE_CLOSE` 这类终态收尾样本，原因会记成 `ignored_mechanism_reason_tag=...`。
+- guard 记录 `write_amplification` 只是为了保留现场；真正的压力判据主要看 `dirty_write_amplification` 和队列 / 背压 / finalize delta 的组合。
 
 ### 4.19 `sink_preflight.env`
 
@@ -1078,9 +1098,31 @@ LT2 产物是分层的，不是一堆平铺文件。
 - `threshold_free_bytes`
 - `last_free_bytes`
 - `min_free_bytes`
+- `peak_drop_bytes`
+- `aggregate_free_bytes`
+- `aggregate_peak_drop_bytes`
 - `breach_streak`
 - `consecutive_breach_samples`
+- `root_reports`
+- `artifact_root_reports`
+- `artifact_same_fs_growth_bytes`
+- `artifact_same_fs_peak_growth_bytes`
+- `artifact_adjusted_initial_free_bytes`
+- `artifact_adjusted_last_free_bytes`
+- `artifact_adjusted_min_free_bytes`
+- `artifact_adjusted_peak_drop_bytes`
 - `reason`
+
+补充理解：
+
+- `peak_drop_bytes`
+  - 原始观测到的 free bytes 最大跌幅。
+- `artifact_same_fs_growth_bytes`
+  - 当前时刻，和 backend 在同一文件系统上的证据目录一共比起点多长出来多少字节。
+- `artifact_adjusted_peak_drop_bytes`
+  - 把同盘证据增长扣掉以后，容量裁决应该使用的最大跌幅。
+- `artifact_root_reports`
+  - 每个 artifact root 的 `st_dev`、是否同盘、初始体积、当前体积、增长体积。
 
 ### 5.5 `capacity_runtime.jsonl`
 
@@ -1091,6 +1133,26 @@ LT2 产物是分层的，不是一堆平铺文件。
 它主要回答什么问题：
 
 - 剩余空间什么时候开始掉、掉到什么程度。
+
+关键字段：
+
+- `free_bytes`
+- `artifact_same_fs_growth_bytes`
+- `artifact_same_fs_peak_growth_bytes`
+- `artifact_adjusted_free_bytes`
+- `artifact_adjusted_peak_drop_bytes`
+- `host_reserve_bytes`
+- `breach`
+- `breach_streak`
+- `bottleneck_volume_dir`
+- `bottleneck_free_bytes`
+- `bottleneck_threshold_free_bytes`
+
+补充理解：
+
+- 这份逐点采样里，`free_bytes` 是原始宿主机观察值。
+- `artifact_adjusted_free_bytes` 是把同盘证据增长加回去以后的修正值。
+- 长测目录和 backend volume 在同一文件系统上时，判断 comparable-run 压力要优先看修正值。
 
 ### 5.6 `capacity_verdict.json`
 
@@ -1113,6 +1175,17 @@ LT2 产物是分层的，不是一堆平铺文件。
 - `blocking_reason`
 - `raw_metrics_summary`
 - `normalized_metrics_summary`
+
+重点看 `normalized_metrics_summary` 里的这些字段：
+
+- `peak_drop_bytes`
+  - verdict 实际采用的跌幅。新口径优先取 artifact-adjusted 值。
+- `raw_peak_drop_bytes`
+  - 原始运行时容量守卫观测到的跌幅。
+- `artifact_same_fs_growth_bytes`
+  - 这轮 run 自己在同盘证据目录里长出来的体积。
+- `free_drop_vs_plan`
+  - 实际采用跌幅与 `planned_peak_extra_bytes` 的比值。
 
 ### 5.7 `shim_wait_config.env`
 
@@ -1223,6 +1296,21 @@ LT2 产物是分层的，不是一堆平铺文件。
 - `free_before >= admission_required_free_bytes` 才能安全起跑。
 - `min_free_bytes >= threshold_free_bytes` 说明运行期间没有触发运行时容量 breach。
 
+### 6.8 `raw_peak_drop_bytes`、`artifact_adjusted_peak_drop_bytes`、`free_drop_vs_plan`
+
+- `raw_peak_drop_bytes`
+  - 宿主机从 run 开始到最低点，原始 free bytes 一共掉了多少。
+- `artifact_adjusted_peak_drop_bytes`
+  - 把和 backend 同盘的证据目录增长扣掉以后，真正归因给 backend/run 压力的跌幅。
+- `free_drop_vs_plan`
+  - 上面那个“真正用于裁决的跌幅”除以 `planned_peak_extra_bytes` 的结果。
+
+判断逻辑：
+
+- 长测目录和 backend volume 同盘时，先看 `artifact_same_fs_growth_bytes` 有没有很大。
+- 如果 `raw_peak_drop_bytes` 很大，但 `artifact_adjusted_peak_drop_bytes` 明显回落，说明原始跌幅里混进了证据文件增长。
+- 只有修正后的 `free_drop_vs_plan` 仍然很高，`over_stressed` 结论才站得住。
+
 ## 7. 典型排查路径
 
 ### 7.1 顶层说 PASS，但你怀疑是假阳性
@@ -1274,7 +1362,15 @@ LT2 产物是分层的，不是一堆平铺文件。
 - `blocking_reason`
 - `threshold_free_bytes`
 - `min_free_bytes`
+- `artifact_same_fs_growth_bytes`
+- `artifact_adjusted_peak_drop_bytes`
+- `normalized_metrics_summary.free_drop_vs_plan`
 - 前后 cleanup 是否都成功
+
+如果顶层 verdict 写的是 `over_stressed`，再多看两步：
+
+1. `runtime_capacity_guard.json` 里同盘 artifact 增长有没有达到 GiB 级
+2. `capacity_verdict.json` 里的 `peak_drop_bytes` 用的是原始值还是修正值
 
 ### 7.4 怀疑 sidecar、看门狗、输出 sink 自己坏了
 

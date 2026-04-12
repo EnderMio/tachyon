@@ -1459,12 +1459,12 @@ int bench_q3_retry_max() {
     return std::max(0, g_worker_runtime_tuning.upload_retry_count.value - 1);
 }
 
-std::string format_bench_q3_write_amplification(uint64_t logical_dirty_bytes, uint64_t upload_bytes) {
+std::string format_bench_q3_ratio(uint64_t numerator, uint64_t denominator) {
     std::ostringstream os;
     os << std::fixed << std::setprecision(6)
-       << ((logical_dirty_bytes == 0)
+       << ((denominator == 0)
                ? 0.0
-               : (static_cast<double>(upload_bytes) / static_cast<double>(logical_dirty_bytes)));
+               : (static_cast<double>(numerator) / static_cast<double>(denominator)));
     return os.str();
 }
 
@@ -1477,6 +1477,7 @@ void emit_bench_q3_v1(std::ostream& os,
                       bool finalize_upload,
                       const BenchQ3UploadCounters& counters,
                       const BenchQ3MechanismSnapshot& mechanism,
+                      uint64_t logical_file_bytes,
                       uint64_t upload_bytes) {
     os << "bench_q3_v1"
        << " reason_tag=" << (reason_tag ? reason_tag : "UNKNOWN")
@@ -1492,10 +1493,13 @@ void emit_bench_q3_v1(std::ostream& os,
        << " upload_part_requests=" << counters.upload_part_requests
        << " complete_multipart_upload_requests=" << counters.complete_multipart_upload_requests
        << " abort_multipart_upload_requests=" << counters.abort_multipart_upload_requests
+       << " logical_file_bytes=" << logical_file_bytes
        << " logical_dirty_bytes=" << counters.logical_dirty_bytes
        << " upload_bytes=" << upload_bytes
        << " write_amplification="
-       << format_bench_q3_write_amplification(counters.logical_dirty_bytes, upload_bytes)
+       << format_bench_q3_ratio(upload_bytes, logical_file_bytes)
+       << " dirty_write_amplification="
+       << format_bench_q3_ratio(upload_bytes, counters.logical_dirty_bytes)
        << " retry_max=" << counters.retry_max
        << " retries_triggered=" << counters.retries_triggered
        << " pool_total_pages=" << mechanism.pool_total_pages
@@ -1598,6 +1602,7 @@ enum class MPUPartFailureDisposition : uint8_t {
 
 struct BenchQ3UploadSnapshot {
     BenchQ3UploadCounters counters;
+    uint64_t file_size = 0;
     uint64_t upload_bytes = 0;
 };
 
@@ -1611,6 +1616,7 @@ BenchQ3UploadSnapshot snapshot_bench_q3_upload(const std::shared_ptr<MPUState>& 
 
     std::lock_guard<std::mutex> guard(state->mutex);
     snapshot.counters = state->bench_q3;
+    snapshot.file_size = state->file_size;
     snapshot.upload_bytes = state->successful_upload_bytes;
     return snapshot;
 }
@@ -5597,6 +5603,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                     finalize_upload,
                     local_bench_q3,
                     capture_mechanism_snapshot(),
+                    meta->file_size,
                     meta->file_size
                 );
                 std::cout << "[Upload][" << reason_tag << "] Success: " << key_name << " (PutObject)" << std::endl;
@@ -5618,6 +5625,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             finalize_upload,
             local_bench_q3,
             capture_mechanism_snapshot(),
+            meta->file_size,
             0
         );
         return false;
@@ -5663,6 +5671,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             finalize_upload,
             local_bench_q3,
             capture_mechanism_snapshot(),
+            meta->file_size,
             0
         );
         std::cerr << "[Upload][" << reason_tag << "] " << ensure_state_err
@@ -5838,6 +5847,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             finalize_upload,
             snapshot.counters,
             capture_mechanism_snapshot(),
+            snapshot.file_size,
             snapshot.upload_bytes
         );
         std::lock_guard<std::mutex> guard(state->mutex);
@@ -5879,6 +5889,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 finalize_upload,
                 snapshot.counters,
                 capture_mechanism_snapshot(),
+                snapshot.file_size,
                 snapshot.upload_bytes
             );
             emit_finalize_timing(std::cerr);
@@ -6280,6 +6291,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             finalize_upload,
             snapshot.counters,
             capture_mechanism_snapshot(),
+            snapshot.file_size,
             snapshot.upload_bytes
         );
         emit_finalize_timing(std::cout);

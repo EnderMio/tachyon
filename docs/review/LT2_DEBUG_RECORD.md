@@ -358,14 +358,203 @@ selected_target_bytes = 1073741824 * 150 / 100 = 1610612736
 
 这处 bug 不影响 `lt2_acceptance_live_r1` 的真实性。它影响的是 profile 计数摘要，不影响最终结论的核心证据链。
 
-## 截至 2026-04-10 的现场结论
+## 2026-04-11：12 小时样本 `lt2_acceptance_12h_head_76cb322_20260411_003824` 暴露容量统计口径 bug
 
-这轮 LT2 调试最后拆成了三条线，并且三条线都在现场留下了足够证据。
+这轮 12 小时 run 一开始很像一次新的容量红灯。顶层文件给出的结果是：
+
+- `recommendation=FAIL`
+- `status=FAILED`
+- `capacity_runtime_safe=1`
+- `capacity_comparable_run_status=over_stressed`
+- `capacity_blocking_reason=free_drop_vs_plan=2.407`
+- `LT2_RUNTIME_GUARD_TRIPPED=0`
+
+这组数字摆在一起的时候，第一眼就不协调。运行时容量守卫明明没触发，顶层 comparable-run 却判成了 `over_stressed`。继续往下看 `runtime_capacity_guard.json`，这层不协调更明显：
+
+- `threshold_free_bytes=13326154752`
+- `min_free_bytes=57250250752`
+- `peak_drop_bytes=8562118656`
+- `runtime_safe=1`
+
+也就是整轮 run 执行期间，宿主机剩余空间最低还有 `57.25 GiB`，离 `13.33 GiB` 的运行时警戒线还很远。这样一轮 run 被打成 `capacity` 红灯，问题已经更像“统计口径把别的东西算进来了”。
+
+接着去看这轮 run 自己在顶层目录里写了多少证据文件。现场非常直接：
+
+- 整个 run 目录大小约 `5.01 GiB`
+- 最大文件 `single_session_worker.log=4690114480` bytes，约 `4.368 GiB`
+- 第二大文件 `round_1_single_session_bench.log=622999685` bytes，约 `0.580 GiB`
+
+只看这两个大日志，加起来就已经是 `5313114165` bytes，约 `4.95 GiB`。而这轮旧口径里的 `peak_drop_bytes` 是 `8562118656` bytes，约 `7.97 GiB`。这说明老逻辑看到的“空闲空间下降”，很大一部分其实是 run 自己在同一文件系统上持续写证据文件。
+
+当时的旧 verdict 用的是原始 `peak_drop_bytes`：
+
+```text
+free_drop_vs_plan = 8562118656 / 3556769792 = 2.407
+```
+
+其中 `3556769792` bytes 是这轮容量计划里的 `planned_peak_extra_bytes`。一旦比值大于 `1.5`，顶层就会把这轮打成 `over_stressed`。
+
+把同一文件系统上的证据产物增长扣掉以后，数值立刻回到正常区间。就算只扣掉两份最大日志，修正后的 drop 也只剩：
+
+```text
+adjusted_peak_drop_bytes = 8562118656 - 5313114165 = 3249004491
+free_drop_vs_plan = 3249004491 / 3556769792 = 0.913
+```
+
+`0.913` 已经远低于 `1.5`。这就把问题定得很清楚：这轮 12 小时样本里的 `FAIL` 是统计口径误判，不是产品真的把 backend 压到了不可接受的状态。
+
+## 2026-04-11 下午：`73d7428` 修正“同盘证据增长被算成 backend drop”
+
+`73d7428` 专门修的就是这件事。改动分成三步：
+
+第一，运行时容量守卫开始记录 filesystem identity，也就是 `st_dev`。这样守卫才能知道“backend volume 所在文件系统”和“run 产物目录所在文件系统”是不是同一块盘。
+
+第二，`LT2RuntimeCapacityWatcher` 开始额外采样 artifact roots 的增长量，新增了这几类字段：
+
+- `artifact_root_reports`
+- `artifact_same_fs_growth_bytes`
+- `artifact_same_fs_peak_growth_bytes`
+- `artifact_adjusted_initial_free_bytes`
+- `artifact_adjusted_min_free_bytes`
+- `artifact_adjusted_peak_drop_bytes`
+
+第三，`evaluate_capacity_comparable_run(...)` 不再盲目信任原始 `runtime_guard_peak_drop_bytes`。只要 payload 里已经有 `runtime_guard_artifact_adjusted_peak_drop_bytes`，comparable-run verdict 就优先使用修正后的 drop 去计算 `free_drop_vs_plan`。
+
+到这一步，2026-04-11 凌晨那轮 12h run 的顶层 `FAIL` 就被重新定性了：曲线本身仍然是有效现场，顶层那个 `over_stressed` 结论已经过时。
+
+## 2026-04-11 下午后续：`0aee77c` 再把证据文件体积压下去
+
+同一天紧接着落了 `0aee77c`。这笔提交解决的是同一个问题的另一半。
+
+`73d7428` 修掉的是“怎么正确记账”；`0aee77c` 修的是“为什么会长出这么多账”。当时 12h 样本里最重的两个日志合计接近 `5 GiB`，说明 worker stdout 和 bench stdout/stderr 的落盘策略本身就过重。于是后续又把长窗日志做了压缩，并顺手收掉 late guard retrigger。
+
+这两笔提交放在一起看，语义就完整了：
+
+- 先把同盘证据增长从容量裁决里扣出去，防止误判
+- 再把证据文件本身做轻，减少它对宿主机空间和后续观察的扰动
+
+## 2026-04-11 深夜到 2026-04-12 中午：`write_amplification=192` 再次暴露“终态样本口径”和“run 级结论口径”混用
+
+容量统计口径修完以后，又跑了一轮新的短验。那一轮表面上是绿的：
+
+- `recommendation=PASS`
+- `status=SUCCESS`
+- `runtime_guard_triggered=0`
+
+但 run 级摘要里又冒出一个很扎眼的数：
+
+- `write_amplification_max=192`
+
+这次问题不在容量层，而在 mechanism 侧指标的语义。
+
+继续翻现场，很快能看到真正的 outlier 出在哪里。`single_session_worker.log` 的尾部同时存在下面两条样本：
+
+- `EMERGENCY_FINALIZE`
+  - `logical_file_bytes=1610612736`
+  - `logical_dirty_bytes=1681915904`
+  - `upload_bytes=1937768448`
+  - `write_amplification=1.203125`
+- 终态 `FSYNC`
+  - `logical_file_bytes=1610612736`
+  - `logical_dirty_bytes=8388608`
+  - `upload_bytes=1610612736`
+  - `write_amplification=192.000000`
+
+把最后这条 `FSYNC` 样本拆开看，问题就很清楚：
+
+```text
+1610612736 / 8388608 = 192
+```
+
+也就是 `1.5 GiB / 8 MiB = 192`。它表示的是“当前 MPU 生命周期已经累计上传了整文件，而这次终态 `FSYNC` 现场只剩最后 `8 MiB` 脏区”。这不是 run 级 write amplification。
+
+根因最终定在两层：
+
+第一层，worker 当时的 `bench_q3_v1.write_amplification` 定义本身就是混口径的。分子是 `state->successful_upload_bytes`，也就是当前 MPU 生命周期累计成功上传字节；分母却是“这次事件的 `logical_dirty_bytes`”。这会让终态 `FSYNC` / `FILE_CLOSE` 样本天然容易冲出极高值。
+
+第二层，`run_h6b2_10h_window.sh` 又把这条混口径字段直接当成 run 级机制指标在汇总，并且 runtime guard 也直接消费它。于是一个终态样本就能把整轮 run 的 `write_amplification_max` 污染到 `192`，看起来像产品异常。
+
+这次修法没有去硬掩盖 `192`，而是把语义拆开：
+
+- `write_amplification = upload_bytes / logical_file_bytes`
+- `dirty_write_amplification = upload_bytes / logical_dirty_bytes`
+
+同时把 shell 侧产物链一起改掉：
+
+- `mechanism_timeseries.csv` 追加 `reason_tag` 和 `dirty_write_amplification`
+- `runtime_guard_timeseries.csv` 追加 `mechanism_reason_tag` 和 `dirty_write_amplification`
+- runtime guard 判压时改看 `dirty_write_amplification`
+- runtime guard 明确忽略 `FSYNC` / `FILE_CLOSE` 终态样本
+
+到这里，`192` 这个数就被重新定性了：它仍然是一个真实存在的终态 dirty-scope 局部成本，但它不再能污染 run 级 `write_amplification_max`，也不再能触发 runtime guard 误判。
+
+## 2026-04-12：12 小时 live run `lt2_acceptance_12h_write_amp_fix_20260412_002432`
+
+在上面的语义修正落地以后，直接起了新的 12 小时 acceptance run。这一轮是真正要回答“LT2 现在到底是否已经稳定跑通”的主证据。
+
+这轮 run 的顶层结果是：
+
+- `decision=PASS`
+- `final_status=SUCCESS`
+- `H6B2_RECOMMENDATION=COMPLETED`
+- `H6B2_WINDOW_DURATION_SEC=43250`
+- `H6B2_WINDOW_OK=1`
+- `H6B2_PASS_ROUNDS=1`
+- `H6B2_FAIL_ROUNDS=0`
+- `H6B2_WORKER_EXIT_REASON=NORMAL_COMPLETION`
+- `H6B2_RUNTIME_GUARD_TRIGGERED=0`
+- `H6B2_EVIDENCE_STATUS=COMPLETE`
+
+这轮还有几条非常关键的“干净度”证据：
+
+- worker 日志里没有 backpressure timeout
+- 没有 upload failed
+- 没有 `CRITICAL:`
+- 没有 `Warning:`
+- 没有 `emergency_abort_total > 0`
+- runtime guard 全程 `abnormal_sample=0`
+
+压力不是没出现，而是被正常吸收并最终收口了。现场数据是：
+
+- `H6B2_POOL_TIMESERIES_GATE_THROTTLED_COUNT=6780`
+- `H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_PENDING=150`
+- `H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_INFLIGHT=10`
+- `H6B2_MECHANISM_TIMESERIES_LAST_GATE_STATE=OPEN`
+
+再看这次最关心的 write amplification 语义：
+
+- `H6B2_MECHANISM_TIMESERIES_MAX_WRITE_AMPLIFICATION=1.328125`
+- `H6B2_MECHANISM_TIMESERIES_MAX_DIRTY_WRITE_AMPLIFICATION=192.000000`
+
+也就是：
+
+- run 级 file-scope 成本一直稳定在 `1.x`
+- 终态 `FSYNC` 的 dirty-scope `192` 仍然会出现，但它已经被正确隔离到单独字段里
+
+`runtime_guard_timeseries.csv` 也验证了这一点。最终一小段样本里，guard 会把 `mechanism_reason_tag=FSYNC` 的终态样本记成：
+
+- `ignored_mechanism_reason_tag=FSYNC`
+
+而不是把它当成机制异常去累计 abnormal sample。
+
+到这一步，LT2 这条主线终于形成了一条完整、闭环的证据链：
+
+- LocalStack 替代 Seaweed 后，主线 backend 不再干扰结论
+- capacity comparable-run 不再把同盘证据增长算成 backend drop
+- terminal `OPEN` 的尾部恢复不会再被采样停点误杀
+- 终态 `FSYNC` 的 dirty-scope outlier 不再污染 run 级 `write_amplification`
+- 在这些口径都修正以后，12 小时 `gt_shm` acceptance run 可以完整通过
+
+## 截至 2026-04-12 的阶段结论
+
+这轮 LT2 调试最后拆成了四条线，并且四条线都在现场留下了足够证据。
 
 第一条是产品线。`2cd9eed` 到 `72d6a8f` 这一串改动把 sync / close / finalize / direct `>SHM` 路径修到了能长期承压的状态。
 
 第二条是汇总脚本这条线。`76ed70c` 先堵了假阳性的入口，`7334c35` 再补上尾部 `OPEN` 的最后一跳，于是汇总脚本既不会把空心 run 算成成功，也不会把尾部恢复误报成 `UNBOUNDED`。
 
 第三条是后端这条线。可缩放容量改造说明旧 frozen `24 GiB / 48 GiB` 常量门槛确实过硬；紧接着 v5 到 v8 的 Seaweed 短测又把另一件事说得很透：即便门槛已经缩放，Seaweed 的 volume 行为仍然会持续占用 LT2 主线。`8965731` 把主线切到后端无关写法加 LocalStack 以后，LT2 才重新回到“测 Tachyon 在本地 S3 环境里的 `>SHM` 行为”这条主问题上。
+
+第四条是容量统计口径这条线。2026-04-11 那轮 12 小时样本说明，切到 LocalStack 以后，容量层仍然会出现一种新的摘要层误判：run 自己在同一文件系统上写出来的证据产物，会把宿主机 `free_bytes` 向下拉，从而污染 `free_drop_vs_plan`。`73d7428` 和 `0aee77c` 把这条线补齐以后，LT2 的容量结论才重新回到“看 backend 真实压力”，不再把证据文件增长也算进去。
 
 因此，仓库里 2026-04-06 那轮 `lt2_gt_shm_pressure_authority_remote_2h_r1` 只能记作历史假阳性；2026-04-10 的 `lt2_acceptance_live_r1` 才是第一轮真实有效的 2 小时 `gt_shm` LT2 通过样本。

@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import signal
@@ -199,6 +200,22 @@ def eval_shell_arithmetic_literal(value: str) -> Optional[str]:
     return str(int(resolved))
 
 
+SHELL_DEFAULT_LITERAL_RE = re.compile(r'^\$\{([A-Za-z_][A-Za-z0-9_]*)(:-|-)([^}]*)\}$')
+
+
+def resolve_shell_default_literal(value: str, env: Dict[str, str]) -> Optional[str]:
+    match = SHELL_DEFAULT_LITERAL_RE.match(value.strip())
+    if match is None:
+        return None
+    key, operator, default = match.groups()
+    current = env.get(key)
+    if operator == ':-':
+        use_default = current is None or str(current) == ''
+    else:
+        use_default = current is None
+    return str(default if use_default else current)
+
+
 def build_repo_runtime_env(repo_root: pathlib.Path, *, base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = os.environ.copy() if base_env is None else dict(base_env)
     try:
@@ -216,6 +233,9 @@ def build_repo_runtime_env(repo_root: pathlib.Path, *, base_env: Optional[Dict[s
         value = trim_unquoted_inline_comment(value)
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
             value = value[1:-1]
+        shell_default_value = resolve_shell_default_literal(value, env)
+        if shell_default_value is not None:
+            value = shell_default_value
         else:
             arithmetic_value = eval_shell_arithmetic_literal(value)
             if arithmetic_value is not None:
