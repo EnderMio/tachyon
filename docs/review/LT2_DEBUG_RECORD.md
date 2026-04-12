@@ -558,3 +558,45 @@ free_drop_vs_plan = 3249004491 / 3556769792 = 0.913
 第四条是容量统计口径这条线。2026-04-11 那轮 12 小时样本说明，切到 LocalStack 以后，容量层仍然会出现一种新的摘要层误判：run 自己在同一文件系统上写出来的证据产物，会把宿主机 `free_bytes` 向下拉，从而污染 `free_drop_vs_plan`。`73d7428` 和 `0aee77c` 把这条线补齐以后，LT2 的容量结论才重新回到“看 backend 真实压力”，不再把证据文件增长也算进去。
 
 因此，仓库里 2026-04-06 那轮 `lt2_gt_shm_pressure_authority_remote_2h_r1` 只能记作历史假阳性；2026-04-10 的 `lt2_acceptance_live_r1` 才是第一轮真实有效的 2 小时 `gt_shm` LT2 通过样本。
+
+## 2026-04-12 晚：修正 `runtime_guard_live` 的终态取样漏洞
+
+12 小时样本跑完以后，又在 harness 侧挖出一条更细的漏洞。问题不在产品运行时，落点在 `tests/scripts/run_h6b2_10h_window.sh` 的 `select_mechanism_sample_line()`。
+
+前一版为了避开 `FSYNC` / `FILE_CLOSE` 这种清理尾巴，把 `runtime_guard_live` 改成了“只要这一批样本里出现任何非终态行，就只聚合非终态行”。这样确实不会再把最后一条 `FSYNC success` 当成整轮机制终态。问题也一起带出来了：如果这一批样本里同时出现了真正的终态失败，例如 `reason_tag=EMERGENCY_FINALIZE result=failure`，它也会被整批吞掉。
+
+这个问题后来用两层证据关掉了。
+
+第一层先看 12 小时现场。重新翻 `.tachyon-validation/longtests/lt2_acceptance_12h_write_amp_fix_20260412_002432/` 里的 worker 日志，没有找到被吞掉的 `bench_q3_v1 ... result=failure`。这说明 12 小时通过样本本身没有被这条漏洞伪造，它仍然有效。
+
+第二层再看当前 head 的修复验证。`4c0100b` 把 live guard 的选择顺序改成三步：
+
+1. 先取最后一条非 `FSYNC`、非 `FILE_CLOSE` 的终态行；
+2. 如果没有这类终态行，但存在非终态行，就聚合非终态样本；
+3. 如果整批只有 `FSYNC` / `FILE_CLOSE` 终态，就退回原来的终态选择。
+
+这个修复后做了三组一次性样本复现：
+
+- `FSYNC` 尾巴场景：`runtime_guard_live` 返回聚合后的非终态样本；
+- 真实终态失败场景：`EMERGENCY_FINALIZE result=failure` 不再被吞掉；
+- 只有 `FSYNC` 终态的场景：仍然正常返回 `FSYNC success`。
+
+然后又起了一轮新的 120 秒 smoke：`lt2_guard_terminal_fix_smoke_rerun`。这轮 run 最后一条 worker 终态样本确实是 `reason_tag=FSYNC result=success`，但 run 级 `runtime_guard` 摘要保留下来的仍然是：
+
+- `last_mechanism_reason_tag=EMERGENCY_FINALIZE`
+
+这正是这次修复要达到的效果：清理尾巴不再覆盖真正的终态机制线，真实失败也不会被吞掉。
+
+## 截至 2026-04-12 晚的验收口径
+
+到这里，LT2 的主验收口径也需要一起收束。
+
+当前最强的产品级证据是 2026-04-12 那轮 12 小时 live run：`.tachyon-validation/longtests/lt2_acceptance_12h_write_amp_fix_20260412_002432/`。它比早期 2 小时 live 样本和 short contract gate 都更强，因此后两者继续作为回归入口存在，不再单独决定是否可以打 milestone tag。
+
+后续如果再出现类似 `runtime_guard_live` 这种 harness-only 修复，只要它没有改产品 runtime 路径、没有改顶层 verdict 契约，也没有改 machine-readable artifact schema，就采用更直接的验证口径：
+
+1. 根因必须闭合；
+2. 修复面必须有对抗样本或契约样本；
+3. 当前 head 必须有一轮 fresh short smoke。
+
+这种修复不需要为了形式一致再去重跑 2 小时或 12 小时 acceptance。是否重跑长测，只看改动有没有进入产品运行时语义。

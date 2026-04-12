@@ -78,5 +78,12 @@
 
 ## release/tag 状态
 
-- 最终 tag `lt2-handoff-ready` 与 `v0.6.0-lt2-overlay-authority` 只应存在于完整 acceptance matrix 绿灯之后。
-- 本次 Task 12 运行没有执行 git commit/tag；handoff bundle 必须明确记录“未创建”，而不是推测或补写 release 状态。
+- 当前主验收证据是 2026-04-12 的 12 小时 live run：`.tachyon-validation/longtests/lt2_acceptance_12h_write_amp_fix_20260412_002432/`。这轮 run 已经强于早期 2 小时 acceptance 与 short contract gate，后两者继续保留为回归入口和对照入口，不再单独决定最终放行。
+- 旧计划里“完整 acceptance matrix 绿灯后再打最终 tag”的表述来自 cutover 阶段。当时 direct smoke、historical gate、2 小时 live 都还承担主放行职责。现在仓库已经有更强的 12 小时主证据，这条口径应视为历史背景，不再作为活动发布门槛。
+- 12 小时主证据之后的 harness-only 修复，如果没有改产品 runtime 路径、没有改 `status.env` / `decision.out` / `historical_gate_*` 的 schema，也没有改 verdict contract，只需要补三类证据：
+  - 根因闭合；
+  - 针对该修复面的对抗样本或契约验证；
+  - 当前 head 上的一轮 fresh short smoke。
+- 这类后续修复不要求为了流程对称而重跑 2 小时或 12 小时 acceptance。是否重跑长测，取决于改动是否进入产品运行时语义，而不是取决于文档里旧的阶段门。
+- 若 tag 指向的是 12 小时主证据之后的 harness-only 提交，tag 注释必须明确说明它继承的是哪一轮 12 小时证据，并且不能暗示“该 tag 所在提交重新跑过同一轮 12 小时 acceptance”，除非这件事真的发生过。
+- Task 12 当时没有执行 git commit/tag；对应 handoff bundle 仍然应该如实写“未创建”，不补写历史上没有做过的 release 状态。
