@@ -55,10 +55,29 @@ target_compile_definitions(tachyon_shim PRIVATE TACHYON_BUILD_SHIM)
 # ==========================================
 add_executable(
     tachyon_worker
+    worker/active_mpu_runtime.cpp
+    worker/background_flush_pool.cpp
+    worker/cache_pressure_policy.cpp
+    worker/closeout_dispatch.cpp
+    worker/page_cache_state.cpp
+    worker/page_stream.cpp
+    worker/pressure_rescue.cpp
     worker/s3_worker.cpp
     worker/active_mpu_policy.cpp
     worker/immutable_extent_catalog.cpp
+    worker/manifest_publication_runtime.cpp
     worker/manifest_journal.cpp
+    worker/mpu_finalize.cpp
+    worker/mpu_part_upload.cpp
+    worker/pressure_authority.cpp
+    worker/s3_read_miss.cpp
+    worker/shared_memory_owner.cpp
+    worker/startup_recovery.cpp
+    worker/upload_pipeline.cpp
+    worker/upload_telemetry.cpp
+    worker/worker_file_locking.cpp
+    worker/worker_main.cpp
+    worker/worker_runtime_tuning.cpp
     core/config.cpp
 )
 

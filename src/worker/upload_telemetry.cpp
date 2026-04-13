@@ -1,0 +1,99 @@
+#include "worker/upload_telemetry.hpp"
+
+#include <iomanip>
+#include <ostream>
+#include <sstream>
+
+#include "worker/s3_read_miss.hpp"
+
+std::string format_bench_q3_ratio(uint64_t numerator, uint64_t denominator) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(6)
+       << ((denominator == 0)
+               ? 0.0
+               : (static_cast<double>(numerator) / static_cast<double>(denominator)));
+    return os.str();
+}
+
+void emit_bench_q3_v1(std::ostream& os,
+                      const char* reason_tag,
+                      const char* result,
+                      const char* mode,
+                      const Aws::String& key_name,
+                      uint32_t meta_offset,
+                      bool finalize_upload,
+                      const BenchQ3UploadCounters& counters,
+                      const BenchQ3MechanismSnapshot& mechanism,
+                      uint64_t logical_file_bytes,
+                      uint64_t upload_bytes) {
+    os << "bench_q3_v1"
+       << " reason_tag=" << (reason_tag ? reason_tag : "UNKNOWN")
+       << " result=" << (result ? result : "unknown")
+       << " mode=" << (mode ? mode : "unknown")
+       << " key=" << sanitize_obs_value(key_name.c_str())
+       << " meta_offset=" << meta_offset
+       << " finalize_upload=" << (finalize_upload ? 1 : 0)
+       << " multipart_part_size_bytes=" << mechanism.multipart_part_size_bytes
+       << " upload_parallelism=" << mechanism.upload_parallelism
+       << " put_object_requests=" << counters.put_object_requests
+       << " create_multipart_upload_requests=" << counters.create_multipart_upload_requests
+       << " upload_part_requests=" << counters.upload_part_requests
+       << " complete_multipart_upload_requests=" << counters.complete_multipart_upload_requests
+       << " abort_multipart_upload_requests=" << counters.abort_multipart_upload_requests
+       << " logical_file_bytes=" << logical_file_bytes
+       << " logical_dirty_bytes=" << counters.logical_dirty_bytes
+       << " upload_bytes=" << upload_bytes
+       << " write_amplification="
+       << format_bench_q3_ratio(upload_bytes, logical_file_bytes)
+       << " dirty_write_amplification="
+       << format_bench_q3_ratio(upload_bytes, counters.logical_dirty_bytes)
+       << " retry_max=" << counters.retry_max
+       << " retries_triggered=" << counters.retries_triggered
+       << " pool_total_pages=" << mechanism.pool_total_pages
+       << " pool_used_pages=" << mechanism.pool_used_pages
+       << " pool_free_pages=" << mechanism.pool_free_pages
+       << " file_dirty_pages=" << mechanism.file_dirty_pages
+       << " file_pinned_pages=" << mechanism.file_pinned_pages
+       << " mpu_queue_pending=" << mechanism.mpu_queue_pending
+       << " mpu_queue_inflight=" << mechanism.mpu_queue_inflight
+       << " mpu_queue_pending_peak=" << mechanism.mpu_queue_pending_peak
+       << " mpu_queue_inflight_peak=" << mechanism.mpu_queue_inflight_peak
+       << " mpu_queue_depth_samples=" << mechanism.mpu_queue_depth_samples
+       << " mpu_queue_depth_sum=" << mechanism.mpu_queue_depth_sum
+       << " mpu_queue_depth_nonzero_samples=" << mechanism.mpu_queue_depth_nonzero_samples
+       << " mpu_queue_depth_ge_2_samples=" << mechanism.mpu_queue_depth_ge_2_samples
+       << " mpu_queue_depth_ge_4_samples=" << mechanism.mpu_queue_depth_ge_4_samples
+       << " mpu_queue_depth_peak=" << mechanism.mpu_queue_depth_peak
+       << " backpressure_gate_state="
+       << (mechanism.backpressure_gate_state ? mechanism.backpressure_gate_state : "DISABLED")
+       << " backpressure_high_pages=" << mechanism.backpressure_high_pages
+       << " backpressure_low_pages=" << mechanism.backpressure_low_pages
+       << " backpressure_notify_open_total=" << mechanism.backpressure_notify_open_total
+       << " backpressure_enter_throttled_total=" << mechanism.backpressure_enter_throttled_total
+       << " backpressure_exit_throttled_total=" << mechanism.backpressure_exit_throttled_total
+       << " backpressure_wait_wakeup_total=" << mechanism.backpressure_wait_wakeup_total
+       << " backpressure_wait_timeout_total=" << mechanism.backpressure_wait_timeout_total
+       << " event_write_total=" << mechanism.event_write_total
+       << " event_read_miss_total=" << mechanism.event_read_miss_total
+       << " range_get_requests=" << mechanism.range_get_requests
+       << " range_get_bytes=" << mechanism.range_get_bytes
+       << " event_fsync_total=" << mechanism.event_fsync_total
+       << " event_close_total=" << mechanism.event_close_total
+       << " emergency_flush_total=" << mechanism.emergency_flush_total
+       << " emergency_finalize_total=" << mechanism.emergency_finalize_total
+       << " emergency_no_progress_total=" << mechanism.emergency_no_progress_total
+       << " emergency_abort_total=" << mechanism.emergency_abort_total
+       << " read_miss_pool_pending=" << mechanism.read_miss_pool_pending
+       << " read_miss_pool_inflight=" << mechanism.read_miss_pool_inflight
+       << " read_miss_pool_pending_peak=" << mechanism.read_miss_pool_pending_peak
+       << " read_miss_pool_inflight_peak=" << mechanism.read_miss_pool_inflight_peak
+       << " dispatcher_fsync_wait_pending_ms_max=" << mechanism.dispatcher_fsync_wait_pending_ms_max
+       << " dispatcher_fsync_total_ms_max=" << mechanism.dispatcher_fsync_total_ms_max
+       << " dispatcher_file_close_wait_pending_ms_max="
+       << mechanism.dispatcher_file_close_wait_pending_ms_max
+       << " dispatcher_file_close_total_ms_max="
+       << mechanism.dispatcher_file_close_total_ms_max
+       << " dispatcher_eviction_pressure_ms_max="
+       << mechanism.dispatcher_eviction_pressure_ms_max
+       << std::endl;
+}

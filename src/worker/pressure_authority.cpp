@@ -1,0 +1,383 @@
+#include "worker/pressure_authority.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <iostream>
+#include <limits>
+
+#include "worker/active_mpu_runtime.hpp"
+#include "core/backpressure.hpp"
+#include "worker/shared_memory_owner.hpp"
+#include "worker/worker_runtime_tuning.hpp"
+
+namespace {
+
+constexpr int32_t kPressureAuthorityRescueTerminalErrno = ENOSPC;
+constexpr uint32_t kPressureAuthorityFailureClassRescueExhausted = 0x50524553U;
+constexpr uint64_t kPressureFailureCauseReclaimIllegalBit = 1ULL << 0;
+constexpr uint64_t kPressureFailureCauseFinalizeIllegalOrInsufficientBit = 1ULL << 1;
+constexpr uint64_t kPressureFailureCauseReopenLeaseBit = 1ULL << 2;
+
+uint64_t encode_pressure_rescue_failure_signature(
+    const tachyon::worker::PressureRescueFailureMetadata& failure,
+    uint32_t free_pages,
+    uint32_t target_free_pages) {
+    uint64_t signature = 0;
+    if (failure.reclaim_illegal) {
+        signature |= kPressureFailureCauseReclaimIllegalBit;
+    }
+    if (failure.finalize_illegal_or_insufficient) {
+        signature |= kPressureFailureCauseFinalizeIllegalOrInsufficientBit;
+    }
+    if (failure.reopen_impossible_within_lease) {
+        signature |= kPressureFailureCauseReopenLeaseBit;
+    }
+    signature |= (static_cast<uint64_t>(free_pages & 0xFFFFU) << 16);
+    signature |= (static_cast<uint64_t>(target_free_pages & 0xFFFFU) << 32);
+    return signature;
+}
+
+}  // namespace
+
+uint32_t clamp_u64_to_u32(uint64_t value) {
+    return static_cast<uint32_t>(
+        std::min<uint64_t>(value, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
+}
+
+uint64_t pressure_authority_now_ns() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
+BenchQ3MechanismSnapshot capture_bench_q3_mechanism_snapshot(SharedMemoryManager& shm,
+                                                             const SuperBlock* sb,
+                                                             FileMeta* meta,
+                                                             BackgroundFlushPool* mpu_part_pool) {
+    BenchQ3MechanismSnapshot snapshot;
+    snapshot.multipart_part_size_bytes = g_worker_runtime_tuning.s3_multipart_part_size_bytes.value;
+    snapshot.upload_parallelism = static_cast<uint64_t>(g_worker_runtime_tuning.upload_parallelism.value);
+    if (!sb) {
+        return snapshot;
+    }
+
+    snapshot.pool_total_pages = sb->total_pages;
+    snapshot.pool_used_pages = read_used_pages_with_allocator_lock(sb);
+    snapshot.pool_free_pages =
+        (snapshot.pool_used_pages <= snapshot.pool_total_pages)
+            ? (snapshot.pool_total_pages - snapshot.pool_used_pages)
+            : 0;
+
+    if (meta) {
+        snapshot.file_dirty_pages = count_file_dirty_pages(shm, sb, meta);
+        snapshot.file_pinned_pages = count_file_pinned_pages(shm, sb, meta);
+    }
+
+    if (mpu_part_pool) {
+        const BackgroundFlushPoolStats pool_stats = mpu_part_pool->stats();
+        snapshot.mpu_queue_pending = pool_stats.pending;
+        snapshot.mpu_queue_inflight = pool_stats.inflight;
+        snapshot.mpu_queue_pending_peak = pool_stats.pending_peak;
+        snapshot.mpu_queue_inflight_peak = pool_stats.inflight_peak;
+        snapshot.mpu_queue_depth_samples = pool_stats.depth_samples;
+        snapshot.mpu_queue_depth_sum = pool_stats.depth_sum;
+        snapshot.mpu_queue_depth_nonzero_samples = pool_stats.depth_nonzero_samples;
+        snapshot.mpu_queue_depth_ge_2_samples = pool_stats.depth_ge_2_samples;
+        snapshot.mpu_queue_depth_ge_4_samples = pool_stats.depth_ge_4_samples;
+        snapshot.mpu_queue_depth_peak = pool_stats.depth_peak;
+    }
+
+    observe_bench_q3_backpressure(sb);
+    const BackpressureSnapshot backpressure = read_backpressure_snapshot(sb);
+    snapshot.backpressure_high_pages = backpressure.high_watermark_pages;
+    snapshot.backpressure_low_pages = backpressure.low_watermark_pages;
+    snapshot.backpressure_gate_state = backpressure_gate_state_to_cstr(backpressure.gate_state);
+    snapshot.backpressure_notify_open_total =
+        g_bench_q3_backpressure_notify_open_total.load(std::memory_order_acquire);
+    snapshot.backpressure_enter_throttled_total =
+        g_bench_q3_backpressure_enter_throttled_total.load(std::memory_order_acquire);
+    snapshot.backpressure_exit_throttled_total =
+        g_bench_q3_backpressure_exit_throttled_total.load(std::memory_order_acquire);
+    snapshot.backpressure_wait_wakeup_total =
+        g_bench_q3_backpressure_wait_wakeup_total.load(std::memory_order_acquire);
+    snapshot.backpressure_wait_timeout_total =
+        g_bench_q3_backpressure_wait_timeout_total.load(std::memory_order_acquire);
+    snapshot.event_write_total = g_bench_q3_event_write_total.load(std::memory_order_acquire);
+    snapshot.event_read_miss_total = g_bench_q3_event_read_miss_total.load(std::memory_order_acquire);
+    snapshot.range_get_requests = g_bench_q3_range_get_requests.load(std::memory_order_acquire);
+    snapshot.range_get_bytes = g_bench_q3_range_get_bytes.load(std::memory_order_acquire);
+    snapshot.event_fsync_total = g_bench_q3_event_fsync_total.load(std::memory_order_acquire);
+    snapshot.event_close_total = g_bench_q3_event_close_total.load(std::memory_order_acquire);
+    snapshot.emergency_flush_total = g_bench_q3_emergency_flush_total.load(std::memory_order_acquire);
+    snapshot.emergency_finalize_total = g_bench_q3_emergency_finalize_total.load(std::memory_order_acquire);
+    snapshot.emergency_no_progress_total =
+        g_bench_q3_emergency_no_progress_total.load(std::memory_order_acquire);
+    snapshot.emergency_abort_total = g_bench_q3_emergency_abort_total.load(std::memory_order_acquire);
+    if (BackgroundFlushPool* read_miss_pool =
+            g_bench_q3_read_miss_pool_observer.load(std::memory_order_acquire)) {
+        const BackgroundFlushPoolStats read_miss_stats = read_miss_pool->stats();
+        snapshot.read_miss_pool_pending = read_miss_stats.pending;
+        snapshot.read_miss_pool_inflight = read_miss_stats.inflight;
+        snapshot.read_miss_pool_pending_peak = read_miss_stats.pending_peak;
+        snapshot.read_miss_pool_inflight_peak = read_miss_stats.inflight_peak;
+    }
+    snapshot.dispatcher_fsync_wait_pending_ms_max =
+        g_bench_q3_dispatcher_fsync_wait_pending_ms_max.load(std::memory_order_acquire);
+    snapshot.dispatcher_fsync_total_ms_max =
+        g_bench_q3_dispatcher_fsync_total_ms_max.load(std::memory_order_acquire);
+    snapshot.dispatcher_file_close_wait_pending_ms_max =
+        g_bench_q3_dispatcher_file_close_wait_pending_ms_max.load(std::memory_order_acquire);
+    snapshot.dispatcher_file_close_total_ms_max =
+        g_bench_q3_dispatcher_file_close_total_ms_max.load(std::memory_order_acquire);
+    snapshot.dispatcher_eviction_pressure_ms_max =
+        g_bench_q3_dispatcher_eviction_pressure_ms_max.load(std::memory_order_acquire);
+    return snapshot;
+}
+
+void record_bench_q3_event(ManifestEventType type) {
+    switch (type) {
+        case ManifestEventType::PUBLISH_INTENT:
+            g_bench_q3_event_write_total.fetch_add(1, std::memory_order_acq_rel);
+            break;
+        case ManifestEventType::READER_PIN_ACCOUNTING:
+            g_bench_q3_event_read_miss_total.fetch_add(1, std::memory_order_acq_rel);
+            break;
+        case ManifestEventType::BARRIER_BOOKKEEPING:
+            g_bench_q3_event_fsync_total.fetch_add(1, std::memory_order_acq_rel);
+            break;
+        case ManifestEventType::PUBLISH_RESULT:
+            g_bench_q3_event_close_total.fetch_add(1, std::memory_order_acq_rel);
+            break;
+        default:
+            break;
+    }
+}
+
+void initialize_bench_q3_backpressure_observer(const SuperBlock* sb) {
+    std::lock_guard<std::mutex> guard(g_bench_q3_backpressure_observer_state.mutex);
+    g_bench_q3_backpressure_observer_state.initialized = true;
+    if (!sb) {
+        g_bench_q3_backpressure_observer_state.last_gate_state = BackpressureGateState::DISABLED;
+        g_bench_q3_backpressure_observer_state.last_wakeup_seq = 0;
+        return;
+    }
+
+    const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
+    g_bench_q3_backpressure_observer_state.last_gate_state = snapshot.gate_state;
+    g_bench_q3_backpressure_observer_state.last_wakeup_seq = read_backpressure_wakeup_seq(sb);
+}
+
+void maybe_begin_pressure_authority_throttled_episode(SuperBlock* sb, const char* source_tag) {
+    if (!sb) {
+        return;
+    }
+
+    const PressureAuthoritySnapshot authority = read_pressure_authority_snapshot(sb);
+    if (authority.phase == PressureAuthorityPhase::THROTTLED) {
+        return;
+    }
+
+    const PressureAuthorityTransition transition{
+        .owner = PressureAuthorityOwner::WORKER,
+        .phase = PressureAuthorityPhase::THROTTLED,
+        .terminal_outcome = PressureAuthorityTerminalOutcome::NONE,
+        .episode_id = authority.episode_id + 1,
+        .lease_deadline_ns = pressure_authority_now_ns() + kPressureAuthorityDefaultLeaseNs,
+        .terminal_errno = 0,
+        .original_failure_errno = 0,
+        .original_failure_class = 0,
+        .original_failure_signature = 0,
+    };
+
+    if (!transition_pressure_authority_state(sb, transition)) {
+        return;
+    }
+
+    std::cout << "[Worker][PressureAuthority] event=enter_throttled"
+              << " source=" << (source_tag ? source_tag : "unknown")
+              << " owner=" << pressure_authority_owner_to_cstr(transition.owner)
+              << " phase=" << pressure_authority_phase_to_cstr(transition.phase)
+              << " episode_id=" << transition.episode_id
+              << " lease_deadline_ns=" << transition.lease_deadline_ns
+              << std::endl;
+}
+
+void maybe_publish_pressure_authority_open(SuperBlock* sb, const char* source_tag) {
+    if (!sb) {
+        return;
+    }
+
+    const PressureAuthoritySnapshot authority = read_pressure_authority_snapshot(sb);
+    if (authority.phase != PressureAuthorityPhase::THROTTLED) {
+        return;
+    }
+
+    const PressureAuthorityTransition transition{
+        .owner = PressureAuthorityOwner::WORKER,
+        .phase = PressureAuthorityPhase::TERMINAL,
+        .terminal_outcome = PressureAuthorityTerminalOutcome::OPEN,
+        .episode_id = authority.episode_id,
+        .lease_deadline_ns = authority.lease_deadline_ns,
+        .terminal_errno = 0,
+        .original_failure_errno = 0,
+        .original_failure_class = 0,
+        .original_failure_signature = 0,
+    };
+
+    if (!transition_pressure_authority_state(sb, transition)) {
+        return;
+    }
+
+    std::cout << "[Worker][PressureAuthority] event=terminal_open"
+              << " source=" << (source_tag ? source_tag : "unknown")
+              << " owner=" << pressure_authority_owner_to_cstr(transition.owner)
+              << " phase=" << pressure_authority_phase_to_cstr(transition.phase)
+              << " terminal_outcome="
+              << pressure_authority_terminal_outcome_to_cstr(transition.terminal_outcome)
+              << " episode_id=" << transition.episode_id
+              << std::endl;
+}
+
+void maybe_notify_backpressure_gate_open(SuperBlock* sb,
+                                         MPURuntimeContext* mpu_ctx,
+                                         const char* source_tag) {
+    if (!sb) {
+        return;
+    }
+
+    if (mpu_ctx && active_mpu_states_block_pressure_open(*mpu_ctx, source_tag)) {
+        return;
+    }
+
+    const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
+    if (snapshot.gate_state != BackpressureGateState::THROTTLED) {
+        return;
+    }
+
+    const uint32_t used_pages = read_used_pages_with_allocator_lock(sb);
+    if (used_pages >= snapshot.low_watermark_pages) {
+        return;
+    }
+
+    BackpressureGateState expected = BackpressureGateState::THROTTLED;
+    if (!sb->backpressure_gate_state.compare_exchange_strong(expected,
+                                                             BackpressureGateState::OPEN,
+                                                             std::memory_order_acq_rel,
+                                                             std::memory_order_acquire)) {
+        return;
+    }
+
+    maybe_publish_pressure_authority_open(sb, source_tag);
+    const uint32_t wakeup_seq = notify_backpressure_waiters(sb);
+    const uint64_t notify_open_total =
+        g_bench_q3_backpressure_notify_open_total.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::cout << "[Worker][Backpressure] event=notify_open source="
+              << (source_tag ? source_tag : "unknown")
+              << " used_pages=" << used_pages
+              << " high_pages=" << snapshot.high_watermark_pages
+              << " low_pages=" << snapshot.low_watermark_pages
+              << " wakeup_seq=" << wakeup_seq
+              << " notify_open_total=" << notify_open_total
+              << " gate_state=" << backpressure_gate_state_to_cstr(BackpressureGateState::OPEN)
+              << std::endl;
+}
+
+void maybe_publish_pressure_authority_explicit_fail(
+    SuperBlock* sb,
+    const tachyon::worker::PressureRescuePolicyDecision& decision,
+    uint32_t free_pages,
+    uint32_t target_free_pages,
+    const char* source_tag) {
+    if (!sb || decision.outcome != tachyon::worker::PressureRescueOutcome::EXPLICIT_FAIL) {
+        return;
+    }
+
+    const PressureAuthoritySnapshot authority = read_pressure_authority_snapshot(sb);
+    if (authority.phase != PressureAuthorityPhase::THROTTLED) {
+        return;
+    }
+
+    const uint64_t failure_signature = encode_pressure_rescue_failure_signature(
+        decision.failure,
+        free_pages,
+        target_free_pages);
+    const PressureAuthorityTransition transition{
+        .owner = PressureAuthorityOwner::WORKER,
+        .phase = PressureAuthorityPhase::TERMINAL,
+        .terminal_outcome = PressureAuthorityTerminalOutcome::EXPLICIT_FAIL,
+        .episode_id = authority.episode_id,
+        .lease_deadline_ns = authority.lease_deadline_ns,
+        .terminal_errno = kPressureAuthorityRescueTerminalErrno,
+        .original_failure_errno = kPressureAuthorityRescueTerminalErrno,
+        .original_failure_class = kPressureAuthorityFailureClassRescueExhausted,
+        .original_failure_signature = failure_signature,
+    };
+
+    if (!transition_pressure_authority_state(sb, transition)) {
+        return;
+    }
+
+    const uint32_t wakeup_seq = notify_backpressure_waiters(sb);
+    std::cerr << "[Worker][PressureAuthority] event=terminal_explicit_fail"
+              << " source=" << (source_tag ? source_tag : "unknown")
+              << " owner=" << pressure_authority_owner_to_cstr(transition.owner)
+              << " phase=" << pressure_authority_phase_to_cstr(transition.phase)
+              << " terminal_outcome="
+              << pressure_authority_terminal_outcome_to_cstr(transition.terminal_outcome)
+              << " episode_id=" << transition.episode_id
+              << " terminal_errno=" << transition.terminal_errno
+              << " original_failure_errno=" << transition.original_failure_errno
+              << " original_failure_class=" << transition.original_failure_class
+              << " original_failure_signature=" << transition.original_failure_signature
+              << " reclaim_illegal=" << (decision.failure.reclaim_illegal ? 1 : 0)
+              << " finalize_illegal_or_insufficient="
+              << (decision.failure.finalize_illegal_or_insufficient ? 1 : 0)
+              << " reopen_impossible_within_lease="
+              << (decision.failure.reopen_impossible_within_lease ? 1 : 0)
+              << " free_pages=" << free_pages
+              << " target_free_pages=" << target_free_pages
+              << " wakeup_seq=" << wakeup_seq
+              << std::endl;
+}
+
+void observe_bench_q3_backpressure(const SuperBlock* sb) {
+    if (!sb) {
+        return;
+    }
+
+    const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
+    const uint32_t wakeup_seq = read_backpressure_wakeup_seq(sb);
+
+    std::lock_guard<std::mutex> guard(g_bench_q3_backpressure_observer_state.mutex);
+    if (!g_bench_q3_backpressure_observer_state.initialized) {
+        g_bench_q3_backpressure_observer_state.initialized = true;
+        g_bench_q3_backpressure_observer_state.last_gate_state = snapshot.gate_state;
+        g_bench_q3_backpressure_observer_state.last_wakeup_seq = wakeup_seq;
+        return;
+    }
+
+    if (snapshot.gate_state != g_bench_q3_backpressure_observer_state.last_gate_state) {
+        if (snapshot.gate_state == BackpressureGateState::THROTTLED) {
+            g_bench_q3_backpressure_enter_throttled_total.fetch_add(1, std::memory_order_acq_rel);
+            maybe_begin_pressure_authority_throttled_episode(
+                const_cast<SuperBlock*>(sb),
+                "transport_enter");
+        } else if (g_bench_q3_backpressure_observer_state.last_gate_state ==
+                       BackpressureGateState::THROTTLED &&
+                   snapshot.gate_state == BackpressureGateState::OPEN) {
+            g_bench_q3_backpressure_exit_throttled_total.fetch_add(1, std::memory_order_acq_rel);
+        }
+        g_bench_q3_backpressure_observer_state.last_gate_state = snapshot.gate_state;
+    }
+
+    const uint64_t wakeup_delta = static_cast<uint64_t>(
+        static_cast<uint32_t>(
+            wakeup_seq - g_bench_q3_backpressure_observer_state.last_wakeup_seq));
+    if (wakeup_delta != 0) {
+        g_bench_q3_backpressure_wait_wakeup_total.fetch_add(
+            wakeup_delta,
+            std::memory_order_acq_rel);
+        g_bench_q3_backpressure_observer_state.last_wakeup_seq = wakeup_seq;
+    }
+}

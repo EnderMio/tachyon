@@ -27,6 +27,8 @@
 #include <thread>
 #include <vector>
 
+#include "core/s3_multipart_limits.hpp"
+
 namespace {
 
 constexpr std::size_t kMiB = 1024ULL * 1024ULL;
@@ -163,8 +165,10 @@ int run_benchmark() {
     }
 
     const std::size_t part_count = (total_bytes + part_size_bytes - 1ULL) / part_size_bytes;
-    if (part_count == 0 || part_count > 10000ULL) {
-        std::cerr << "[RawS3Bench] MPU part count must be in [1, 10000], got " << part_count
+    if (part_count == 0 ||
+        part_count > static_cast<std::size_t>(tachyon::s3::kMultipartMaxParts)) {
+        std::cerr << "[RawS3Bench] MPU part count must be in [1, "
+                  << tachyon::s3::kMultipartMaxParts << "], got " << part_count
                   << "." << std::endl;
         return 1;
     }

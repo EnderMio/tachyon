@@ -1,0 +1,174 @@
+#include "worker/page_cache_state.hpp"
+
+#include <algorithm>
+#include <iostream>
+
+#include "core/config.hpp"
+#include "worker/shared_memory_owner.hpp"
+
+bool page_is_reclaimable_allocated_placeholder(const Page* page) {
+    if (!page) {
+        return false;
+    }
+    const PageState page_state = page->state.load(std::memory_order_acquire);
+    if (page_state != PageState::ALLOCATED) {
+        return false;
+    }
+    if (page->data_len != 0) {
+        return false;
+    }
+    if (page->pin_count.load(std::memory_order_acquire) != 0) {
+        return false;
+    }
+    return !page_has_unflushed_writes(page);
+}
+
+uint64_t logical_bytes_for_page(const FileMeta* meta, const Page* page, size_t page_size) {
+    if (!meta || !page || page_size == 0 || page->file_offset >= meta->file_size) {
+        return 0;
+    }
+
+    const uint64_t remaining = meta->file_size - page->file_offset;
+    return std::min<uint64_t>(static_cast<uint64_t>(page_size), remaining);
+}
+
+uint64_t compute_file_logical_dirty_bytes(SharedMemoryManager& shm,
+                                          const SuperBlock* sb,
+                                          FileMeta* meta,
+                                          size_t page_size) {
+    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET || meta->file_size == 0) {
+        return 0;
+    }
+
+    uint64_t logical_dirty_bytes = 0;
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during logical dirty-byte scan."
+                      << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return logical_dirty_bytes;
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset in logical dirty-byte scan: "
+                      << current << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return logical_dirty_bytes;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page_has_unflushed_writes(page)) {
+            logical_dirty_bytes += logical_bytes_for_page(meta, page, page_size);
+        }
+        current = page->next_offset;
+    }
+
+    return logical_dirty_bytes;
+}
+
+bool file_has_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during dirty scan." << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return false;
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset in dirty scan: " << current
+                      << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return false;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page_has_unflushed_writes(page)) {
+            return true;
+        }
+        current = page->next_offset;
+    }
+
+    return false;
+}
+
+bool any_file_has_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb) {
+    if (!sb) {
+        return false;
+    }
+
+    auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+    for (uint32_t i = 0; i < sb->max_files; ++i) {
+        FileMeta* meta = &metas[i];
+        if (!meta->is_valid || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            continue;
+        }
+        if (file_has_dirty_pages(shm, sb, meta)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool file_has_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during pin scan." << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return false;
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset in pin scan: " << current
+                      << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return false;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page->pin_count.load(std::memory_order_acquire) != 0) {
+            return true;
+        }
+        current = page->next_offset;
+    }
+
+    return false;
+}
+
+bool try_reclaim_clean_file_cache(SharedMemoryManager& shm,
+                                  const SuperBlock* sb,
+                                  PageAllocator& allocator,
+                                  FileMeta* meta) {
+    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+    if (file_has_dirty_pages(shm, sb, meta) || file_has_pinned_pages(shm, sb, meta)) {
+        return false;
+    }
+
+    allocator.deallocate_chain(meta->first_page_offset);
+    meta->first_page_offset = TachyonConfig::NULL_OFFSET;
+    meta->last_page_offset = TachyonConfig::NULL_OFFSET;
+    return true;
+}
