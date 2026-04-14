@@ -18,7 +18,7 @@ Branch: `main`
 
 - `src/`：产品代码，含 `core`、`shim`、`worker`、`tools`
 - `tests/`：C++、shell、Python 验证树，局部规则下沉到 `tests/scripts/`、`tests/benchmarks/`、`tests/formal/`
-- `docs/`、`ARCHITECTURE/`：设计、评审、规格与长期决策文档
+- `docs/`：设计、评审、规格与长期决策文档
 - `build/`、`.worktrees/`、`.tachyon-validation/`、`.sisyphus/`：生成物或辅助域，不作为源码真源
 
 ### 0.3 快速索引

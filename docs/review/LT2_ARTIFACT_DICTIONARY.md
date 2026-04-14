@@ -9,7 +9,7 @@
 - 真出问题时应该先看它，还是把它放到后面看。
 - 它和哪些别的文件需要交叉验证。
 
-本文档配套 [LT2_DEBUG_RECORD.md](/home/ender/Workspace/Tachyon/docs/review/LT2_DEBUG_RECORD.md) 使用：
+本文档配套 [LT2_DEBUG_RECORD.md](./LT2_DEBUG_RECORD.md) 使用：
 
 - `LT2_DEBUG_RECORD.md` 负责讲时间线、误判、修复过程。
 - 本文档负责讲产物层级、文件用途、字段含义、排查顺序。
@@ -1392,7 +1392,7 @@ LT2 产物是分层的，不是一堆平铺文件。
 - “哪一次为什么会误判”
 - “哪笔提交改变了什么”
 
-去看 [LT2_DEBUG_RECORD.md](/home/ender/Workspace/Tachyon/docs/review/LT2_DEBUG_RECORD.md)。
+去看 [LT2_DEBUG_RECORD.md](./LT2_DEBUG_RECORD.md)。
 
 如果你想知道：
 

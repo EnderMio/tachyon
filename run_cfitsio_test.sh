@@ -7,7 +7,7 @@ cd "${ROOT_DIR}"
 if [ -f "tachyon.env" ]; then
     source tachyon.env
 else
-    echo "Error: 'tachyon.env' not found. Please run from project root."
+    echo "Error: 'tachyon.env' not found. Create it from 'tachyon.env.example' and run from project root."
     exit 1
 fi
 

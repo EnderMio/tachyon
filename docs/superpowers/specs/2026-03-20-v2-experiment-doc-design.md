@@ -1,22 +1,22 @@
-# Design: Rebuild `实验设计与指标清单v2.md` Into A New Sibling Document
+# Design: Rebuild `docs/archive/实验设计与指标清单v2.md` Into A New Sibling Document
 
 ## Objective
 
-Create a new sibling document derived from `archive/实验设计与指标清单.md` and the current repo reality, instead of overwriting the existing root document `实验设计与指标清单v2.md`.
+Create a new sibling document derived from `docs/archive/实验设计与指标清单.md` and the current repo reality, instead of overwriting the existing archive document `docs/archive/实验设计与指标清单v2.md`.
 
 The new document should serve as the rebuilt incremental `v2`: grounded in what the current repository can actually prove through real runners, wrappers, and artifacts, while preserving the older blueprint structure where useful.
 
 ## Inputs
 
-- `archive/实验设计与指标清单.md` is the long-form `v1` blueprint.
-- `实验设计与指标清单v2.md` is the current short reality summary and should be preserved as-is.
+- `docs/archive/实验设计与指标清单.md` is the long-form `v1` blueprint.
+- `docs/archive/实验设计与指标清单v2.md` is the current short reality summary and should be preserved as-is.
 - The current implementation reality is defined by the wired runners behind `tests/scripts/run_v2_protocol_suite.sh` and the directly related suite scripts and benchmark runners.
 
 ## Output Target
 
-The rewrite should be written into a new root-level sibling file rather than replacing the existing `实验设计与指标清单v2.md`.
+The rewrite should be written into a new archive sibling file rather than replacing the existing `docs/archive/实验设计与指标清单v2.md`.
 
-Recommended default filename: `实验设计与指标清单v2_重建版.md`
+Recommended default filename: `docs/archive/实验设计与指标清单v2_重建版.md`
 
 If the user later requests a different name, the content plan remains the same.
 
@@ -154,4 +154,4 @@ Before writing the new sibling `v2` document:
 - No changes to test code or suite behavior.
 - No attempt to make the repository conform to the old blueprint.
 - No restoration of the lost backup file verbatim; the task is to reconstruct a better, reality-grounded `v2`, not to guess the exact deleted text.
-- No overwrite of the current root `实验设计与指标清单v2.md` file.
+- No overwrite of the current `docs/archive/实验设计与指标清单v2.md` file.

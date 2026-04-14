@@ -18,10 +18,12 @@ exec cloc \
   run_recover.sh \
   run_shim.sh \
   run_worker.sh \
-  tachyon.env \
+  tachyon.env.example \
   README.md \
   AGENTS.md \
-  DESIGN.md \
-  LESSONS.md \
-  PROPOSAL.md \
+  CONTRIBUTING.md \
+  CODE_OF_CONDUCT.md \
+  SECURITY.md \
+  docs/README.md \
+  docs/project \
   "$@"

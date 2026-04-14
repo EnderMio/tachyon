@@ -4,7 +4,7 @@
 
 ## 先把现场产物读懂
 
-LT2 的产物体系已经独立整理成字典文件，详见 [LT2_ARTIFACT_DICTIONARY.md](/home/ender/Workspace/Tachyon/docs/review/LT2_ARTIFACT_DICTIONARY.md)。
+LT2 的产物体系已经独立整理成字典文件，详见 [LT2_ARTIFACT_DICTIONARY.md](./LT2_ARTIFACT_DICTIONARY.md)。
 
 这里先保留三条最重要的阅读原则，后面的时间线都会反复用到：
 

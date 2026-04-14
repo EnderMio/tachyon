@@ -107,6 +107,15 @@ function(tachyon_add_standalone_test target_name source_file)
     add_test(NAME ${target_name} COMMAND ${target_name})
 endfunction()
 
+function(tachyon_add_standalone_binary target_name source_file)
+    add_executable(${target_name} ${source_file})
+    target_link_libraries(${target_name} PRIVATE
+        tachyon_core
+        ${CMAKE_DL_LIBS}
+    )
+    target_include_directories(${target_name} PRIVATE ${CMAKE_SOURCE_DIR}/src)
+endfunction()
+
 # ---------------------------------------------------------
 # 注册独立测试用例
 # ---------------------------------------------------------
@@ -246,10 +255,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/internal/test_shm.cpp")
     tachyon_add_standalone_test(test_shm internal/test_shm.cpp)
 endif()
 
-# 注册集成测试 demo
-tachyon_add_standalone_test(demo_main integration/demo_main.cpp)
-tachyon_add_standalone_test(demo_main_large integration/demo_main_large.cpp)
-tachyon_add_standalone_test(demo_large_file integration/demo_large_file.cpp)
+# 注册可手动运行的 demo / benchmark 可执行文件
+tachyon_add_standalone_binary(demo_main integration/demo_main.cpp)
+tachyon_add_standalone_binary(demo_main_large integration/demo_main_large.cpp)
+tachyon_add_standalone_binary(demo_large_file integration/demo_large_file.cpp)
 if(TACHYON_HAVE_CFITSIO)
     add_executable(demo_cfitsio integration/demo_cfitsio.cpp)
     target_link_libraries(demo_cfitsio PRIVATE
@@ -273,26 +282,26 @@ if(TACHYON_HAVE_CFITSIO)
     )
     target_include_directories(fits_real_world_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
 endif()
-tachyon_add_standalone_test(demo_read_simple integration/demo_read_simple.cpp)
-tachyon_add_standalone_test(demo_write_simple integration/demo_write_simple.cpp)
-tachyon_add_standalone_test(demo_crash integration/demo_crash.cpp)
-tachyon_add_standalone_test(demo_zombie integration/test_zombie.cpp)
-tachyon_add_standalone_test(demo_huge_file benchmarks/demo_huge_file.cpp)
+tachyon_add_standalone_binary(demo_read_simple integration/demo_read_simple.cpp)
+tachyon_add_standalone_binary(demo_write_simple integration/demo_write_simple.cpp)
+tachyon_add_standalone_binary(demo_crash integration/demo_crash.cpp)
+tachyon_add_standalone_binary(demo_zombie integration/test_zombie.cpp)
+tachyon_add_standalone_binary(demo_huge_file benchmarks/demo_huge_file.cpp)
 add_executable(thesis_io_workload benchmarks/thesis_io_workload.cpp)
 target_link_libraries(thesis_io_workload PRIVATE
     tachyon_core
     ${CMAKE_DL_LIBS}
 )
 target_include_directories(thesis_io_workload PRIVATE ${CMAKE_SOURCE_DIR}/src)
-tachyon_add_standalone_test(bench_throughput benchmarks/bench_throughput.cpp)
-tachyon_add_standalone_test(bench_overflow benchmarks/bench_overflow.cpp)
+tachyon_add_standalone_binary(bench_throughput benchmarks/bench_throughput.cpp)
+tachyon_add_standalone_binary(bench_overflow benchmarks/bench_overflow.cpp)
 
 add_executable(raw_s3_bench benchmarks/raw_s3_bench.cpp)
 target_link_libraries(raw_s3_bench PRIVATE aws-cpp-sdk-s3 aws-cpp-sdk-core ${CMAKE_DL_LIBS} zstd)
+target_include_directories(raw_s3_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
 if(UNIX AND NOT APPLE)
     target_link_options(raw_s3_bench PRIVATE -Wl,--no-as-needed)
 endif()
-add_test(NAME raw_s3_bench COMMAND raw_s3_bench)
 
 if(TACHYON_ENABLE_S3_TESTS)
     add_test(

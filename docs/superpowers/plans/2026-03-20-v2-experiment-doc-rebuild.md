@@ -13,9 +13,9 @@
 ### Task 1: Lock the source set and outline
 
 **Files:**
-- Create: `实验设计与指标清单v2_重建版.md`
-- Reference: `archive/实验设计与指标清单.md`
-- Reference: `实验设计与指标清单v2.md`
+- Create: `docs/archive/实验设计与指标清单v2_重建版.md`
+- Reference: `docs/archive/实验设计与指标清单.md`
+- Reference: `docs/archive/实验设计与指标清单v2.md`
 - Reference: `tests/scripts/run_v2_protocol_suite.sh`
 - Reference: `docs/superpowers/specs/2026-03-20-v2-experiment-doc-design.md`
 
@@ -23,8 +23,8 @@
 
 Read:
 - `docs/superpowers/specs/2026-03-20-v2-experiment-doc-design.md`
-- `archive/实验设计与指标清单.md`
-- `实验设计与指标清单v2.md`
+- `docs/archive/实验设计与指标清单.md`
+- `docs/archive/实验设计与指标清单v2.md`
 
 Expected: clear separation between `v1 blueprint`, `current short v2 summary`, and `new sibling rebuilt v2`.
 
@@ -42,7 +42,7 @@ Expected: a section outline for the new file that preserves `v1` structure witho
 
 - [ ] **Step 3: Draft the new document outline in the target file**
 
-Create `实验设计与指标清单v2_重建版.md` with:
+Create `docs/archive/实验设计与指标清单v2_重建版.md` with:
 - title and scope note
 - coverage-class legend
 - main section headers in final order
@@ -52,7 +52,7 @@ Expected: an empty-but-structured document ready for grounded content.
 ### Task 2: Map real protocol suites to the old blueprint
 
 **Files:**
-- Modify: `实验设计与指标清单v2_重建版.md`
+- Modify: `docs/archive/实验设计与指标清单v2_重建版.md`
 - Reference: `tests/scripts/run_v2_protocol_suite.sh`
 - Reference: `tests/benchmarks/run_thesis_final_suite.py`
 - Reference: `tests/benchmarks/run_cfitsio_suite.py`
@@ -102,8 +102,8 @@ Expected: readers can distinguish shipped default behavior from selectable or ma
 ### Task 3: Rewrite goals, groups, workloads, and metrics conservatively
 
 **Files:**
-- Modify: `实验设计与指标清单v2_重建版.md`
-- Reference: `archive/实验设计与指标清单.md`
+- Modify: `docs/archive/实验设计与指标清单v2_重建版.md`
+- Reference: `docs/archive/实验设计与指标清单.md`
 - Reference: `tests/benchmarks/run_thesis_final_suite.py`
 - Reference: `tests/benchmarks/run_cfitsio_suite.py`
 - Reference: `tests/benchmarks/run_fits_real_world_suite.py`
@@ -146,7 +146,7 @@ Expected: no global metric claim appears without scope.
 ### Task 4: Rewrite correctness, longtest, fault, sensitivity, and limits
 
 **Files:**
-- Modify: `实验设计与指标清单v2_重建版.md`
+- Modify: `docs/archive/实验设计与指标清单v2_重建版.md`
 - Reference: `tests/scripts/test_ke6_fault_matrix.sh`
 - Reference: `tests/scripts/run_lt2_historical_gate.sh`
 - Reference: `tests/scripts/run_v2_sensitivity_suite.sh`
@@ -181,7 +181,7 @@ Expected: `implemented` does not read as `universally runnable everywhere`.
 ### Task 5: Write execution protocol, artifact layout, and interpretation boundaries
 
 **Files:**
-- Modify: `实验设计与指标清单v2_重建版.md`
+- Modify: `docs/archive/实验设计与指标清单v2_重建版.md`
 - Reference: `tests/scripts/run_v2_protocol_suite.sh`
 - Reference: `tests/scripts/run_lt2_historical_gate.sh`
 - Reference: `tests/scripts/run_w5_ke7_matrix.sh`
@@ -212,7 +212,7 @@ Expected: the final document contains a dedicated anti-overclaim boundary sectio
 ### Task 6: Verify the rebuilt document before handoff
 
 **Files:**
-- Verify: `实验设计与指标清单v2_重建版.md`
+- Verify: `docs/archive/实验设计与指标清单v2_重建版.md`
 - Verify: `docs/superpowers/specs/2026-03-20-v2-experiment-doc-design.md`
 - Verify: `tests/scripts/run_v2_protocol_suite.sh`
 - Verify: `tests/benchmarks/run_thesis_final_suite.py`

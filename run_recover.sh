@@ -4,7 +4,7 @@
 if [ -f "tachyon.env" ]; then
     source tachyon.env
 else
-    echo "Error: 'tachyon.env' not found."
+    echo "Error: 'tachyon.env' not found. Create it from 'tachyon.env.example'."
     exit 1
 fi
 

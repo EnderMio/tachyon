@@ -1,6 +1,5 @@
 # Tachyon
 
-![Build Status](https://img.shields.io/badge/build-passing-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)
 ![Standard](https://img.shields.io/badge/C%2B%2B-20-blue)
@@ -11,11 +10,12 @@ Tachyon is a user-space storage gateway designed to accelerate legacy scientific
 
 ---
 
-## Contributor Guide
+## Contributing
 
-- Active contributor guidance lives in `AGENTS.md` and any deeper scoped `AGENTS.md` files.
-- If contributor guidance in `README.md` and `AGENTS.md` conflicts, follow `AGENTS.md`.
-- Historical review notes that still matter live in `docs/review/`, and earlier process context remains available through repository history.
+- Human contributor documentation starts in `CONTRIBUTING.md`.
+- Repository-specific automation guidance lives in `AGENTS.md` and any deeper scoped `AGENTS.md` files.
+- Documentation navigation starts in `docs/README.md`.
+- Common developer entry points are `make build`, `make test`, `make hygiene`, and `make stats`.
 
 ## Key Features
 
@@ -76,13 +76,12 @@ You don't need to rebuild the target application. Preload the shim and provide t
 ### 1. Configuration
 
 ```bash
-export S3_ENDPOINT="http://127.0.0.1:4566"
-export S3_BUCKET="my-science-data"
-export S3_ACCESS_KEY="test"
-export S3_SECRET_KEY="test"
+cp tachyon.env.example tachyon.env
+$EDITOR tachyon.env
+source tachyon.env
 ```
 
-For local LT2 and smoke validation, the repository currently defaults to a LocalStack-backed S3-compatible endpoint rather than a Seaweed-specific path.
+`tachyon.env.example` is a checked-in example for local development. The real `tachyon.env` is intentionally untracked so contributors can point Tachyon at their own backend, build directory, and local storage paths.
 
 ### 2. Run Your Application
 
@@ -110,6 +109,7 @@ Tachyon performance is bounded by memory bandwidth, not disk or network I/O.
 - `src/shim/`: `LD_PRELOAD` interception path and read or write coordination
 - `src/worker/`, `src/tools/`: background worker and recovery or utility tools
 - `tests/`: unit, script, benchmark, and formal validation assets
+- `docs/`: architecture, review records, formal material, project history, and archived design material
 
 ## Current Validation Entry Points
 
@@ -118,6 +118,7 @@ Tachyon performance is bounded by memory bandwidth, not disk or network I/O.
 - `docs/architecture/TACHYON_CURRENT_IMPLEMENTATION_SPEC.md`: current runtime model and authority boundaries
 - `docs/review/LT2_DEBUG_RECORD.md`: LT2 debugging record
 - `docs/review/LT2_ARTIFACT_DICTIONARY.md`: LT2 artifact and field dictionary
+- `docs/README.md`: documentation index for architecture, review, and archived project material
 
 ## License
 
