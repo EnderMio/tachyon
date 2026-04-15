@@ -31,6 +31,9 @@ SUMMARY_FIELDS: Sequence[str] = (
     'failure_reason',
     'pressure_liveness_status',
     'pressure_terminal_outcome',
+    'pressure_authority_enter_throttled_events_max',
+    'pressure_authority_terminal_open_events_max',
+    'pressure_authority_terminal_explicit_fail_events_max',
     'pool_gate_throttled_count_max',
     'backpressure_enter_max',
     'backpressure_exit_max',
@@ -107,6 +110,18 @@ def fallback_payload(run_dir: pathlib.Path) -> Dict[str, Any]:
             status_env.get('LT2_PRESSURE_TERMINAL_OUTCOME'),
             decision_env.get('pressure_terminal_outcome'),
         ),
+        'pressure_authority_enter_throttled_events_max': first_nonempty(
+            status_env.get('LT2_PRESSURE_AUTHORITY_ENTER_THROTTLED_EVENTS_MAX'),
+            decision_env.get('pressure_authority_enter_throttled_events_max'),
+        ),
+        'pressure_authority_terminal_open_events_max': first_nonempty(
+            status_env.get('LT2_PRESSURE_AUTHORITY_TERMINAL_OPEN_EVENTS_MAX'),
+            decision_env.get('pressure_authority_terminal_open_events_max'),
+        ),
+        'pressure_authority_terminal_explicit_fail_events_max': first_nonempty(
+            status_env.get('LT2_PRESSURE_AUTHORITY_TERMINAL_EXPLICIT_FAIL_EVENTS_MAX'),
+            decision_env.get('pressure_authority_terminal_explicit_fail_events_max'),
+        ),
         'pressure_gate_throttled_count_max': first_nonempty(
             status_env.get('LT2_PRESSURE_GATE_THROTTLED_COUNT_MAX'),
             decision_env.get('pressure_gate_throttled_count_max'),
@@ -151,10 +166,15 @@ def read_matrix_metrics(run_dir: pathlib.Path) -> Dict[str, str]:
     rows = load_csv_rows(run_dir / 'matrix_summary.tsv', delimiter='\t')
     if not rows:
         return {}
+    if len(rows) != 1:
+        raise ValueError(
+            f'backpressure benchmark v1 expects exactly 1 profile row in {run_dir / "matrix_summary.tsv"} '
+            f'(got {len(rows)})'
+        )
     row = rows[0]
     profile_run_dir_text = str(row.get('run_dir', '') or '').strip()
     if not profile_run_dir_text:
-        return {}
+        raise ValueError(f'matrix_summary.tsv missing run_dir for {run_dir}')
     profile_run_dir = pathlib.Path(profile_run_dir_text)
 
     metrics: Dict[str, str] = {
@@ -221,6 +241,12 @@ def build_summary_row(plan_row: Dict[str, str]) -> tuple[Dict[str, Any], bool]:
         'failure_reason': payload.get('failure_reason', ''),
         'pressure_liveness_status': payload.get('pressure_liveness_status', ''),
         'pressure_terminal_outcome': payload.get('pressure_terminal_outcome', ''),
+        'pressure_authority_enter_throttled_events_max': payload.get('pressure_authority_enter_throttled_events_max', ''),
+        'pressure_authority_terminal_open_events_max': payload.get('pressure_authority_terminal_open_events_max', ''),
+        'pressure_authority_terminal_explicit_fail_events_max': payload.get(
+            'pressure_authority_terminal_explicit_fail_events_max',
+            '',
+        ),
         'pool_gate_throttled_count_max': payload.get('pressure_gate_throttled_count_max', ''),
         'backpressure_enter_max': payload.get('pressure_backpressure_enter_throttled_total_max', ''),
         'backpressure_exit_max': payload.get('pressure_backpressure_exit_throttled_total_max', ''),
@@ -259,7 +285,11 @@ def main() -> int:
     rows: List[Dict[str, Any]] = []
     missing_count = 0
     for plan_row in plan_rows:
-        row, missing = build_summary_row(plan_row)
+        try:
+            row, missing = build_summary_row(plan_row)
+        except ValueError as exc:
+            print(f'[bpv1-aggregate] CONTRACT_FAIL run_id={plan_row.get("run_id", "")} reason={exc}')
+            return 1
         rows.append(row)
         if missing:
             missing_count += 1

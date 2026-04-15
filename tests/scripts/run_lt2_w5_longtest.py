@@ -109,6 +109,7 @@ render_report = lt2_outputs.render_report
 profile_has_decision = lt2_verdicts.profile_has_decision
 profile_evidence_complete = lt2_verdicts.profile_evidence_complete
 evidence_missing_items_set = lt2_verdicts.evidence_missing_items_set
+scan_pressure_authority_event_counts = lt2_verdicts.scan_pressure_authority_event_counts
 scan_pressure_authority_terminal_open_after_sample = lt2_verdicts.scan_pressure_authority_terminal_open_after_sample
 has_conflicting_bench_failure_provenance = lt2_verdicts.has_conflicting_bench_failure_provenance
 list_concrete_bench_failure_profiles = lt2_verdicts.list_concrete_bench_failure_profiles
@@ -891,6 +892,7 @@ def main() -> int:
     ensure_dir(matrix_root)
 
     env = build_runtime_env(repo_root)
+    env['TACHYON_BP_MODE'] = args.bp_mode
     git_snapshot = capture_git_snapshot(repo_root, matrix_root, env)
     backend_profile = resolve_lt2_backend_profile(repo_root, env)
     if str(backend_profile.get('backend_kind') or '').strip().lower() == 'localstack_s3':
@@ -1387,6 +1389,8 @@ def main() -> int:
             writer.writerow([
                 'profile', 'ws_scope', 'run_dir', 'run_rc', 'recommendation', 'bench_correctness_summary',
                 'mechanism_consistency_summary',
+                'pressure_authority_enter_throttled_events', 'pressure_authority_terminal_open_events',
+                'pressure_authority_terminal_explicit_fail_events',
                 'pool_gate_throttled_count', 'mechanism_last_gate_state',
                 'mechanism_queue_pending_max', 'mechanism_queue_inflight_max',
                 'mechanism_backpressure_enter_throttled_total_max',
@@ -1404,6 +1408,7 @@ def main() -> int:
             for row in profile_rows_input:
                 run_dir = pathlib.Path(row['run_dir'])
                 profile_decision_env = read_env_file(run_dir / 'decision.out')
+                authority_counts = scan_pressure_authority_event_counts(run_dir)
                 derived = derive_oldest_dirty_age(run_dir / 'pool_timeseries.csv', run_dir / 'derived_stability_timeseries.csv')
                 external = summarize_external_samples(matrix_root / 'system_timeseries.csv', run_dir.name)
                 summary_row = {
@@ -1434,6 +1439,11 @@ def main() -> int:
                         'H6B2_EVIDENCE_MISSING_ITEMS',
                         profile_decision_env.get('evidence_missing_items', ''),
                     ),
+                    'pressure_authority_enter_throttled_events': authority_counts['pressure_authority_enter_throttled_events'],
+                    'pressure_authority_terminal_open_events': authority_counts['pressure_authority_terminal_open_events'],
+                    'pressure_authority_terminal_explicit_fail_events': authority_counts[
+                        'pressure_authority_terminal_explicit_fail_events'
+                    ],
                     'pressure_authority_terminal_open_after_sample': scan_pressure_authority_terminal_open_after_sample(run_dir),
                     'mechanism_sample_count': parse_optional_int(row.get('mechanism_sample_count')),
                     'read_miss_max': parse_optional_int(row.get('read_miss_max')),
@@ -1449,6 +1459,9 @@ def main() -> int:
                 profile_rows.append(summary_row)
                 writer.writerow([
                     summary_row['profile'], summary_row['ws_scope'], summary_row['run_dir'], maybe_int_text(summary_row['run_rc']), summary_row['recommendation'], summary_row['bench_correctness_summary'], summary_row['mechanism_consistency_summary'],
+                    maybe_int_text(summary_row['pressure_authority_enter_throttled_events']),
+                    maybe_int_text(summary_row['pressure_authority_terminal_open_events']),
+                    maybe_int_text(summary_row['pressure_authority_terminal_explicit_fail_events']),
                     maybe_int_text(summary_row['pool_gate_throttled_count']), summary_row['mechanism_last_gate_state'],
                     maybe_int_text(summary_row['mechanism_queue_pending_max']), maybe_int_text(summary_row['mechanism_queue_inflight_max']),
                     maybe_int_text(summary_row['mechanism_backpressure_enter_throttled_total_max']),
@@ -1494,6 +1507,15 @@ def main() -> int:
             'max_oldest_dirty_age_proxy_sec': max((row.get('oldest_dirty_age_proxy_sec_max') or 0.0) for row in profile_rows) if profile_rows else None,
             'max_worker_rss_kib': max((row.get('worker_rss_kib_max') or 0) for row in profile_rows) if profile_rows else None,
             'max_worker_fd_count': max((row.get('worker_fd_count_max') or 0) for row in profile_rows) if profile_rows else None,
+            'pressure_authority_enter_throttled_events_max': max(
+                (row.get('pressure_authority_enter_throttled_events') or 0) for row in profile_rows
+            ) if profile_rows else None,
+            'pressure_authority_terminal_open_events_max': max(
+                (row.get('pressure_authority_terminal_open_events') or 0) for row in profile_rows
+            ) if profile_rows else None,
+            'pressure_authority_terminal_explicit_fail_events_max': max(
+                (row.get('pressure_authority_terminal_explicit_fail_events') or 0) for row in profile_rows
+            ) if profile_rows else None,
         })
         manifest_truth_status, manifest_truth_summary = summarize_manifest_truth(profile_rows)
         payload['manifest_truth_status'] = manifest_truth_status

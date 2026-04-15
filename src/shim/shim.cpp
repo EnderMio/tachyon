@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <string>
 #include <cstring>
 #include <cstdarg>
@@ -1060,15 +1061,46 @@ struct ShimBackpressureEnvConfig {
     bool has_explicit_watermarks = false;
     uint32_t explicit_high_watermark_pages = 0;
     uint32_t explicit_low_watermark_pages = 0;
+    double liveness_target_free_ratio_pct = 35.0;
     uint64_t wait_timeout_ms = kDefaultBackpressureWaitTimeoutMs;
     const char* mode_source = "default_auto";
 };
+
+constexpr double kDefaultLivenessTargetFreeRatioPct = 35.0;
+
+double parse_env_double_or_default(const char* env_name, double default_value) {
+    if (!env_name) {
+        return default_value;
+    }
+
+    const char* raw = std::getenv(env_name);
+    if (!raw || raw[0] == '\0') {
+        return default_value;
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    const double parsed = std::strtod(raw, &end);
+    if (errno != 0 || !end || *end != '\0' || !std::isfinite(parsed)) {
+        std::fprintf(stderr,
+                     "[Shim][Backpressure] event=invalid_config key=%s raw=%s using_default=%.3f\n",
+                     env_name,
+                     raw,
+                     default_value);
+        return default_value;
+    }
+
+    return parsed;
+}
 
 extern "C++" const ShimBackpressureEnvConfig& get_shim_backpressure_env_config() {
     static const ShimBackpressureEnvConfig config = []() {
         ShimBackpressureEnvConfig cfg;
         cfg.wait_timeout_ms =
             parse_env_u64_or_default("TACHYON_BP_WAIT_TIMEOUT_MS", kDefaultBackpressureWaitTimeoutMs);
+        cfg.liveness_target_free_ratio_pct =
+            parse_env_double_or_default("TACHYON_EVICTION_TARGET_FREE_RATIO_PCT",
+                                        kDefaultLivenessTargetFreeRatioPct);
 
         const char* raw_mode = std::getenv("TACHYON_BP_MODE");
         if (raw_mode && raw_mode[0] != '\0') {
@@ -1119,22 +1151,53 @@ uint32_t clamp_backpressure_watermark(uint32_t total_pages, uint32_t desired_pag
     return std::min(std::max<uint32_t>(desired_pages, 1U), total_pages);
 }
 
-extern "C++" ResolvedShimBackpressureConfig resolve_shim_backpressure_config(TachyonShimContext& ctx) {
-    ResolvedShimBackpressureConfig resolved;
-    if (!ctx.sb) {
-        return resolved;
+uint32_t compute_liveness_target_free_pages(uint32_t total_pages, double target_free_ratio_pct) {
+    if (total_pages == 0) {
+        return 0;
     }
 
-    const ShimBackpressureEnvConfig& env_cfg = get_shim_backpressure_env_config();
+    const double clamped_ratio_pct = std::clamp(target_free_ratio_pct, 0.0, 100.0);
+    const double target_pages_double =
+        (static_cast<double>(total_pages) * clamped_ratio_pct) / 100.0;
+    const uint32_t target_free_pages = std::max<uint32_t>(
+        1U,
+        static_cast<uint32_t>(target_pages_double));
+    return std::min<uint32_t>(target_free_pages, total_pages);
+}
 
-    const uint32_t total_pages = ctx.sb->total_pages;
+uint32_t compute_critical_liveness_watermark_pages(uint32_t total_pages,
+                                                   double target_free_ratio_pct) {
+    if (total_pages == 0) {
+        return 0;
+    }
+
+    const uint32_t target_free_pages =
+        compute_liveness_target_free_pages(total_pages, target_free_ratio_pct);
+    if (target_free_pages >= total_pages) {
+        return 1;
+    }
+
+    return clamp_backpressure_watermark(total_pages, total_pages - target_free_pages + 1U);
+}
+
+ResolvedShimBackpressureConfig resolve_shim_backpressure_config_from_env(
+    uint32_t total_pages,
+    const char* persistence_mode,
+    const ShimBackpressureEnvConfig& env_cfg) {
+    ResolvedShimBackpressureConfig resolved;
     if (total_pages == 0) {
         resolved.watermarks_source = "empty_pool";
         return resolved;
     }
 
     if (env_cfg.mode == ShimBackpressureEnvConfig::Mode::OFF) {
-        resolved.watermarks_source = "mode_off";
+        const uint32_t critical_watermark_pages = compute_critical_liveness_watermark_pages(
+            total_pages,
+            env_cfg.liveness_target_free_ratio_pct);
+        resolved.enabled = true;
+        resolved.high_watermark_pages = critical_watermark_pages;
+        resolved.low_watermark_pages = critical_watermark_pages;
+        resolved.watermarks_source = "mode_off_liveness_floor";
         return resolved;
     }
 
@@ -1144,7 +1207,7 @@ extern "C++" ResolvedShimBackpressureConfig resolve_shim_backpressure_config(Tac
         high_pages = clamp_backpressure_watermark(total_pages, env_cfg.explicit_high_watermark_pages);
         low_pages = clamp_backpressure_watermark(total_pages, env_cfg.explicit_low_watermark_pages);
         resolved.watermarks_source = "explicit_env";
-    } else if (TachyonConfig::Get().persistence_mode != "shm_only") {
+    } else if (persistence_mode && std::strcmp(persistence_mode, "shm_only") != 0) {
         // Align shim auto mode with the longtest >SHM defaults so persistence runs
         // reserve enough headroom for read-miss refill instead of throttling at ~95% usage.
         high_pages = (total_pages * 85U) / 100U;
@@ -1171,6 +1234,20 @@ extern "C++" ResolvedShimBackpressureConfig resolve_shim_backpressure_config(Tac
     resolved.high_watermark_pages = high_pages;
     resolved.low_watermark_pages = low_pages;
     return resolved;
+}
+
+extern "C++" ResolvedShimBackpressureConfig resolve_shim_backpressure_config(TachyonShimContext& ctx) {
+    ResolvedShimBackpressureConfig resolved;
+    if (!ctx.sb) {
+        return resolved;
+    }
+
+    const ShimBackpressureEnvConfig& env_cfg = get_shim_backpressure_env_config();
+
+    const uint32_t total_pages = ctx.sb->total_pages;
+    return resolve_shim_backpressure_config_from_env(total_pages,
+                                                     TachyonConfig::Get().persistence_mode.c_str(),
+                                                     env_cfg);
 }
 
 extern "C++" uint32_t read_used_pages_from_superblock_with_allocator_lock(SuperBlock* sb) {
@@ -1449,6 +1526,41 @@ extern "C" bool tachyon_test_wait_for_backpressure_gate_open(SuperBlock* sb,
         *out_errno = errno;
     }
     return gate_open;
+}
+
+extern "C" bool tachyon_test_resolve_shim_backpressure_mode(uint32_t total_pages,
+                                                             const char* persistence_mode,
+                                                             bool mode_off,
+                                                             bool has_explicit_watermarks,
+                                                             uint32_t explicit_high_pages,
+                                                             uint32_t explicit_low_pages,
+                                                             double liveness_target_free_ratio_pct,
+                                                             int* out_enabled,
+                                                             uint32_t* out_high_pages,
+                                                             uint32_t* out_low_pages) {
+    if (!out_enabled || !out_high_pages || !out_low_pages) {
+        return false;
+    }
+
+    const ShimBackpressureEnvConfig env_cfg{
+        .mode = mode_off ? ShimBackpressureEnvConfig::Mode::OFF
+                         : ShimBackpressureEnvConfig::Mode::AUTO,
+        .has_explicit_watermarks = has_explicit_watermarks,
+        .explicit_high_watermark_pages = explicit_high_pages,
+        .explicit_low_watermark_pages = explicit_low_pages,
+        .liveness_target_free_ratio_pct = liveness_target_free_ratio_pct,
+        .wait_timeout_ms = kDefaultBackpressureWaitTimeoutMs,
+        .mode_source = mode_off ? "test_off" : "test_auto",
+    };
+
+    const ResolvedShimBackpressureConfig resolved = resolve_shim_backpressure_config_from_env(
+        total_pages,
+        persistence_mode,
+        env_cfg);
+    *out_enabled = resolved.enabled ? 1 : 0;
+    *out_high_pages = resolved.high_watermark_pages;
+    *out_low_pages = resolved.low_watermark_pages;
+    return true;
 }
 } // namespace
 

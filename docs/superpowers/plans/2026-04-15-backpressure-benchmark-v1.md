@@ -8,6 +8,33 @@
 
 **Tech Stack:** Python 3 orchestrator/aggregator under `tests/scripts/`, existing LT2 runner `tests/scripts/run_lt2_w5_longtest.py`, helper module `tests/scripts/longtest_common.py`, design docs in `docs/superpowers/`
 
+## Current Evidence Baseline
+
+当前用于引用和继续分析的 backpressure benchmark v1 基线 run 固定为：
+
+- `.tachyon-validation/experiments/review_bpv1_a105_rerun_20260415_1740/`
+
+这轮是 2026-04-15 在修正 pressure liveness 尾部误判后重新执行的 3 点 sweep，根汇总为：
+
+- `success_count=2`
+- `failure_count=1`
+- `missing_count=0`
+- `bpv1_a50_lt_auto = SUCCESS/PASS`
+- `bpv1_a105_gt_auto = SUCCESS/PASS`
+- `bpv1_a105_gt_off = FAILED/FAIL`
+
+以下 run 不再作为 verdict 口径真源，只保留曲线/原始现场参考价值：
+
+- `.tachyon-validation/experiments/review_bpv1_a105_live_20260415_160218/`
+
+作废原因：
+
+- 该 run 的 `bpv1_a105_gt_auto` 命中了旧版 `lt2_verdicts.py` 的尾部误判
+- 旧规则把 worker 收尾阶段残留的 `THROTTLED` 尾状态判成了 `UNBOUNDED`
+- bench 侧实际上已经完成并写出正常 `RESULT`
+
+因此，后续文档、讨论和图表默认应以 rerun 基线为准；若引用旧 run，需要显式注明“旧 run 曲线可参考，旧 verdict 无效”。
+
 ---
 
 ### Task 1: 固化规格文档

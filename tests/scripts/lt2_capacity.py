@@ -38,6 +38,8 @@ LT2_S3_MULTIPART_MIN_PART_SIZE_BYTES = 5 * 1024 ** 2
 LT2_S3_MULTIPART_PREFERRED_PART_SIZE_BYTES = 8 * 1024 ** 2
 DEFAULT_LOCALSTACK_ENDPOINT = 'http://127.0.0.1:4566'
 DEFAULT_LOCALSTACK_VOLUME_DIR_NAME = '.localstack-volume'
+DEFAULT_TACHYON_BP_MODE = 'auto'
+DEFAULT_TACHYON_EVICTION_TARGET_FREE_RATIO_PCT = 35.0
 
 
 def clamp_int(value: int, lower: int, upper: int) -> int:
@@ -361,6 +363,28 @@ def derive_default_multipart_part_size_bytes(page_size_bytes: int) -> int:
     return max(part_size, LT2_S3_MULTIPART_MIN_PART_SIZE_BYTES)
 
 
+def resolve_backpressure_mode(env: Dict[str, str]) -> str:
+    mode = str(env.get('TACHYON_BP_MODE') or '').strip().lower()
+    return mode if mode in {'auto', 'off'} else DEFAULT_TACHYON_BP_MODE
+
+
+def resolve_eviction_target_free_ratio_pct(env: Dict[str, str]) -> float:
+    ratio_pct = parse_optional_float(env.get('TACHYON_EVICTION_TARGET_FREE_RATIO_PCT'))
+    if ratio_pct is None:
+        return DEFAULT_TACHYON_EVICTION_TARGET_FREE_RATIO_PCT
+    return max(0.0, min(100.0, float(ratio_pct)))
+
+
+def derive_liveness_floor_open_pages(pool_total_pages: int, target_free_ratio_pct: float) -> Optional[int]:
+    if pool_total_pages <= 0:
+        return None
+    target_free_pages = max(1, int((pool_total_pages * target_free_ratio_pct) / 100.0))
+    target_free_pages = min(pool_total_pages, target_free_pages)
+    if target_free_pages >= pool_total_pages:
+        return 1
+    return max(1, pool_total_pages - target_free_pages + 1)
+
+
 def resolve_capacity_runtime_knobs(
     env: Dict[str, str],
     *,
@@ -410,6 +434,16 @@ def resolve_capacity_runtime_knobs(
         derived_backpressure_low_pages = max(1, (pool_total_pages * 70) // 100)
         if derived_backpressure_low_pages >= derived_backpressure_high_pages:
             derived_backpressure_low_pages = max(1, derived_backpressure_high_pages - 1)
+    bp_mode = resolve_backpressure_mode(env)
+    eviction_target_free_ratio_pct = resolve_eviction_target_free_ratio_pct(env)
+    comparable_pressure_pages = derived_backpressure_low_pages
+    comparable_pressure_source = 'derived_auto_backpressure_low_pages'
+    if bp_mode == 'off':
+        comparable_pressure_pages = derive_liveness_floor_open_pages(
+            pool_total_pages,
+            eviction_target_free_ratio_pct,
+        )
+        comparable_pressure_source = 'derived_off_liveness_floor'
 
     backpressure_high_pages = parse_optional_int(env.get('W5_KE7_BP_HIGH_PAGES'))
     backpressure_low_pages = parse_optional_int(env.get('W5_KE7_BP_LOW_PAGES'))
@@ -437,6 +471,10 @@ def resolve_capacity_runtime_knobs(
         'backpressure_high_pages_source': backpressure_high_pages_source,
         'backpressure_low_pages': backpressure_low_pages,
         'backpressure_low_pages_source': backpressure_low_pages_source,
+        'bp_mode': bp_mode,
+        'eviction_target_free_ratio_pct': eviction_target_free_ratio_pct,
+        'comparable_pressure_pages': comparable_pressure_pages,
+        'comparable_pressure_pages_source': comparable_pressure_source,
     }
 
 
@@ -607,6 +645,9 @@ def build_capacity_plan(
             'max_staged_parts': runtime_knobs['max_staged_parts'],
             'backpressure_high_pages': runtime_knobs['backpressure_high_pages'],
             'backpressure_low_pages': runtime_knobs['backpressure_low_pages'],
+            'bp_mode': runtime_knobs['bp_mode'],
+            'eviction_target_free_ratio_pct': runtime_knobs['eviction_target_free_ratio_pct'],
+            'comparable_pressure_pages': runtime_knobs['comparable_pressure_pages'],
             'backend_allocation_quantum_bytes': policy['backend_allocation_quantum_bytes'],
             'bucket_name': bucket_name,
             'bucket_reset_policy': bucket_reset_policy,
@@ -639,6 +680,10 @@ def build_capacity_plan(
         'backpressure_high_pages_source': runtime_knobs['backpressure_high_pages_source'],
         'backpressure_low_pages': runtime_knobs['backpressure_low_pages'],
         'backpressure_low_pages_source': runtime_knobs['backpressure_low_pages_source'],
+        'bp_mode': runtime_knobs['bp_mode'],
+        'eviction_target_free_ratio_pct': runtime_knobs['eviction_target_free_ratio_pct'],
+        'comparable_pressure_pages': runtime_knobs['comparable_pressure_pages'],
+        'comparable_pressure_pages_source': runtime_knobs['comparable_pressure_pages_source'],
         'volume_dirs': [
             snapshot.get('volume_dir_realpath') or snapshot.get('volume_probe_path') or ''
             for snapshot in enriched_host_snapshots

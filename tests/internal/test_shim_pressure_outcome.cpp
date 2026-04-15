@@ -28,6 +28,17 @@ extern "C" bool tachyon_test_wait_for_backpressure_gate_open(SuperBlock* sb,
                                                               uint64_t wait_timeout_ms,
                                                               int* out_errno);
 
+extern "C" bool tachyon_test_resolve_shim_backpressure_mode(uint32_t total_pages,
+                                                             const char* persistence_mode,
+                                                             bool mode_off,
+                                                             bool has_explicit_watermarks,
+                                                             uint32_t explicit_high_pages,
+                                                             uint32_t explicit_low_pages,
+                                                             double liveness_target_free_ratio_pct,
+                                                             int* out_enabled,
+                                                             uint32_t* out_high_pages,
+                                                             uint32_t* out_low_pages);
+
 namespace {
 
 bool case_fetching_state_stays_pending_without_terminal_signal() {
@@ -206,6 +217,23 @@ bool case_retry_requires_live_gate_recheck_before_sleep_churn() {
                BackpressureGateState::THROTTLED;
 }
 
+bool case_mode_off_keeps_critical_liveness_floor_enabled() {
+    int enabled = 0;
+    uint32_t high_pages = 0;
+    uint32_t low_pages = 0;
+    const bool resolved = tachyon_test_resolve_shim_backpressure_mode(100,
+                                                                      "local",
+                                                                      true,
+                                                                      false,
+                                                                      0,
+                                                                      0,
+                                                                      35.0,
+                                                                      &enabled,
+                                                                      &high_pages,
+                                                                      &low_pages);
+    return resolved && enabled == 1 && high_pages == 66 && low_pages == 66;
+}
+
 }
 
 int main() {
@@ -231,6 +259,11 @@ int main() {
 
     if (!case_retry_requires_live_gate_recheck_before_sleep_churn()) {
         std::cerr << "[FAIL] retry contract missing: stale OPEN still bypassed real wait_for_backpressure_gate_open(...) while local pressure remained THROTTLED." << std::endl;
+        return 1;
+    }
+
+    if (!case_mode_off_keeps_critical_liveness_floor_enabled()) {
+        std::cerr << "[FAIL] shim mode=off contract missing: critical liveness floor must remain enabled instead of mapping to DISABLED." << std::endl;
         return 1;
     }
 

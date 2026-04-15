@@ -100,6 +100,9 @@ def make_base_payload(
         'pressure_liveness_status': 'unknown',
         'pressure_liveness_summary': 'not_evaluated',
         'pressure_terminal_outcome': 'UNKNOWN',
+        'pressure_authority_enter_throttled_events_max': None,
+        'pressure_authority_terminal_open_events_max': None,
+        'pressure_authority_terminal_explicit_fail_events_max': None,
         'pressure_gate_throttled_count_max': None,
         'pressure_backpressure_enter_throttled_total_max': None,
         'pressure_backpressure_exit_throttled_total_max': None,
@@ -469,6 +472,11 @@ def write_lt2_outputs(
         'LT2_PRESSURE_LIVENESS_STATUS': payload.get('pressure_liveness_status'),
         'LT2_PRESSURE_LIVENESS_SUMMARY': payload.get('pressure_liveness_summary'),
         'LT2_PRESSURE_TERMINAL_OUTCOME': payload.get('pressure_terminal_outcome'),
+        'LT2_PRESSURE_AUTHORITY_ENTER_THROTTLED_EVENTS_MAX': payload.get('pressure_authority_enter_throttled_events_max'),
+        'LT2_PRESSURE_AUTHORITY_TERMINAL_OPEN_EVENTS_MAX': payload.get('pressure_authority_terminal_open_events_max'),
+        'LT2_PRESSURE_AUTHORITY_TERMINAL_EXPLICIT_FAIL_EVENTS_MAX': payload.get(
+            'pressure_authority_terminal_explicit_fail_events_max'
+        ),
         'LT2_PRESSURE_GATE_THROTTLED_COUNT_MAX': payload.get('pressure_gate_throttled_count_max'),
         'LT2_PRESSURE_BACKPRESSURE_ENTER_THROTTLED_TOTAL_MAX': payload.get('pressure_backpressure_enter_throttled_total_max'),
         'LT2_PRESSURE_BACKPRESSURE_EXIT_THROTTLED_TOTAL_MAX': payload.get('pressure_backpressure_exit_throttled_total_max'),
@@ -541,6 +549,11 @@ def write_lt2_outputs(
         'pressure_liveness_status': payload.get('pressure_liveness_status'),
         'pressure_liveness_summary': payload.get('pressure_liveness_summary'),
         'pressure_terminal_outcome': payload.get('pressure_terminal_outcome'),
+        'pressure_authority_enter_throttled_events_max': payload.get('pressure_authority_enter_throttled_events_max'),
+        'pressure_authority_terminal_open_events_max': payload.get('pressure_authority_terminal_open_events_max'),
+        'pressure_authority_terminal_explicit_fail_events_max': payload.get(
+            'pressure_authority_terminal_explicit_fail_events_max'
+        ),
         'pressure_gate_throttled_count_max': payload.get('pressure_gate_throttled_count_max'),
         'pressure_backpressure_enter_throttled_total_max': payload.get('pressure_backpressure_enter_throttled_total_max'),
         'pressure_backpressure_exit_throttled_total_max': payload.get('pressure_backpressure_exit_throttled_total_max'),
@@ -683,6 +696,9 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- pressure_liveness_status: `{payload.get('pressure_liveness_status', 'unknown')}`",
         f"- pressure_liveness_summary: `{payload.get('pressure_liveness_summary', 'unknown')}`",
         f"- pressure_terminal_outcome: `{payload.get('pressure_terminal_outcome', 'UNKNOWN')}`",
+        f"- pressure_authority_enter_throttled_events_max: `{payload.get('pressure_authority_enter_throttled_events_max')}`",
+        f"- pressure_authority_terminal_open_events_max: `{payload.get('pressure_authority_terminal_open_events_max')}`",
+        f"- pressure_authority_terminal_explicit_fail_events_max: `{payload.get('pressure_authority_terminal_explicit_fail_events_max')}`",
         f"- pressure_gate_throttled_count_max: `{payload.get('pressure_gate_throttled_count_max')}`",
         f"- pressure_backpressure_enter_throttled_total_max: `{payload.get('pressure_backpressure_enter_throttled_total_max')}`",
         f"- pressure_backpressure_exit_throttled_total_max: `{payload.get('pressure_backpressure_exit_throttled_total_max')}`",

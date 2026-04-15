@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import pathlib
 import subprocess
 import sys
@@ -30,6 +31,11 @@ PLAN_FIELDS: Sequence[str] = (
     'bp_mode',
     'profile_target_sec',
     'output_dir',
+)
+POINT_ARTIFACT_FILES: Sequence[str] = (
+    'summary.json',
+    'manifest.json',
+    'matrix_summary.tsv',
 )
 
 
@@ -85,6 +91,16 @@ def parse_bp_modes(raw: str, *, kind: str) -> List[str]:
     return values
 
 
+def parse_single_mixed_read_pct(raw: str) -> str:
+    values = parse_csv_tokens(raw, kind='mixed_read_pcts')
+    if len(values) != 1:
+        raise ValueError(
+            'backpressure benchmark v1 requires exactly one mixed_read_pct token; '
+            f'got {",".join(values)}'
+        )
+    return values[0]
+
+
 def resolve_benchmark_root(repo_root: pathlib.Path, args: argparse.Namespace, run_id: str) -> pathlib.Path:
     if args.output_dir:
         return resolve_path(repo_root, args.output_dir)
@@ -92,6 +108,100 @@ def resolve_benchmark_root(repo_root: pathlib.Path, args: argparse.Namespace, ru
     if not root.is_absolute():
         root = repo_root / root
     return (root / run_id).resolve()
+
+
+def expected_point_fingerprint(plan_row: Dict[str, str], mixed_read_pct: str) -> Dict[str, str]:
+    return {
+        'run_id': str(plan_row['run_id']),
+        'profile_scope': str(plan_row['ws_scope']),
+        'bp_mode': str(plan_row['bp_mode']),
+        'profile_target_sec': str(plan_row['profile_target_sec']),
+        'mixed_read_pcts': str(mixed_read_pct),
+        'alpha_pct': str(plan_row['alpha_pct']),
+    }
+
+
+def read_json_payload(path: pathlib.Path) -> Dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def artifact_paths(run_dir: pathlib.Path) -> List[pathlib.Path]:
+    return [run_dir / name for name in POINT_ARTIFACT_FILES]
+
+
+def run_dir_has_point_artifacts(run_dir: pathlib.Path) -> bool:
+    return any(path.exists() for path in artifact_paths(run_dir))
+
+
+def actual_point_fingerprint(run_dir: pathlib.Path) -> Dict[str, str] | None:
+    summary_payload = read_json_payload(run_dir / 'summary.json') or {}
+    manifest_payload = read_json_payload(run_dir / 'manifest.json') or {}
+    if not summary_payload and not manifest_payload:
+        return None
+
+    profile_scope = str(
+        manifest_payload.get('profile_scope')
+        or summary_payload.get('profile_scope')
+        or ''
+    ).strip()
+    alpha_key = 'lt_shm_ratio_pct' if profile_scope == 'lt_shm' else 'gt_shm_ratio_pct'
+    alpha_value = manifest_payload.get(alpha_key)
+    if alpha_value is None and profile_scope == 'gt_shm':
+        alpha_value = summary_payload.get('gt_shm_ratio_pct')
+
+    return {
+        'run_id': str(
+            summary_payload.get('run_id')
+            or manifest_payload.get('run_id')
+            or ''
+        ).strip(),
+        'profile_scope': profile_scope,
+        'bp_mode': str(
+            summary_payload.get('bp_mode')
+            or manifest_payload.get('bp_mode')
+            or ''
+        ).strip(),
+        'profile_target_sec': str(
+            summary_payload.get('profile_target_sec')
+            or manifest_payload.get('profile_target_sec')
+            or ''
+        ).strip(),
+        'mixed_read_pcts': str(
+            summary_payload.get('mixed_read_pcts')
+            or manifest_payload.get('mixed_read_pcts')
+            or ''
+        ).strip(),
+        'alpha_pct': '' if alpha_value is None else str(alpha_value).strip(),
+    }
+
+
+def fingerprint_mismatches(expected: Dict[str, str], actual: Dict[str, str]) -> List[str]:
+    mismatches: List[str] = []
+    for key, expected_value in expected.items():
+        actual_value = str(actual.get(key, '')).strip()
+        if actual_value != str(expected_value).strip():
+            mismatches.append(f'{key}:expected={expected_value} actual={actual_value}')
+    return mismatches
+
+
+def preflight_existing_point_dir(run_dir: pathlib.Path, plan_row: Dict[str, str], mixed_read_pct: str) -> None:
+    if not run_dir_has_point_artifacts(run_dir):
+        return
+    actual = actual_point_fingerprint(run_dir)
+    if actual is None:
+        present = ','.join(path.name for path in artifact_paths(run_dir) if path.exists()) or 'unknown'
+        raise RuntimeError(
+            f'existing point dir has unreadable artifacts: run_dir={run_dir} present={present}'
+        )
+    mismatches = fingerprint_mismatches(expected_point_fingerprint(plan_row, mixed_read_pct), actual)
+    if mismatches:
+        raise RuntimeError(
+            f'existing point dir fingerprint mismatch: run_dir={run_dir} ' + '; '.join(mismatches)
+        )
 
 
 def make_plan_rows(
@@ -137,14 +247,20 @@ def write_plan_tsv(path: pathlib.Path, rows: Sequence[Dict[str, str]]) -> None:
             writer.writerow(row)
 
 
-def child_runner_command(repo_root: pathlib.Path, plan_row: Dict[str, str], args: argparse.Namespace) -> List[str]:
+def child_runner_command(
+    repo_root: pathlib.Path,
+    plan_row: Dict[str, str],
+    *,
+    profile_target_sec: int,
+    mixed_read_pct: str,
+) -> List[str]:
     child = [
         sys.executable,
         str(repo_root / 'tests' / 'scripts' / 'run_lt2_w5_longtest.py'),
         '--output-dir', plan_row['output_dir'],
         '--run-id', plan_row['run_id'],
-        '--profile-target-sec', str(args.profile_target_sec),
-        '--mixed-read-pcts', str(args.mixed_read_pcts),
+        '--profile-target-sec', str(profile_target_sec),
+        '--mixed-read-pcts', mixed_read_pct,
         '--profile-scope', plan_row['ws_scope'],
         '--bp-mode', plan_row['bp_mode'],
     ]
@@ -157,24 +273,59 @@ def child_runner_command(repo_root: pathlib.Path, plan_row: Dict[str, str], args
     return ['bash', '-lc', shell_cmd]
 
 
-def run_point(repo_root: pathlib.Path, plan_row: Dict[str, str], args: argparse.Namespace) -> int:
+def run_point(
+    repo_root: pathlib.Path,
+    plan_row: Dict[str, str],
+    args: argparse.Namespace,
+    *,
+    mixed_read_pct: str,
+) -> Dict[str, Any]:
     run_dir = pathlib.Path(plan_row['output_dir'])
+    preflight_existing_point_dir(run_dir, plan_row, mixed_read_pct)
     if args.skip_existing and (run_dir / 'summary.json').is_file():
         print(f"[bpv1] SKIP run_id={plan_row['run_id']} reason=summary_exists run_dir={run_dir}")
-        return 0
+        return {
+            'rc': 0,
+            'summary_exists': True,
+            'fatal_contract_failure': False,
+        }
     ensure_dir(run_dir)
     print(
         f"[bpv1] START run_id={plan_row['run_id']} alpha={plan_row['alpha_pct']} "
         f"ws_scope={plan_row['ws_scope']} bp_mode={plan_row['bp_mode']} out={run_dir}"
     )
-    proc = subprocess.run(child_runner_command(repo_root, plan_row, args), cwd=str(repo_root), check=False)
+    proc = subprocess.run(
+        child_runner_command(
+            repo_root,
+            plan_row,
+            profile_target_sec=args.profile_target_sec,
+            mixed_read_pct=mixed_read_pct,
+        ),
+        cwd=str(repo_root),
+        check=False,
+    )
+    summary_exists = (run_dir / 'summary.json').is_file()
     print(f"[bpv1] END run_id={plan_row['run_id']} rc={proc.returncode}")
-    return int(proc.returncode)
+    if not summary_exists:
+        print(
+            f"[bpv1] CONTRACT_FAIL run_id={plan_row['run_id']} "
+            f"reason=missing_summary_json run_dir={run_dir}"
+        )
+    return {
+        'rc': int(proc.returncode),
+        'summary_exists': summary_exists,
+        'fatal_contract_failure': not summary_exists,
+    }
 
 
 def main() -> int:
     args = parse_args()
     repo_root = repo_root_from_script()
+    try:
+        mixed_read_pct = parse_single_mixed_read_pct(args.mixed_read_pcts)
+    except ValueError as exc:
+        print(f'[bpv1] CONFIG_ERROR {exc}', file=sys.stderr)
+        return 2
     run_id = args.run_id or default_run_id('backpressure-benchmark-v1')
     benchmark_root = resolve_benchmark_root(repo_root, args, run_id)
     ensure_dir(benchmark_root)
@@ -203,7 +354,7 @@ def main() -> int:
             'run_id': run_id,
             'benchmark_root': str(benchmark_root),
             'profile_target_sec': args.profile_target_sec,
-            'mixed_read_pcts': args.mixed_read_pcts,
+            'mixed_read_pcts': mixed_read_pct,
             'lt_alpha_pcts': lt_alpha_pcts,
             'gt_alpha_pcts': gt_alpha_pcts,
             'lt_bp_modes': lt_bp_modes,
@@ -227,7 +378,15 @@ def main() -> int:
 
     runner_failure = False
     for plan_row in plan_rows:
-        point_rc = run_point(repo_root, plan_row, args)
+        try:
+            point_result = run_point(repo_root, plan_row, args, mixed_read_pct=mixed_read_pct)
+        except RuntimeError as exc:
+            print(f"[bpv1] PRECHECK_FAIL run_id={plan_row['run_id']} reason={exc}", file=sys.stderr)
+            return 1
+        if point_result['fatal_contract_failure']:
+            runner_failure = True
+            break
+        point_rc = int(point_result['rc'])
         if point_rc != 0 and args.fail_fast:
             runner_failure = True
             print(f"[bpv1] FAIL_FAST run_id={plan_row['run_id']} rc={point_rc}")
@@ -237,6 +396,7 @@ def main() -> int:
         sys.executable,
         str(repo_root / 'tests' / 'scripts' / 'aggregate_backpressure_benchmark_v1.py'),
         '--sweep-root', str(benchmark_root),
+        '--strict-missing',
     ]
     aggregate_proc = subprocess.run(aggregate_cmd, cwd=str(repo_root), check=False)
     if aggregate_proc.returncode != 0:

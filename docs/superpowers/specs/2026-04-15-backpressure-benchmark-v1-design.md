@@ -105,6 +105,8 @@ v1 固定使用现有 LT2 mixed workload：
 
 这是 v1 的故意收敛，不是长期限制。后续如果扩为 v2，再把 `mixed_read_pct`、更长 duration、更多 backend budget 作为额外轴。
 
+v1 的 CLI 可以覆盖 `mixed_read_pct` 的数值，但仍然只允许一个 token。多 token 输入属于 v2 以后才讨论的协议扩展；在 v1 上必须直接报错，不能静默聚合成“只看第一行”的错表。
+
 ### Default Sweep Matrix
 
 默认点位定义如下：
@@ -198,6 +200,9 @@ benchmark 根目录固定为一个独立 experiment root：
 - `failure_reason`
 - `pressure_liveness_status`
 - `pressure_terminal_outcome`
+- `pressure_authority_enter_throttled_events_max`
+- `pressure_authority_terminal_open_events_max`
+- `pressure_authority_terminal_explicit_fail_events_max`
 - `pool_gate_throttled_count_max`
 - `backpressure_enter_max`
 - `backpressure_exit_max`
@@ -236,6 +241,8 @@ v1 汇总必须遵守以下优先级：
 
 禁止把根目录 `manifest.json` 当成主 summary 源，因为它不承载完整 pressure 指标，也不承载完整性能列。
 
+但 orchestrator 在做 `skip-existing` 指纹校验时，可以把 `manifest.json` 作为辅助真源，用来核对 `profile_scope` 和对应的 ratio 参数；这是为了防止同一个 `output_dir` 静默复用不兼容旧点位。
+
 ## Orchestrator Semantics
 
 ### Child Execution
@@ -260,6 +267,32 @@ benchmark orchestrator 的退出码只反映“编排是否完成”，不直接
 - 参数非法、子 runner 无法启动、summary 构建失败：runner `rc!=0`
 
 单点 `FAIL` 是 benchmark 数据，不是 orchestrator 自身失败。
+
+这里的“summary 成功生成”是强契约，不是软约定：
+
+- 每个已执行点都必须产出 `summary.json`
+- orchestrator 必须对根聚合器启用 strict-missing
+- 如果某个点 child `rc!=0` 但 `summary.json` 存在，该点记为 benchmark 数据，不升级为 orchestrator failure
+- 如果某个点缺少 `summary.json`，无论 child `rc` 是多少，都属于 orchestrator failure
+
+### Existing Artifact Reuse
+
+v1 允许 `--skip-existing`，但只允许复用“协议指纹完全匹配”的点位。
+
+最小指纹包括：
+
+- `run_id`
+- `profile_scope`
+- `bp_mode`
+- `profile_target_sec`
+- `mixed_read_pcts`
+- 当前点位的 `alpha_pct`
+
+如果 `output_dir` 下已存在 point artifacts，但指纹与当前 sweep 不匹配，runner 必须直接报错，而不是：
+
+- 静默跳过
+- 继续覆盖写入
+- 把旧结果混进新 sweep
 
 ## Interpretation Rules
 

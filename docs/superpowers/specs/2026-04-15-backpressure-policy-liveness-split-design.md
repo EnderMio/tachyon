@@ -284,6 +284,21 @@ worker 的 pressure rescue 合法性不能再用“`gate_throttled` 是否为真
 
 否则仍然会把“主动节流次数”和“活性恢复次数”混成一个概念。
 
+最低 machine-readable 证据字段也要固定下来，至少包括：
+
+- `pressure_authority_enter_throttled_events_max`
+- `pressure_authority_terminal_open_events_max`
+- `pressure_authority_terminal_explicit_fail_events_max`
+- `pressure_terminal_outcome`
+
+其中：
+
+- `enter_throttled` 作为 liveness episode begin 的代理事件
+- `terminal_open` 作为 recovered 的代理事件
+- `terminal_explicit_fail` 作为 explicit_fail 的代理事件
+
+这些字段要能在单点 `summary.json` / `status.env` 以及 benchmark 根汇总里被机审读取，不能只存在于 worker 原始日志。
+
 ## Acceptance Criteria
 
 ### Functional

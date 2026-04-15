@@ -10,6 +10,19 @@ from longtest_common import parse_optional_int
 PRESSURE_TERMINAL_OPEN_RE = re.compile(r'\bterminal_outcome=OPEN\b')
 PRESSURE_NOTIFY_OPEN_RE = re.compile(r'\bevent=notify_open\b.*\bgate_state=OPEN\b')
 PRESSURE_ENTER_THROTTLED_RE = re.compile(r'\bevent=enter_throttled\b')
+PRESSURE_BENCH_ENTER_THROTTLED_RE = re.compile(r'\[Shim\]\[Backpressure\] event=enter_throttled\b')
+PRESSURE_BENCH_EXIT_THROTTLED_RE = re.compile(r'\[Shim\]\[Backpressure\] event=exit_throttled\b')
+PRESSURE_BENCH_AUTHORITY_OPEN_RE = re.compile(
+    r'\[Shim\]\[Backpressure\] event=authority_open\b.*\bterminal_outcome=OPEN\b'
+)
+PRESSURE_BENCH_AUTHORITY_FAIL_RE = re.compile(r'\[Shim\]\[Backpressure\] event=authority_fail\b')
+PRESSURE_BENCH_TIMEOUT_RE = re.compile(
+    r'(\[Shim\]\[Backpressure\].*event=timeout|benchmark: Connection timed out)'
+)
+PRESSURE_BENCH_RESULT_RE = re.compile(r'^RESULT\b')
+PRESSURE_AUTHORITY_ENTER_THROTTLED_EVENT_RE = re.compile(r'\[Worker\]\[PressureAuthority\] event=enter_throttled\b')
+PRESSURE_AUTHORITY_TERMINAL_OPEN_EVENT_RE = re.compile(r'\[Worker\]\[PressureAuthority\] event=terminal_open\b')
+PRESSURE_AUTHORITY_TERMINAL_EXPLICIT_FAIL_EVENT_RE = re.compile(r'\[Worker\]\[PressureAuthority\] event=terminal_explicit_fail\b')
 PRESSURE_REQUIRED_NUMERIC_KEYS = (
     'pool_gate_throttled_count',
     'mechanism_backpressure_enter_throttled_total_max',
@@ -19,6 +32,99 @@ PRESSURE_REQUIRED_NUMERIC_KEYS = (
     'mechanism_queue_pending_max',
     'mechanism_queue_inflight_max',
 )
+
+
+def read_worker_log_lines(run_dir: pathlib.Path) -> List[str]:
+    worker_log = run_dir / 'single_session_worker.log'
+    if not worker_log.is_file():
+        return []
+    try:
+        return worker_log.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return []
+
+
+def find_latest_bench_log_path(run_dir: pathlib.Path) -> Optional[pathlib.Path]:
+    candidates = list(run_dir.glob('round_*_single_session_bench.log'))
+    if not candidates:
+        return None
+
+    def sort_key(path: pathlib.Path) -> tuple[int, str]:
+        match = re.match(r'round_(\d+)_single_session_bench\.log$', path.name)
+        if match:
+            return int(match.group(1)), path.name
+        return -1, path.name
+
+    return max(candidates, key=sort_key)
+
+
+def read_latest_bench_log_lines(run_dir: pathlib.Path) -> List[str]:
+    bench_log = find_latest_bench_log_path(run_dir)
+    if bench_log is None or not bench_log.is_file():
+        return []
+    try:
+        return bench_log.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return []
+
+
+def scan_bench_backpressure_terminal_contract(run_dir: pathlib.Path) -> Dict[str, int]:
+    counts = {
+        'bench_backpressure_enter_throttled_events': 0,
+        'bench_backpressure_exit_throttled_events': 0,
+        'bench_backpressure_authority_open_events': 0,
+        'bench_backpressure_authority_fail_events': 0,
+        'bench_backpressure_timeout_events': 0,
+        'bench_result_present': 0,
+    }
+    for line in read_latest_bench_log_lines(run_dir):
+        if PRESSURE_BENCH_ENTER_THROTTLED_RE.search(line):
+            counts['bench_backpressure_enter_throttled_events'] += 1
+        if PRESSURE_BENCH_EXIT_THROTTLED_RE.search(line):
+            counts['bench_backpressure_exit_throttled_events'] += 1
+        if PRESSURE_BENCH_AUTHORITY_OPEN_RE.search(line):
+            counts['bench_backpressure_authority_open_events'] += 1
+        if PRESSURE_BENCH_AUTHORITY_FAIL_RE.search(line):
+            counts['bench_backpressure_authority_fail_events'] += 1
+        if PRESSURE_BENCH_TIMEOUT_RE.search(line):
+            counts['bench_backpressure_timeout_events'] += 1
+        if PRESSURE_BENCH_RESULT_RE.search(line):
+            counts['bench_result_present'] = 1
+    return counts
+
+
+def bench_backpressure_tail_completed(run_dir: pathlib.Path) -> bool:
+    counts = scan_bench_backpressure_terminal_contract(run_dir)
+    enter_total = counts['bench_backpressure_enter_throttled_events']
+    terminal_success_total = (
+        counts['bench_backpressure_exit_throttled_events'] +
+        counts['bench_backpressure_authority_open_events']
+    )
+    if counts['bench_result_present'] != 1:
+        return False
+    if counts['bench_backpressure_authority_fail_events'] > 0:
+        return False
+    if counts['bench_backpressure_timeout_events'] > 0:
+        return False
+    if enter_total <= 0:
+        return False
+    return terminal_success_total >= enter_total
+
+
+def scan_pressure_authority_event_counts(run_dir: pathlib.Path) -> Dict[str, int]:
+    counts = {
+        'pressure_authority_enter_throttled_events': 0,
+        'pressure_authority_terminal_open_events': 0,
+        'pressure_authority_terminal_explicit_fail_events': 0,
+    }
+    for line in read_worker_log_lines(run_dir):
+        if PRESSURE_AUTHORITY_ENTER_THROTTLED_EVENT_RE.search(line):
+            counts['pressure_authority_enter_throttled_events'] += 1
+        if PRESSURE_AUTHORITY_TERMINAL_OPEN_EVENT_RE.search(line):
+            counts['pressure_authority_terminal_open_events'] += 1
+        if PRESSURE_AUTHORITY_TERMINAL_EXPLICIT_FAIL_EVENT_RE.search(line):
+            counts['pressure_authority_terminal_explicit_fail_events'] += 1
+    return counts
 
 
 def profile_has_decision(row: Dict[str, Any]) -> bool:
@@ -114,13 +220,8 @@ def extract_original_failure_metadata(*mappings: Dict[str, str]) -> Dict[str, st
 
 
 def scan_pressure_authority_terminal_open_after_sample(run_dir: pathlib.Path) -> int:
-    worker_log = run_dir / 'single_session_worker.log'
-    if not worker_log.is_file():
-        return 0
-
-    try:
-        lines = worker_log.read_text(encoding='utf-8', errors='replace').splitlines()
-    except OSError:
+    lines = read_worker_log_lines(run_dir)
+    if not lines:
         return 0
 
     last_bench_idx = -1
@@ -364,6 +465,9 @@ def classify_pressure_liveness_row(row: Dict[str, Any]) -> tuple[str, str, str, 
     queue_pending_max = int(metrics['mechanism_queue_pending_max'] or 0)
     queue_inflight_max = int(metrics['mechanism_queue_inflight_max'] or 0)
     authority_terminal_open_after_sample = parse_optional_int(row.get('pressure_authority_terminal_open_after_sample')) == 1
+    run_dir_text = str(row.get('run_dir') or '').strip()
+    run_dir = pathlib.Path(run_dir_text) if run_dir_text else None
+    bench_tail_completed = bench_backpressure_tail_completed(run_dir) if run_dir else False
     original_failure = extract_original_failure_metadata(row)
     metadata_present = any(
         original_failure.get(field, '').strip()
@@ -416,6 +520,8 @@ def classify_pressure_liveness_row(row: Dict[str, Any]) -> tuple[str, str, str, 
         if exit_total <= 0 and gate_state == 'THROTTLED' and metadata_present:
             return 'ok', 'ok', 'EXPLICIT_FAIL', metrics
         if gate_state == 'THROTTLED' and authority_terminal_open_after_sample:
+            return 'ok', 'ok', 'OPEN', metrics
+        if gate_state == 'THROTTLED' and bench_tail_completed:
             return 'ok', 'ok', 'OPEN', metrics
         if exit_total <= 0 or gate_state == 'THROTTLED':
             return 'regressed', (
@@ -537,7 +643,9 @@ def evaluate_capacity_comparable_run(
     free_drop_vs_plan = None
     if planned_peak_extra_bytes > 0:
         free_drop_vs_plan = peak_drop_bytes / planned_peak_extra_bytes
-    backpressure_low_pages = parse_optional_int(capacity_plan.get('backpressure_low_pages'))
+    comparable_pressure_pages = parse_optional_int(capacity_plan.get('comparable_pressure_pages'))
+    if comparable_pressure_pages is None:
+        comparable_pressure_pages = parse_optional_int(capacity_plan.get('backpressure_low_pages'))
     throttle_signal = any(
         (parse_optional_int(payload.get(key)) or 0) > 0
         for key in (
@@ -641,14 +749,14 @@ def evaluate_capacity_comparable_run(
                 'raw_metrics_summary': raw_metrics_summary,
                 'normalized_metrics_summary': normalized_metrics_summary,
             }
-        if backpressure_low_pages is not None and used_pages_peak is not None and used_pages_peak < backpressure_low_pages:
+        if comparable_pressure_pages is not None and used_pages_peak is not None and used_pages_peak < comparable_pressure_pages:
             return {
                 'capacity_runtime_safe': 1,
                 'capacity_comparable_run_ok': 0,
                 'capacity_comparable_run_status': 'under_stressed',
                 'capacity_blocking_stage': 'comparable_run',
                 'capacity_blocking_reason': (
-                    f'used_pages_peak={used_pages_peak} backpressure_low_pages={backpressure_low_pages}'
+                    f'used_pages_peak={used_pages_peak} comparable_pressure_pages={comparable_pressure_pages}'
                 ),
                 'raw_metrics_summary': raw_metrics_summary,
                 'normalized_metrics_summary': normalized_metrics_summary,
