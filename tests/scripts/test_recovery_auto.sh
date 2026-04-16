@@ -32,7 +32,8 @@ RECOVERY_AUTO_FAULT_ACCESS_KEY="${RECOVERY_AUTO_FAULT_ACCESS_KEY:-}"
 RECOVERY_AUTO_FAULT_SECRET_KEY="${RECOVERY_AUTO_FAULT_SECRET_KEY:-}"
 RECOVERY_AUTO_FAULT_OBJECT_KEY="${RECOVERY_AUTO_FAULT_OBJECT_KEY:-}"
 RECOVERY_AUTO_RUNTIME_NETEM_HOLD_SEC="${RECOVERY_AUTO_RUNTIME_NETEM_HOLD_SEC:-2}"
-LOG_DIR="/tmp/tachyon_recovery_auto/${RUN_ID}"
+RECOVERY_AUTO_LOG_ROOT="${RECOVERY_AUTO_LOG_ROOT:-/tmp/tachyon_recovery_auto}"
+LOG_DIR="${RECOVERY_AUTO_LOG_ROOT}/${RUN_ID}"
 mkdir -p "${LOG_DIR}"
 WORKER_LOG="${LOG_DIR}/tachyon_recovery_auto_worker.log"
 DD_LOG="${LOG_DIR}/tachyon_recovery_auto_dd.log"
@@ -40,6 +41,8 @@ EXPECTED_SOURCE_FILE="${LOG_DIR}/tachyon_recovery_auto_expected.bin"
 RECOVERED_OBJECT_FILE="${LOG_DIR}/tachyon_recovery_auto_recovered.bin"
 DECISION_FILE="${LOG_DIR}/decision.out"
 RESULT_JSON="${LOG_DIR}/result.json"
+PHASE_SNAPSHOTS_DIR="${LOG_DIR}/phase_snapshots"
+mkdir -p "${PHASE_SNAPSHOTS_DIR}"
 TACHYON_SHM_NAME="tachyon_shm_pool_${RUN_ID}"
 export TACHYON_SHM_NAME
 SHM_OBJECT_NAME="${TACHYON_SHM_NAME#/}"
@@ -88,6 +91,11 @@ RUNTIME_NETEM_TARGET_HOST="NONE"
 RUNTIME_NETEM_TARGET_IP="NONE"
 RUNTIME_NETEM_TARGET_PORT="NONE"
 RUNTIME_NETEM_BASE_QDISC="NONE"
+SESSION_ID_BEFORE="NA"
+SESSION_ID_AFTER_KILL="NA"
+SESSION_ID_AFTER_RECOVER="NA"
+SESSION_ID_AFTER_RESTART_READY="NA"
+PHASE_SNAPSHOTS_JSON="[]"
 
 case "${RECOVERY_AUTO_KILL_PHASE}" in
   write|barrier|close) ;;
@@ -177,6 +185,7 @@ EOF_H6B2_POOL_SHM
 }
 
 echo "__RUN_ID=${RUN_ID}"
+echo "__LOG_ROOT=${RECOVERY_AUTO_LOG_ROOT}"
 echo "__LOG_DIR=${LOG_DIR}"
 echo "__SHM_NAME=${TACHYON_SHM_NAME}"
 publish_h6b2_pool_timeseries_shm_name
@@ -487,6 +496,7 @@ write_structured_artifacts() {
     final_result="SKIP"
   fi
 
+  PHASE_SNAPSHOTS_JSON="$(build_phase_snapshots_json)"
   WORKER_ERROR_LINE="$(extract_worker_error_line)"
   DD_ERROR_LINE="$(extract_dd_error_line)"
 
@@ -494,6 +504,7 @@ write_structured_artifacts() {
 RUN_ID=${RUN_ID}
 LOG_DIR=${LOG_DIR}
 TARGET_FILE=${TARGET_FILE}
+PHASE_SNAPSHOTS_DIR=${PHASE_SNAPSHOTS_DIR}
 KILL_PHASE_REQUESTED=${RECOVERY_AUTO_KILL_PHASE}
 KILL_PHASE_TRIGGERED=${KILL_PHASE_TRIGGERED}
 KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}
@@ -528,6 +539,10 @@ DD_ALIVE_BEFORE_RECOVER=${DD_ALIVE_BEFORE_RECOVER}
 DD_ERROR=${DD_ERROR_LINE}
 RECOVER_RESULT=${RECOVER_RESULT}
 RECOVER_RC=${RECOVER_RC}
+SESSION_ID_BEFORE=${SESSION_ID_BEFORE}
+SESSION_ID_AFTER_KILL=${SESSION_ID_AFTER_KILL}
+SESSION_ID_AFTER_RECOVER=${SESSION_ID_AFTER_RECOVER}
+SESSION_ID_AFTER_RESTART_READY=${SESSION_ID_AFTER_RESTART_READY}
 OBJECT_EXISTS_OK=${OBJECT_EXISTS_OK}
 CONTENT_LENGTH_EXPECTED=${CONTENT_LENGTH_EXPECTED}
 CONTENT_LENGTH_RECOVERED=${CONTENT_LENGTH_RECOVERED}
@@ -546,6 +561,8 @@ EOF
   "run_id": "$(json_escape "${RUN_ID}")",
   "log_dir": "$(json_escape "${LOG_DIR}")",
   "target_file": "$(json_escape "${TARGET_FILE}")",
+  "phase_snapshots_dir": "$(json_escape "${PHASE_SNAPSHOTS_DIR}")",
+  "phase_snapshots": ${PHASE_SNAPSHOTS_JSON},
   "kill_phase": {
     "requested": "$(json_escape "${RECOVERY_AUTO_KILL_PHASE}")",
     "triggered": "$(json_escape "${KILL_PHASE_TRIGGERED}")",
@@ -588,7 +605,11 @@ EOF
   },
   "recover": {
     "result": "$(json_escape "${RECOVER_RESULT}")",
-    "rc": $(json_int_or_null "${RECOVER_RC}")
+    "rc": $(json_int_or_null "${RECOVER_RC}"),
+    "session_id_before": $(json_int_or_null "${SESSION_ID_BEFORE}"),
+    "session_id_after_kill": $(json_int_or_null "${SESSION_ID_AFTER_KILL}"),
+    "session_id_after_recover": $(json_int_or_null "${SESSION_ID_AFTER_RECOVER}"),
+    "session_id_after_restart_ready": $(json_int_or_null "${SESSION_ID_AFTER_RESTART_READY}")
   },
   "object_verification": {
     "exists_ok": ${OBJECT_EXISTS_OK},
@@ -744,6 +765,10 @@ stats_snapshot() {
   "${RECOVER_BIN}" stats 2>&1 || true
 }
 
+stats_snapshot_json() {
+  "${RECOVER_BIN}" stats --json 2>"${LOG_DIR}/tachyon_recover_stats_json.stderr" || true
+}
+
 strip_ansi() {
   awk '{ gsub(/\033\[[0-9;]*[[:alpha:]]/, ""); sub(/\r$/, ""); print }'
 }
@@ -758,6 +783,121 @@ extract_pool_used() {
 
 extract_dirty_orphans() {
   strip_ansi | sed -n 's/.*Dirty Orphan Files:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | tail -n1
+}
+
+extract_json_field() {
+  local json_path="$1"
+  local dotted_key="$2"
+  python3 - "${json_path}" "${dotted_key}" <<'PY'
+import json
+import pathlib
+import sys
+
+json_path = pathlib.Path(sys.argv[1])
+dotted_key = sys.argv[2]
+if not json_path.is_file():
+    sys.exit(1)
+with json_path.open('r', encoding='utf-8') as fh:
+    data = json.load(fh)
+value = data
+for part in dotted_key.split('.'):
+    if isinstance(value, dict) and part in value:
+        value = value[part]
+    else:
+        sys.exit(2)
+if value is None:
+    print("null")
+elif isinstance(value, bool):
+    print("true" if value else "false")
+else:
+    print(value)
+PY
+}
+
+record_phase_snapshot() {
+  local phase_name="$1"
+  local json_path="${PHASE_SNAPSHOTS_DIR}/${phase_name}.json"
+  local json_text
+  if ! json_text="$("${RECOVER_BIN}" stats --json 2>"${json_path}.stderr")"; then
+    echo "[Recovery-Auto] ERROR: failed to capture phase snapshot '${phase_name}'." >&2
+    sed -n '1,80p' "${json_path}.stderr" >&2 || true
+    return 1
+  fi
+  printf '%s\n' "${json_text}" > "${json_path}"
+
+  local session_id
+  session_id="$(extract_json_field "${json_path}" "session_id" 2>/dev/null || true)"
+  case "${phase_name}" in
+    before_kill)
+      SESSION_ID_BEFORE="${session_id:-NA}"
+      ;;
+    after_kill)
+      SESSION_ID_AFTER_KILL="${session_id:-NA}"
+      ;;
+    after_recover)
+      SESSION_ID_AFTER_RECOVER="${session_id:-NA}"
+      ;;
+    after_restart_ready)
+      SESSION_ID_AFTER_RESTART_READY="${session_id:-NA}"
+      ;;
+  esac
+}
+
+build_phase_snapshots_json() {
+  python3 - "${PHASE_SNAPSHOTS_DIR}" <<'PY'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+rows = []
+for path in sorted(root.glob("*.json")):
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        continue
+    rows.append({
+        "phase": path.stem,
+        "path": str(path),
+        "session_id": data.get("session_id"),
+        "system_state": (data.get("system_state") or {}).get("name"),
+        "dirty_orphan_files": (data.get("pool") or {}).get("dirty_orphan_files"),
+        "tracked_file_count": data.get("tracked_file_count"),
+    })
+print(json.dumps(rows, ensure_ascii=True))
+PY
+}
+
+restart_worker_and_wait_ready() {
+  local restart_log="${PHASE_SNAPSHOTS_DIR}/worker_restart.log"
+  local ready_marker="${PHASE_SNAPSHOTS_DIR}/worker_restart.ready"
+  echo "[Recovery-Auto] Step 6b: restart worker and wait for READY..."
+  WORKER_LOG="${restart_log}"
+  rm -f "${ready_marker}"
+  "${WORKER_BIN}" >"${WORKER_LOG}" 2>&1 &
+  WORKER_PID="$!"
+  WORKER_RESULT="running_after_recover"
+  WORKER_LOG_READY_MARKER="${ready_marker}"
+  (
+    while true; do
+      if [[ ! -e "${WORKER_LOG}" ]]; then
+        sleep 0.1
+        continue
+      fi
+      if grep -q "State transitioned to READY. System fully operational." "${WORKER_LOG}" 2>/dev/null; then
+        : > "${ready_marker}"
+        exit 0
+      fi
+      sleep 0.1
+    done
+  ) &
+  if ! wait_for_ready; then
+    unset WORKER_LOG_READY_MARKER
+    return 1
+  fi
+  unset WORKER_LOG_READY_MARKER
+  record_phase_snapshot "after_restart_ready"
+  return 0
 }
 
 wait_for_ready() {
@@ -781,6 +921,10 @@ wait_for_ready() {
       echo "[Recovery-Auto] ERROR: worker reported invalid magic during startup." >&2
       tail -n 120 "${WORKER_LOG}" >&2 || true
       return 1
+    fi
+    if [[ -n "${WORKER_LOG_READY_MARKER:-}" && ! -f "${WORKER_LOG_READY_MARKER}" ]]; then
+      sleep 0.1
+      continue
     fi
     if [[ ! -e "${SHM_OBJECT_PATH}" ]]; then
       sleep 0.1
@@ -1393,8 +1537,10 @@ if fault_active_for_stage runtime; then
     exit 1
   fi
 fi
+record_phase_snapshot "before_kill"
 kill_worker_for_phase "${RECOVERY_AUTO_KILL_PHASE}"
 clear_runtime_netem_fault >/dev/null 2>&1 || true
+record_phase_snapshot "after_kill"
 
 dd_barrier_timeout_s="${RECOVERY_AUTO_DD_BARRIER_TIMEOUT_S:-10}"
 if [[ -n "${DD_PID}" ]]; then
@@ -1469,6 +1615,7 @@ if [[ "${recover_call_rc}" -ne 0 ]]; then
   exit 1
 fi
 RECOVER_RESULT="success"
+record_phase_snapshot "after_recover"
 if fault_active_for_stage recover; then
   FAULT_OBSERVED_STAGE='recover'
   FAULT_DETAIL='recover-orphans unexpectedly succeeded under fault mode'
@@ -1524,6 +1671,10 @@ if fault_active_for_stage verify; then
   echo "__FAULT_DETAIL=${FAULT_DETAIL}"
   echo "__FAULT_MATCH_OK=${FAULT_MATCH_OK}"
   echo "[Recovery-Auto] ERROR: verify-stage fault mode expected failure, but object verification succeeded." >&2
+  exit 1
+fi
+if ! restart_worker_and_wait_ready; then
+  echo "[Recovery-Auto] ERROR: worker restart after recover did not reach READY." >&2
   exit 1
 fi
 if [[ "${RECOVERY_AUTO_CLEANUP_S3}" == "1" ]]; then

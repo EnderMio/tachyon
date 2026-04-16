@@ -16,6 +16,7 @@ public:
         bool create_if_missing = true;
         bool writable = true;
         bool resize_if_needed = true;
+        bool quiet_logs = false;
     };
 
 private:
@@ -68,9 +69,14 @@ public:
                 throw std::runtime_error("ftruncate failed");
             }
             is_creator_ = true;
-            std::cout << "[Tachyon] Created new shared memory segment: " << name << " (" << size << " bytes)" << std::endl;
+            if (!options.quiet_logs) {
+                std::cout << "[Tachyon] Created new shared memory segment: " << name << " (" << size
+                          << " bytes)" << std::endl;
+            }
         } else {
-            std::cout << "[Tachyon] Attached to existing shared memory: " << name << std::endl;
+            if (!options.quiet_logs) {
+                std::cout << "[Tachyon] Attached to existing shared memory: " << name << std::endl;
+            }
         }
 
         // 4. 内存映射 (MAP_SHARED 是关键，确保多进程可见)

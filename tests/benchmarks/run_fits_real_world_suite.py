@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import json
 import os
 import pathlib
 import re
@@ -162,6 +163,35 @@ class ResultRow:
     verify_seconds: Optional[float]
     flush_seconds: Optional[float]
     close_seconds: Optional[float]
+    source_write_ops: Optional[int]
+    source_read_ops: Optional[int]
+    transform_write_ops: Optional[int]
+    verify_read_ops: Optional[int]
+    source_write_avg_us: Optional[float]
+    source_write_p50_us: Optional[float]
+    source_write_p95_us: Optional[float]
+    source_write_p99_us: Optional[float]
+    source_read_avg_us: Optional[float]
+    source_read_p50_us: Optional[float]
+    source_read_p95_us: Optional[float]
+    source_read_p99_us: Optional[float]
+    transform_write_avg_us: Optional[float]
+    transform_write_p50_us: Optional[float]
+    transform_write_p95_us: Optional[float]
+    transform_write_p99_us: Optional[float]
+    verify_read_avg_us: Optional[float]
+    verify_read_p50_us: Optional[float]
+    verify_read_p95_us: Optional[float]
+    verify_read_p99_us: Optional[float]
+    write_avg_latency_us: Optional[float]
+    write_p50_latency_us: Optional[float]
+    write_p95_latency_us: Optional[float]
+    write_p99_latency_us: Optional[float]
+    read_avg_latency_us: Optional[float]
+    read_p50_latency_us: Optional[float]
+    read_p95_latency_us: Optional[float]
+    read_p99_latency_us: Optional[float]
+    sync_wait_seconds: Optional[float]
     image_bytes: Optional[int]
     transfer_bytes: Optional[int]
     logical_write_bytes: Optional[int]
@@ -406,6 +436,17 @@ def remove_if_exists(path: str) -> None:
         pass
     except OSError:
         pass
+
+
+def is_tachyon_intercept_path(path: str) -> bool:
+    prefix = os.environ.get("TACHYON_PREFIX", "/tachyon/")
+    return bool(path) and path.startswith(prefix)
+
+
+def ensure_local_parent_dir(path: str) -> None:
+    if not path or is_tachyon_intercept_path(path):
+        return
+    pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
 
 
 def cleanup_case_targets(paths: CasePaths) -> None:
@@ -993,6 +1034,35 @@ def result_columns() -> List[str]:
         "verify_seconds",
         "flush_seconds",
         "close_seconds",
+        "source_write_ops",
+        "source_read_ops",
+        "transform_write_ops",
+        "verify_read_ops",
+        "source_write_avg_us",
+        "source_write_p50_us",
+        "source_write_p95_us",
+        "source_write_p99_us",
+        "source_read_avg_us",
+        "source_read_p50_us",
+        "source_read_p95_us",
+        "source_read_p99_us",
+        "transform_write_avg_us",
+        "transform_write_p50_us",
+        "transform_write_p95_us",
+        "transform_write_p99_us",
+        "verify_read_avg_us",
+        "verify_read_p50_us",
+        "verify_read_p95_us",
+        "verify_read_p99_us",
+        "write_avg_latency_us",
+        "write_p50_latency_us",
+        "write_p95_latency_us",
+        "write_p99_latency_us",
+        "read_avg_latency_us",
+        "read_p50_latency_us",
+        "read_p95_latency_us",
+        "read_p99_latency_us",
+        "sync_wait_seconds",
         "image_bytes",
         "transfer_bytes",
         "logical_write_bytes",
@@ -1057,6 +1127,35 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.verify_seconds is None else f"{row.verify_seconds:.6f}",
         "" if row.flush_seconds is None else f"{row.flush_seconds:.6f}",
         "" if row.close_seconds is None else f"{row.close_seconds:.6f}",
+        "" if row.source_write_ops is None else str(row.source_write_ops),
+        "" if row.source_read_ops is None else str(row.source_read_ops),
+        "" if row.transform_write_ops is None else str(row.transform_write_ops),
+        "" if row.verify_read_ops is None else str(row.verify_read_ops),
+        "" if row.source_write_avg_us is None else f"{row.source_write_avg_us:.3f}",
+        "" if row.source_write_p50_us is None else f"{row.source_write_p50_us:.3f}",
+        "" if row.source_write_p95_us is None else f"{row.source_write_p95_us:.3f}",
+        "" if row.source_write_p99_us is None else f"{row.source_write_p99_us:.3f}",
+        "" if row.source_read_avg_us is None else f"{row.source_read_avg_us:.3f}",
+        "" if row.source_read_p50_us is None else f"{row.source_read_p50_us:.3f}",
+        "" if row.source_read_p95_us is None else f"{row.source_read_p95_us:.3f}",
+        "" if row.source_read_p99_us is None else f"{row.source_read_p99_us:.3f}",
+        "" if row.transform_write_avg_us is None else f"{row.transform_write_avg_us:.3f}",
+        "" if row.transform_write_p50_us is None else f"{row.transform_write_p50_us:.3f}",
+        "" if row.transform_write_p95_us is None else f"{row.transform_write_p95_us:.3f}",
+        "" if row.transform_write_p99_us is None else f"{row.transform_write_p99_us:.3f}",
+        "" if row.verify_read_avg_us is None else f"{row.verify_read_avg_us:.3f}",
+        "" if row.verify_read_p50_us is None else f"{row.verify_read_p50_us:.3f}",
+        "" if row.verify_read_p95_us is None else f"{row.verify_read_p95_us:.3f}",
+        "" if row.verify_read_p99_us is None else f"{row.verify_read_p99_us:.3f}",
+        "" if row.write_avg_latency_us is None else f"{row.write_avg_latency_us:.3f}",
+        "" if row.write_p50_latency_us is None else f"{row.write_p50_latency_us:.3f}",
+        "" if row.write_p95_latency_us is None else f"{row.write_p95_latency_us:.3f}",
+        "" if row.write_p99_latency_us is None else f"{row.write_p99_latency_us:.3f}",
+        "" if row.read_avg_latency_us is None else f"{row.read_avg_latency_us:.3f}",
+        "" if row.read_p50_latency_us is None else f"{row.read_p50_latency_us:.3f}",
+        "" if row.read_p95_latency_us is None else f"{row.read_p95_latency_us:.3f}",
+        "" if row.read_p99_latency_us is None else f"{row.read_p99_latency_us:.3f}",
+        "" if row.sync_wait_seconds is None else f"{row.sync_wait_seconds:.6f}",
         "" if row.image_bytes is None else str(row.image_bytes),
         "" if row.transfer_bytes is None else str(row.transfer_bytes),
         "" if row.logical_write_bytes is None else str(row.logical_write_bytes),
@@ -1310,6 +1409,35 @@ def failed_row(
         verify_seconds=None,
         flush_seconds=None,
         close_seconds=None,
+        source_write_ops=None,
+        source_read_ops=None,
+        transform_write_ops=None,
+        verify_read_ops=None,
+        source_write_avg_us=None,
+        source_write_p50_us=None,
+        source_write_p95_us=None,
+        source_write_p99_us=None,
+        source_read_avg_us=None,
+        source_read_p50_us=None,
+        source_read_p95_us=None,
+        source_read_p99_us=None,
+        transform_write_avg_us=None,
+        transform_write_p50_us=None,
+        transform_write_p95_us=None,
+        transform_write_p99_us=None,
+        verify_read_avg_us=None,
+        verify_read_p50_us=None,
+        verify_read_p95_us=None,
+        verify_read_p99_us=None,
+        write_avg_latency_us=None,
+        write_p50_latency_us=None,
+        write_p95_latency_us=None,
+        write_p99_latency_us=None,
+        read_avg_latency_us=None,
+        read_p50_latency_us=None,
+        read_p95_latency_us=None,
+        read_p99_latency_us=None,
+        sync_wait_seconds=None,
         image_bytes=None,
         transfer_bytes=None,
         logical_write_bytes=None,
@@ -1371,6 +1499,69 @@ def result_row_from_parsed(
     if throughput_mib_per_s is None and transfer_bytes is not None and elapsed_seconds not in (None, 0.0):
         throughput_mib_per_s = (transfer_bytes / float(MIB_BYTES)) / elapsed_seconds
 
+    source_write_avg_us = first_present_float(parsed, "source_write_avg_us")
+    source_write_p50_us = first_present_float(parsed, "source_write_p50_us")
+    source_write_p95_us = first_present_float(parsed, "source_write_p95_us")
+    source_write_p99_us = first_present_float(parsed, "source_write_p99_us")
+    transform_write_avg_us = first_present_float(parsed, "transform_write_avg_us")
+    transform_write_p50_us = first_present_float(parsed, "transform_write_p50_us")
+    transform_write_p95_us = first_present_float(parsed, "transform_write_p95_us")
+    transform_write_p99_us = first_present_float(parsed, "transform_write_p99_us")
+    source_read_avg_us = first_present_float(parsed, "source_read_avg_us")
+    source_read_p50_us = first_present_float(parsed, "source_read_p50_us")
+    source_read_p95_us = first_present_float(parsed, "source_read_p95_us")
+    source_read_p99_us = first_present_float(parsed, "source_read_p99_us")
+    verify_read_avg_us = first_present_float(parsed, "verify_read_avg_us")
+    verify_read_p50_us = first_present_float(parsed, "verify_read_p50_us")
+    verify_read_p95_us = first_present_float(parsed, "verify_read_p95_us")
+    verify_read_p99_us = first_present_float(parsed, "verify_read_p99_us")
+
+    write_latency_candidates = [
+        value for value in (source_write_avg_us, transform_write_avg_us) if value is not None
+    ]
+    read_latency_candidates = [
+        value for value in (source_read_avg_us, verify_read_avg_us) if value is not None
+    ]
+    write_avg_latency_us = (
+        (sum(write_latency_candidates) / len(write_latency_candidates))
+        if write_latency_candidates
+        else None
+    )
+    write_p50_latency_us = max(
+        [value for value in (source_write_p50_us, transform_write_p50_us) if value is not None],
+        default=None,
+    )
+    write_p95_latency_us = max(
+        [value for value in (source_write_p95_us, transform_write_p95_us) if value is not None],
+        default=None,
+    )
+    write_p99_latency_us = max(
+        [value for value in (source_write_p99_us, transform_write_p99_us) if value is not None],
+        default=None,
+    )
+    read_avg_latency_us = (
+        (sum(read_latency_candidates) / len(read_latency_candidates))
+        if read_latency_candidates
+        else None
+    )
+    read_p50_latency_us = max(
+        [value for value in (source_read_p50_us, verify_read_p50_us) if value is not None],
+        default=None,
+    )
+    read_p95_latency_us = max(
+        [value for value in (source_read_p95_us, verify_read_p95_us) if value is not None],
+        default=None,
+    )
+    read_p99_latency_us = max(
+        [value for value in (source_read_p99_us, verify_read_p99_us) if value is not None],
+        default=None,
+    )
+    flush_seconds = first_present_float(parsed, "flush_seconds")
+    close_seconds = first_present_float(parsed, "close_seconds")
+    sync_wait_seconds = None
+    if flush_seconds is not None or close_seconds is not None:
+        sync_wait_seconds = float(flush_seconds or 0.0) + float(close_seconds or 0.0)
+
     return ResultRow(
         timestamp_utc=timestamp,
         backend=backend,
@@ -1387,8 +1578,37 @@ def result_row_from_parsed(
         write_seconds=first_present_float(parsed, "write_seconds", "write_stage_seconds"),
         read_transform_seconds=first_present_float(parsed, "read_transform_seconds", "read_stage_seconds"),
         verify_seconds=first_present_float(parsed, "verify_seconds"),
-        flush_seconds=first_present_float(parsed, "flush_seconds"),
-        close_seconds=first_present_float(parsed, "close_seconds"),
+        flush_seconds=flush_seconds,
+        close_seconds=close_seconds,
+        source_write_ops=first_present_int(parsed, "source_write_ops"),
+        source_read_ops=first_present_int(parsed, "source_read_ops"),
+        transform_write_ops=first_present_int(parsed, "transform_write_ops"),
+        verify_read_ops=first_present_int(parsed, "verify_read_ops"),
+        source_write_avg_us=source_write_avg_us,
+        source_write_p50_us=source_write_p50_us,
+        source_write_p95_us=source_write_p95_us,
+        source_write_p99_us=source_write_p99_us,
+        source_read_avg_us=source_read_avg_us,
+        source_read_p50_us=source_read_p50_us,
+        source_read_p95_us=source_read_p95_us,
+        source_read_p99_us=source_read_p99_us,
+        transform_write_avg_us=transform_write_avg_us,
+        transform_write_p50_us=transform_write_p50_us,
+        transform_write_p95_us=transform_write_p95_us,
+        transform_write_p99_us=transform_write_p99_us,
+        verify_read_avg_us=verify_read_avg_us,
+        verify_read_p50_us=verify_read_p50_us,
+        verify_read_p95_us=verify_read_p95_us,
+        verify_read_p99_us=verify_read_p99_us,
+        write_avg_latency_us=write_avg_latency_us,
+        write_p50_latency_us=write_p50_latency_us,
+        write_p95_latency_us=write_p95_latency_us,
+        write_p99_latency_us=write_p99_latency_us,
+        read_avg_latency_us=read_avg_latency_us,
+        read_p50_latency_us=read_p50_latency_us,
+        read_p95_latency_us=read_p95_latency_us,
+        read_p99_latency_us=read_p99_latency_us,
+        sync_wait_seconds=sync_wait_seconds,
         image_bytes=image_bytes,
         transfer_bytes=transfer_bytes,
         logical_write_bytes=logical_write_bytes,
@@ -1529,6 +1749,9 @@ def run_single(
 ) -> ResultRow:
     timestamp = utc_iso()
     paths = case_paths(backend, workload, run_id, target_root)
+    ensure_local_parent_dir(paths.baseline_source_path)
+    ensure_local_parent_dir(paths.target_source_path)
+    ensure_local_parent_dir(paths.target_transformed_path)
     remove_if_exists(paths.baseline_source_path)
     remove_if_exists(paths.target_source_path)
     remove_if_exists(paths.transformed_path)
@@ -1775,6 +1998,35 @@ def build_dry_run_rows(
                 verify_seconds=None,
                 flush_seconds=None,
                 close_seconds=None,
+                source_write_ops=None,
+                source_read_ops=None,
+                transform_write_ops=None,
+                verify_read_ops=None,
+                source_write_avg_us=None,
+                source_write_p50_us=None,
+                source_write_p95_us=None,
+                source_write_p99_us=None,
+                source_read_avg_us=None,
+                source_read_p50_us=None,
+                source_read_p95_us=None,
+                source_read_p99_us=None,
+                transform_write_avg_us=None,
+                transform_write_p50_us=None,
+                transform_write_p95_us=None,
+                transform_write_p99_us=None,
+                verify_read_avg_us=None,
+                verify_read_p50_us=None,
+                verify_read_p95_us=None,
+                verify_read_p99_us=None,
+                write_avg_latency_us=None,
+                write_p50_latency_us=None,
+                write_p95_latency_us=None,
+                write_p99_latency_us=None,
+                read_avg_latency_us=None,
+                read_p50_latency_us=None,
+                read_p95_latency_us=None,
+                read_p99_latency_us=None,
+                sync_wait_seconds=None,
                 image_bytes=None,
                 transfer_bytes=None,
                 logical_write_bytes=None,
@@ -2106,6 +2358,15 @@ def main() -> int:
                 "verify_seconds",
                 "flush_seconds",
                 "close_seconds",
+                "write_avg_latency_us",
+                "write_p50_latency_us",
+                "write_p95_latency_us",
+                "write_p99_latency_us",
+                "read_avg_latency_us",
+                "read_p50_latency_us",
+                "read_p95_latency_us",
+                "read_p99_latency_us",
+                "sync_wait_seconds",
             ),
         )
         write_json(artifacts.aggregate_summary_path, aggregate_summary)

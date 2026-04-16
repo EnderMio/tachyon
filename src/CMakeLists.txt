@@ -62,6 +62,7 @@ add_executable(
     worker/page_cache_state.cpp
     worker/page_stream.cpp
     worker/pressure_rescue.cpp
+    worker/shm_only_sync_event.cpp
     worker/s3_worker.cpp
     worker/active_mpu_policy.cpp
     worker/immutable_extent_catalog.cpp

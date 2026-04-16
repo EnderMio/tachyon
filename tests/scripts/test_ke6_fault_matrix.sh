@@ -101,7 +101,7 @@ echo "__MATRIX_DECISION_FILE=${MATRIX_DECISION_FILE}"
 echo "__MATRIX_RESULT_TSV=${MATRIX_RESULT_TSV}"
 echo "__MATRIX_RESULT_JSON=${MATRIX_RESULT_JSON}"
 
-printf 'scenario\tkill_phase_requested\tkill_phase_triggered\tkill_phase_gate_ok\tfault_class\tfault_stage\tfault_observed_stage\tinjector_result\tinjector_reason\tinjector_rc\ttest_rc\tfault_match_ok\trecover_result\tfinal_result\tscenario_result\tdecision_file\tfault_status_file\n' > "${MATRIX_RESULT_TSV}"
+printf 'scenario\tkill_phase_requested\tkill_phase_triggered\tkill_phase_gate_ok\tfault_class\tfault_stage\tfault_observed_stage\tinjector_result\tinjector_reason\tinjector_rc\ttest_rc\tfault_match_ok\trecover_result\tfinal_result\tscenario_result\tphase_snapshots_dir\tsession_id_before\tsession_id_after_kill\tsession_id_after_recover\tsession_id_after_restart_ready\tdecision_file\tfault_status_file\n' > "${MATRIX_RESULT_TSV}"
 
 pass_count=0
 fail_count=0
@@ -134,6 +134,7 @@ for scenario in "${SCENARIOS[@]}"; do
     SCENARIO_FAULT_MODE="${scenario_fault_mode}" \
     SCENARIO_KILL_PHASE="${scenario_kill_phase}" \
     RECOVERY_AUTO_RUN_ID="ke6_${MATRIX_RUN_ID}_${scenario}" \
+    RECOVERY_AUTO_LOG_ROOT="${scenario_dir}" \
     RECOVERY_AUTO_DD_COUNT_MB="${DD_COUNT_MB}" \
     RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS=1 \
     RECOVERY_AUTO_LOCAL_ARTIFACT_CLEANUP=0 \
@@ -160,6 +161,11 @@ for scenario in "${SCENARIOS[@]}"; do
   fault_match_ok="0"
   recover_result="unknown"
   final_result="UNKNOWN"
+  phase_snapshots_dir="MISSING"
+  session_id_before="NA"
+  session_id_after_kill="NA"
+  session_id_after_recover="NA"
+  session_id_after_restart_ready="NA"
 
   if [[ -f "${fault_status_file}" ]]; then
     fault_status_file_ref="${fault_status_file}"
@@ -194,6 +200,11 @@ for scenario in "${SCENARIOS[@]}"; do
     fault_match_ok="$(read_key "${decision_file}" 'FAULT_MATCH_OK' '0')"
     recover_result="$(read_key "${decision_file}" 'RECOVER_RESULT' 'unknown')"
     final_result="$(read_key "${decision_file}" 'FINAL_RESULT' 'UNKNOWN')"
+    phase_snapshots_dir="$(read_key "${decision_file}" 'PHASE_SNAPSHOTS_DIR' 'MISSING')"
+    session_id_before="$(read_key "${decision_file}" 'SESSION_ID_BEFORE' 'NA')"
+    session_id_after_kill="$(read_key "${decision_file}" 'SESSION_ID_AFTER_KILL' 'NA')"
+    session_id_after_recover="$(read_key "${decision_file}" 'SESSION_ID_AFTER_RECOVER' 'NA')"
+    session_id_after_restart_ready="$(read_key "${decision_file}" 'SESSION_ID_AFTER_RESTART_READY' 'NA')"
   fi
 
   if [[ "${final_result}" == 'UNKNOWN' && "${test_rc}" -eq 77 ]]; then
@@ -215,11 +226,13 @@ for scenario in "${SCENARIOS[@]}"; do
     ((fail_count += 1))
   fi
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${scenario}" "${kill_phase_requested}" "${kill_phase_triggered}" "${kill_phase_gate_ok}" \
     "${fault_class}" "${fault_stage}" "${fault_observed_stage}" "${injector_result}" \
     "${injector_reason}" "${injector_rc}" "${test_rc}" "${fault_match_ok}" "${recover_result}" \
-    "${final_result}" "${scenario_result}" "${decision_file_ref}" "${fault_status_file_ref}" >> "${MATRIX_RESULT_TSV}"
+    "${final_result}" "${scenario_result}" "${phase_snapshots_dir}" "${session_id_before}" \
+    "${session_id_after_kill}" "${session_id_after_recover}" "${session_id_after_restart_ready}" \
+    "${decision_file_ref}" "${fault_status_file_ref}" >> "${MATRIX_RESULT_TSV}"
 
   json_row=$(cat <<EOF_JSON
     {
@@ -243,6 +256,11 @@ for scenario in "${SCENARIOS[@]}"; do
       "recover_result": "$(json_escape "${recover_result}")",
       "final_result": "$(json_escape "${final_result}")",
       "scenario_result": "$(json_escape "${scenario_result}")",
+      "phase_snapshots_dir": "$(json_escape "${phase_snapshots_dir}")",
+      "session_id_before": "$(json_escape "${session_id_before}")",
+      "session_id_after_kill": "$(json_escape "${session_id_after_kill}")",
+      "session_id_after_recover": "$(json_escape "${session_id_after_recover}")",
+      "session_id_after_restart_ready": "$(json_escape "${session_id_after_restart_ready}")",
       "decision_file": "$(json_escape "${decision_file_ref}")",
       "fault_status_file": "$(json_escape "${fault_status_file_ref}")"
     }

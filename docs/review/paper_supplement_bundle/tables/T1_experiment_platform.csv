@@ -1,0 +1,13 @@
+字段,当前值,来源
+CPU 型号/核数,12th Gen Intel(R) Core(TM) i9-12900H; 20 logical CPUs; 14 cores/socket; 1 socket(s),lscpu
+内存,"31Gi RAM, 8.0Gi swap",free -h
+磁盘/文件系统,"/dev/nvme0n1p6, ext4, total=83G, avail=41G, mount=/home",df -Th /home
+对象存储后端类型/版本,localstack_s3; endpoint=${S3_ENDPOINT:-http://127.0.0.1:4566}; bucket=${S3_BUCKET:-tachyon-data},tachyon.env
+网络环境,单机 loopback，本地 S3 兼容服务,tachyon.env
+Linux 版本,Linux ender-xubuntu 6.17.0-14-generic #14-Ubuntu SMP PREEMPT_DYNAMIC Fri Jan  9 17:01:16 UTC 2026 x86_64 GNU/Linux,uname -a
+编译器/运行时版本,g++ (Ubuntu 15.2.0-4ubuntu4) 15.2.0; CMake 3.31.6,g++ --version; cmake --version
+页大小,$((4 * 1024 * 1024))      # 4MB,tachyon.env
+页池容量,$((1024 * 1024 * 1024))   # 1GB,tachyon.env
+对象分段大小,8388608 (8 MiB),worker logs
+后台并发度,10,worker runtime config
+背压阈值,"high=216 pages, low=178 pages",worker runtime config

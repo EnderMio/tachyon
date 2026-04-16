@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -49,6 +51,26 @@ struct BenchResult {
     double flush_seconds = 0.0;
     double close_seconds = 0.0;
     double total_seconds = 0.0;
+    uint64_t source_write_ops = 0;
+    uint64_t source_read_ops = 0;
+    uint64_t transform_write_ops = 0;
+    uint64_t verify_read_ops = 0;
+    double source_write_avg_us = 0.0;
+    double source_write_p50_us = 0.0;
+    double source_write_p95_us = 0.0;
+    double source_write_p99_us = 0.0;
+    double source_read_avg_us = 0.0;
+    double source_read_p50_us = 0.0;
+    double source_read_p95_us = 0.0;
+    double source_read_p99_us = 0.0;
+    double transform_write_avg_us = 0.0;
+    double transform_write_p50_us = 0.0;
+    double transform_write_p95_us = 0.0;
+    double transform_write_p99_us = 0.0;
+    double verify_read_avg_us = 0.0;
+    double verify_read_p50_us = 0.0;
+    double verify_read_p95_us = 0.0;
+    double verify_read_p99_us = 0.0;
     uint64_t checksum = 0;
     uint64_t verify_checksum = 0;
     uint64_t flush_count = 0;
@@ -122,7 +144,8 @@ public:
              long row = -1,
              long count = -1,
              const char* stage = nullptr,
-             int ok = -1) {
+             int ok = -1,
+             double duration_us = -1.0) {
         if (!enabled()) {
             return true;
         }
@@ -147,6 +170,9 @@ public:
         }
         if (ok >= 0) {
             stream_ << ",\"ok\":" << ok;
+        }
+        if (duration_us >= 0.0) {
+            stream_ << ",\"duration_us\":" << std::fixed << std::setprecision(3) << duration_us;
         }
         stream_ << "}\n";
         return stream_.good();
@@ -186,6 +212,56 @@ bool parse_long(const std::string& raw, long* out_value) {
     }
     *out_value = static_cast<long>(parsed);
     return true;
+}
+
+double duration_us_since(const Clock::time_point& start) {
+    return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+}
+
+double percentile_us(std::vector<double> values, double percentile) {
+    if (values.empty()) {
+        return 0.0;
+    }
+    if (values.size() == 1) {
+        return values.front();
+    }
+    std::sort(values.begin(), values.end());
+    const double bounded_percentile = std::min(100.0, std::max(0.0, percentile));
+    const double rank = (bounded_percentile / 100.0) * static_cast<double>(values.size() - 1);
+    const size_t lower_index = static_cast<size_t>(std::floor(rank));
+    const size_t upper_index = static_cast<size_t>(std::ceil(rank));
+    const double lower_value = values[lower_index];
+    const double upper_value = values[upper_index];
+    if (lower_index == upper_index) {
+        return lower_value;
+    }
+    const double blend = rank - static_cast<double>(lower_index);
+    return lower_value + ((upper_value - lower_value) * blend);
+}
+
+void assign_latency_stats(const std::vector<double>& samples,
+                          uint64_t* out_count,
+                          double* out_avg_us,
+                          double* out_p50_us,
+                          double* out_p95_us,
+                          double* out_p99_us) {
+    if (out_count != nullptr) {
+        *out_count = static_cast<uint64_t>(samples.size());
+    }
+    const double avg_us =
+        samples.empty() ? 0.0 : (std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size());
+    if (out_avg_us != nullptr) {
+        *out_avg_us = avg_us;
+    }
+    if (out_p50_us != nullptr) {
+        *out_p50_us = percentile_us(samples, 50.0);
+    }
+    if (out_p95_us != nullptr) {
+        *out_p95_us = percentile_us(samples, 95.0);
+    }
+    if (out_p99_us != nullptr) {
+        *out_p99_us = percentile_us(samples, 99.0);
+    }
 }
 
 int32_t source_pixel(long x, long y) {
@@ -321,12 +397,15 @@ bool maybe_flush(fitsfile* file_ptr,
     int status = 0;
     const auto flush_start = Clock::now();
     fits_flush_file(file_ptr, &status);
-    out_result->flush_seconds += std::chrono::duration<double>(Clock::now() - flush_start).count();
+    const double flush_duration_us = duration_us_since(flush_start);
+    out_result->flush_seconds += flush_duration_us / 1000000.0;
     out_result->flush_count += 1;
     if (!report_fits_error("fits_flush_file", status)) {
         return false;
     }
-    return event_logger == nullptr || event_logger->log("flush", label, path, target, completed_rows, flush_interval_rows);
+    return event_logger == nullptr ||
+           event_logger->log(
+               "flush", label, path, target, completed_rows, flush_interval_rows, nullptr, -1, flush_duration_us);
 }
 
 bool close_with_timing(fitsfile* file_ptr,
@@ -342,11 +421,13 @@ bool close_with_timing(fitsfile* file_ptr,
     int status = 0;
     const auto close_start = Clock::now();
     fits_close_file(file_ptr, &status);
-    out_result->close_seconds += std::chrono::duration<double>(Clock::now() - close_start).count();
+    const double close_duration_us = duration_us_since(close_start);
+    out_result->close_seconds += close_duration_us / 1000000.0;
     if (!report_fits_error(stage, status)) {
         return false;
     }
-    return event_logger == nullptr || event_logger->log("close", label, path, target, -1, -1, stage);
+    return event_logger == nullptr ||
+           event_logger->log("close", label, path, target, -1, -1, stage, -1, close_duration_us);
 }
 
 bool verify_transformed_output(const SingleCaseOptions& options, BenchResult* out_result, EventLogger* event_logger = nullptr) {
@@ -378,10 +459,14 @@ bool verify_transformed_output(const SingleCaseOptions& options, BenchResult* ou
     int anynul = 0;
     uint64_t checksum = 0;
     bool data_ok = true;
+    std::vector<double> verify_read_latencies_us;
+    verify_read_latencies_us.reserve(static_cast<size_t>(options.height));
     const auto verify_start = Clock::now();
     for (long y = 0; y < options.height; ++y) {
         long fpixel[2] = {1, y + 1};
+        const auto row_read_start = Clock::now();
         fits_read_pix(transformed, TINT, fpixel, options.width, nullptr, row.data(), &anynul, &status);
+        verify_read_latencies_us.push_back(duration_us_since(row_read_start));
         if (!report_fits_error("fits_read_pix(transform-verify)", status)) {
             close_with_timing(transformed, "fits_close_file(transform-verify)", out_result, event_logger,
                               options.label, options.transformed_path, "transform");
@@ -397,6 +482,13 @@ bool verify_transformed_output(const SingleCaseOptions& options, BenchResult* ou
         }
     }
     out_result->verify_seconds = std::chrono::duration<double>(Clock::now() - verify_start).count();
+    assign_latency_stats(
+        verify_read_latencies_us,
+        &out_result->verify_read_ops,
+        &out_result->verify_read_avg_us,
+        &out_result->verify_read_p50_us,
+        &out_result->verify_read_p95_us,
+        &out_result->verify_read_p99_us);
     out_result->verify_checksum = checksum;
     out_result->data_ok = data_ok && (checksum == out_result->checksum);
     if (!close_with_timing(transformed, "fits_close_file(transform-verify)", out_result, event_logger,
@@ -435,6 +527,12 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, 
     fitsfile* transformed_writer = nullptr;
     int status = 0;
     std::vector<int32_t> row(static_cast<size_t>(options.width), 0);
+    std::vector<double> source_write_latencies_us;
+    std::vector<double> source_read_latencies_us;
+    std::vector<double> transform_write_latencies_us;
+    source_write_latencies_us.reserve(static_cast<size_t>(options.height));
+    source_read_latencies_us.reserve(static_cast<size_t>(options.height));
+    transform_write_latencies_us.reserve(static_cast<size_t>(options.height));
 
     const auto total_start = Clock::now();
     const auto write_start = total_start;
@@ -465,14 +563,19 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, 
             row[static_cast<size_t>(x)] = source_pixel(x, y);
         }
         long fpixel[2] = {1, y + 1};
+        const auto row_write_start = Clock::now();
         fits_write_pix(source_writer, TINT, fpixel, options.width, row.data(), &status);
+        const double row_write_us = duration_us_since(row_write_start);
+        source_write_latencies_us.push_back(row_write_us);
         if (!report_fits_error("fits_write_pix(source)", status)) {
             close_with_timing(source_writer, "fits_close_file(source-abort)", out_result, event_logger,
                               options.label, options.source_path, "source");
             return false;
         }
         if (event_logger != nullptr &&
-            !event_logger->log("write_row", options.label, options.source_path, "source", y + 1, options.width)) {
+            !event_logger->log(
+                "write_row", options.label, options.source_path, "source", y + 1, options.width, nullptr, -1,
+                row_write_us)) {
             close_with_timing(source_writer, "fits_close_file(source-abort)", out_result, event_logger,
                               options.label, options.source_path, "source");
             return false;
@@ -484,6 +587,13 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, 
             return false;
         }
     }
+    assign_latency_stats(
+        source_write_latencies_us,
+        &out_result->source_write_ops,
+        &out_result->source_write_avg_us,
+        &out_result->source_write_p50_us,
+        &out_result->source_write_p95_us,
+        &out_result->source_write_p99_us);
 
     if (!close_with_timing(source_writer, "fits_close_file(source)", out_result, event_logger,
                            options.label, options.source_path, "source")) {
@@ -537,7 +647,10 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, 
     uint64_t checksum = 0;
     for (long y = 0; y < options.height; ++y) {
         long fpixel[2] = {1, y + 1};
+        const auto row_read_start = Clock::now();
         fits_read_pix(source_reader, TINT, fpixel, options.width, nullptr, row.data(), &anynul, &status);
+        const double row_read_us = duration_us_since(row_read_start);
+        source_read_latencies_us.push_back(row_read_us);
         if (!report_fits_error("fits_read_pix(source)", status)) {
             close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
                               options.label, options.source_path, "source");
@@ -553,7 +666,10 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, 
             checksum += static_cast<uint64_t>(static_cast<uint32_t>(transformed));
         }
         if (!options.skip_transform_write) {
+            const auto transform_write_start = Clock::now();
             fits_write_pix(transformed_writer, TINT, fpixel, options.width, row.data(), &status);
+            const double transform_write_us = duration_us_since(transform_write_start);
+            transform_write_latencies_us.push_back(transform_write_us);
             if (!report_fits_error("fits_write_pix(transform)", status)) {
                 close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
                                   options.label, options.source_path, "source");
@@ -563,7 +679,7 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, 
             }
             if (event_logger != nullptr &&
                 !event_logger->log("write_row", options.label, options.transformed_path, "transform", y + 1,
-                                   options.width)) {
+                                   options.width, nullptr, -1, transform_write_us)) {
                 close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
                                   options.label, options.source_path, "source");
                 close_with_timing(transformed_writer, "fits_close_file(transform-abort)", out_result, event_logger,
@@ -582,6 +698,20 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, 
     }
     out_result->checksum = checksum;
     out_result->read_transform_seconds = std::chrono::duration<double>(Clock::now() - read_transform_start).count();
+    assign_latency_stats(
+        source_read_latencies_us,
+        &out_result->source_read_ops,
+        &out_result->source_read_avg_us,
+        &out_result->source_read_p50_us,
+        &out_result->source_read_p95_us,
+        &out_result->source_read_p99_us);
+    assign_latency_stats(
+        transform_write_latencies_us,
+        &out_result->transform_write_ops,
+        &out_result->transform_write_avg_us,
+        &out_result->transform_write_p50_us,
+        &out_result->transform_write_p95_us,
+        &out_result->transform_write_p99_us);
 
     if (!close_with_timing(source_reader, "fits_close_file(source-read)", out_result, event_logger,
                            options.label, options.source_path, "source")) {
@@ -631,6 +761,26 @@ void print_result_line(const SingleCaseOptions& options, const BenchResult& resu
         << " verify_seconds=" << result.verify_seconds
         << " flush_seconds=" << result.flush_seconds
         << " close_seconds=" << result.close_seconds
+        << " source_write_ops=" << result.source_write_ops
+        << " source_read_ops=" << result.source_read_ops
+        << " transform_write_ops=" << result.transform_write_ops
+        << " verify_read_ops=" << result.verify_read_ops
+        << " source_write_avg_us=" << result.source_write_avg_us
+        << " source_write_p50_us=" << result.source_write_p50_us
+        << " source_write_p95_us=" << result.source_write_p95_us
+        << " source_write_p99_us=" << result.source_write_p99_us
+        << " source_read_avg_us=" << result.source_read_avg_us
+        << " source_read_p50_us=" << result.source_read_p50_us
+        << " source_read_p95_us=" << result.source_read_p95_us
+        << " source_read_p99_us=" << result.source_read_p99_us
+        << " transform_write_avg_us=" << result.transform_write_avg_us
+        << " transform_write_p50_us=" << result.transform_write_p50_us
+        << " transform_write_p95_us=" << result.transform_write_p95_us
+        << " transform_write_p99_us=" << result.transform_write_p99_us
+        << " verify_read_avg_us=" << result.verify_read_avg_us
+        << " verify_read_p50_us=" << result.verify_read_p50_us
+        << " verify_read_p95_us=" << result.verify_read_p95_us
+        << " verify_read_p99_us=" << result.verify_read_p99_us
         << " total_seconds=" << result.total_seconds
         << " elapsed_seconds=" << result.total_seconds
         << " checksum=" << result.checksum

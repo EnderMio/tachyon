@@ -1,0 +1,8 @@
+负载,入口,文件规模,文件数量,读写比例,请求粒度,并发度,同步频率,重复次数,说明
+顺序大文件读写,run_thesis_final_suite.py:sequential,512 MiB,1,写满后顺序读回,64 KiB,1,无周期 fsync,3,thesis 主结果
+随机 64 KiB 写,run_thesis_final_suite.py:random64k,512 MiB,1,随机写后读回,64 KiB,1,无周期 fsync,3,thesis 主结果
+混合 I/O,run_thesis_final_suite.py:mixed,512 MiB,1,25% 读 / 75% 写,64 KiB,1,无周期 fsync,3,thesis 主结果
+CFITSIO trace replay,run_thesis_final_suite.py:w3_cfitsio_trace,trace 驱动,1,按 trace 重放,trace 粒度,1,trace 驱动,3,thesis 主结果
+CFITSIO create,run_cfitsio_suite.py:create,64 MiB,1,以写为主,64 KiB,1,close-only,1 x 3 measured samples,W4
+CFITSIO update,run_cfitsio_suite.py:update,64 MiB,1,1024 次 4 KiB 覆盖写,4 KiB,1,close-only,1 x 3 measured samples,W4
+FITS 真实流水线,run_fits_real_world_suite.py:pipeline_transform,512 MiB image,2,读源图并写转换图,按行，约 64 KiB,1,flush_interval_rows=0,3,real-world 主结果

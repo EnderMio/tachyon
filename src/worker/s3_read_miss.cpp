@@ -19,6 +19,7 @@
 #include "worker/manifest_publication_runtime.hpp"
 #include "worker/pressure_authority.hpp"
 #include "worker/shared_memory_owner.hpp"
+#include "worker/shm_only_sync_event.hpp"
 
 bool plan_read_miss_from_visible_manifest(uint32_t meta_offset,
                                           uint64_t logical_offset,
@@ -677,21 +678,14 @@ void run_shm_only_event_loop(SharedMemoryManager& shm,
 
         const ManifestEventType type = evt.type.load(std::memory_order_relaxed);
         record_bench_q3_event(type);
-        if (type == ManifestEventType::BARRIER_BOOKKEEPING) {
-            const uint32_t meta_offset = evt.payload_offset;
-            const uint32_t req_seq = evt.meta_offset;
-            FileMeta* meta = meta_from_offset(shm, sb, meta_offset);
-            if (!meta || !meta->is_valid) {
-                std::cerr << "[Worker][shm_only] Warning: FSYNC received invalid meta offset: "
-                          << meta_offset << std::endl;
-                if (meta && acknowledge_sync_request_fn) {
-                    acknowledge_sync_request_fn(meta, req_seq, ENOENT);
-                }
-                continue;
-            }
-            if (acknowledge_sync_request_fn) {
-                acknowledge_sync_request_fn(meta, req_seq, 0);
-            }
+        if (handle_shm_only_sync_event(
+                shm,
+                sb,
+                type,
+                evt.payload_offset,
+                evt.meta_offset,
+                acknowledge_sync_request_fn)) {
+            continue;
         } else if (type == ManifestEventType::PUBLISH_RESULT) {
             continue;
         } else if (type == ManifestEventType::PUBLISH_INTENT) {

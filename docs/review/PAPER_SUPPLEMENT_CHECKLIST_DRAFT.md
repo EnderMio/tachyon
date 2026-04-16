@@ -1,0 +1,434 @@
+# 论文补件对照稿
+
+更新时间: 2026-04-16  
+对应清单: `~/论文补件清单.md`
+
+## 0. 当前结论
+
+按当前仓库快照，补件状态已经从“明显缺口很多”推进到“主包已形成，但仍未完全 Pass”。
+
+当前已经真实落盘的主包目录:
+
+- [paper_supplement_bundle/README.md](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/README.md)
+- [T1_experiment_platform.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T1_experiment_platform.csv)
+- [T2_workload_definition.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T2_workload_definition.csv)
+- [T3_main_results.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T3_main_results.csv)
+- [T3_main_results_wide.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T3_main_results_wide.csv)
+- [T4_recovery_phase_matrix.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T4_recovery_phase_matrix.csv)
+- [T4_ke6_fault_matrix.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T4_ke6_fault_matrix.csv)
+- [T6_claim_evidence_mapping.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T6_claim_evidence_mapping.csv)
+- [D2_summary_statistics.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/D2_summary_statistics.csv)
+- [F5_stage_length_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/F5_stage_length_summary.csv)
+- [D4_recovery_contract_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/D4_recovery_contract_summary.csv)
+
+按清单逐项判断:
+
+| 条目 | 当前状态 | 结论 |
+| --- | --- | --- |
+| T1 | 已完成 | 已有主表，字段齐。 |
+| T2 | 已完成 | 已有主表，字段齐。 |
+| T3 | 已完成 | thesis、real-world、W4 三组真实 run 已整理成长表与宽表。 |
+| T4 | 部分完成 | 有 recovery phase 表和 KE6 全矩阵实测表，但 KE6 全矩阵里 2 个 scenario 未绿。 |
+| T5 | 未完成 | 三条论文口径消融仍未实现。 |
+| T6 | 部分完成 | 已形成对照表；“收益边界”目前只被 working-set 和 LT2 阶段长度两条轴部分支撑。 |
+| F1 | 已完成 | 已导出独立图源。 |
+| F2 | 已完成 | 已导出独立图源。 |
+| F3 | 已完成 | 已导出独立图源。 |
+| F4 | 已完成 | 已生成 4 张主结果图。 |
+| F5 | 部分完成 | 已有 working-set 轴和 LT2 阶段长度轴；同步频率与后端波动仍缺。 |
+| D1 | 已完成 | 已有原始数据索引。 |
+| D2 | 已完成 | 已有汇总统计表。 |
+| D3 | 已完成 | 已有运行时状态索引。 |
+| D4 | 已完成 | 已有恢复证据摘要表和 phase snapshots。 |
+
+因此，当前还不能按清单总验收判为 `Pass`，原因只有两类:
+
+- `T5` 仍未完成。
+- `F5` 只完成了两条真实轴，且 `T4` 的 KE6 全矩阵仍有两项未绿。
+
+## 1. T1 实验平台与参数总表
+
+已完成。主表位置:
+
+- [T1_experiment_platform.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T1_experiment_platform.csv)
+
+该表已覆盖清单要求字段:
+
+- CPU 型号/核数
+- 内存
+- 磁盘/文件系统
+- 对象存储后端类型/版本
+- 网络环境
+- Linux 版本
+- 编译器/运行时版本
+- 页大小
+- 页池容量
+- 对象分段大小
+- 后台并发度
+- 背压阈值
+
+真实来源:
+
+- [tachyon.env](/home/ender/Workspace/Tachyon/tachyon.env)
+- `lscpu`
+- `free -h`
+- `df -Th /home`
+- worker 日志中的 runtime knobs
+
+## 2. T2 工作负载定义表
+
+已完成。主表位置:
+
+- [T2_workload_definition.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T2_workload_definition.csv)
+
+该表已经包含:
+
+- 顺序大文件读写
+- 小文件/随机写近似
+- 混合 I/O
+- CFITSIO 真实负载
+
+每行字段包括:
+
+- 文件规模
+- 文件数量
+- 读写比例
+- 请求粒度
+- 并发度
+- 同步频率
+- 重复次数
+
+## 3. T3 主结果总表
+
+已完成。主表位置:
+
+- [T3_main_results.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T3_main_results.csv)
+- [T3_main_results_wide.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T3_main_results_wide.csv)
+
+本表的真实来源不是推导，而是三组真实 run:
+
+- thesis:
+  - [paper_t3_thesis_r4_20260416/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t3_thesis_r4_20260416/decision.out)
+  - `THESIS_SUITE_STATUS=SUCCESS`
+  - `THESIS_SUITE_REPEAT=3`
+- real-world:
+  - [paper_t3_realworld_r4_20260416_homefs/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t3_realworld_r4_20260416_homefs/decision.out)
+  - `FITS_REAL_WORLD_SUITE_STATUS=SUCCESS`
+  - `FITS_REAL_WORLD_SUITE_REPEAT=3`
+- W4:
+  - [paper_t3_w4_r1_20260416/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/v2_protocol/paper_t3_w4_r1_20260416/decision.out)
+  - `V2_PROTOCOL_STATUS=SUCCESS`
+  - `V2_PROTOCOL_REPEAT=3`
+
+当前主表已给出:
+
+- 总完成时间
+- 阶段吞吐
+- 平均延迟
+- p95 延迟
+- p99 延迟
+- 同步等待时间
+
+其中:
+
+- 长表 [T3_main_results.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T3_main_results.csv) 保留逐 workload/backend 行。
+- 宽表 [T3_main_results_wide.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T3_main_results_wide.csv) 对应清单里“行=workload，列=POSIX/RAMFS/网关”的交付口径。
+
+补充说明:
+
+- thesis 原生 runner 没有直接输出 `write_avg_latency_us/read_avg_latency_us` 字段，所以主包在汇总时基于 `write_seconds/write_ops` 与 `read_seconds/read_ops` 做了派生。
+- W4 原生 runner 也没有直接输出 `sync_wait_seconds`，主包用 `flush_seconds + close_seconds` 做了派生。
+- 这些派生都已写进主包脚本 [build_paper_supplement_bundle.py](/home/ender/Workspace/Tachyon/tests/benchmarks/build_paper_supplement_bundle.py)，不是手工填表。
+
+## 4. T4 故障注入结果矩阵（实测）
+
+当前状态是“部分完成，不可写成全绿”。
+
+已经真实存在的两层表:
+
+- 恢复 phase 表:
+  - [T4_recovery_phase_matrix.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T4_recovery_phase_matrix.csv)
+- KE6 矩阵表:
+  - [T4_ke6_fault_matrix.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T4_ke6_fault_matrix.csv)
+
+恢复 phase 表来源:
+
+- [paper_t4_smoke_20260416_e/result.json](/home/ender/Workspace/Tachyon/.tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e/result.json)
+- [paper_t4_smoke_20260416_e/decision.out](/home/ender/Workspace/Tachyon/.tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e/decision.out)
+- [before_kill.json](/home/ender/Workspace/Tachyon/.tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e/phase_snapshots/before_kill.json)
+- [after_kill.json](/home/ender/Workspace/Tachyon/.tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e/phase_snapshots/after_kill.json)
+- [after_recover.json](/home/ender/Workspace/Tachyon/.tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e/phase_snapshots/after_recover.json)
+- [after_restart_ready.json](/home/ender/Workspace/Tachyon/.tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e/phase_snapshots/after_restart_ready.json)
+
+这张表已经明确给出:
+
+- 故障时系统状态
+- `sync_request_seq/sync_ack_seq`
+- `session_id`
+- 页残留 / dirty_orphan
+- `write_epoch/committed_epoch`
+- 恢复前后文件一致性
+
+KE6 全矩阵实测来源:
+
+- [paper_t4_ke6_full_20260416/result.tsv](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416/result.tsv)
+- [paper_t4_ke6_full_20260416/result.json](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416/result.json)
+- [paper_t4_ke6_full_20260416/decision.out](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416/decision.out)
+
+矩阵当前结果:
+
+- 8 个 scenario 中:
+  - 6 个 `PASS`
+  - 2 个 `FAIL`
+
+未绿的两项:
+
+1. `runtime_netem_blackhole`
+   - [decision.out](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416/runtime_netem_blackhole/ke6_paper_t4_ke6_full_20260416_runtime_netem_blackhole/decision.out)
+   - 失败原因不是恢复逻辑本身，而是 `FAULT_DETAIL=runtime_netem_apply_failed:qdisc_replace:lo`
+   - 这表示运行时网络故障注入在当前机器上没有真正施加成功，属于环境/注入面问题。
+
+2. `permission_denied`
+   - [decision.out](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416/permission_denied/ke6_paper_t4_ke6_full_20260416_permission_denied/decision.out)
+   - 当前记录是 `recover-orphans unexpectedly succeeded under fault mode`
+   - 这表示当前 LocalStack/认证口径下，“坏凭证”并没有让 recover 失败，属于后端语义与测试假设不一致的问题。
+
+所以，T4 目前可以诚实写成:
+
+- 已有真实 recovery 实测证据
+- 已有 KE6 全矩阵实测结果表
+- 但不能写成“故障矩阵全绿”
+
+## 5. T5 消融实验结果表
+
+未完成。
+
+当前仓库和主包里都没有论文要求的三条显式消融:
+
+- 去掉前端受管状态
+- 去掉异步写回
+- 改变阶段确认策略
+
+现有只有:
+
+- working-set sweep
+- backpressure on/off
+- 若干参数敏感性
+
+这些都不能替代 T5。
+
+## 6. T6 主张—证据对照表
+
+已形成对照表，但还不是全部结论都被完全支撑。
+
+位置:
+
+- [T6_claim_evidence_mapping.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T6_claim_evidence_mapping.csv)
+
+当前状态:
+
+- 机制类主张:
+  - 前端接纳语义
+  - 局部可见性
+  - 阶段确认语义
+  - 已确认版本安全
+  已可支撑
+- 性能收益区间:
+  已由 T3/F4 支撑
+- 收益边界:
+  目前只被 F5 的 working-set 轴和 LT2 阶段长度轴部分支撑
+
+## 7. F1 系统总体架构图
+
+已完成。图源位置:
+
+- [f1_system_architecture.md](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f1_system_architecture.md)
+
+它已覆盖:
+
+- 应用接口层
+- 前端受管状态层
+- 后台写回控制层
+- 对象存储后端
+
+## 8. F2 写路径时序图
+
+已完成。图源位置:
+
+- [f2_write_path_sequence.md](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f2_write_path_sequence.md)
+
+它已覆盖:
+
+- `write`
+- 页定位/分配
+- 事件环发布
+- 后台写回
+- 确认推进
+
+## 9. F3 恢复流程图
+
+已完成。图源位置:
+
+- [f3_recovery_flow.md](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f3_recovery_flow.md)
+
+它已覆盖:
+
+- 检测共享内存恢复
+- `session_id` 更新
+- 终止陈旧同步上下文
+- 回到最近已确认版本
+- 切换到 `READY`
+
+## 10. F4 性能图组
+
+已完成。当前已有 4 张主结果图:
+
+- [f4_thesis_elapsed.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f4_thesis_elapsed.svg)
+- [f4_realworld_throughput.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f4_realworld_throughput.svg)
+- [f4_realworld_write_p95.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f4_realworld_write_p95.svg)
+- [f4_realworld_sync_wait.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f4_realworld_sync_wait.svg)
+
+这 4 张图分别覆盖:
+
+- 吞吐对比
+- 总完成时间对比
+- 延迟分布中的代表性尾延迟
+- 同步等待
+
+当前限制:
+
+- 还没有把 W4 单独画成独立图组
+- 但 F4 作为“主结果图组”已经不再缺失
+
+## 11. F5 边界实验趋势图
+
+部分完成。
+
+当前已有:
+
+- [f5_workingset_throughput.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_workingset_throughput.svg)
+- [f5_workingset_read_p99.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_workingset_read_p99.svg)
+- [f5_stage_length_throughput.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_stage_length_throughput.svg)
+- [f5_stage_length_read_p99.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_stage_length_read_p99.svg)
+- [f5_index.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/indexes/f5_index.csv)
+- [F5_stage_length_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/F5_stage_length_summary.csv)
+
+它们当前真实覆盖:
+
+- 工作集规模 `alpha`
+- 背压模式 `auto/off` 下的 working-set 趋势
+- LT2 阶段长度 `1m/10m/30m/2h/12h` 下的派生吞吐与 read p99 趋势
+
+还没有覆盖:
+
+- 同步频率
+- 后端波动
+
+所以 F5 只能判为部分完成。
+
+## 12. D1 原始实验数据
+
+已完成。主索引位置:
+
+- [D1_raw_data_index.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/indexes/D1_raw_data_index.csv)
+
+它已经索引到:
+
+- thesis 原始 run
+- real-world 原始 run
+- W4 原始 run
+- recovery 原始 run
+- KE6 原始 run
+- F5 working-set 原始 run
+- F5 stage-length 原始 run
+- LT2 runtime telemetry 根目录
+
+## 13. D2 汇总统计数据
+
+已完成。位置:
+
+- [D2_summary_statistics.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/D2_summary_statistics.csv)
+
+当前字段:
+
+- 均值
+- 标准差
+- `ci95_half_width`
+- `ci95_lower`
+- `ci95_upper`
+- `count`
+
+覆盖来源:
+
+- thesis
+- real-world
+- W4
+
+## 14. D3 运行时状态数据
+
+已完成。索引位置:
+
+- [D3_runtime_state_index.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/indexes/D3_runtime_state_index.csv)
+
+当前已索引:
+
+- `pool_timeseries.csv`
+- `mechanism_timeseries.csv`
+- `tail_latency_timeseries.csv`
+- `system_timeseries.csv`
+- `runtime_guard_timeseries.csv`
+- `capacity_runtime.jsonl`
+- recovery phase snapshots
+
+这已经覆盖清单要求的:
+
+- 页池占用
+- 背压触发次数
+- 后台队列深度
+- `sync_request_seq/sync_ack_seq`
+- `write_epoch/committed_epoch`
+
+## 15. D4 故障恢复证据
+
+已完成。位置:
+
+- [D4_recovery_contract_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/D4_recovery_contract_summary.csv)
+
+原始证据来源:
+
+- [paper_t4_smoke_20260416_e/result.json](/home/ender/Workspace/Tachyon/.tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e/result.json)
+- [phase_snapshots/](/home/ender/Workspace/Tachyon/.tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e/phase_snapshots)
+- [tachyon_recovery_auto_expected.bin](/home/ender/Workspace/Tachyon/.tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e/tachyon_recovery_auto_expected.bin)
+- [tachyon_recovery_auto_recovered.bin](/home/ender/Workspace/Tachyon/.tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e/tachyon_recovery_auto_recovered.bin)
+
+已经能直接回答清单要求的三类证据:
+
+- 恢复前后文件结果差异
+- 旧会话失效证据
+- 最近已确认版本锚定证据
+
+## 16. 总验收判断
+
+当前不能判为 `Pass`。
+
+剩余阻塞项:
+
+1. `T5` 未完成。
+2. `F5` 还缺同步频率与后端波动两条轴。
+3. `T4` 的 KE6 全矩阵还存在两项未绿:
+   - `runtime_netem_blackhole`
+   - `permission_denied`
+
+除此之外，其余条目现在都已经在主包或索引中有真实文件落点。
+
+## 17. 下一最小动作
+
+最小后续动作应该是:
+
+1. 明确 `T5` 的三条消融 lane，并做最小实现与补跑。
+2. 明确 `F5` 剩余两条轴如何补齐，优先选“同步频率”和“后端波动”。
+3. 处理 `KE6` 全矩阵里两个未绿场景的分流:
+   - `runtime_netem_blackhole`：
+     先把 `tc/netem` 注入面做成稳定可用，或者把它按环境不支持显式分流
+   - `permission_denied`：
+     先确认 LocalStack 是否能真实表达坏凭证失败；如果不能，就不能再把这条写成“权限故障已实测通过”

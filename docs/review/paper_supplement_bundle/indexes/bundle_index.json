@@ -1,0 +1,48 @@
+{
+  "tables": [
+    "tables/T1_experiment_platform.csv",
+    "tables/T2_workload_definition.csv",
+    "tables/T3_main_results.csv",
+    "tables/T3_main_results_wide.csv",
+    "tables/T4_ke6_fault_matrix.csv",
+    "tables/T4_recovery_phase_matrix.csv",
+    "tables/T6_claim_evidence_mapping.csv"
+  ],
+  "figures": [
+    "figures/f4_realworld_sync_wait.svg",
+    "figures/f4_realworld_throughput.svg",
+    "figures/f4_realworld_write_p95.svg",
+    "figures/f4_thesis_elapsed.svg",
+    "figures/f5_stage_length_read_p99.svg",
+    "figures/f5_stage_length_throughput.svg",
+    "figures/f5_workingset_read_p99.svg",
+    "figures/f5_workingset_throughput.svg"
+  ],
+  "data": [
+    "data/D2_summary_statistics.csv",
+    "data/D4_recovery_contract_summary.csv",
+    "data/F5_stage_length_summary.csv"
+  ],
+  "indexes": [
+    "indexes/D1_raw_data_index.csv",
+    "indexes/D3_runtime_state_index.csv",
+    "indexes/bundle_index.json",
+    "indexes/data_index.csv",
+    "indexes/f5_index.csv"
+  ],
+  "sources": {
+    "thesis": "tests/benchmarks/runs/paper_t3_thesis_r4_20260416",
+    "realworld": "tests/benchmarks/runs/paper_t3_realworld_r4_20260416_homefs",
+    "w4": "tests/benchmarks/runs/v2_protocol/paper_t3_w4_r1_20260416",
+    "recovery": ".tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e",
+    "ke6": ".tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416",
+    "f5_working_set": ".tachyon-validation/experiments/bpv1_full_after_off_fix_20260415",
+    "f5_stage_length_runs": [
+      ".tachyon-validation/longtests/lt2_acceptance_live/lt2_acceptance_1m_runtime_guard_pid_r2",
+      ".tachyon-validation/longtests/lt2_acceptance_live/lt2_acceptance_10m_main_altbuild_r1",
+      ".tachyon-validation/longtests/lt2_acceptance_live/lt2_acceptance_live_30m_20260411_231832",
+      ".tachyon-validation/longtests/lt2_acceptance_live_r1",
+      ".tachyon-validation/longtests/lt2_acceptance_12h_worker_split_20260413_230436"
+    ]
+  }
+}

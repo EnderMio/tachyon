@@ -1,0 +1,5 @@
+phase,session_id,system_state,sync_request_seq,sync_ack_seq,sync_ack_errno,resident_pages,dirty_pages,pinned_pages,max_write_epoch,max_committed_epoch,dirty_orphan,length_expected,length_recovered,hash_match
+after_kill,14760491211819285229,READY,1,0,0,64,64,0,4,0,1,268435456,268435456,1
+after_recover,14760491211819285229,READY,1,0,0,0,0,0,0,0,0,268435456,268435456,1
+after_restart_ready,18189243503926229186,READY,1,1,104,0,0,0,0,0,0,268435456,268435456,1
+before_kill,14760491211819285229,READY,0,0,0,4,3,1,4,0,1,268435456,268435456,1

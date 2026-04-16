@@ -498,15 +498,21 @@ def summarize_numeric_samples(samples: Sequence[float]) -> Optional[Dict[str, An
     values = [float(sample) for sample in samples]
     p25 = percentile_value(values, 25.0)
     p75 = percentile_value(values, 75.0)
+    stddev = 0.0 if len(values) < 2 else statistics.stdev(values)
+    ci95_half_width = 0.0 if len(values) < 2 else (1.96 * stddev / math.sqrt(len(values)))
+    mean_value = statistics.fmean(values)
     return {
         "count": len(values),
         "min": min(values),
         "max": max(values),
         "median": statistics.median(values),
-        "mean": statistics.fmean(values),
+        "mean": mean_value,
         "p95": percentile_value(values, 95.0),
         "p99": percentile_value(values, 99.0),
-        "stddev": 0.0 if len(values) < 2 else statistics.stdev(values),
+        "stddev": stddev,
+        "ci95_half_width": ci95_half_width,
+        "ci95_lower": mean_value - ci95_half_width,
+        "ci95_upper": mean_value + ci95_half_width,
         "iqr": p75 - p25,
     }
 
@@ -609,7 +615,8 @@ def format_aggregate_summary_lines(
                 (
                     f"{metric_name}[n={metric_summary['count']} median={metric_summary['median']:.6f} "
                     f"mean={metric_summary['mean']:.6f} p95={metric_summary['p95']:.6f} "
-                    f"p99={metric_summary['p99']:.6f} stddev={metric_summary['stddev']:.6f}]"
+                    f"p99={metric_summary['p99']:.6f} stddev={metric_summary['stddev']:.6f} "
+                    f"ci95={metric_summary['ci95_half_width']:.6f}]"
                 )
             )
         lines.append(f"[summary] {label} {' '.join(summary_parts)}".rstrip())

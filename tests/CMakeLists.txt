@@ -140,6 +140,18 @@ tachyon_add_standalone_test(test_fsync_ack_serialization internal/test_fsync_ack
 # Crash-recovery stale FSYNC barrier 回归
 tachyon_add_standalone_test(test_sync_barrier_recovery internal/test_sync_barrier_recovery.cpp)
 
+add_executable(test_shm_only_publish_result_ack
+    internal/test_shm_only_publish_result_ack.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shm_only_sync_event.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+)
+target_link_libraries(test_shm_only_publish_result_ack PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_shm_only_publish_result_ack PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_shm_only_publish_result_ack COMMAND test_shm_only_publish_result_ack)
+
 add_executable(test_manifest_barrier_ack
     internal/test_manifest_barrier_ack.cpp
 )

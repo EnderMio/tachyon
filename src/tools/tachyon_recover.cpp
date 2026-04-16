@@ -320,6 +320,21 @@ void print_recover_runtime_settings() {
               << std::endl;
 }
 
+void print_recover_runtime_settings(std::ostream& os) {
+    const auto& lock_timing = recover_lock_timing();
+    const auto& retry_cfg = recover_commit_retry_config();
+    os << "[Recover][PerFileLock] component=recover"
+       << " timeout_ms=" << PerFileLockTuning::ns_to_ms(lock_timing.timeout_ns)
+       << " lease_ms=" << PerFileLockTuning::ns_to_ms(lock_timing.lease_ns)
+       << " source=" << PerFileLockTuning::timing_source_to_cstr(lock_timing.source)
+       << std::endl;
+    os << "[Recover][CommitRetry] component=recover"
+       << " retry_max=" << retry_cfg.retry_max
+       << " backoff_base_ms=" << retry_cfg.backoff_base_ms
+       << " source=" << recover_commit_retry_source_to_cstr(retry_cfg.source)
+       << std::endl;
+}
+
 uint64_t elapsed_wait_ms(const std::chrono::steady_clock::time_point& begin) {
     const auto delta = std::chrono::steady_clock::now() - begin;
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(delta).count());
@@ -788,6 +803,31 @@ struct PoolGlobalStats {
     BackpressureSnapshot backpressure{};
 };
 
+struct FileRuntimeStats {
+    uint32_t slot_id = 0;
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    std::string filename;
+    bool is_valid = false;
+    uint64_t file_size = 0;
+    uint32_t first_page_offset = TachyonConfig::NULL_OFFSET;
+    uint32_t last_page_offset = TachyonConfig::NULL_OFFSET;
+    uint32_t sync_request_seq = 0;
+    uint32_t sync_ack_seq = 0;
+    int32_t sync_ack_errno = 0;
+    uint64_t sync_requested_generation = 0;
+    uint64_t sync_acked_generation = 0;
+    uint32_t file_crc32 = 0;
+    uint64_t file_crc32_file_size = 0;
+    uint32_t file_crc32_state = 0;
+    uint32_t resident_pages = 0;
+    uint32_t dirty_pages = 0;
+    uint32_t pinned_pages = 0;
+    uint32_t max_write_epoch = 0;
+    uint32_t max_committed_epoch = 0;
+    bool dirty_orphan = false;
+    bool page_chain_valid = true;
+};
+
 PoolGlobalStats collect_pool_global_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
     PageAllocator allocator(shm.get_base());
 
@@ -815,9 +855,117 @@ PoolGlobalStats collect_pool_global_stats(SharedMemoryManager& shm, SuperBlock* 
     return stats;
 }
 
+FileRuntimeStats collect_file_runtime_stats(SharedMemoryManager& shm,
+                                            const SuperBlock* sb,
+                                            const FileMeta* meta,
+                                            uint32_t slot_id) {
+    FileRuntimeStats stats;
+    if (!sb || !meta) {
+        stats.page_chain_valid = false;
+        return stats;
+    }
+
+    stats.slot_id = slot_id;
+    stats.meta_offset = sb->meta_area_offset + slot_id * sizeof(FileMeta);
+    stats.filename = meta->filename;
+    stats.is_valid = meta->is_valid;
+    stats.file_size = meta->file_size;
+    stats.first_page_offset = meta->first_page_offset;
+    stats.last_page_offset = meta->last_page_offset;
+    stats.sync_request_seq = meta->sync_request_seq.load(std::memory_order_acquire);
+    stats.sync_ack_seq = meta->sync_ack_seq.load(std::memory_order_acquire);
+    stats.sync_ack_errno = meta->sync_ack_errno.load(std::memory_order_acquire);
+    stats.sync_requested_generation =
+        meta->sync_requested_generation.load(std::memory_order_acquire);
+    stats.sync_acked_generation =
+        meta->sync_acked_generation.load(std::memory_order_acquire);
+    stats.file_crc32 = meta->file_crc32.load(std::memory_order_acquire);
+    stats.file_crc32_file_size =
+        meta->file_crc32_file_size.load(std::memory_order_acquire);
+    stats.file_crc32_state = meta->file_crc32_state.load(std::memory_order_acquire);
+
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            stats.page_chain_valid = false;
+            break;
+        }
+        if (!is_valid_page_offset(sb, current)) {
+            stats.page_chain_valid = false;
+            break;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        ++stats.resident_pages;
+        const uint32_t write_epoch = page->write_epoch.load(std::memory_order_acquire);
+        const uint32_t committed_epoch =
+            page->committed_epoch.load(std::memory_order_acquire);
+        stats.max_write_epoch = std::max(stats.max_write_epoch, write_epoch);
+        stats.max_committed_epoch = std::max(stats.max_committed_epoch, committed_epoch);
+        if (write_epoch != committed_epoch) {
+            ++stats.dirty_pages;
+        }
+        if (page->pin_count.load(std::memory_order_acquire) != 0) {
+            ++stats.pinned_pages;
+        }
+
+        current = page->next_offset;
+    }
+
+    stats.dirty_orphan = stats.resident_pages > 0 && stats.dirty_pages > 0;
+    return stats;
+}
+
+bool should_track_file_for_stats(const FileMeta& meta) {
+    return meta.is_valid || meta.file_size > 0 ||
+           meta.first_page_offset != TachyonConfig::NULL_OFFSET ||
+           meta.last_page_offset != TachyonConfig::NULL_OFFSET;
+}
+
+std::string escape_json_string(const std::string& input) {
+    std::ostringstream escaped;
+    for (unsigned char ch : input) {
+        switch (ch) {
+            case '\\':
+                escaped << "\\\\";
+                break;
+            case '"':
+                escaped << "\\\"";
+                break;
+            case '\b':
+                escaped << "\\b";
+                break;
+            case '\f':
+                escaped << "\\f";
+                break;
+            case '\n':
+                escaped << "\\n";
+                break;
+            case '\r':
+                escaped << "\\r";
+                break;
+            case '\t':
+                escaped << "\\t";
+                break;
+            default:
+                if (ch < 0x20) {
+                    escaped << "\\u"
+                            << std::hex << std::setw(4) << std::setfill('0')
+                            << static_cast<unsigned int>(ch)
+                            << std::dec << std::setfill(' ');
+                } else {
+                    escaped << static_cast<char>(ch);
+                }
+                break;
+        }
+    }
+    return escaped.str();
+}
+
 void print_help(const char* prog) {
     std::cout << "Usage: " << prog
-              << " [list|recover <file_id>|recover-orphans|stats]" << std::endl;
+              << " [list|recover <file_id>|recover-orphans|stats [--json]]" << std::endl;
 }
 
 void list_files(SuperBlock* sb, FileMeta* metas) {
@@ -966,6 +1114,142 @@ void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
               << " takeover_eligible=" << (owner_takeover_eligible ? 1 : 0)
               << " session_id=" << sb->session_id.load(std::memory_order_acquire)
               << std::endl;
+}
+
+void show_stats_json(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
+    const PoolGlobalStats pool_stats = collect_pool_global_stats(shm, sb, metas);
+    const std::string state_str = get_state_string(pool_stats.state);
+    const SharedMemoryOwnerSnapshot owner = read_shared_memory_owner_snapshot(sb);
+    uint64_t live_start_time_ticks = 0;
+    const SharedMemoryOwnerStatus owner_status =
+        inspect_shared_memory_owner(owner, &live_start_time_ticks);
+    const uint64_t now_ns = recover_realtime_now_ns();
+    const bool owner_age_known = (owner.heartbeat_ns != 0 && owner.heartbeat_ns <= now_ns);
+    const uint64_t owner_heartbeat_age_ms =
+        owner_age_known ? ((now_ns - owner.heartbeat_ns) / 1000000ULL) : 0;
+    const bool owner_takeover_eligible =
+        owner_age_known &&
+        (now_ns - owner.heartbeat_ns) >= kSharedMemoryOwnerTakeoverThresholdNs;
+    const PressureAuthoritySnapshot pressure_authority = read_pressure_authority_snapshot(sb);
+
+    std::vector<FileRuntimeStats> tracked_files;
+    tracked_files.reserve(sb->max_files);
+    for (uint32_t slot = 0; slot < sb->max_files; ++slot) {
+        if (!should_track_file_for_stats(metas[slot])) {
+            continue;
+        }
+        tracked_files.push_back(collect_file_runtime_stats(shm, sb, &metas[slot], slot));
+    }
+
+    std::cout << "{\n"
+              << "  \"schema_version\": 1,\n"
+              << "  \"system_state\": {\n"
+              << "    \"name\": \"" << escape_json_string(state_str) << "\",\n"
+              << "    \"code\": " << static_cast<uint32_t>(pool_stats.state) << "\n"
+              << "  },\n"
+              << "  \"pool\": {\n"
+              << "    \"ring_has_data\": " << (pool_stats.ring_has_data ? "true" : "false") << ",\n"
+              << "    \"total_pages\": " << pool_stats.total_pages << ",\n"
+              << "    \"used_pages\": " << pool_stats.used_pages << ",\n"
+              << "    \"free_pages\": " << pool_stats.free_pages << ",\n"
+              << "    \"dirty_pages\": " << pool_stats.dirty_pages << ",\n"
+              << "    \"pinned_pages\": " << pool_stats.pinned_pages << ",\n"
+              << "    \"dirty_orphan_files\": " << pool_stats.dirty_orphan_files << "\n"
+              << "  },\n"
+              << "  \"backpressure\": {\n"
+              << "    \"high_pages\": " << pool_stats.backpressure.high_watermark_pages << ",\n"
+              << "    \"low_pages\": " << pool_stats.backpressure.low_watermark_pages << ",\n"
+              << "    \"gate_state\": \""
+              << escape_json_string(
+                     backpressure_gate_state_to_cstr(pool_stats.backpressure.gate_state))
+              << "\",\n"
+              << "    \"gate_state_code\": "
+              << static_cast<uint32_t>(pool_stats.backpressure.gate_state) << ",\n"
+              << "    \"disabled\": "
+              << (pool_stats.backpressure.gate_state == BackpressureGateState::DISABLED
+                      ? "true"
+                      : "false")
+              << "\n"
+              << "  },\n"
+              << "  \"pressure_authority\": {\n"
+              << "    \"transition_seq\": " << pressure_authority.transition_seq << ",\n"
+              << "    \"owner\": \""
+              << escape_json_string(
+                     pressure_authority_owner_to_cstr(pressure_authority.owner))
+              << "\",\n"
+              << "    \"phase\": \""
+              << escape_json_string(
+                     pressure_authority_phase_to_cstr(pressure_authority.phase))
+              << "\",\n"
+              << "    \"terminal_outcome\": \""
+              << escape_json_string(pressure_authority_terminal_outcome_to_cstr(
+                     pressure_authority.terminal_outcome))
+              << "\",\n"
+              << "    \"episode_id\": " << pressure_authority.episode_id << ",\n"
+              << "    \"lease_deadline_ns\": " << pressure_authority.lease_deadline_ns << ",\n"
+              << "    \"terminal_errno\": " << pressure_authority.terminal_errno << ",\n"
+              << "    \"original_failure_errno\": " << pressure_authority.original_failure_errno
+              << ",\n"
+              << "    \"original_failure_class\": "
+              << pressure_authority.original_failure_class << ",\n"
+              << "    \"original_failure_signature\": "
+              << pressure_authority.original_failure_signature << "\n"
+              << "  },\n"
+              << "  \"owner\": {\n"
+              << "    \"pid\": " << owner.pid << ",\n"
+              << "    \"status\": \""
+              << escape_json_string(shared_memory_owner_status_to_cstr(owner_status))
+              << "\",\n"
+              << "    \"status_code\": " << static_cast<uint32_t>(owner_status) << ",\n"
+              << "    \"start_time_ticks\": " << owner.start_time_ticks << ",\n"
+              << "    \"observed_start_time_ticks\": " << live_start_time_ticks << ",\n"
+              << "    \"heartbeat_ns\": " << owner.heartbeat_ns << ",\n"
+              << "    \"heartbeat_age_ms\": "
+              << (owner_age_known ? std::to_string(owner_heartbeat_age_ms) : std::string("null"))
+              << ",\n"
+              << "    \"takeover_threshold_ms\": "
+              << (kSharedMemoryOwnerTakeoverThresholdNs / 1000000ULL) << ",\n"
+              << "    \"takeover_eligible\": "
+              << (owner_takeover_eligible ? "true" : "false") << "\n"
+              << "  },\n"
+              << "  \"session_id\": " << sb->session_id.load(std::memory_order_acquire) << ",\n"
+              << "  \"tracked_file_count\": " << tracked_files.size() << ",\n"
+              << "  \"tracked_files\": [\n";
+
+    for (size_t idx = 0; idx < tracked_files.size(); ++idx) {
+        const FileRuntimeStats& file = tracked_files[idx];
+        std::cout << "    {\n"
+                  << "      \"slot_id\": " << file.slot_id << ",\n"
+                  << "      \"meta_offset\": " << file.meta_offset << ",\n"
+                  << "      \"filename\": \"" << escape_json_string(file.filename) << "\",\n"
+                  << "      \"is_valid\": " << (file.is_valid ? "true" : "false") << ",\n"
+                  << "      \"file_size\": " << file.file_size << ",\n"
+                  << "      \"first_page_offset\": " << file.first_page_offset << ",\n"
+                  << "      \"last_page_offset\": " << file.last_page_offset << ",\n"
+                  << "      \"sync_request_seq\": " << file.sync_request_seq << ",\n"
+                  << "      \"sync_ack_seq\": " << file.sync_ack_seq << ",\n"
+                  << "      \"sync_ack_errno\": " << file.sync_ack_errno << ",\n"
+                  << "      \"sync_requested_generation\": " << file.sync_requested_generation
+                  << ",\n"
+                  << "      \"sync_acked_generation\": " << file.sync_acked_generation
+                  << ",\n"
+                  << "      \"file_crc32\": " << file.file_crc32 << ",\n"
+                  << "      \"file_crc32_file_size\": " << file.file_crc32_file_size << ",\n"
+                  << "      \"file_crc32_state\": " << file.file_crc32_state << ",\n"
+                  << "      \"resident_pages\": " << file.resident_pages << ",\n"
+                  << "      \"dirty_pages\": " << file.dirty_pages << ",\n"
+                  << "      \"pinned_pages\": " << file.pinned_pages << ",\n"
+                  << "      \"max_write_epoch\": " << file.max_write_epoch << ",\n"
+                  << "      \"max_committed_epoch\": " << file.max_committed_epoch << ",\n"
+                  << "      \"dirty_orphan\": " << (file.dirty_orphan ? "true" : "false")
+                  << ",\n"
+                  << "      \"page_chain_valid\": "
+                  << (file.page_chain_valid ? "true" : "false") << "\n"
+                  << "    }" << (idx + 1 < tracked_files.size() ? "," : "") << "\n";
+    }
+
+    std::cout << "  ]\n"
+              << "}" << std::endl;
 }
 
 bool recover_orphans_owner_gate(const SuperBlock* sb) {
@@ -1298,9 +1582,25 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    bool stats_json = false;
+    if (cmd == "stats") {
+        if (argc >= 3) {
+            if (argc == 3 && std::string(argv[2]) == "--json") {
+                stats_json = true;
+            } else {
+                print_help(argv[0]);
+                return 1;
+            }
+        }
+    }
+
     try {
         const auto& config = TachyonConfig::Get();
-        print_recover_runtime_settings();
+        if (cmd == "stats" && stats_json) {
+            print_recover_runtime_settings(std::cerr);
+        } else {
+            print_recover_runtime_settings(std::cout);
+        }
 
         SharedMemoryManager::OpenOptions shm_options;
         if (cmd == "stats" || cmd == "recover-orphans") {
@@ -1308,6 +1608,7 @@ int main(int argc, char** argv) {
             shm_options.resize_if_needed = false;
             if (cmd == "stats") {
                 shm_options.writable = false;
+                shm_options.quiet_logs = stats_json;
             }
         }
 
@@ -1373,7 +1674,11 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "stats") {
-            show_stats(shm, sb, metas);
+            if (stats_json) {
+                show_stats_json(shm, sb, metas);
+            } else {
+                show_stats(shm, sb, metas);
+            }
             return 0;
         }
 
