@@ -28,6 +28,12 @@ DEFAULT_F5_STAGE_LENGTH_RUNS: Sequence[Tuple[str, pathlib.Path]] = (
     ("2h", REPO_ROOT / ".tachyon-validation/longtests/lt2_acceptance_live_r1"),
     ("12h", REPO_ROOT / ".tachyon-validation/longtests/lt2_acceptance_12h_worker_split_20260413_230436"),
 )
+DEFAULT_F5_SYNC_FREQUENCY_RUNS: Sequence[Tuple[str, int, pathlib.Path]] = (
+    ("f0", 0, REPO_ROOT / "tests/benchmarks/runs/paper_f5_syncfreq_v2_f0_20260416"),
+    ("f1", 1, REPO_ROOT / "tests/benchmarks/runs/paper_f5_syncfreq_v2_f1_20260416"),
+    ("f8", 8, REPO_ROOT / "tests/benchmarks/runs/paper_f5_syncfreq_v3_f8_20260416"),
+    ("f32", 32, REPO_ROOT / "tests/benchmarks/runs/paper_f5_syncfreq_v3_f32_20260416"),
+)
 DEFAULT_T5_THESIS_RUNS: Dict[str, pathlib.Path] = {
     "baseline": REPO_ROOT / "tests/benchmarks/runs/paper_t5_thesis_baseline_20260416",
     "sync_persist": REPO_ROOT / "tests/benchmarks/runs/paper_t5_thesis_sync_persist_20260416",
@@ -778,7 +784,7 @@ def build_t6_rows() -> List[Tuple[str, str, str, str, str, str]]:
         ("阶段确认语义", "恢复证据 + KE6 matrix", "第4章", "T4/F3/T6", "已支撑", "paper_t4_smoke_20260416_e; paper_t4_ke6_full_20260416 (6 PASS / 2 FAIL)"),
         ("已确认版本安全", "恢复证据 + formal/spec", "第4章", "T4/F3/T6", "已支撑", "paper_t4_smoke_20260416_e; docs/formal/H5I_SPEC.md"),
         ("性能收益区间", "主结果表 + 性能图组", "第5章", "T3/F4/T6", "已支撑", "thesis_r4 + realworld_r4_homefs + W4"),
-        ("收益边界", "边界趋势图", "第5/6章", "F5/T6", "部分支撑", "bpv1_full_after_off_fix_20260415 working-set 轴 + LT2 stage-length runs；sync-frequency / backend-fluctuation 仍待补"),
+        ("收益边界", "边界趋势图", "第5/6章", "F5/T6", "部分支撑", "bpv1_full_after_off_fix_20260415 working-set 轴 + LT2 stage-length runs + paper_f5_syncfreq_v2/v3 同步频率轴；backend-fluctuation 仍待补"),
     ]
 
 
@@ -1073,6 +1079,44 @@ def collect_f5_stage_length_rows(stage_runs: Sequence[Tuple[str, pathlib.Path]])
     return rows
 
 
+def collect_f5_sync_frequency_rows(sync_runs: Sequence[Tuple[str, int, pathlib.Path]]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for label, fsync_interval_ops, run_dir in sync_runs:
+        result_csv = run_dir / "results.csv"
+        aggregate_path = run_dir / "aggregate_summary.json"
+        decision_path = run_dir / "decision.out"
+        manifest_path = run_dir / "manifest.json"
+        if not result_csv.is_file() or not aggregate_path.is_file() or not decision_path.is_file() or not manifest_path.is_file():
+            continue
+        derived_rows = [
+            row
+            for row in build_thesis_derived_rows(run_dir)
+            if row.get("backend") == "tachyon" and row.get("workload") == "sequential" and row.get("status") == "ok"
+        ]
+        summary = summarize_t5_run_rows(derived_rows).get("sequential")
+        if not summary:
+            continue
+        rows.append(
+            {
+                "label": label,
+                "fsync_interval_ops": fsync_interval_ops,
+                "throughput_mib_per_s": summary.get("throughput_mib_per_s"),
+                "elapsed_seconds": summary.get("elapsed_seconds"),
+                "avg_latency_us": summary.get("avg_latency_us"),
+                "p95_us": summary.get("p95_us"),
+                "p99_us": summary.get("p99_us"),
+                "sync_wait_seconds": summary.get("sync_wait_seconds"),
+                "run_dir": relpath(run_dir),
+                "result_csv": relpath(result_csv),
+                "aggregate_summary_json": relpath(aggregate_path),
+                "decision_out": relpath(decision_path),
+                "manifest_json": relpath(manifest_path),
+            }
+        )
+    rows.sort(key=lambda item: (item["fsync_interval_ops"], item["label"]))
+    return rows
+
+
 def write_f5_stage_length_summary(output_dir: pathlib.Path,
                                   stage_runs: Sequence[Tuple[str, pathlib.Path]]) -> pathlib.Path:
     rows = collect_f5_stage_length_rows(stage_runs)
@@ -1109,6 +1153,49 @@ def write_f5_stage_length_summary(output_dir: pathlib.Path,
                 row["summary_json"],
                 row["matrix_summary_tsv"],
                 row["tail_latency_timeseries"],
+            )
+            for row in rows
+        ],
+    )
+    return path
+
+
+def write_f5_sync_frequency_summary(output_dir: pathlib.Path,
+                                    sync_runs: Sequence[Tuple[str, int, pathlib.Path]]) -> pathlib.Path:
+    rows = collect_f5_sync_frequency_rows(sync_runs)
+    path = output_dir / "data/F5_sync_frequency_summary.csv"
+    write_csv(
+        path,
+        (
+            "label",
+            "fsync_interval_ops",
+            "throughput_mib_per_s",
+            "elapsed_seconds",
+            "avg_latency_us",
+            "p95_us",
+            "p99_us",
+            "sync_wait_seconds",
+            "run_dir",
+            "result_csv",
+            "aggregate_summary_json",
+            "decision_out",
+            "manifest_json",
+        ),
+        [
+            (
+                row["label"],
+                row["fsync_interval_ops"],
+                format_num(row["throughput_mib_per_s"], 6),
+                format_num(row["elapsed_seconds"], 6),
+                format_num(row["avg_latency_us"], 6),
+                format_num(row["p95_us"], 6),
+                format_num(row["p99_us"], 6),
+                format_num(row["sync_wait_seconds"], 6),
+                row["run_dir"],
+                row["result_csv"],
+                row["aggregate_summary_json"],
+                row["decision_out"],
+                row["manifest_json"],
             )
             for row in rows
         ],
@@ -1189,20 +1276,77 @@ def generate_f5_figures(output_dir: pathlib.Path,
     return written
 
 
+def generate_f5_sync_frequency_figures(output_dir: pathlib.Path,
+                                       sync_runs: Sequence[Tuple[str, int, pathlib.Path]]) -> List[str]:
+    rows = collect_f5_sync_frequency_rows(sync_runs)
+    if not rows:
+        return []
+    figures_dir = output_dir / "figures"
+    figures_dir.mkdir(parents=True, exist_ok=True)
+
+    throughput_series = {
+        "gateway": [
+            (float(row["fsync_interval_ops"]), float(row["throughput_mib_per_s"]))
+            for row in rows
+            if row["throughput_mib_per_s"] is not None
+        ]
+    }
+    sync_wait_series = {
+        "gateway": [
+            (float(row["fsync_interval_ops"]), float(row["sync_wait_seconds"]))
+            for row in rows
+            if row["sync_wait_seconds"] is not None
+        ]
+    }
+    written: List[str] = []
+    throughput_svg = svg_line_chart(
+        "F5-5 同步频率对吞吐的影响",
+        throughput_series,
+        "MiB/s",
+        "fsync_interval_ops",
+        {"gateway": "#7c3aed"},
+    )
+    throughput_path = figures_dir / "f5_sync_frequency_throughput.svg"
+    write_text(throughput_path, throughput_svg)
+    written.append(relpath(throughput_path))
+
+    sync_wait_svg = svg_line_chart(
+        "F5-6 同步频率对同步等待的影响",
+        sync_wait_series,
+        "seconds",
+        "fsync_interval_ops",
+        {"gateway": "#c2410c"},
+    )
+    sync_wait_path = figures_dir / "f5_sync_frequency_sync_wait.svg"
+    write_text(sync_wait_path, sync_wait_svg)
+    written.append(relpath(sync_wait_path))
+    return written
+
+
 def build_f5_index(output_dir: pathlib.Path,
                    sweep_dir: pathlib.Path,
                    stage_runs: Sequence[Tuple[str, pathlib.Path]],
-                   stage_summary_csv: pathlib.Path) -> List[Tuple[str, str]]:
+                   stage_summary_csv: pathlib.Path,
+                   sync_summary_csv: pathlib.Path,
+                   sync_runs: Sequence[Tuple[str, int, pathlib.Path]]) -> List[Tuple[str, str]]:
     rows = [
         ("working_set_sweep_summary_tsv", relpath(sweep_dir / "sweep_summary.tsv")),
         ("working_set_sweep_summary_json", relpath(sweep_dir / "sweep_summary.json")),
         ("stage_length_summary_csv", relpath(stage_summary_csv)),
+        ("sync_frequency_summary_csv", relpath(sync_summary_csv)),
     ]
     for duration_label, run_dir in stage_runs:
         if (run_dir / "summary.json").is_file():
             rows.append((f"stage_length_{duration_label}_summary_json", relpath(run_dir / "summary.json")))
         if (run_dir / "matrix_summary.tsv").is_file():
             rows.append((f"stage_length_{duration_label}_matrix_summary_tsv", relpath(run_dir / "matrix_summary.tsv")))
+    for label, fsync_interval_ops, run_dir in sync_runs:
+        if (run_dir / "decision.out").is_file():
+            rows.append((f"sync_frequency_{label}_decision_out", relpath(run_dir / "decision.out")))
+        if (run_dir / "results.csv").is_file():
+            rows.append((f"sync_frequency_{label}_results_csv", relpath(run_dir / "results.csv")))
+        if (run_dir / "aggregate_summary.json").is_file():
+            rows.append((f"sync_frequency_{label}_aggregate_summary_json", relpath(run_dir / "aggregate_summary.json")))
     write_csv(output_dir / "indexes/f5_index.csv", ("artifact", "path"), rows)
     return rows
 
@@ -1229,6 +1373,7 @@ def build_data_indexes(output_dir: pathlib.Path,
         ("ke6_result_json", relpath(ke6_dir / "result.json")),
         ("ke6_result_tsv", relpath(ke6_dir / "result.tsv")),
         ("f5_stage_length_summary_csv", relpath(output_dir / "data/F5_stage_length_summary.csv")),
+        ("f5_sync_frequency_summary_csv", relpath(output_dir / "data/F5_sync_frequency_summary.csv")),
     ]
     if t5_completed:
         rows.append(("t5_ablation_results_csv", relpath(output_dir / "tables/T5_ablation_results.csv")))
@@ -1244,6 +1389,11 @@ def build_data_indexes(output_dir: pathlib.Path,
         ("ke6", relpath(ke6_dir), "result.tsv; result.json; scenario subdirs"),
         ("f5_working_set", relpath(DEFAULT_F5_SWEEP_DIR), "sweep_summary.tsv; per-run dirs"),
         ("f5_stage_length", "; ".join(relpath(run_dir) for _, run_dir in DEFAULT_F5_STAGE_LENGTH_RUNS), "summary.json; matrix_summary.tsv; runs/*"),
+        (
+            "f5_sync_frequency",
+            "; ".join(relpath(run_dir) for _, _, run_dir in DEFAULT_F5_SYNC_FREQUENCY_RUNS),
+            "results.csv; aggregate_summary.json; manifest.json; decision.out; logs/",
+        ),
         ("lt2_runtime", relpath(DEFAULT_LT2_DIR), "plots/ and runtime telemetry"),
     ]
     if t5_completed:
@@ -1285,7 +1435,7 @@ def build_readme(output_dir: pathlib.Path, figure_paths: Sequence[str], t5_compl
             "",
             "子目录：",
             table_line,
-            "- `figures/`：F1-F5 图源或导出图；F5 当前覆盖 working-set 和 LT2 阶段长度两条真实轴",
+            "- `figures/`：F1-F5 图源或导出图；F5 当前覆盖 working-set、LT2 阶段长度、sync-frequency 三条真实轴",
             "- `data/`：D2/D4 等直接可引用表",
             "- `indexes/`：原始产物与证据路径索引",
             "",
@@ -1293,7 +1443,7 @@ def build_readme(output_dir: pathlib.Path, figure_paths: Sequence[str], t5_compl
             "- T3 同时保留长表和宽表。宽表中的 `avg/p95/p99 latency` 取同一 backend 下读写两侧均值中的较大值，读写拆分列也一并保留。",
             "- T4 的 KE6 表已补故障时系统状态和 sync/session 现场列，但 `runtime_netem_blackhole` 与 `permission_denied` 仍未绿。",
             t5_limit,
-            "- F5 当前只覆盖 working-set 规模和 LT2 阶段长度两条真实轴；同步频率与后端波动仍待补。",
+            "- F5 当前覆盖 working-set 规模、LT2 阶段长度、sync-frequency 三条真实轴；backend fluctuation 仍待补。",
             "- 收益边界相关主张目前只能写成“部分支撑”。",
             "",
             "已生成图：",
@@ -1471,8 +1621,17 @@ def main() -> int:
     figure_paths.extend(generate_f123_sources(output_dir))
     figure_paths.extend(generate_f4_figures(output_dir, thesis_dir, realworld_dir))
     stage_summary_csv = write_f5_stage_length_summary(output_dir, DEFAULT_F5_STAGE_LENGTH_RUNS)
+    sync_summary_csv = write_f5_sync_frequency_summary(output_dir, DEFAULT_F5_SYNC_FREQUENCY_RUNS)
     figure_paths.extend(generate_f5_figures(output_dir, sweep_dir, DEFAULT_F5_STAGE_LENGTH_RUNS))
-    build_f5_index(output_dir, sweep_dir, DEFAULT_F5_STAGE_LENGTH_RUNS, stage_summary_csv)
+    figure_paths.extend(generate_f5_sync_frequency_figures(output_dir, DEFAULT_F5_SYNC_FREQUENCY_RUNS))
+    build_f5_index(
+        output_dir,
+        sweep_dir,
+        DEFAULT_F5_STAGE_LENGTH_RUNS,
+        stage_summary_csv,
+        sync_summary_csv,
+        DEFAULT_F5_SYNC_FREQUENCY_RUNS,
+    )
     build_data_indexes(output_dir, thesis_dir, realworld_dir, w4_dir, recovery_dir, ke6_dir, bool(t5_rows))
     build_readme(output_dir, figure_paths, bool(t5_rows))
 
@@ -1489,6 +1648,7 @@ def main() -> int:
             "ke6": relpath(ke6_dir),
             "f5_working_set": relpath(sweep_dir),
             "f5_stage_length_runs": [relpath(run_dir) for _, run_dir in DEFAULT_F5_STAGE_LENGTH_RUNS],
+            "f5_sync_frequency_runs": {label: relpath(run_dir) for label, _, run_dir in DEFAULT_F5_SYNC_FREQUENCY_RUNS},
             "t5_thesis_runs": {lane: relpath(path) for lane, path in DEFAULT_T5_THESIS_RUNS.items()} if t5_rows else {},
             "t5_realworld_runs": {lane: relpath(path) for lane, path in DEFAULT_T5_REALWORLD_RUNS.items()} if t5_rows else {},
         },

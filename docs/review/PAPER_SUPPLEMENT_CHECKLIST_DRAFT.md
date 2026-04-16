@@ -30,12 +30,12 @@
 | T3 | 已完成 | thesis、real-world、W4 三组真实 run 已整理成长表与宽表。 |
 | T4 | 部分完成 | 有 recovery phase 表和 KE6 全矩阵实测表，但 KE6 全矩阵里 2 个 scenario 未绿。 |
 | T5 | 已完成（最小真实版） | 三条论文口径消融均已做成真实 lane，并已有 thesis sequential + real-world pipeline_transform 两组实测表。 |
-| T6 | 部分完成 | 已形成对照表；“收益边界”目前只被 working-set 和 LT2 阶段长度两条轴部分支撑。 |
+| T6 | 部分完成 | 已形成对照表；“收益边界”目前被 working-set、LT2 阶段长度、sync-frequency 三条真实轴部分支撑。 |
 | F1 | 已完成 | 已导出独立图源。 |
 | F2 | 已完成 | 已导出独立图源。 |
 | F3 | 已完成 | 已导出独立图源。 |
 | F4 | 已完成 | 已生成 4 张主结果图。 |
-| F5 | 部分完成 | 已有 working-set 轴和 LT2 阶段长度轴；同步频率与后端波动仍缺。 |
+| F5 | 部分完成 | 已有 working-set、LT2 阶段长度、sync-frequency 三条真实轴；backend fluctuation 仍缺。 |
 | D1 | 已完成 | 已有原始数据索引。 |
 | D2 | 已完成 | 已有汇总统计表。 |
 | D3 | 已完成 | 已有运行时状态索引。 |
@@ -43,7 +43,7 @@
 
 因此，当前还不能按清单总验收判为 `Pass`，原因只剩两类:
 
-- `F5` 只完成了两条真实轴。
+- `F5` 还缺 `backend fluctuation` 这最后一条真实轴。
 - `T4` 的 KE6 全矩阵仍有两项未绿。
 
 ## 1. T1 实验平台与参数总表
@@ -257,7 +257,7 @@ KE6 全矩阵实测来源:
 - 性能收益区间:
   已由 T3/F4 支撑
 - 收益边界:
-  目前只被 F5 的 working-set 轴和 LT2 阶段长度轴部分支撑
+  目前被 F5 的 working-set、LT2 阶段长度、sync-frequency 三条真实轴部分支撑
 
 ## 7. F1 系统总体架构图
 
@@ -331,18 +331,21 @@ KE6 全矩阵实测来源:
 - [f5_workingset_read_p99.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_workingset_read_p99.svg)
 - [f5_stage_length_throughput.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_stage_length_throughput.svg)
 - [f5_stage_length_read_p99.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_stage_length_read_p99.svg)
+- [f5_sync_frequency_throughput.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_sync_frequency_throughput.svg)
+- [f5_sync_frequency_sync_wait.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_sync_frequency_sync_wait.svg)
 - [f5_index.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/indexes/f5_index.csv)
 - [F5_stage_length_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/F5_stage_length_summary.csv)
+- [F5_sync_frequency_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/F5_sync_frequency_summary.csv)
 
 它们当前真实覆盖:
 
 - 工作集规模 `alpha`
 - 背压模式 `auto/off` 下的 working-set 趋势
 - LT2 阶段长度 `1m/10m/30m/2h/12h` 下的派生吞吐与 read p99 趋势
+- `fsync_interval_ops=0/1/8/32` 下的吞吐与同步等待趋势
 
 还没有覆盖:
 
-- 同步频率
 - 后端波动
 
 所以 F5 只能判为部分完成。
@@ -362,6 +365,7 @@ KE6 全矩阵实测来源:
 - KE6 原始 run
 - F5 working-set 原始 run
 - F5 stage-length 原始 run
+- F5 sync-frequency 原始 run
 - LT2 runtime telemetry 根目录
 
 ## 13. D2 汇总统计数据
@@ -434,7 +438,7 @@ KE6 全矩阵实测来源:
 
 剩余阻塞项:
 
-1. `F5` 还缺同步频率与后端波动两条轴。
+1. `F5` 还缺 backend fluctuation 这一条轴。
 2. `T4` 的 KE6 全矩阵还存在两项未绿:
    - `runtime_netem_blackhole`
    - `permission_denied`
@@ -445,7 +449,7 @@ KE6 全矩阵实测来源:
 
 最小后续动作应该是:
 
-1. 明确 `F5` 剩余两条轴如何补齐，优先选“同步频率”和“后端波动”。
+1. 明确 `F5` 剩余 backend fluctuation 轴如何补齐，避免把不稳定的 netem 残片伪装成已完成证据。
 2. 处理 `KE6` 全矩阵里两个未绿场景的分流:
    - `runtime_netem_blackhole`：
      先把 `tc/netem` 注入面做成稳定可用，或者把它按环境不支持显式分流

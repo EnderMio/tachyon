@@ -16,13 +16,16 @@
     "figures/f4_thesis_elapsed.svg",
     "figures/f5_stage_length_read_p99.svg",
     "figures/f5_stage_length_throughput.svg",
+    "figures/f5_sync_frequency_sync_wait.svg",
+    "figures/f5_sync_frequency_throughput.svg",
     "figures/f5_workingset_read_p99.svg",
     "figures/f5_workingset_throughput.svg"
   ],
   "data": [
     "data/D2_summary_statistics.csv",
     "data/D4_recovery_contract_summary.csv",
-    "data/F5_stage_length_summary.csv"
+    "data/F5_stage_length_summary.csv",
+    "data/F5_sync_frequency_summary.csv"
   ],
   "indexes": [
     "indexes/D1_raw_data_index.csv",
@@ -45,6 +48,12 @@
       ".tachyon-validation/longtests/lt2_acceptance_live_r1",
       ".tachyon-validation/longtests/lt2_acceptance_12h_worker_split_20260413_230436"
     ],
+    "f5_sync_frequency_runs": {
+      "f0": "tests/benchmarks/runs/paper_f5_syncfreq_v2_f0_20260416",
+      "f1": "tests/benchmarks/runs/paper_f5_syncfreq_v2_f1_20260416",
+      "f8": "tests/benchmarks/runs/paper_f5_syncfreq_v3_f8_20260416",
+      "f32": "tests/benchmarks/runs/paper_f5_syncfreq_v3_f32_20260416"
+    },
     "t5_thesis_runs": {
       "baseline": "tests/benchmarks/runs/paper_t5_thesis_baseline_20260416",
       "sync_persist": "tests/benchmarks/runs/paper_t5_thesis_sync_persist_20260416",
