@@ -22,6 +22,7 @@ from run_thesis_final_suite import (
     DEFAULT_REPEAT,
     DEFAULT_WARMUP_RUNS,
     ProtocolSample,
+    SUPPORTED_TACHYON_EXPERIMENT_LANES,
     apply_protocol_sample,
     build_artifacts,
     build_aggregate_summary_payload,
@@ -31,6 +32,7 @@ from run_thesis_final_suite import (
     parse_optional_float,
     parse_optional_int,
     parse_result_line,
+    parse_tachyon_experiment_lane,
     parse_strace_summary,
     resolve_path,
     shell_join,
@@ -148,6 +150,7 @@ class CaseIsolation:
 class ResultRow:
     timestamp_utc: str
     backend: str
+    tachyon_experiment_lane: str
     workload: str
     mode: str
     baseline_source_path: str
@@ -356,7 +359,12 @@ def build_case_shm_name(run_id: str, backend: str, workload: str) -> str:
     return f"tachyon_shm_pool_{run_token}_{case_token}"
 
 
-def build_case_isolation(run_id: str, backend: str, workload: str) -> Optional[CaseIsolation]:
+def build_case_isolation(
+    run_id: str,
+    backend: str,
+    workload: str,
+    tachyon_experiment_lane: str = "baseline",
+) -> Optional[CaseIsolation]:
     if backend not in ("shm_only", "tachyon"):
         return None
     env = os.environ.copy()
@@ -365,6 +373,19 @@ def build_case_isolation(run_id: str, backend: str, workload: str) -> Optional[C
         env.pop("TACHYON_PERSISTENCE_MODE", None)
     shm_name = build_case_shm_name(run_id, backend, workload)
     env["TACHYON_SHM_NAME"] = shm_name
+    if backend == "tachyon":
+        if tachyon_experiment_lane == "sync_persist":
+            env["TACHYON_EXPERIMENT_WRITEBACK_MODE"] = "sync_persist"
+        elif tachyon_experiment_lane == "upload_done_ack":
+            env["TACHYON_EXPERIMENT_CONFIRMATION_MODE"] = "upload_done_ack"
+        elif tachyon_experiment_lane == "frontend_managed_off":
+            env["TACHYON_EXPERIMENT_FRONTEND_MANAGED"] = "off"
+            env["TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT"] = str(
+                pathlib.Path("/tmp")
+                / "tachyon_frontend_stage"
+                / sanitize_isolation_token(run_id)
+                / sanitize_isolation_token(case_label(backend, workload))
+            )
     return CaseIsolation(
         shm_name=shm_name,
         shm_object_path=f"/dev/shm/{shm_name.lstrip('/')}",
@@ -382,6 +403,9 @@ def cleanup_case_isolation(repo_root: pathlib.Path, isolation: Optional[CaseIsol
         stderr=subprocess.DEVNULL,
         check=False,
     )
+    stage_root = isolation.env.get("TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT", "").strip()
+    if stage_root:
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def start_isolated_worker(
@@ -398,6 +422,7 @@ def planned_cases(
     workloads: Sequence[str],
     run_id: str,
     target_root: Optional[str],
+    tachyon_experiment_lane: str = "baseline",
 ) -> List[Dict[str, str]]:
     cases: List[Dict[str, str]] = []
     for workload in workloads:
@@ -406,6 +431,9 @@ def planned_cases(
             cases.append(
                 {
                     "backend": backend,
+                    "tachyon_experiment_lane": (
+                        tachyon_experiment_lane if backend == "tachyon" else "baseline"
+                    ),
                     "workload": workload,
                     "label": case_label(backend, workload),
                     "baseline_source_path": paths.baseline_source_path,
@@ -418,8 +446,15 @@ def planned_cases(
     return cases
 
 
-def case_log_stem(backend: str, workload: str, sample: Optional[ProtocolSample] = None) -> str:
+def case_log_stem(
+    backend: str,
+    workload: str,
+    sample: Optional[ProtocolSample] = None,
+    tachyon_experiment_lane: str = "baseline",
+) -> str:
     stem = f"{backend}_{workload}"
+    if backend == "tachyon" and tachyon_experiment_lane != "baseline":
+        stem = f"{stem}__{tachyon_experiment_lane}"
     if sample is None:
         return stem
     return f"{stem}__{sample.label}"
@@ -1019,6 +1054,7 @@ def result_columns() -> List[str]:
     return [
         "timestamp_utc",
         "backend",
+        "tachyon_experiment_lane",
         "workload",
         "mode",
         "baseline_source_path",
@@ -1112,6 +1148,7 @@ def row_to_csv(row: ResultRow) -> List[Any]:
     return [
         row.timestamp_utc,
         row.backend,
+        row.tachyon_experiment_lane,
         row.workload,
         row.mode,
         row.baseline_source_path,
@@ -1381,6 +1418,7 @@ def actual_command(
 def failed_row(
     timestamp: str,
     backend: str,
+    tachyon_experiment_lane: str,
     workload: str,
     paths: CasePaths,
     error: str,
@@ -1394,6 +1432,7 @@ def failed_row(
     return ResultRow(
         timestamp_utc=timestamp,
         backend=backend,
+        tachyon_experiment_lane=tachyon_experiment_lane,
         workload=workload,
         mode=workload,
         baseline_source_path=paths.baseline_source_path,
@@ -1469,6 +1508,7 @@ def failed_row(
 def result_row_from_parsed(
     timestamp: str,
     backend: str,
+    tachyon_experiment_lane: str,
     workload: str,
     paths: CasePaths,
     parsed: Dict[str, str],
@@ -1565,6 +1605,7 @@ def result_row_from_parsed(
     return ResultRow(
         timestamp_utc=timestamp,
         backend=backend,
+        tachyon_experiment_lane=tachyon_experiment_lane,
         workload=workload,
         mode=first_present_str(parsed, "mode", "workload") or workload,
         baseline_source_path=paths.baseline_source_path,
@@ -1659,6 +1700,7 @@ def write_manifest(
     rows: List[ResultRow],
     backends: Sequence[str],
     workloads: Sequence[str],
+    tachyon_experiment_lane: str,
 ) -> None:
     write_json(
         path,
@@ -1692,10 +1734,26 @@ def write_manifest(
             "flush_interval_rows": args.flush_interval_rows,
             "backends": list(backends),
             "workloads": list(workloads),
+            "tachyon_experiment_lane": tachyon_experiment_lane,
             "result_columns": result_columns(),
-            "planned_cases": planned_cases(backends, workloads, artifacts.run_id, args.target_root),
+            "planned_cases": planned_cases(
+                backends,
+                workloads,
+                artifacts.run_id,
+                args.target_root,
+                tachyon_experiment_lane,
+            ),
             "planned_samples_per_case": args.warmup_runs + args.repeat,
-            "planned_sample_count": len(planned_cases(backends, workloads, artifacts.run_id, args.target_root)) * (args.warmup_runs + args.repeat),
+            "planned_sample_count": len(
+                planned_cases(
+                    backends,
+                    workloads,
+                    artifacts.run_id,
+                    args.target_root,
+                    tachyon_experiment_lane,
+                )
+            )
+            * (args.warmup_runs + args.repeat),
             "result_parser_contract": {
                 "preferred": "RESULT key=value ...",
             },
@@ -1736,6 +1794,7 @@ def run_single(
     bench_bin: pathlib.Path,
     run_id: str,
     backend: str,
+    tachyon_experiment_lane: str,
     workload: str,
     width: int,
     height: int,
@@ -1759,9 +1818,14 @@ def run_single(
     worker_proc: Optional[subprocess.Popen] = None
     app_rusage: Optional[Dict[str, Any]] = None
     worker_rusage: Optional[Dict[str, Any]] = None
-    isolation = build_case_isolation(run_id, backend, workload)
+    isolation = build_case_isolation(run_id, backend, workload, tachyon_experiment_lane)
     extra_env = None if isolation is None else isolation.env
-    log_stem = case_log_stem(backend, workload, sample)
+    log_stem = case_log_stem(
+        backend,
+        workload,
+        sample,
+        tachyon_experiment_lane=tachyon_experiment_lane,
+    )
     worker_log = logs_dir / f"{log_stem}.worker.log"
     stdout_log = logs_dir / f"{log_stem}.stdout.log"
     stderr_log = logs_dir / f"{log_stem}.stderr.log"
@@ -1786,6 +1850,7 @@ def run_single(
                 row = failed_row(
                     timestamp,
                     backend,
+                    tachyon_experiment_lane,
                     workload,
                     paths,
                     f"worker exited early with code {worker_proc.returncode}",
@@ -1828,6 +1893,7 @@ def run_single(
                 row = failed_row(
                     timestamp,
                     backend,
+                    tachyon_experiment_lane,
                     workload,
                     paths,
                     f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}",
@@ -1842,6 +1908,7 @@ def run_single(
                 row = failed_row(
                     timestamp,
                     backend,
+                    tachyon_experiment_lane,
                     workload,
                     paths,
                     f"missing RESULT line; stdout={proc.stdout[-400:]}",
@@ -1855,6 +1922,7 @@ def run_single(
                 row = result_row_from_parsed(
                     timestamp=timestamp,
                     backend=backend,
+                    tachyon_experiment_lane=tachyon_experiment_lane,
                     workload=workload,
                     paths=paths,
                     parsed=parsed,
@@ -1880,6 +1948,7 @@ def run_single(
             row = failed_row(
                 timestamp,
                 backend,
+                tachyon_experiment_lane,
                 workload,
                 paths,
                 str(exc),
@@ -1896,6 +1965,7 @@ def run_single(
             row = failed_row(
                 timestamp,
                 backend,
+                tachyon_experiment_lane,
                 workload,
                 paths,
                 "case completed without producing a row",
@@ -1922,6 +1992,7 @@ def run_single(
                 {
                     "run_id": run_id,
                     "backend": backend,
+                    "tachyon_experiment_lane": tachyon_experiment_lane,
                     "workload": workload,
                     "command": actual_cmd,
                     "returncode": None if proc is None else proc.returncode,
@@ -1975,14 +2046,16 @@ def build_dry_run_rows(
     flush_interval_rows: int,
     run_id: str,
     target_root: Optional[str],
+    tachyon_experiment_lane: str,
     protocol_samples: Sequence[ProtocolSample],
 ) -> List[ResultRow]:
     rows: List[ResultRow] = []
-    for case in planned_cases(backends, workloads, run_id, target_root):
+    for case in planned_cases(backends, workloads, run_id, target_root, tachyon_experiment_lane):
         for sample in protocol_samples:
             row = ResultRow(
                 timestamp_utc=utc_iso(),
                 backend=case["backend"],
+                tachyon_experiment_lane=case["tachyon_experiment_lane"],
                 workload=case["workload"],
                 mode=case["workload"],
                 baseline_source_path=case["baseline_source_path"],
@@ -2076,6 +2149,15 @@ def parse_args() -> argparse.Namespace:
         type=parse_workloads,
         default=list(WORKLOADS),
         help="Comma-separated workload list to run. Initial runner only supports pipeline_transform.",
+    )
+    parser.add_argument(
+        "--tachyon-experiment-lane",
+        type=parse_tachyon_experiment_lane,
+        default="baseline",
+        help=(
+            "Experimental-only Tachyon lane. One of: "
+            f"{', '.join(SUPPORTED_TACHYON_EXPERIMENT_LANES)}."
+        ),
     )
     parser.add_argument(
         "--warmup-runs",
@@ -2206,6 +2288,7 @@ def main() -> int:
                 args.flush_interval_rows,
                 artifacts.run_id,
                 args.target_root,
+                args.tachyon_experiment_lane,
                 protocol_samples,
             )
             plan_log = artifacts.logs_dir / "dry_run_plan.log"
@@ -2215,16 +2298,33 @@ def main() -> int:
                 f"bench_bin={bench_bin}",
                 f"warmup_runs={args.warmup_runs}",
                 f"repeat={args.repeat}",
+                f"tachyon_experiment_lane={args.tachyon_experiment_lane}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
                 f"cleanup_targets={int(args.cleanup_targets)}",
                 f"width={args.width}",
                 f"height={args.height}",
                 f"flush_interval_rows={args.flush_interval_rows}",
             ]
-            for case in planned_cases(selected_backends, selected_workloads, artifacts.run_id, args.target_root):
+            for case in planned_cases(
+                selected_backends,
+                selected_workloads,
+                artifacts.run_id,
+                args.target_root,
+                args.tachyon_experiment_lane,
+            ):
                 for sample in protocol_samples:
-                    isolation = build_case_isolation(artifacts.run_id, case["backend"], case["workload"])
-                    log_stem = case_log_stem(case["backend"], case["workload"], sample)
+                    isolation = build_case_isolation(
+                        artifacts.run_id,
+                        case["backend"],
+                        case["workload"],
+                        case["tachyon_experiment_lane"],
+                    )
+                    log_stem = case_log_stem(
+                        case["backend"],
+                        case["workload"],
+                        sample,
+                        tachyon_experiment_lane=case["tachyon_experiment_lane"],
+                    )
                     command = bench_command(
                         repo_root,
                         bench_bin,
@@ -2252,7 +2352,7 @@ def main() -> int:
                         ]
                     plan_lines.append(
                         "planned_case "
-                        f"backend={case['backend']} workload={case['workload']} "
+                        f"backend={case['backend']} tachyon_experiment_lane={case['tachyon_experiment_lane']} workload={case['workload']} "
                         f"label={case['label']} sample_kind={sample.sample_kind} sample_index={sample.sample_index} "
                         f"sample_sequence={sample.sample_sequence} temperature_label={sample.temperature_label} "
                         f"baseline_source_path={case['baseline_source_path']} "
@@ -2279,6 +2379,7 @@ def main() -> int:
                     failed_row(
                         timestamp=utc_iso(),
                         backend="<setup>",
+                        tachyon_experiment_lane=args.tachyon_experiment_lane,
                         workload="<setup>",
                         paths=setup_paths,
                         error=f"benchmark binary not found: {bench_bin}",
@@ -2292,13 +2393,18 @@ def main() -> int:
             else:
                 for workload in selected_workloads:
                     for backend in selected_backends:
+                        effective_lane = args.tachyon_experiment_lane if backend == "tachyon" else "baseline"
                         for sample in protocol_samples:
-                            print(f"[run] backend={backend} workload={workload} sample={sample.label}")
+                            print(
+                                f"[run] backend={backend} lane={effective_lane} "
+                                f"workload={workload} sample={sample.label}"
+                            )
                             row = run_single(
                                 repo_root=repo_root,
                                 bench_bin=bench_bin,
                                 run_id=artifacts.run_id,
                                 backend=backend,
+                                tachyon_experiment_lane=effective_lane,
                                 workload=workload,
                                 width=args.width,
                                 height=args.height,
@@ -2320,12 +2426,12 @@ def main() -> int:
                                 if row.elapsed_seconds is not None:
                                     elapsed_text = f"{row.elapsed_seconds:.3f}s"
                                 print(
-                                    f"[ok] backend={backend} workload={workload} sample={sample.label} "
+                                    f"[ok] backend={backend} lane={effective_lane} workload={workload} sample={sample.label} "
                                     f"throughput={throughput_text} elapsed={elapsed_text}"
                                 )
                             else:
                                 print(
-                                    f"[failed] backend={backend} workload={workload} sample={sample.label} error={row.error}",
+                                    f"[failed] backend={backend} lane={effective_lane} workload={workload} sample={sample.label} error={row.error}",
                                     file=sys.stderr,
                                 )
                 failed_rows = [row for row in rows if row.status != "ok"]
@@ -2344,6 +2450,7 @@ def main() -> int:
             rows=rows,
             group_fields=(
                 "backend",
+                "tachyon_experiment_lane",
                 "workload",
                 "mode",
                 "width",
@@ -2383,6 +2490,7 @@ def main() -> int:
             rows,
             selected_backends,
             selected_workloads,
+            args.tachyon_experiment_lane,
         )
         write_decision(
             artifacts.decision_path,
@@ -2401,7 +2509,7 @@ def main() -> int:
     print(f"Decision written to: {artifacts.decision_path}")
     for line in format_aggregate_summary_lines(
         aggregate_summary,
-        label_fields=("backend", "workload"),
+        label_fields=("backend", "tachyon_experiment_lane", "workload"),
         preferred_metrics=("elapsed_seconds", "throughput_mib_per_s"),
     ):
         print(line)

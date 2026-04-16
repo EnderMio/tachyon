@@ -448,23 +448,27 @@ int tachyon_worker_main() {
         BackgroundFlushPool flush_pool(
             upload_parallelism,
             [&](const PageFlushTask& task) {
-                if (!is_valid_page_offset(sb, task.page_offset)) {
-                    return;
-                }
-
                 FileMeta* meta = meta_from_offset(shm, sb, task.meta_offset);
                 if (!meta || !meta->is_valid) {
                     return;
                 }
 
-                if (!file_contains_page(shm, sb, meta, task.page_offset)) {
-                    return;
-                }
+                const bool frontend_managed_off_enabled =
+                    experimental_frontend_managed_off(config);
+                if (!frontend_managed_off_enabled) {
+                    if (!is_valid_page_offset(sb, task.page_offset)) {
+                        return;
+                    }
 
-                Page* page = reinterpret_cast<Page*>(shm.get_ptr(task.page_offset));
-                const PageState page_state = page->state.load(std::memory_order_acquire);
-                if (page_state != PageState::READY || !page_has_unflushed_writes(page)) {
-                    return;
+                    if (!file_contains_page(shm, sb, meta, task.page_offset)) {
+                        return;
+                    }
+
+                    Page* page = reinterpret_cast<Page*>(shm.get_ptr(task.page_offset));
+                    const PageState page_state = page->state.load(std::memory_order_acquire);
+                    if (page_state != PageState::READY || !page_has_unflushed_writes(page)) {
+                        return;
+                    }
                 }
 
                 const auto now = std::chrono::steady_clock::now();

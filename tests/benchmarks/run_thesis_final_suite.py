@@ -28,6 +28,12 @@ SUPPORTED_WORKLOADS = ("sequential", "random64k", W2_SMALL_RANDOM_SEEK_WORKLOAD,
 DEFAULT_WORKLOADS = ("sequential", "random64k", "mixed", W3_CFITSIO_TRACE_WORKLOAD)
 SUPPORTED_BACKENDS = ("native_posix", "ramfs_direct", "shm_only", "tachyon")
 DEFAULT_BACKENDS = ("native_posix", "shm_only", "tachyon")
+SUPPORTED_TACHYON_EXPERIMENT_LANES = (
+    "baseline",
+    "sync_persist",
+    "upload_done_ack",
+    "frontend_managed_off",
+)
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
 DEFAULT_W3_TRACE_PATH = pathlib.Path("tests/benchmarks/w3_cfitsio_trace_smoke.txt")
 DEFAULT_W3_GOLDEN_PATH = pathlib.Path("tests/benchmarks/w3_cfitsio_trace_golden.bin")
@@ -364,6 +370,7 @@ class ResultRow:
     sample_index: Optional[int] = None
     sample_sequence: Optional[int] = None
     temperature_label: Optional[str] = None
+    tachyon_experiment_lane: str = "baseline"
 
 
 @dataclass
@@ -843,6 +850,10 @@ def cleanup_environment(
         resolved_shm_name = normalize_shm_name(os.environ.get("TACHYON_SHM_NAME", DEFAULT_TACHYON_SHM_NAME))
     stop_workers_by_shm_name(worker_name=worker_name, shm_name=resolved_shm_name)
     cleanup_shm_segment(repo_root, resolved_shm_name)
+    if env is not None:
+        stage_root = env.get("TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT", "").strip()
+        if stage_root:
+            shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def run_cmd(
@@ -1856,6 +1867,16 @@ def remove_if_exists(path: str) -> None:
         pass
 
 
+def parse_tachyon_experiment_lane(raw: str) -> str:
+    lane = raw.strip()
+    if lane not in SUPPORTED_TACHYON_EXPERIMENT_LANES:
+        raise argparse.ArgumentTypeError(
+            "Unsupported --tachyon-experiment-lane "
+            f"'{lane}'. Expected one of: {', '.join(SUPPORTED_TACHYON_EXPERIMENT_LANES)}"
+        )
+    return lane
+
+
 def parse_backends(raw: str) -> List[str]:
     selected: List[str] = []
     seen = set()
@@ -1901,8 +1922,22 @@ def parse_optional_workloads_for_strace(raw: str) -> List[str]:
     return parse_workloads(raw)
 
 
-def planned_cases(backends: Sequence[str], workloads: Sequence[str]) -> List[Dict[str, str]]:
-    return [{"backend": backend, "workload": workload} for workload in workloads for backend in backends]
+def planned_cases(
+    backends: Sequence[str],
+    workloads: Sequence[str],
+    tachyon_experiment_lane: str = "baseline",
+) -> List[Dict[str, str]]:
+    return [
+        {
+            "backend": backend,
+            "workload": workload,
+            "tachyon_experiment_lane": (
+                tachyon_experiment_lane if backend == "tachyon" else "baseline"
+            ),
+        }
+        for workload in workloads
+        for backend in backends
+    ]
 
 
 def resolve_capture_strace_workloads(args: argparse.Namespace, workloads: Sequence[str]) -> Tuple[str, ...]:
@@ -1928,6 +1963,7 @@ def should_capture_strace_for_workload(workload: str, capture_strace_workloads: 
 
 def backend_env(
     backend: str,
+    tachyon_experiment_lane: str = "baseline",
     run_id: Optional[str] = None,
     case_id: Optional[str] = None,
     shm_name: Optional[str] = None,
@@ -1938,6 +1974,24 @@ def backend_env(
     if backend == "shm_only":
         env = dict(os.environ if base_env is None else base_env)
         env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
+    elif backend == "tachyon" and tachyon_experiment_lane != "baseline":
+        env = dict(os.environ if base_env is None else base_env)
+        if tachyon_experiment_lane == "sync_persist":
+            env["TACHYON_EXPERIMENT_WRITEBACK_MODE"] = "sync_persist"
+        elif tachyon_experiment_lane == "upload_done_ack":
+            env["TACHYON_EXPERIMENT_CONFIRMATION_MODE"] = "upload_done_ack"
+        elif tachyon_experiment_lane == "frontend_managed_off":
+            env["TACHYON_EXPERIMENT_FRONTEND_MANAGED"] = "off"
+            stage_case_id = case_id or "default_case"
+            stage_run_id = run_id or "default_run"
+            env["TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT"] = str(
+                pathlib.Path("/tmp")
+                / "tachyon_frontend_stage"
+                / stage_run_id
+                / stage_case_id
+            )
+        else:
+            raise ValueError(f"Unsupported tachyon experiment lane: {tachyon_experiment_lane}")
 
     resolved_shm_name = resolve_worker_shm_name(
         env=env if env is not None else base_env,
@@ -1953,8 +2007,15 @@ def backend_env(
     return env
 
 
-def case_log_stem(backend: str, workload: str, sample: Optional[ProtocolSample] = None) -> str:
+def case_log_stem(
+    backend: str,
+    workload: str,
+    sample: Optional[ProtocolSample] = None,
+    tachyon_experiment_lane: str = "baseline",
+) -> str:
     stem = f"{backend}_{workload}"
+    if backend == "tachyon" and tachyon_experiment_lane != "baseline":
+        stem = f"{stem}__{tachyon_experiment_lane}"
     if sample is None:
         return stem
     return f"{stem}__{sample.label}"
@@ -1970,6 +2031,7 @@ def run_single(
     bench_bin: pathlib.Path,
     run_id: str,
     backend: str,
+    tachyon_experiment_lane: str,
     workload: str,
     total_bytes: int,
     seed: int,
@@ -1988,7 +2050,12 @@ def run_single(
     remove_if_exists(path)
 
     worker_proc: Optional[subprocess.Popen] = None
-    log_stem = case_log_stem(backend, workload, sample)
+    log_stem = case_log_stem(
+        backend,
+        workload,
+        sample,
+        tachyon_experiment_lane=tachyon_experiment_lane,
+    )
     worker_log = logs_dir / f"{log_stem}.worker.log"
     stdout_log = logs_dir / f"{log_stem}.stdout.log"
     stderr_log = logs_dir / f"{log_stem}.stderr.log"
@@ -1999,6 +2066,7 @@ def run_single(
     error = ""
     extra_env = backend_env(
         backend,
+        tachyon_experiment_lane=tachyon_experiment_lane,
         run_id=run_id,
         case_id=log_stem,
         unique_suffix=str(os.getpid()),
@@ -2021,6 +2089,7 @@ def run_single(
                 return ResultRow(
                     timestamp_utc=timestamp,
                     backend=backend,
+                    tachyon_experiment_lane=tachyon_experiment_lane,
                     workload=workload,
                     total_bytes=total_bytes,
                     fsync_interval_ops=fsync_interval_ops,
@@ -2105,6 +2174,7 @@ def run_single(
             row = ResultRow(
                 timestamp_utc=timestamp,
                 backend=backend,
+                tachyon_experiment_lane=tachyon_experiment_lane,
                 workload=workload,
                 total_bytes=total_bytes,
                 fsync_interval_ops=fsync_interval_ops,
@@ -2122,6 +2192,7 @@ def run_single(
             row = ResultRow(
                 timestamp_utc=timestamp,
                 backend=backend,
+                tachyon_experiment_lane=tachyon_experiment_lane,
                 workload=workload,
                 total_bytes=total_bytes,
                 fsync_interval_ops=fsync_interval_ops,
@@ -2138,6 +2209,7 @@ def run_single(
             row = ResultRow(
                 timestamp_utc=timestamp,
                 backend=backend,
+                tachyon_experiment_lane=tachyon_experiment_lane,
                 workload=workload,
                 total_bytes=total_bytes,
                 fsync_interval_ops=parse_optional_int(parsed, "fsync_interval_ops"),
@@ -2243,6 +2315,7 @@ def run_single(
         return ResultRow(
             timestamp_utc=timestamp,
             backend=backend,
+            tachyon_experiment_lane=tachyon_experiment_lane,
             workload=workload,
             total_bytes=total_bytes,
             fsync_interval_ops=fsync_interval_ops,
@@ -2269,16 +2342,18 @@ def build_dry_run_rows(
     fsync_interval_ops: int,
     backends: Sequence[str],
     workloads: Sequence[str],
+    tachyon_experiment_lane: str,
     protocol_samples: Sequence[ProtocolSample],
     trace_inputs_by_workload: Dict[str, Tuple[Optional[pathlib.Path], Optional[pathlib.Path]]],
 ) -> List[ResultRow]:
     rows: List[ResultRow] = []
-    for case in planned_cases(backends, workloads):
+    for case in planned_cases(backends, workloads, tachyon_experiment_lane):
         trace_path, golden_path = trace_inputs_by_workload.get(case["workload"], (None, None))
         for sample in protocol_samples:
             row = ResultRow(
                 timestamp_utc=utc_iso(),
                 backend=case["backend"],
+                tachyon_experiment_lane=case["tachyon_experiment_lane"],
                 workload=case["workload"],
                 total_bytes=total_bytes,
                 fsync_interval_ops=fsync_interval_ops,
@@ -2321,6 +2396,7 @@ def result_columns() -> List[str]:
     return [
         "timestamp_utc",
         "backend",
+        "tachyon_experiment_lane",
         "workload",
         "total_bytes",
         "fsync_interval_ops",
@@ -2373,6 +2449,7 @@ def row_to_csv(row: ResultRow) -> List[Any]:
     return [
         row.timestamp_utc,
         row.backend,
+        row.tachyon_experiment_lane,
         row.workload,
         row.total_bytes,
         "" if row.fsync_interval_ops is None else str(row.fsync_interval_ops),
@@ -2528,6 +2605,7 @@ def write_manifest(
     rows: List[ResultRow],
     backends: Sequence[str],
     workloads: Sequence[str],
+    tachyon_experiment_lane: str,
 ) -> None:
     resolved_fsync_interval_ops = effective_fsync_interval_ops(args)
     trace_path, golden_path = resolve_trace_replay_inputs(repo_root=pathlib.Path(__file__).resolve().parents[2], args=args, workload=W3_CFITSIO_TRACE_WORKLOAD)
@@ -2569,10 +2647,12 @@ def write_manifest(
         "bench_bin_exists": bench_bin.exists(),
         "backends": list(backends),
         "workloads": list(workloads),
+        "tachyon_experiment_lane": tachyon_experiment_lane,
         "result_columns": result_columns(),
-        "planned_cases": planned_cases(backends, workloads),
+        "planned_cases": planned_cases(backends, workloads, tachyon_experiment_lane),
         "planned_samples_per_case": args.warmup_runs + args.repeat,
-        "planned_sample_count": len(planned_cases(backends, workloads)) * (args.warmup_runs + args.repeat),
+        "planned_sample_count": len(planned_cases(backends, workloads, tachyon_experiment_lane))
+        * (args.warmup_runs + args.repeat),
         "total_cases": len(rows),
         "failed_cases": sum(1 for row in rows if row.status == "failed"),
         "exit_code": exit_code,
@@ -2623,6 +2703,15 @@ def parse_args() -> argparse.Namespace:
         type=parse_workloads,
         default=list(DEFAULT_WORKLOADS),
         help="Comma-separated workload list to run. Defaults to the stable thesis workload set.",
+    )
+    parser.add_argument(
+        "--tachyon-experiment-lane",
+        type=parse_tachyon_experiment_lane,
+        default="baseline",
+        help=(
+            "Experimental-only Tachyon lane. One of: "
+            f"{', '.join(SUPPORTED_TACHYON_EXPERIMENT_LANES)}."
+        ),
     )
     parser.add_argument(
         "--total-bytes",
@@ -2782,6 +2871,7 @@ def main() -> int:
                 resolved_fsync_interval_ops,
                 selected_backends,
                 selected_workloads,
+                args.tachyon_experiment_lane,
                 protocol_samples,
                 trace_inputs_by_workload,
             )
@@ -2792,6 +2882,7 @@ def main() -> int:
                 f"bench_bin={bench_bin}",
                 f"warmup_runs={args.warmup_runs}",
                 f"repeat={args.repeat}",
+                f"tachyon_experiment_lane={args.tachyon_experiment_lane}",
                 f"total_bytes={args.total_bytes}",
                 f"fsync_interval_ops={resolved_fsync_interval_ops}",
                 f"fsync_interval_bytes={args.fsync_interval_bytes}",
@@ -2807,18 +2898,22 @@ def main() -> int:
             plan_lines.extend(
                 (
                     (
-                        f"planned_case backend={case['backend']} workload={case['workload']} "
+                        f"planned_case backend={case['backend']} tachyon_experiment_lane={case['tachyon_experiment_lane']} workload={case['workload']} "
                         f"trace_path={trace_inputs_by_workload[case['workload']][0] or 'N/A'} "
                         f"golden_path={trace_inputs_by_workload[case['workload']][1] or 'N/A'} "
                     )
                     if case["workload"] == W3_CFITSIO_TRACE_WORKLOAD
-                    else f"planned_case backend={case['backend']} workload={case['workload']} "
+                    else (
+                        f"planned_case backend={case['backend']} "
+                        f"tachyon_experiment_lane={case['tachyon_experiment_lane']} "
+                        f"workload={case['workload']} "
+                    )
                 )
                 + (
                     f"sample_kind={sample.sample_kind} sample_index={sample.sample_index} "
                     f"sample_sequence={sample.sample_sequence} temperature_label={sample.temperature_label}"
                 )
-                for case in planned_cases(selected_backends, selected_workloads)
+                for case in planned_cases(selected_backends, selected_workloads, args.tachyon_experiment_lane)
                 for sample in protocol_samples
             )
             write_case_log(plan_log, "\n".join(plan_lines) + "\n")
@@ -2832,6 +2927,7 @@ def main() -> int:
                     ResultRow(
                         timestamp_utc=utc_iso(),
                         backend="<setup>",
+                        tachyon_experiment_lane=args.tachyon_experiment_lane,
                         workload="<setup>",
                         total_bytes=args.total_bytes,
                         fsync_interval_ops=None,
@@ -2845,10 +2941,11 @@ def main() -> int:
             else:
                 for workload in selected_workloads:
                     for backend in selected_backends:
+                        effective_lane = args.tachyon_experiment_lane if backend == "tachyon" else "baseline"
                         trace_path, golden_path = trace_inputs_by_workload[workload]
                         for sample in protocol_samples:
                             print(
-                                f"[run] backend={backend} workload={workload} total_bytes={args.total_bytes} "
+                                f"[run] backend={backend} lane={effective_lane} workload={workload} total_bytes={args.total_bytes} "
                                 f"sample={sample.label}"
                             )
                             row = run_single(
@@ -2856,6 +2953,7 @@ def main() -> int:
                                 bench_bin=bench_bin,
                                 run_id=artifacts.run_id,
                                 backend=backend,
+                                tachyon_experiment_lane=effective_lane,
                                 workload=workload,
                                 total_bytes=args.total_bytes,
                                 seed=args.seed,
@@ -2879,12 +2977,12 @@ def main() -> int:
                             rows.append(row)
                             if row.status == "ok":
                                 print(
-                                    f"[ok] backend={backend} workload={workload} sample={sample.label} "
+                                    f"[ok] backend={backend} lane={effective_lane} workload={workload} sample={sample.label} "
                                     f"throughput={row.throughput_mib_per_s:.3f} MiB/s elapsed={row.elapsed_seconds:.3f}s"
                                 )
                             else:
                                 print(
-                                    f"[failed] backend={backend} workload={workload} sample={sample.label} error={row.error}",
+                                    f"[failed] backend={backend} lane={effective_lane} workload={workload} sample={sample.label} error={row.error}",
                                     file=sys.stderr,
                                 )
 
@@ -2904,6 +3002,7 @@ def main() -> int:
             rows=rows,
             group_fields=(
                 "backend",
+                "tachyon_experiment_lane",
                 "workload",
                 "total_bytes",
                 "fsync_interval_ops",
@@ -2935,6 +3034,7 @@ def main() -> int:
             rows,
             selected_backends,
             selected_workloads,
+            args.tachyon_experiment_lane,
         )
         write_decision(
             artifacts.decision_path,
@@ -2953,7 +3053,7 @@ def main() -> int:
     print(f"Decision written to: {artifacts.decision_path}")
     for line in format_aggregate_summary_lines(
         aggregate_summary,
-        label_fields=("backend", "workload"),
+        label_fields=("backend", "tachyon_experiment_lane", "workload"),
         preferred_metrics=("elapsed_seconds", "throughput_mib_per_s", *STRACE_CONSOLE_SUMMARY_FIELDS),
     ):
         print(line)

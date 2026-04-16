@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -16,6 +18,7 @@
 
 #include "core/allocator.hpp"
 #include "core/config.hpp"
+#include "core/frontend_stage_path.hpp"
 #include "core/file_crc32.hpp"
 #include "core/layout.hpp"
 #include "core/shm_manager.hpp"
@@ -23,6 +26,7 @@
 #include "worker/active_mpu_policy.hpp"
 #include "worker/active_mpu_runtime.hpp"
 #include "worker/cache_pressure_policy.hpp"
+#include "worker/manifest_publication_runtime.hpp"
 #include "worker/mpu_finalize.hpp"
 #include "worker/mpu_part_upload.hpp"
 #include "worker/page_cache_state.hpp"
@@ -144,6 +148,114 @@ std::shared_ptr<std::mutex> get_or_create_upload_lock(MPURuntimeContext& mpu_ctx
     auto lock_ptr = std::make_shared<std::mutex>();
     mpu_ctx.file_upload_locks.emplace(meta_offset, lock_ptr);
     return lock_ptr;
+}
+
+bool upload_frontend_stage_file_to_s3(Aws::S3::S3Client& s3_client,
+                                      SharedMemoryManager& shm,
+                                      const SuperBlock* sb,
+                                      const std::string& bucket_name,
+                                      FileMeta* meta,
+                                      const char* reason_tag,
+                                      bool finalize_upload) {
+    if (!meta) {
+        errno = EINVAL;
+        return false;
+    }
+
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(shm, sb, meta, &meta_offset)) {
+        return false;
+    }
+
+    const TachyonConfig& config = TachyonConfig::Get();
+    std::filesystem::path stage_path;
+    std::string stage_err;
+    if (!resolve_frontend_stage_path(config, meta->filename, &stage_path, &stage_err)) {
+        errno = EINVAL;
+        std::cerr << "[Upload][" << reason_tag << "] Failed to resolve frontend stage path for "
+                  << meta->filename << ": " << stage_err << std::endl;
+        return false;
+    }
+
+    std::error_code stat_ec;
+    const uint64_t stage_size =
+        std::filesystem::exists(stage_path, stat_ec) && !stat_ec
+            ? static_cast<uint64_t>(std::filesystem::file_size(stage_path, stat_ec))
+            : 0;
+    if (stat_ec) {
+        errno = EIO;
+        std::cerr << "[Upload][" << reason_tag << "] Failed to stat frontend stage file "
+                  << stage_path << ": " << stat_ec.message() << std::endl;
+        return false;
+    }
+
+    meta->file_size = stage_size;
+    const Aws::String key_name = key_from_meta(meta);
+    BenchQ3UploadCounters local_bench_q3;
+    local_bench_q3.retry_max = bench_q3_retry_max();
+
+    Aws::S3::Model::PutObjectRequest request;
+    request.SetBucket(bucket_name.c_str());
+    request.SetKey(key_name);
+    auto stream_ptr = Aws::MakeShared<Aws::FStream>(
+        "FrontendStageInputStream",
+        stage_path.c_str(),
+        std::ios_base::in | std::ios_base::binary);
+    if (!stream_ptr->good()) {
+        errno = ENOENT;
+        std::cerr << "[Upload][" << reason_tag << "] Failed to open frontend stage file "
+                  << stage_path << std::endl;
+        return false;
+    }
+    request.SetBody(stream_ptr);
+    request.SetContentLength(static_cast<long long>(stage_size));
+
+    local_bench_q3.put_object_requests++;
+    auto outcome = s3_client.PutObject(request);
+    if (!outcome.IsSuccess()) {
+        errno = EIO;
+        emit_bench_q3_v1(
+            std::cerr,
+            reason_tag,
+            "failure",
+            "put_object",
+            key_name,
+            meta_offset,
+            finalize_upload,
+            local_bench_q3,
+            capture_bench_q3_mechanism_snapshot(shm, sb, meta, nullptr),
+            stage_size,
+            0);
+        std::cerr << "[Upload][" << reason_tag << "] Frontend stage PutObject failed for "
+                  << key_name << ": " << outcome.GetError().GetMessage() << std::endl;
+        return false;
+    }
+
+    if (finalize_upload) {
+        std::string publish_error;
+        if (!maybe_publish_manifest_generation(meta_offset, meta, reason_tag, &publish_error)) {
+            errno = EIO;
+            std::cerr << "[Upload][" << reason_tag << "] Frontend stage manifest publish failed for "
+                      << key_name << ": " << publish_error << std::endl;
+            return false;
+        }
+    }
+
+    emit_bench_q3_v1(
+        std::cout,
+        reason_tag,
+        "success",
+        "put_object",
+        key_name,
+        meta_offset,
+        finalize_upload,
+        local_bench_q3,
+        capture_bench_q3_mechanism_snapshot(shm, sb, meta, nullptr),
+        stage_size,
+        stage_size);
+    std::cout << "[Upload][" << reason_tag << "] Frontend stage success: " << key_name
+              << " (PutObject)" << std::endl;
+    return true;
 }
 
 }  // namespace
@@ -528,6 +640,17 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     }
     if (out_scheduled_dirty_work) {
         *out_scheduled_dirty_work = false;
+    }
+
+    if (experimental_frontend_managed_off(TachyonConfig::Get())) {
+        return upload_frontend_stage_file_to_s3(
+            s3_client,
+            shm,
+            sb,
+            bucket_name,
+            meta,
+            reason_tag,
+            finalize_upload);
     }
 
     if (!meta || meta->file_size == 0 || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {

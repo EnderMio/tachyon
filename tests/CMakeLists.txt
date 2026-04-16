@@ -130,6 +130,7 @@ tachyon_add_standalone_test(test_manifest_layout internal/test_manifest_layout.c
 tachyon_add_standalone_test(test_alloc internal/test_alloc.cpp)
 
 tachyon_add_standalone_test(test_config_s3_endpoint_guard internal/test_config_s3_endpoint_guard.cpp)
+tachyon_add_standalone_test(test_config_experimental_lanes internal/test_config_experimental_lanes.cpp)
 
 # 并发压力测试
 tachyon_add_standalone_test(test_concurrency internal/test_concurrency.cpp)

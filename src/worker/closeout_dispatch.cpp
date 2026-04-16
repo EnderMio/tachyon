@@ -77,6 +77,9 @@ void handle_fsync_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, uint32
     bool is_file_dirty = false;
     bool publish_committed_via_upload = false;
     uint64_t sync_upload_ms = 0;
+    const bool frontend_managed_off_enabled = experimental_frontend_managed_off(TachyonConfig::Get());
+    const bool upload_done_ack_enabled = experimental_upload_done_ack_enabled(TachyonConfig::Get());
+    bool ack_emitted = false;
     const std::string fsync_obs_path = meta->filename;
     constexpr int kFsyncPrecheckRetryMax = 2;
     constexpr int kFsyncPrecheckRetryBackoffMs = 10;
@@ -100,15 +103,19 @@ void handle_fsync_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, uint32
                       << " (meta_offset=" << meta_offset << ")" << std::endl;
         } else {
             has_active_upload =
-                !cleanup_terminal_failed_active_mpu_state(
-                    ctx.mpu_ctx,
-                    meta_offset,
-                    "FSYNC_PRECHECK") &&
-                static_cast<bool>(find_active_mpu_state(ctx.mpu_ctx, meta_offset));
+                frontend_managed_off_enabled
+                    ? false
+                    : (!cleanup_terminal_failed_active_mpu_state(
+                           ctx.mpu_ctx,
+                           meta_offset,
+                           "FSYNC_PRECHECK") &&
+                       static_cast<bool>(find_active_mpu_state(ctx.mpu_ctx, meta_offset)));
             is_file_dirty =
-                (meta->file_size > 0 &&
-                 meta->first_page_offset != TachyonConfig::NULL_OFFSET) &&
-                file_has_dirty_pages(ctx.shm, ctx.sb, meta);
+                frontend_managed_off_enabled
+                    ? (meta->file_size > 0)
+                    : ((meta->file_size > 0 &&
+                        meta->first_page_offset != TachyonConfig::NULL_OFFSET) &&
+                       file_has_dirty_pages(ctx.shm, ctx.sb, meta));
         }
     }
 
@@ -135,6 +142,11 @@ void handle_fsync_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, uint32
     }
 
     if (success) {
+        if (upload_done_ack_enabled) {
+            acknowledge_sync_request(meta, req_seq, 0);
+            ack_emitted = true;
+        }
+
         PerFileWriteGuard ack_guard;
         if (!acquire_per_file_write_guard_with_obs(
                 &ctx.per_file_lock_table,
@@ -161,14 +173,22 @@ void handle_fsync_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, uint32
                     &publish_error)) {
                 success = false;
                 sync_errno = EIO;
-                std::cerr << "[Upload][FSYNC] Manifest publish failed for "
-                          << meta->filename
-                          << ": " << publish_error << std::endl;
+                if (ack_emitted) {
+                    std::cerr << "[Upload][FSYNC] Manifest publish failed after upload_done_ack for "
+                              << meta->filename
+                              << ": " << publish_error << std::endl;
+                } else {
+                    std::cerr << "[Upload][FSYNC] Manifest publish failed for "
+                              << meta->filename
+                              << ": " << publish_error << std::endl;
+                }
             }
         }
     }
 
-    acknowledge_sync_request(meta, req_seq, success ? 0 : sync_errno);
+    if (!ack_emitted) {
+        acknowledge_sync_request(meta, req_seq, success ? 0 : sync_errno);
+    }
     std::cout << "[Upload][FSYNC] Timing"
               << " wait_pending_ms=" << wait_pending_ms
               << " sync_upload_ms=" << sync_upload_ms
@@ -205,7 +225,21 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
     bool publish_committed_via_upload = false;
     uint64_t sync_upload_ms = 0;
     uint64_t reclaim_ms = 0;
+    const bool frontend_managed_off_enabled = experimental_frontend_managed_off(TachyonConfig::Get());
+    const bool upload_done_ack_enabled = experimental_upload_done_ack_enabled(TachyonConfig::Get());
+    bool ack_emitted = false;
     const std::string file_close_obs_path = meta->filename;
+    const auto fail_or_warn_after_ack =
+        [&](const char* stage, int err, const std::string& detail) {
+            if (ack_emitted) {
+                std::cerr << "[Upload][FILE_CLOSE] Late failure after upload_done_ack"
+                          << " stage=" << (stage ? stage : "unknown")
+                          << " errno=" << err
+                          << " detail=" << detail << std::endl;
+                return;
+            }
+            acknowledge_sync_request(meta, req_seq, err);
+        };
     constexpr int kFileClosePrecheckRetryMax = 2;
     constexpr int kFileClosePrecheckRetryBackoffMs = 10;
     {
@@ -230,16 +264,21 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
         }
 
         has_cached_pages =
-            (meta->file_size > 0 &&
-             meta->first_page_offset != TachyonConfig::NULL_OFFSET);
+            frontend_managed_off_enabled
+                ? (meta->file_size > 0)
+                : (meta->file_size > 0 &&
+                   meta->first_page_offset != TachyonConfig::NULL_OFFSET);
         if (has_cached_pages) {
-            is_file_dirty = file_has_dirty_pages(ctx.shm, ctx.sb, meta);
+            is_file_dirty =
+                frontend_managed_off_enabled ? true : file_has_dirty_pages(ctx.shm, ctx.sb, meta);
             has_active_upload =
-                !cleanup_terminal_failed_active_mpu_state(
-                    ctx.mpu_ctx,
-                    meta_offset,
-                    "FILE_CLOSE_PRECHECK") &&
-                static_cast<bool>(find_active_mpu_state(ctx.mpu_ctx, meta_offset));
+                frontend_managed_off_enabled
+                    ? false
+                    : (!cleanup_terminal_failed_active_mpu_state(
+                           ctx.mpu_ctx,
+                           meta_offset,
+                           "FILE_CLOSE_PRECHECK") &&
+                       static_cast<bool>(find_active_mpu_state(ctx.mpu_ctx, meta_offset)));
         }
     }
 
@@ -273,6 +312,11 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
             std::cout << "[Evict] Cache evicted for clean file: " << meta->filename << std::endl;
         }
 
+        if (upload_done_ack_enabled) {
+            acknowledge_sync_request(meta, req_seq, 0);
+            ack_emitted = true;
+        }
+
         if (!publish_committed_via_upload) {
             PerFileWriteGuard publish_guard;
             if (!acquire_per_file_write_guard_with_obs(
@@ -290,7 +334,7 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
                 std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for publish: "
                           << std::strerror(publish_errno)
                           << " (meta_offset=" << meta_offset << ")" << std::endl;
-                acknowledge_sync_request(meta, req_seq, publish_errno);
+                fail_or_warn_after_ack("publish_lock", publish_errno, "per-file publish lock");
                 return;
             }
 
@@ -303,7 +347,7 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
                 std::cerr << "[Upload][FILE_CLOSE] Manifest publish failed for "
                           << meta->filename
                           << ": " << publish_error << std::endl;
-                acknowledge_sync_request(meta, req_seq, EIO);
+                fail_or_warn_after_ack("publish_manifest", EIO, publish_error);
                 return;
             }
         }
@@ -328,7 +372,7 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
                 std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for reclaim: "
                           << std::strerror(reclaim_errno)
                           << " (meta_offset=" << meta_offset << ")" << std::endl;
-                acknowledge_sync_request(meta, req_seq, reclaim_errno);
+                fail_or_warn_after_ack("reclaim_lock", reclaim_errno, "per-file reclaim lock");
                 return;
             }
 
@@ -354,7 +398,12 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
                                   ? "unknown"
                                   : still_active_snapshot.error_message)
                           << std::endl;
-                acknowledge_sync_request(meta, req_seq, EIO);
+                fail_or_warn_after_ack(
+                    "reclaim_failed_mpu",
+                    EIO,
+                    still_active_snapshot.error_message.empty()
+                        ? std::string("unknown active MPU failure")
+                        : still_active_snapshot.error_message);
                 return;
             }
             const bool still_active_upload = still_active_snapshot.has_state;
@@ -366,7 +415,7 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
                           << " (dirty=" << still_dirty
                           << ", active_upload=" << still_active_upload
                           << ", pinned=" << still_pinned << ")." << std::endl;
-                acknowledge_sync_request(meta, req_seq, EBUSY);
+                fail_or_warn_after_ack("reclaim_busy", EBUSY, "dirty/active_upload/pinned remained");
                 return;
             }
 
@@ -396,6 +445,11 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
     }
 
     if (!has_cached_pages && !publish_committed_via_upload) {
+        if (upload_done_ack_enabled) {
+            acknowledge_sync_request(meta, req_seq, 0);
+            ack_emitted = true;
+        }
+
         PerFileWriteGuard publish_guard;
         if (!acquire_per_file_write_guard_with_obs(
                 &ctx.per_file_lock_table,
@@ -412,7 +466,7 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
             std::cerr << "[Upload][FILE_CLOSE] Failed to acquire per-file lock for publish: "
                       << std::strerror(publish_errno)
                       << " (meta_offset=" << meta_offset << ")" << std::endl;
-            acknowledge_sync_request(meta, req_seq, publish_errno);
+            fail_or_warn_after_ack("publish_lock", publish_errno, "per-file publish lock");
             return;
         }
 
@@ -425,10 +479,12 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
             std::cerr << "[Upload][FILE_CLOSE] Manifest publish failed for "
                       << meta->filename
                       << ": " << publish_error << std::endl;
-            acknowledge_sync_request(meta, req_seq, EIO);
+            fail_or_warn_after_ack("publish_manifest", EIO, publish_error);
             return;
         }
     }
 
-    acknowledge_sync_request(meta, req_seq, 0);
+    if (!ack_emitted) {
+        acknowledge_sync_request(meta, req_seq, 0);
+    }
 }
