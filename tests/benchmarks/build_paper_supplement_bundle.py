@@ -28,6 +28,38 @@ DEFAULT_F5_STAGE_LENGTH_RUNS: Sequence[Tuple[str, pathlib.Path]] = (
     ("2h", REPO_ROOT / ".tachyon-validation/longtests/lt2_acceptance_live_r1"),
     ("12h", REPO_ROOT / ".tachyon-validation/longtests/lt2_acceptance_12h_worker_split_20260413_230436"),
 )
+DEFAULT_T5_THESIS_RUNS: Dict[str, pathlib.Path] = {
+    "baseline": REPO_ROOT / "tests/benchmarks/runs/paper_t5_thesis_baseline_20260416",
+    "sync_persist": REPO_ROOT / "tests/benchmarks/runs/paper_t5_thesis_sync_persist_20260416",
+    "upload_done_ack": REPO_ROOT / "tests/benchmarks/runs/paper_t5_thesis_upload_done_ack_20260416",
+    "frontend_managed_off": REPO_ROOT / "tests/benchmarks/runs/paper_t5_thesis_frontend_managed_off_20260416",
+}
+DEFAULT_T5_REALWORLD_RUNS: Dict[str, pathlib.Path] = {
+    "baseline": REPO_ROOT / "tests/benchmarks/runs/paper_t5_realworld_baseline_20260416",
+    "sync_persist": REPO_ROOT / "tests/benchmarks/runs/paper_t5_realworld_sync_persist_20260416",
+    "upload_done_ack": REPO_ROOT / "tests/benchmarks/runs/paper_t5_realworld_upload_done_ack_20260416",
+    "frontend_managed_off": REPO_ROOT / "tests/benchmarks/runs/paper_t5_realworld_frontend_managed_off_20260416",
+}
+T5_LANE_METADATA: Dict[str, Dict[str, str]] = {
+    "sync_persist": {
+        "ablation_item": "去掉异步写回",
+        "benefit_breakdown": "收益主要来自异步写回把对象上传从应用关键路径移走；关闭后，写入后的同步等待与 close/barrier 等待重新回到前台。",
+        "lane_definition": "TACHYON_EXPERIMENT_WRITEBACK_MODE=sync_persist",
+        "validity_note": "真实 lane；同一产品代码路径下运行，不使用 shm_only/native_posix 代替。当前数值来自最小 workload，适合说明方向与收益来源，不直接替代主结果量级。",
+    },
+    "upload_done_ack": {
+        "ablation_item": "改变阶段确认策略",
+        "benefit_breakdown": "收益主要来自把确认点前移到上传完成，减少应用等待 manifest publish 的时间；代价是确认语义不再等同于严格 publish-ack。",
+        "lane_definition": "TACHYON_EXPERIMENT_CONFIRMATION_MODE=upload_done_ack",
+        "validity_note": "真实 lane；它改变的是 ack 时点，不代表更强语义，必须与 baseline 的 strict_publish_ack 区分解释。当前数值来自最小 workload，适合说明方向与收益来源，不直接替代主结果量级。",
+    },
+    "frontend_managed_off": {
+        "ablation_item": "去掉前端受管状态",
+        "benefit_breakdown": "收益主要来自前端受管页态、共享页池与后台数据面复用；关闭后，前端改为本地 stage 文件，再由 worker 整文件提交到对象存储。",
+        "lane_definition": "TACHYON_EXPERIMENT_FRONTEND_MANAGED=off + TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT=<run-specific stage root>",
+        "validity_note": "真实 lane；不使用 native_posix/shm_only 冒充。当前实现用本地 stage 文件替代前端共享页态，保留 worker/S3 后端链路，属于工程上最接近目标语义的最小实现。当前数值来自最小 workload，适合说明方向与收益来源，不直接替代主结果量级。",
+    },
+}
 
 T1_FIELDS = (
     "CPU 型号/核数",
@@ -103,6 +135,12 @@ def optional_int(value: Any) -> Optional[int]:
 
 
 def format_num(value: Optional[float], digits: int = 3) -> str:
+    if value is None:
+        return ""
+    return f"{value:.{digits}f}"
+
+
+def format_pct(value: Optional[float], digits: int = 3) -> str:
     if value is None:
         return ""
     return f"{value:.{digits}f}"
@@ -239,7 +277,16 @@ def build_thesis_derived_rows(thesis_dir: pathlib.Path) -> List[Dict[str, str]]:
 
 
 def build_realworld_derived_rows(realworld_dir: pathlib.Path) -> List[Dict[str, str]]:
-    return read_csv_rows(realworld_dir / "results.csv")
+    rows = read_csv_rows(realworld_dir / "results.csv")
+    derived: List[Dict[str, str]] = []
+    for row in rows:
+        item = dict(row)
+        item["write_p95_us"] = first_non_empty(row.get("write_p95_us"), row.get("write_p95_latency_us"))
+        item["write_p99_us"] = first_non_empty(row.get("write_p99_us"), row.get("write_p99_latency_us"))
+        item["read_p95_us"] = first_non_empty(row.get("read_p95_us"), row.get("read_p95_latency_us"))
+        item["read_p99_us"] = first_non_empty(row.get("read_p99_us"), row.get("read_p99_latency_us"))
+        derived.append(item)
+    return derived
 
 
 def build_w4_derived_rows(w4_dir: pathlib.Path) -> List[Dict[str, str]]:
@@ -367,6 +414,112 @@ def max_metric_mean(metrics: Dict[str, Dict[str, float]], names: Sequence[str]) 
     if not values:
         return None
     return max(float(value) for value in values)
+
+
+def pct_delta(baseline_value: Optional[float], variant_value: Optional[float]) -> Optional[float]:
+    if baseline_value in (None, 0.0) or variant_value is None:
+        return None
+    return ((float(variant_value) - float(baseline_value)) / float(baseline_value)) * 100.0
+
+
+def t5_run_dirs_complete(run_dirs: Dict[str, pathlib.Path]) -> bool:
+    required_files = ("results.csv", "aggregate_summary.json", "manifest.json", "decision.out")
+    for run_dir in run_dirs.values():
+        if not run_dir.is_dir():
+            return False
+        for filename in required_files:
+            if not (run_dir / filename).is_file():
+                return False
+    return True
+
+
+def summarize_t5_run_rows(rows: Sequence[Dict[str, str]]) -> Dict[str, Dict[str, Any]]:
+    groups = aggregate_metric_groups(
+        rows,
+        ("workload",),
+        {
+            "elapsed_seconds": "elapsed_seconds",
+            "throughput_mib_per_s": "throughput_mib_per_s",
+            "write_avg_latency_us": "write_avg_latency_us",
+            "read_avg_latency_us": "read_avg_latency_us",
+            "write_p95_us": "write_p95_us",
+            "write_p99_us": "write_p99_us",
+            "read_p95_us": "read_p95_us",
+            "read_p99_us": "read_p99_us",
+            "sync_wait_seconds": "sync_wait_seconds",
+        },
+    )
+    summaries: Dict[str, Dict[str, Any]] = {}
+    for group in groups:
+        metrics = group["metrics"]
+        summaries[group["workload"]] = {
+            "elapsed_seconds": metrics.get("elapsed_seconds", {}).get("mean"),
+            "throughput_mib_per_s": metrics.get("throughput_mib_per_s", {}).get("mean"),
+            "avg_latency_us": max_metric_mean(metrics, ("write_avg_latency_us", "read_avg_latency_us")),
+            "p95_us": max_metric_mean(metrics, ("write_p95_us", "read_p95_us")),
+            "p99_us": max_metric_mean(metrics, ("write_p99_us", "read_p99_us")),
+            "sync_wait_seconds": metrics.get("sync_wait_seconds", {}).get("mean"),
+        }
+    return summaries
+
+
+def build_t5_suite_summary(run_dirs: Dict[str, pathlib.Path],
+                           row_loader: Any) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    summary: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for lane, run_dir in run_dirs.items():
+        rows = [row for row in row_loader(run_dir) if row.get("backend") == "tachyon"]
+        workload_summary = summarize_t5_run_rows(rows)
+        for workload, metrics in workload_summary.items():
+            lane_bucket = summary.setdefault(workload, {})
+            lane_bucket[lane] = {
+                "metrics": metrics,
+                "run_dir": run_dir,
+            }
+    return summary
+
+
+def build_t5_rows() -> List[Tuple[str, ...]]:
+    if not t5_run_dirs_complete(DEFAULT_T5_THESIS_RUNS):
+        return []
+    if not t5_run_dirs_complete(DEFAULT_T5_REALWORLD_RUNS):
+        return []
+
+    suite_summaries = [
+        ("thesis", build_t5_suite_summary(DEFAULT_T5_THESIS_RUNS, build_thesis_derived_rows)),
+        ("realworld", build_t5_suite_summary(DEFAULT_T5_REALWORLD_RUNS, build_realworld_derived_rows)),
+    ]
+    rows: List[Tuple[str, ...]] = []
+    for suite_name, suite_summary in suite_summaries:
+        for workload, lane_entries in sorted(suite_summary.items()):
+            baseline_entry = lane_entries.get("baseline")
+            if baseline_entry is None:
+                continue
+            baseline_metrics = baseline_entry["metrics"]
+            for lane in ("frontend_managed_off", "sync_persist", "upload_done_ack"):
+                variant_entry = lane_entries.get(lane)
+                if variant_entry is None:
+                    continue
+                variant_metrics = variant_entry["metrics"]
+                meta = T5_LANE_METADATA[lane]
+                rows.append(
+                    (
+                        meta["ablation_item"],
+                        lane,
+                        "baseline",
+                        f"{suite_name}:{workload}",
+                        format_pct(pct_delta(baseline_metrics.get("elapsed_seconds"), variant_metrics.get("elapsed_seconds"))),
+                        format_pct(pct_delta(baseline_metrics.get("throughput_mib_per_s"), variant_metrics.get("throughput_mib_per_s"))),
+                        format_pct(pct_delta(baseline_metrics.get("avg_latency_us"), variant_metrics.get("avg_latency_us"))),
+                        format_pct(pct_delta(baseline_metrics.get("p95_us"), variant_metrics.get("p95_us"))),
+                        format_pct(pct_delta(baseline_metrics.get("p99_us"), variant_metrics.get("p99_us"))),
+                        format_pct(pct_delta(baseline_metrics.get("sync_wait_seconds"), variant_metrics.get("sync_wait_seconds"))),
+                        meta["benefit_breakdown"],
+                        meta["lane_definition"],
+                        meta["validity_note"],
+                        f"baseline={relpath(baseline_entry['run_dir'])}; variant={relpath(variant_entry['run_dir'])}",
+                    )
+                )
+    return rows
 
 
 def build_t3_wide_rows(thesis_dir: pathlib.Path,
@@ -1054,7 +1207,13 @@ def build_f5_index(output_dir: pathlib.Path,
     return rows
 
 
-def build_data_indexes(output_dir: pathlib.Path, thesis_dir: pathlib.Path, realworld_dir: pathlib.Path, w4_dir: pathlib.Path, recovery_dir: pathlib.Path, ke6_dir: pathlib.Path) -> None:
+def build_data_indexes(output_dir: pathlib.Path,
+                       thesis_dir: pathlib.Path,
+                       realworld_dir: pathlib.Path,
+                       w4_dir: pathlib.Path,
+                       recovery_dir: pathlib.Path,
+                       ke6_dir: pathlib.Path,
+                       t5_completed: bool) -> None:
     rows = [
         ("thesis_results_csv", relpath(thesis_dir / "results.csv")),
         ("thesis_aggregate_summary", relpath(thesis_dir / "aggregate_summary.json")),
@@ -1071,6 +1230,11 @@ def build_data_indexes(output_dir: pathlib.Path, thesis_dir: pathlib.Path, realw
         ("ke6_result_tsv", relpath(ke6_dir / "result.tsv")),
         ("f5_stage_length_summary_csv", relpath(output_dir / "data/F5_stage_length_summary.csv")),
     ]
+    if t5_completed:
+        rows.append(("t5_ablation_results_csv", relpath(output_dir / "tables/T5_ablation_results.csv")))
+        for suite_name, run_dirs in (("t5_thesis", DEFAULT_T5_THESIS_RUNS), ("t5_realworld", DEFAULT_T5_REALWORLD_RUNS)):
+            for lane, run_dir in run_dirs.items():
+                rows.append((f"{suite_name}_{lane}_run", relpath(run_dir)))
     write_csv(output_dir / "indexes/data_index.csv", ("artifact", "path"), rows)
     d1_rows = [
         ("thesis", relpath(thesis_dir), "results.csv; aggregate_summary.json; logs/"),
@@ -1082,6 +1246,17 @@ def build_data_indexes(output_dir: pathlib.Path, thesis_dir: pathlib.Path, realw
         ("f5_stage_length", "; ".join(relpath(run_dir) for _, run_dir in DEFAULT_F5_STAGE_LENGTH_RUNS), "summary.json; matrix_summary.tsv; runs/*"),
         ("lt2_runtime", relpath(DEFAULT_LT2_DIR), "plots/ and runtime telemetry"),
     ]
+    if t5_completed:
+        d1_rows.append(
+            (
+                "t5_ablation_runs",
+                "; ".join(
+                    [relpath(run_dir) for run_dir in DEFAULT_T5_THESIS_RUNS.values()] +
+                    [relpath(run_dir) for run_dir in DEFAULT_T5_REALWORLD_RUNS.values()]
+                ),
+                "results.csv; aggregate_summary.json; manifest.json; decision.out; logs/",
+            )
+        )
     write_csv(output_dir / "indexes/D1_raw_data_index.csv", ("dataset", "path", "key_artifacts"), d1_rows)
     d3_rows = [
         ("lt2_pool_timeseries", relpath(DEFAULT_LT2_DIR / "pool_timeseries.csv")),
@@ -1095,7 +1270,13 @@ def build_data_indexes(output_dir: pathlib.Path, thesis_dir: pathlib.Path, realw
     write_csv(output_dir / "indexes/D3_runtime_state_index.csv", ("artifact", "path"), d3_rows)
 
 
-def build_readme(output_dir: pathlib.Path, figure_paths: Sequence[str]) -> None:
+def build_readme(output_dir: pathlib.Path, figure_paths: Sequence[str], t5_completed: bool) -> None:
+    table_line = "- `tables/`：T1、T2、T3、T4、T6" if not t5_completed else "- `tables/`：T1、T2、T3、T4、T5、T6"
+    t5_limit = (
+        "- T5 已完成最小真实版：三条 lane 均为真实 run，当前表基于 thesis sequential + FITS pipeline_transform 两个最小 workload。"
+        if t5_completed
+        else "- T5 仍未完成，未在本主包中伪装成交付项。"
+    )
     text = "\n".join(
         [
             "# Tachyon 论文补件主包",
@@ -1103,7 +1284,7 @@ def build_readme(output_dir: pathlib.Path, figure_paths: Sequence[str]) -> None:
             "本目录按 `~/论文补件清单.md` 组织当前仓库里已经真实存在的补件材料。",
             "",
             "子目录：",
-            "- `tables/`：T1、T2、T3、T4、T6",
+            table_line,
             "- `figures/`：F1-F5 图源或导出图；F5 当前覆盖 working-set 和 LT2 阶段长度两条真实轴",
             "- `data/`：D2/D4 等直接可引用表",
             "- `indexes/`：原始产物与证据路径索引",
@@ -1111,7 +1292,7 @@ def build_readme(output_dir: pathlib.Path, figure_paths: Sequence[str]) -> None:
             "当前限制：",
             "- T3 同时保留长表和宽表。宽表中的 `avg/p95/p99 latency` 取同一 backend 下读写两侧均值中的较大值，读写拆分列也一并保留。",
             "- T4 的 KE6 表已补故障时系统状态和 sync/session 现场列，但 `runtime_netem_blackhole` 与 `permission_denied` 仍未绿。",
-            "- T5 仍未完成，未在本主包中伪装成交付项。",
+            t5_limit,
             "- F5 当前只覆盖 working-set 规模和 LT2 阶段长度两条真实轴；同步频率与后端波动仍待补。",
             "- 收益边界相关主张目前只能写成“部分支撑”。",
             "",
@@ -1248,6 +1429,32 @@ def main() -> int:
         ),
         build_t4_ke6_rows(ke6_dir),
     )
+    t5_rows = build_t5_rows()
+    if t5_rows:
+        write_csv(
+            output_dir / "tables/T5_ablation_results.csv",
+            (
+                "ablation_item",
+                "variant",
+                "baseline_variant",
+                "workload",
+                "elapsed_delta_pct",
+                "throughput_delta_pct",
+                "avg_latency_delta_pct",
+                "p95_delta_pct",
+                "p99_delta_pct",
+                "sync_wait_delta_pct",
+                "benefit_breakdown",
+                "lane_definition",
+                "validity_note",
+                "source_run",
+            ),
+            t5_rows,
+        )
+    else:
+        t5_path = output_dir / "tables/T5_ablation_results.csv"
+        if t5_path.exists():
+            t5_path.unlink()
     write_csv(
         output_dir / "tables/T6_claim_evidence_mapping.csv",
         ("主张", "证据类型", "章节", "图表编号", "状态", "当前证据"),
@@ -1266,8 +1473,8 @@ def main() -> int:
     stage_summary_csv = write_f5_stage_length_summary(output_dir, DEFAULT_F5_STAGE_LENGTH_RUNS)
     figure_paths.extend(generate_f5_figures(output_dir, sweep_dir, DEFAULT_F5_STAGE_LENGTH_RUNS))
     build_f5_index(output_dir, sweep_dir, DEFAULT_F5_STAGE_LENGTH_RUNS, stage_summary_csv)
-    build_data_indexes(output_dir, thesis_dir, realworld_dir, w4_dir, recovery_dir, ke6_dir)
-    build_readme(output_dir, figure_paths)
+    build_data_indexes(output_dir, thesis_dir, realworld_dir, w4_dir, recovery_dir, ke6_dir, bool(t5_rows))
+    build_readme(output_dir, figure_paths, bool(t5_rows))
 
     index_payload = {
         "tables": sorted(str(path.relative_to(output_dir)) for path in (output_dir / "tables").glob("*.csv")),
@@ -1282,6 +1489,8 @@ def main() -> int:
             "ke6": relpath(ke6_dir),
             "f5_working_set": relpath(sweep_dir),
             "f5_stage_length_runs": [relpath(run_dir) for _, run_dir in DEFAULT_F5_STAGE_LENGTH_RUNS],
+            "t5_thesis_runs": {lane: relpath(path) for lane, path in DEFAULT_T5_THESIS_RUNS.items()} if t5_rows else {},
+            "t5_realworld_runs": {lane: relpath(path) for lane, path in DEFAULT_T5_REALWORLD_RUNS.items()} if t5_rows else {},
         },
     }
     write_json(output_dir / "indexes/bundle_index.json", index_payload)

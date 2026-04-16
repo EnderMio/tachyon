@@ -6,6 +6,7 @@
     "tables/T3_main_results_wide.csv",
     "tables/T4_ke6_fault_matrix.csv",
     "tables/T4_recovery_phase_matrix.csv",
+    "tables/T5_ablation_results.csv",
     "tables/T6_claim_evidence_mapping.csv"
   ],
   "figures": [
@@ -43,6 +44,18 @@
       ".tachyon-validation/longtests/lt2_acceptance_live/lt2_acceptance_live_30m_20260411_231832",
       ".tachyon-validation/longtests/lt2_acceptance_live_r1",
       ".tachyon-validation/longtests/lt2_acceptance_12h_worker_split_20260413_230436"
-    ]
+    ],
+    "t5_thesis_runs": {
+      "baseline": "tests/benchmarks/runs/paper_t5_thesis_baseline_20260416",
+      "sync_persist": "tests/benchmarks/runs/paper_t5_thesis_sync_persist_20260416",
+      "upload_done_ack": "tests/benchmarks/runs/paper_t5_thesis_upload_done_ack_20260416",
+      "frontend_managed_off": "tests/benchmarks/runs/paper_t5_thesis_frontend_managed_off_20260416"
+    },
+    "t5_realworld_runs": {
+      "baseline": "tests/benchmarks/runs/paper_t5_realworld_baseline_20260416",
+      "sync_persist": "tests/benchmarks/runs/paper_t5_realworld_sync_persist_20260416",
+      "upload_done_ack": "tests/benchmarks/runs/paper_t5_realworld_upload_done_ack_20260416",
+      "frontend_managed_off": "tests/benchmarks/runs/paper_t5_realworld_frontend_managed_off_20260416"
+    }
   }
 }

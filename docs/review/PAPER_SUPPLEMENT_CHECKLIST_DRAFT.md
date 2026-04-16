@@ -29,7 +29,7 @@
 | T2 | 已完成 | 已有主表，字段齐。 |
 | T3 | 已完成 | thesis、real-world、W4 三组真实 run 已整理成长表与宽表。 |
 | T4 | 部分完成 | 有 recovery phase 表和 KE6 全矩阵实测表，但 KE6 全矩阵里 2 个 scenario 未绿。 |
-| T5 | 未完成 | 三条论文口径消融仍未实现。 |
+| T5 | 已完成（最小真实版） | 三条论文口径消融均已做成真实 lane，并已有 thesis sequential + real-world pipeline_transform 两组实测表。 |
 | T6 | 部分完成 | 已形成对照表；“收益边界”目前只被 working-set 和 LT2 阶段长度两条轴部分支撑。 |
 | F1 | 已完成 | 已导出独立图源。 |
 | F2 | 已完成 | 已导出独立图源。 |
@@ -41,10 +41,10 @@
 | D3 | 已完成 | 已有运行时状态索引。 |
 | D4 | 已完成 | 已有恢复证据摘要表和 phase snapshots。 |
 
-因此，当前还不能按清单总验收判为 `Pass`，原因只有两类:
+因此，当前还不能按清单总验收判为 `Pass`，原因只剩两类:
 
-- `T5` 仍未完成。
-- `F5` 只完成了两条真实轴，且 `T4` 的 KE6 全矩阵仍有两项未绿。
+- `F5` 只完成了两条真实轴。
+- `T4` 的 KE6 全矩阵仍有两项未绿。
 
 ## 1. T1 实验平台与参数总表
 
@@ -201,21 +201,42 @@ KE6 全矩阵实测来源:
 
 ## 5. T5 消融实验结果表
 
-未完成。
+已完成最小真实版。
 
-当前仓库和主包里都没有论文要求的三条显式消融:
+主表位置:
 
-- 去掉前端受管状态
-- 去掉异步写回
-- 改变阶段确认策略
+- [T5_ablation_results.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv)
 
-现有只有:
+当前已经真实落盘的三条 lane 是:
 
-- working-set sweep
-- backpressure on/off
-- 若干参数敏感性
+- 去掉前端受管状态:
+  `TACHYON_EXPERIMENT_FRONTEND_MANAGED=off`
+- 去掉异步写回:
+  `TACHYON_EXPERIMENT_WRITEBACK_MODE=sync_persist`
+- 改变阶段确认策略:
+  `TACHYON_EXPERIMENT_CONFIRMATION_MODE=upload_done_ack`
 
-这些都不能替代 T5。
+这三条都不是拿 `native_posix` 或 `shm_only` 冒充出来的假 lane，而是当前 Tachyon 代码路径里的真实运行时变体。
+
+当前表基于两组最小真实 workload:
+
+- thesis:
+  [paper_t5_thesis_baseline_20260416/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t5_thesis_baseline_20260416/decision.out)
+- real-world:
+  [paper_t5_realworld_baseline_20260416/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t5_realworld_baseline_20260416/decision.out)
+
+对应的 6 行结果覆盖了:
+
+- 3 条消融项
+- 2 个真实 workload
+- `elapsed / throughput / avg latency / p95 / p99 / sync_wait` 六类 delta
+- `benefit_breakdown / lane_definition / validity_note / source_run` 四类解释字段
+
+需要明确的边界:
+
+- 这是“最小真实版” T5，不是大规模主结果矩阵。
+- 当前只覆盖 `thesis:sequential` 和 `realworld:pipeline_transform`。
+- 如果论文后续要求更强统计显著性或更多 workload，应该扩展这张表，而不是回退到“未完成”。
 
 ## 6. T6 主张—证据对照表
 
@@ -413,9 +434,8 @@ KE6 全矩阵实测来源:
 
 剩余阻塞项:
 
-1. `T5` 未完成。
-2. `F5` 还缺同步频率与后端波动两条轴。
-3. `T4` 的 KE6 全矩阵还存在两项未绿:
+1. `F5` 还缺同步频率与后端波动两条轴。
+2. `T4` 的 KE6 全矩阵还存在两项未绿:
    - `runtime_netem_blackhole`
    - `permission_denied`
 
@@ -425,10 +445,10 @@ KE6 全矩阵实测来源:
 
 最小后续动作应该是:
 
-1. 明确 `T5` 的三条消融 lane，并做最小实现与补跑。
-2. 明确 `F5` 剩余两条轴如何补齐，优先选“同步频率”和“后端波动”。
-3. 处理 `KE6` 全矩阵里两个未绿场景的分流:
+1. 明确 `F5` 剩余两条轴如何补齐，优先选“同步频率”和“后端波动”。
+2. 处理 `KE6` 全矩阵里两个未绿场景的分流:
    - `runtime_netem_blackhole`：
      先把 `tc/netem` 注入面做成稳定可用，或者把它按环境不支持显式分流
    - `permission_denied`：
      先确认 LocalStack 是否能真实表达坏凭证失败；如果不能，就不能再把这条写成“权限故障已实测通过”
+3. 如果论文需要更强的 T5 说服力，再把当前最小真实版扩成更多 workload 或更高 repeat，而不是重新设计 lane。
