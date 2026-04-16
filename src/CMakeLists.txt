@@ -15,7 +15,7 @@ endif()
 # ------------------------------------------
 # 1. 核心逻辑库 (Static Library)
 # ------------------------------------------
-file(GLOB_RECURSE CORE_SOURCES "core/*.cpp")
+file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS "core/*.cpp")
 
 add_library(tachyon_core STATIC ${CORE_SOURCES})
 
