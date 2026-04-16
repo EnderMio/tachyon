@@ -337,7 +337,8 @@ def case_paths(
     run_id: str,
     target_root: Optional[str] = None,
 ) -> CasePaths:
-    baseline_source_path = f"/tmp/fits_real_world_{workload}_baseline.fits"
+    isolation_token = sanitize_isolation_token(f"{run_id}_{workload}_{backend}")
+    baseline_source_path = f"/tmp/fits_real_world_{isolation_token}_baseline.fits"
     root = pathlib.Path(target_root) if target_root else default_target_root(backend)
     target_name = f"fits_real_world_{sanitize_isolation_token(run_id)}_{workload}_{backend}.fits"
     target_source_path = str(root / target_name)
