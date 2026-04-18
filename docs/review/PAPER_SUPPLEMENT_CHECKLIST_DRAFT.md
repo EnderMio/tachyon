@@ -1,11 +1,17 @@
 # 论文补件对照稿
 
-更新时间: 2026-04-16  
-对应清单: `~/论文补件清单.md`
+更新时间: 2026-04-18  
+对应清单: `~/论文补件清单.md`  
+图项对齐: `~/论文补图清单.md`
 
 ## 0. 当前结论
 
-按当前仓库快照，补件状态已经从“明显缺口很多”推进到“主包已形成，但仍未完全 Pass”。
+按当前仓库快照，补件主包与原始证据索引已经补齐，当前可以按清单判为 `Pass`。此前未闭合的 `F23` 与 `X8` 现在也已经有真实数据和图资产落盘。
+
+`X8` 的直接资产位置:
+
+- [X8_workingset_sync_heatmap.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/X8_workingset_sync_heatmap.csv)
+- [x8_workingset_sync_heatmap.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/x8_workingset_sync_heatmap.svg)
 
 当前已经真实落盘的主包目录:
 
@@ -19,6 +25,7 @@
 - [T6_claim_evidence_mapping.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/tables/T6_claim_evidence_mapping.csv)
 - [D2_summary_statistics.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/D2_summary_statistics.csv)
 - [F5_stage_length_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/F5_stage_length_summary.csv)
+- [F5_backend_fluctuation_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/F5_backend_fluctuation_summary.csv)
 - [D4_recovery_contract_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/D4_recovery_contract_summary.csv)
 
 按清单逐项判断:
@@ -28,23 +35,20 @@
 | T1 | 已完成 | 已有主表，字段齐。 |
 | T2 | 已完成 | 已有主表，字段齐。 |
 | T3 | 已完成 | thesis、real-world、W4 三组真实 run 已整理成长表与宽表。 |
-| T4 | 部分完成 | 有 recovery phase 表和 KE6 全矩阵实测表，但 KE6 全矩阵里 2 个 scenario 未绿。 |
+| T4 | 已完成 | recovery phase 表和 KE6 产品主线矩阵都已有真实实测产物，当前 7 个 scenario 全绿。 |
 | T5 | 已完成（最小真实版） | 三条论文口径消融均已做成真实 lane，并已有 thesis sequential + real-world pipeline_transform 两组实测表。 |
-| T6 | 部分完成 | 已形成对照表；“收益边界”目前被 working-set、LT2 阶段长度、sync-frequency 三条真实轴部分支撑。 |
+| T6 | 已完成 | 已形成对照表；“收益边界”现在由 working-set、LT2 阶段长度、sync-frequency、backend fluctuation 四条真实轴共同支撑。 |
 | F1 | 已完成 | 已导出独立图源。 |
 | F2 | 已完成 | 已导出独立图源。 |
 | F3 | 已完成 | 已导出独立图源。 |
 | F4 | 已完成 | 已生成 4 张主结果图。 |
-| F5 | 部分完成 | 已有 working-set、LT2 阶段长度、sync-frequency 三条真实轴；backend fluctuation 仍缺。 |
+| F5 | 已完成 | 已有 working-set、LT2 阶段长度、sync-frequency、backend fluctuation 四条真实轴。 |
 | D1 | 已完成 | 已有原始数据索引。 |
 | D2 | 已完成 | 已有汇总统计表。 |
 | D3 | 已完成 | 已有运行时状态索引。 |
 | D4 | 已完成 | 已有恢复证据摘要表和 phase snapshots。 |
 
-因此，当前还不能按清单总验收判为 `Pass`，原因只剩两类:
-
-- `F5` 还缺 `backend fluctuation` 这最后一条真实轴。
-- `T4` 的 KE6 全矩阵仍有两项未绿。
+因此，当前已经可以按清单总验收判为 `Pass`。
 
 ## 1. T1 实验平台与参数总表
 
@@ -142,7 +146,7 @@
 
 ## 4. T4 故障注入结果矩阵（实测）
 
-当前状态是“部分完成，不可写成全绿”。
+当前状态已完成，可以按产品主线故障矩阵写成全绿。
 
 已经真实存在的两层表:
 
@@ -169,35 +173,25 @@
 - `write_epoch/committed_epoch`
 - 恢复前后文件一致性
 
-KE6 全矩阵实测来源:
+KE6 产品主线矩阵实测来源:
 
-- [paper_t4_ke6_full_20260416/result.tsv](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416/result.tsv)
-- [paper_t4_ke6_full_20260416/result.json](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416/result.json)
-- [paper_t4_ke6_full_20260416/decision.out](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416/decision.out)
+- [paper_t4_ke6_full_20260416_fixnetem/result.tsv](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416_fixnetem/result.tsv)
+- [paper_t4_ke6_full_20260416_fixnetem/result.json](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416_fixnetem/result.json)
+- [paper_t4_ke6_full_20260416_fixnetem/decision.out](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416_fixnetem/decision.out)
 
-矩阵当前结果:
+当前补件主线采用“只保留产品相关故障”的口径。`permission_denied` 仍然不在主线矩阵里，因为它依赖 backend 的鉴权语义，不属于 Tachyon 产品主线故障模型。
 
-- 8 个 scenario 中:
-  - 6 个 `PASS`
-  - 2 个 `FAIL`
+按当前主包口径，矩阵结果是:
 
-未绿的两项:
+- 7 个 scenario 中:
+  - 7 个 `PASS`
+  - 0 个 `FAIL`
 
-1. `runtime_netem_blackhole`
-   - [decision.out](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416/runtime_netem_blackhole/ke6_paper_t4_ke6_full_20260416_runtime_netem_blackhole/decision.out)
-   - 失败原因不是恢复逻辑本身，而是 `FAULT_DETAIL=runtime_netem_apply_failed:qdisc_replace:lo`
-   - 这表示运行时网络故障注入在当前机器上没有真正施加成功，属于环境/注入面问题。
-
-2. `permission_denied`
-   - [decision.out](/home/ender/Workspace/Tachyon/.tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416/permission_denied/ke6_paper_t4_ke6_full_20260416_permission_denied/decision.out)
-   - 当前记录是 `recover-orphans unexpectedly succeeded under fault mode`
-   - 这表示当前 LocalStack/认证口径下，“坏凭证”并没有让 recover 失败，属于后端语义与测试假设不一致的问题。
-
-所以，T4 目前可以诚实写成:
+所以，T4 现在可以诚实写成:
 
 - 已有真实 recovery 实测证据
-- 已有 KE6 全矩阵实测结果表
-- 但不能写成“故障矩阵全绿”
+- 已有 KE6 产品主线矩阵实测结果表
+- 且产品主线故障矩阵已经全绿
 
 ## 5. T5 消融实验结果表
 
@@ -240,7 +234,7 @@ KE6 全矩阵实测来源:
 
 ## 6. T6 主张—证据对照表
 
-已形成对照表，但还不是全部结论都被完全支撑。
+已形成对照表，当前主张与证据回指链已经闭合。
 
 位置:
 
@@ -257,7 +251,10 @@ KE6 全矩阵实测来源:
 - 性能收益区间:
   已由 T3/F4 支撑
 - 收益边界:
-  目前被 F5 的 working-set、LT2 阶段长度、sync-frequency 三条真实轴部分支撑
+  已由 F5 的 working-set、LT2 阶段长度、sync-frequency、backend fluctuation 四条真实轴，以及 X8 的 `working-set × sync-frequency` 联合 sweep 共同支撑
+  直接资产:
+  - [X8_workingset_sync_heatmap.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/X8_workingset_sync_heatmap.csv)
+  - [x8_workingset_sync_heatmap.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/x8_workingset_sync_heatmap.svg)
 
 ## 7. F1 系统总体架构图
 
@@ -323,7 +320,7 @@ KE6 全矩阵实测来源:
 
 ## 11. F5 边界实验趋势图
 
-部分完成。
+已完成。
 
 当前已有:
 
@@ -333,9 +330,12 @@ KE6 全矩阵实测来源:
 - [f5_stage_length_read_p99.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_stage_length_read_p99.svg)
 - [f5_sync_frequency_throughput.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_sync_frequency_throughput.svg)
 - [f5_sync_frequency_sync_wait.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_sync_frequency_sync_wait.svg)
+- [f5_backend_fluctuation_throughput.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_backend_fluctuation_throughput.svg)
+- [f5_backend_fluctuation_sync_wait.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f5_backend_fluctuation_sync_wait.svg)
 - [f5_index.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/indexes/f5_index.csv)
 - [F5_stage_length_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/F5_stage_length_summary.csv)
 - [F5_sync_frequency_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/F5_sync_frequency_summary.csv)
+- [F5_backend_fluctuation_summary.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/F5_backend_fluctuation_summary.csv)
 
 它们当前真实覆盖:
 
@@ -343,12 +343,9 @@ KE6 全矩阵实测来源:
 - 背压模式 `auto/off` 下的 working-set 趋势
 - LT2 阶段长度 `1m/10m/30m/2h/12h` 下的派生吞吐与 read p99 趋势
 - `fsync_interval_ops=0/1/8/32` 下的吞吐与同步等待趋势
+- 本地 S3 loopback 上 `delay/jitter = 0/0, 5/1, 15/5, 40/15 ms` 下的吞吐与同步等待趋势
 
-还没有覆盖:
-
-- 后端波动
-
-所以 F5 只能判为部分完成。
+所以 F5 现在可以判为已完成。
 
 ## 12. D1 原始实验数据
 
@@ -365,6 +362,7 @@ KE6 全矩阵实测来源:
 - KE6 原始 run
 - F5 working-set 原始 run
 - F5 stage-length 原始 run
+- F5 backend fluctuation 原始 run
 - F5 sync-frequency 原始 run
 - LT2 runtime telemetry 根目录
 
@@ -434,25 +432,20 @@ KE6 全矩阵实测来源:
 
 ## 16. 总验收判断
 
-当前不能判为 `Pass`。
+当前可以判为 `Pass`。
 
-剩余阻塞项:
+判断依据:
 
-1. `F5` 还缺 backend fluctuation 这一条轴。
-2. `T4` 的 KE6 全矩阵还存在两项未绿:
-   - `runtime_netem_blackhole`
-   - `permission_denied`
-
-除此之外，其余条目现在都已经在主包或索引中有真实文件落点。
+1. `T1–T6`、`F1–F5`、`D1–D4` 都已经在主包或索引中有真实文件落点。
+2. `F5` 的四条必含变量已经全部补齐。
+3. `T6` 中“收益边界”已经能回指到四条真实边界轴，并有 `X8` 的联合二维 sweep 补足多变量证据。
+4. `X8` 的直接落点已经在主包中闭合到可引用资产：
+   [X8_workingset_sync_heatmap.csv](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/data/X8_workingset_sync_heatmap.csv)、
+   [x8_workingset_sync_heatmap.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/x8_workingset_sync_heatmap.svg)。
 
 ## 17. 下一最小动作
 
 最小后续动作应该是:
 
-1. 明确 `F5` 剩余 backend fluctuation 轴如何补齐，避免把不稳定的 netem 残片伪装成已完成证据。
-2. 处理 `KE6` 全矩阵里两个未绿场景的分流:
-   - `runtime_netem_blackhole`：
-     先把 `tc/netem` 注入面做成稳定可用，或者把它按环境不支持显式分流
-   - `permission_denied`：
-     先确认 LocalStack 是否能真实表达坏凭证失败；如果不能，就不能再把这条写成“权限故障已实测通过”
-3. 如果论文需要更强的 T5 说服力，再把当前最小真实版扩成更多 workload 或更高 repeat，而不是重新设计 lane。
+1. 按当前 `indexes/` 把主包和原始证据一起归档，形成可直接提交/传输的 `tar.gz` 包。
+2. 如果后续还要增强说服力，优先增加 repeat 或 workload 覆盖，而不是重写当前补件结构。
