@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" viewBox="0 0 960 420">
+<rect width="100%" height="100%" fill="#fffdf8"/>
+<text x="480.0" y="24" text-anchor="middle" font-size="20" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">后端波动对同步等待的影响</text>
+<text x="18" y="195.0" transform="rotate(-90 18 195.0)" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">seconds</text>
+<text x="505.0" y="402" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">delay_ms</text>
+<line x1="70" y1="350.0" x2="940" y2="350.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="62" y="354.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">2.3</text>
+<line x1="70" y1="288.0" x2="940" y2="288.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="62" y="292.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">3.1</text>
+<line x1="70" y1="226.0" x2="940" y2="226.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="62" y="230.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">3.8</text>
+<line x1="70" y1="164.0" x2="940" y2="164.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="62" y="168.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">4.6</text>
+<line x1="70" y1="102.0" x2="940" y2="102.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="62" y="106.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">5.4</text>
+<line x1="70" y1="40.0" x2="940" y2="40.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="62" y="44.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">6.2</text>
+<line x1="70.0" y1="40" x2="70.0" y2="350" stroke="#f0ebe2" stroke-width="1"/>
+<text x="70.0" y="368.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0</text>
+<line x1="287.5" y1="40" x2="287.5" y2="350" stroke="#f0ebe2" stroke-width="1"/>
+<text x="287.5" y="368.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">10</text>
+<line x1="505.0" y1="40" x2="505.0" y2="350" stroke="#f0ebe2" stroke-width="1"/>
+<text x="505.0" y="368.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">20</text>
+<line x1="722.5" y1="40" x2="722.5" y2="350" stroke="#f0ebe2" stroke-width="1"/>
+<text x="722.5" y="368.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">30</text>
+<line x1="940.0" y1="40" x2="940.0" y2="350" stroke="#f0ebe2" stroke-width="1"/>
+<text x="940.0" y="368.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">40</text>
+<circle cx="70.0" cy="350.0" r="3.5" fill="#c2410c"/>
+<circle cx="178.8" cy="343.6" r="3.5" fill="#c2410c"/>
+<circle cx="396.2" cy="293.4" r="3.5" fill="#c2410c"/>
+<circle cx="940.0" cy="40.0" r="3.5" fill="#c2410c"/>
+<path d="M 70.0 350.0 L 178.8 343.6 L 396.2 293.4 L 940.0 40.0" fill="none" stroke="#c2410c" stroke-width="2"/>
+<line x1="78" y1="56" x2="98" y2="56" stroke="#c2410c" stroke-width="2"/>
+<text x="104" y="60" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">gateway</text>
+</svg>

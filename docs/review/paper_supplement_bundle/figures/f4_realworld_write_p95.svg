@@ -1,26 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" viewBox="0 0 960 420">
 <rect width="100%" height="100%" fill="#fffdf8"/>
-<text x="480.0" y="24" text-anchor="middle" font-size="20" font-family="Helvetica">F4-3 Real-World 写 p95 延迟</text>
-<text x="18" y="170.0" transform="rotate(-90 18 170.0)" text-anchor="middle" font-size="14" font-family="Helvetica">us</text>
+<text x="480.0" y="24" text-anchor="middle" font-size="20" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">Real-World 写 p95 延迟</text>
+<text x="18" y="170.0" transform="rotate(-90 18 170.0)" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">us</text>
 <line x1="70" y1="300.0" x2="940" y2="300.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="304.0" text-anchor="end" font-size="11" font-family="Helvetica">0.0</text>
+<text x="62" y="304.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.0</text>
 <line x1="70" y1="248.0" x2="940" y2="248.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="252.0" text-anchor="end" font-size="11" font-family="Helvetica">43.3</text>
+<text x="62" y="252.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">43.3</text>
 <line x1="70" y1="196.0" x2="940" y2="196.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="200.0" text-anchor="end" font-size="11" font-family="Helvetica">86.7</text>
+<text x="62" y="200.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">86.7</text>
 <line x1="70" y1="144.0" x2="940" y2="144.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="148.0" text-anchor="end" font-size="11" font-family="Helvetica">130.0</text>
+<text x="62" y="148.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">130.0</text>
 <line x1="70" y1="92.0" x2="940" y2="92.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="96.0" text-anchor="end" font-size="11" font-family="Helvetica">173.3</text>
+<text x="62" y="96.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">173.3</text>
 <line x1="70" y1="40.0" x2="940" y2="40.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="44.0" text-anchor="end" font-size="11" font-family="Helvetica">216.7</text>
+<text x="62" y="44.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">216.7</text>
 <rect x="120.8" y="40.0" width="188.5" height="260.0" fill="#5b8ff9" stroke="#6b5b4d" stroke-width="0.5"/>
-<text x="215.0" y="34.0" text-anchor="middle" font-size="11" font-family="Helvetica">216.67</text>
-<text x="215.0" y="318.0" transform="rotate(35 215.0 318.0)" text-anchor="start" font-size="11" font-family="Helvetica">native_posix</text>
+<text x="215.0" y="34.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">216.67</text>
+<text x="215.0" y="318.0" transform="rotate(35 215.0 318.0)" text-anchor="start" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">native_posix</text>
 <rect x="410.8" y="98.1" width="188.5" height="201.9" fill="#61dDAa" stroke="#6b5b4d" stroke-width="0.5"/>
-<text x="505.0" y="92.1" text-anchor="middle" font-size="11" font-family="Helvetica">168.23</text>
-<text x="505.0" y="318.0" transform="rotate(35 505.0 318.0)" text-anchor="start" font-size="11" font-family="Helvetica">shm_only</text>
+<text x="505.0" y="92.1" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">168.23</text>
+<text x="505.0" y="318.0" transform="rotate(35 505.0 318.0)" text-anchor="start" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">shm_only</text>
 <rect x="700.8" y="92.8" width="188.5" height="207.2" fill="#f6bd16" stroke="#6b5b4d" stroke-width="0.5"/>
-<text x="795.0" y="86.8" text-anchor="middle" font-size="11" font-family="Helvetica">172.69</text>
-<text x="795.0" y="318.0" transform="rotate(35 795.0 318.0)" text-anchor="start" font-size="11" font-family="Helvetica">tachyon</text>
+<text x="795.0" y="86.8" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">172.69</text>
+<text x="795.0" y="318.0" transform="rotate(35 795.0 318.0)" text-anchor="start" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">tachyon</text>
 </svg>

@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="486" viewBox="0 0 1180 486">
+<rect width="100%" height="100%" fill="#fffdf8"/>
+<text x="590.0" y="30" text-anchor="middle" font-size="20" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">KE6 故障矩阵热力图</text>
+<text x="590.0" y="56" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">基于 product-scope KE6 实测矩阵摘要</text>
+<text x="335.0" y="72.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">故障阶段</text>
+<text x="485.0" y="72.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">实际结果</text>
+<text x="635.0" y="72.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">恢复结果</text>
+<text x="785.0" y="72.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">最终判定</text>
+<text x="935.0" y="72.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">契约符合</text>
+<text x="244.0" y="112.0" text-anchor="end" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">kill_write</text>
+<rect x="260.0" y="90.0" width="140.0" height="34.0" fill="#dbeafe" stroke="#d8d1c7" rx="6"/>
+<text x="330.0" y="111.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">runtime</text>
+<rect x="410.0" y="90.0" width="140.0" height="34.0" fill="#d1fae5" stroke="#d8d1c7" rx="6"/>
+<text x="480.0" y="111.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">recover_success_and_restart_ready</text>
+<rect x="560.0" y="90.0" width="140.0" height="34.0" fill="#d1fae5" stroke="#d8d1c7" rx="6"/>
+<text x="630.0" y="111.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">success</text>
+<rect x="710.0" y="90.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="780.0" y="111.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<rect x="860.0" y="90.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="930.0" y="111.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<text x="244.0" y="160.0" text-anchor="end" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">kill_barrier</text>
+<rect x="260.0" y="138.0" width="140.0" height="34.0" fill="#dbeafe" stroke="#d8d1c7" rx="6"/>
+<text x="330.0" y="159.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">runtime</text>
+<rect x="410.0" y="138.0" width="140.0" height="34.0" fill="#d1fae5" stroke="#d8d1c7" rx="6"/>
+<text x="480.0" y="159.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">recover_success_and_restart_ready</text>
+<rect x="560.0" y="138.0" width="140.0" height="34.0" fill="#d1fae5" stroke="#d8d1c7" rx="6"/>
+<text x="630.0" y="159.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">success</text>
+<rect x="710.0" y="138.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="780.0" y="159.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<rect x="860.0" y="138.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="930.0" y="159.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<text x="244.0" y="208.0" text-anchor="end" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">kill_close</text>
+<rect x="260.0" y="186.0" width="140.0" height="34.0" fill="#dbeafe" stroke="#d8d1c7" rx="6"/>
+<text x="330.0" y="207.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">runtime</text>
+<rect x="410.0" y="186.0" width="140.0" height="34.0" fill="#d1fae5" stroke="#d8d1c7" rx="6"/>
+<text x="480.0" y="207.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">recover_success_and_restart_ready</text>
+<rect x="560.0" y="186.0" width="140.0" height="34.0" fill="#d1fae5" stroke="#d8d1c7" rx="6"/>
+<text x="630.0" y="207.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">success</text>
+<rect x="710.0" y="186.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="780.0" y="207.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<rect x="860.0" y="186.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="930.0" y="207.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<text x="244.0" y="256.0" text-anchor="end" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">runtime_netem_blackhole</text>
+<rect x="260.0" y="234.0" width="140.0" height="34.0" fill="#dbeafe" stroke="#d8d1c7" rx="6"/>
+<text x="330.0" y="255.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">runtime</text>
+<rect x="410.0" y="234.0" width="140.0" height="34.0" fill="#bfdbfe" stroke="#d8d1c7" rx="6"/>
+<text x="480.0" y="255.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">runtime_fault_observed</text>
+<rect x="560.0" y="234.0" width="140.0" height="34.0" fill="#d1fae5" stroke="#d8d1c7" rx="6"/>
+<text x="630.0" y="255.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">success</text>
+<rect x="710.0" y="234.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="780.0" y="255.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<rect x="860.0" y="234.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="930.0" y="255.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<text x="244.0" y="304.0" text-anchor="end" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">endpoint_unreachable</text>
+<rect x="260.0" y="282.0" width="140.0" height="34.0" fill="#ede9fe" stroke="#d8d1c7" rx="6"/>
+<text x="330.0" y="303.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">recover</text>
+<rect x="410.0" y="282.0" width="140.0" height="34.0" fill="#fde68a" stroke="#d8d1c7" rx="6"/>
+<text x="480.0" y="303.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">recover_fault_observed</text>
+<rect x="560.0" y="282.0" width="140.0" height="34.0" fill="#fef3c7" stroke="#d8d1c7" rx="6"/>
+<text x="630.0" y="303.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">expected_fault</text>
+<rect x="710.0" y="282.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="780.0" y="303.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<rect x="860.0" y="282.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="930.0" y="303.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<text x="244.0" y="352.0" text-anchor="end" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">bucket_invalid</text>
+<rect x="260.0" y="330.0" width="140.0" height="34.0" fill="#ede9fe" stroke="#d8d1c7" rx="6"/>
+<text x="330.0" y="351.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">recover</text>
+<rect x="410.0" y="330.0" width="140.0" height="34.0" fill="#fde68a" stroke="#d8d1c7" rx="6"/>
+<text x="480.0" y="351.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">recover_fault_observed</text>
+<rect x="560.0" y="330.0" width="140.0" height="34.0" fill="#fef3c7" stroke="#d8d1c7" rx="6"/>
+<text x="630.0" y="351.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">expected_fault</text>
+<rect x="710.0" y="330.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="780.0" y="351.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<rect x="860.0" y="330.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="930.0" y="351.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<text x="244.0" y="400.0" text-anchor="end" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">object_missing</text>
+<rect x="260.0" y="378.0" width="140.0" height="34.0" fill="#e5e7eb" stroke="#d8d1c7" rx="6"/>
+<text x="330.0" y="399.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">verify</text>
+<rect x="410.0" y="378.0" width="140.0" height="34.0" fill="#e5e7eb" stroke="#d8d1c7" rx="6"/>
+<text x="480.0" y="399.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">verify_fault_observed</text>
+<rect x="560.0" y="378.0" width="140.0" height="34.0" fill="#d1fae5" stroke="#d8d1c7" rx="6"/>
+<text x="630.0" y="399.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">success</text>
+<rect x="710.0" y="378.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="780.0" y="399.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<rect x="860.0" y="378.0" width="140.0" height="34.0" fill="#bbf7d0" stroke="#d8d1c7" rx="6"/>
+<text x="930.0" y="399.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+<rect x="260.0" y="448.0" width="14" height="14" fill="#dbeafe" rx="2"/>
+<text x="280.0" y="460.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">runtime</text>
+<rect x="395.0" y="448.0" width="14" height="14" fill="#ede9fe" rx="2"/>
+<text x="415.0" y="460.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">recover</text>
+<rect x="530.0" y="448.0" width="14" height="14" fill="#e5e7eb" rx="2"/>
+<text x="550.0" y="460.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">verify</text>
+<rect x="665.0" y="448.0" width="14" height="14" fill="#d1fae5" rx="2"/>
+<text x="685.0" y="460.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">recover_success_and_restart_ready</text>
+<rect x="800.0" y="448.0" width="14" height="14" fill="#fde68a" rx="2"/>
+<text x="820.0" y="460.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">recover_fault_observed</text>
+<rect x="935.0" y="448.0" width="14" height="14" fill="#bfdbfe" rx="2"/>
+<text x="955.0" y="460.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">runtime_fault_observed</text>
+<rect x="1070.0" y="448.0" width="14" height="14" fill="#fed7aa" rx="2"/>
+<text x="1090.0" y="460.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">explicit_env_block</text>
+<rect x="1205.0" y="448.0" width="14" height="14" fill="#bbf7d0" rx="2"/>
+<text x="1225.0" y="460.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">PASS</text>
+</svg>

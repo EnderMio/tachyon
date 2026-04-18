@@ -1,4 +1,4 @@
-# F1 系统总体架构图
+# 系统总体架构图
 
 ```mermaid
 flowchart LR

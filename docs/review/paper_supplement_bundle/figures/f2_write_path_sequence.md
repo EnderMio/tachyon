@@ -1,4 +1,4 @@
-# F2 写路径时序图
+# 写路径时序图
 
 ```mermaid
 sequenceDiagram
