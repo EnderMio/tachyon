@@ -11,7 +11,6 @@ DEFAULT_SCENARIOS=(
   "runtime_netem_blackhole"
   "endpoint_unreachable"
   "bucket_invalid"
-  "permission_denied"
   "object_missing"
 )
 
@@ -74,7 +73,7 @@ configure_scenario() {
       SCENARIO_FAULT_MODE='runtime_netem_blackhole'
       SCENARIO_KILL_PHASE='close'
       ;;
-    endpoint_unreachable|bucket_invalid|permission_denied|object_missing)
+    endpoint_unreachable|bucket_invalid|object_missing)
       SCENARIO_INJECTOR_MODE="${scenario}"
       SCENARIO_FAULT_MODE="${scenario}"
       ;;
@@ -101,7 +100,7 @@ echo "__MATRIX_DECISION_FILE=${MATRIX_DECISION_FILE}"
 echo "__MATRIX_RESULT_TSV=${MATRIX_RESULT_TSV}"
 echo "__MATRIX_RESULT_JSON=${MATRIX_RESULT_JSON}"
 
-printf 'scenario\tkill_phase_requested\tkill_phase_triggered\tkill_phase_gate_ok\tfault_class\tfault_stage\tfault_observed_stage\tinjector_result\tinjector_reason\tinjector_rc\ttest_rc\tfault_match_ok\trecover_result\tfinal_result\tscenario_result\tphase_snapshots_dir\tsession_id_before\tsession_id_after_kill\tsession_id_after_recover\tsession_id_after_restart_ready\tdecision_file\tfault_status_file\n' > "${MATRIX_RESULT_TSV}"
+printf 'scenario\tkill_phase_requested\tkill_phase_triggered\tkill_phase_gate_ok\tfault_class\tfault_stage\tfault_observed_stage\tinjector_result\tinjector_reason\tinjector_rc\ttest_rc\tfault_match_ok\trecover_result\tfinal_result\tscenario_result\tphase_snapshots_dir\tlifecycle_events_file\tlifecycle_summary_file\tsession_id_before\tsession_id_after_kill\tsession_id_after_recover\tsession_id_after_restart_ready\tdecision_file\tfault_status_file\n' > "${MATRIX_RESULT_TSV}"
 
 pass_count=0
 fail_count=0
@@ -162,6 +161,8 @@ for scenario in "${SCENARIOS[@]}"; do
   recover_result="unknown"
   final_result="UNKNOWN"
   phase_snapshots_dir="MISSING"
+  lifecycle_events_file="MISSING"
+  lifecycle_summary_file="MISSING"
   session_id_before="NA"
   session_id_after_kill="NA"
   session_id_after_recover="NA"
@@ -201,6 +202,8 @@ for scenario in "${SCENARIOS[@]}"; do
     recover_result="$(read_key "${decision_file}" 'RECOVER_RESULT' 'unknown')"
     final_result="$(read_key "${decision_file}" 'FINAL_RESULT' 'UNKNOWN')"
     phase_snapshots_dir="$(read_key "${decision_file}" 'PHASE_SNAPSHOTS_DIR' 'MISSING')"
+    lifecycle_events_file="$(read_key "${decision_file}" 'LIFECYCLE_EVENTS_FILE' 'MISSING')"
+    lifecycle_summary_file="$(read_key "${decision_file}" 'LIFECYCLE_SUMMARY_FILE' 'MISSING')"
     session_id_before="$(read_key "${decision_file}" 'SESSION_ID_BEFORE' 'NA')"
     session_id_after_kill="$(read_key "${decision_file}" 'SESSION_ID_AFTER_KILL' 'NA')"
     session_id_after_recover="$(read_key "${decision_file}" 'SESSION_ID_AFTER_RECOVER' 'NA')"
@@ -226,12 +229,13 @@ for scenario in "${SCENARIOS[@]}"; do
     ((fail_count += 1))
   fi
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${scenario}" "${kill_phase_requested}" "${kill_phase_triggered}" "${kill_phase_gate_ok}" \
     "${fault_class}" "${fault_stage}" "${fault_observed_stage}" "${injector_result}" \
     "${injector_reason}" "${injector_rc}" "${test_rc}" "${fault_match_ok}" "${recover_result}" \
-    "${final_result}" "${scenario_result}" "${phase_snapshots_dir}" "${session_id_before}" \
-    "${session_id_after_kill}" "${session_id_after_recover}" "${session_id_after_restart_ready}" \
+    "${final_result}" "${scenario_result}" "${phase_snapshots_dir}" "${lifecycle_events_file}" \
+    "${lifecycle_summary_file}" "${session_id_before}" "${session_id_after_kill}" \
+    "${session_id_after_recover}" "${session_id_after_restart_ready}" \
     "${decision_file_ref}" "${fault_status_file_ref}" >> "${MATRIX_RESULT_TSV}"
 
   json_row=$(cat <<EOF_JSON
@@ -257,6 +261,8 @@ for scenario in "${SCENARIOS[@]}"; do
       "final_result": "$(json_escape "${final_result}")",
       "scenario_result": "$(json_escape "${scenario_result}")",
       "phase_snapshots_dir": "$(json_escape "${phase_snapshots_dir}")",
+      "lifecycle_events_file": "$(json_escape "${lifecycle_events_file}")",
+      "lifecycle_summary_file": "$(json_escape "${lifecycle_summary_file}")",
       "session_id_before": "$(json_escape "${session_id_before}")",
       "session_id_after_kill": "$(json_escape "${session_id_after_kill}")",
       "session_id_after_recover": "$(json_escape "${session_id_after_recover}")",

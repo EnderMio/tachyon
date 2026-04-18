@@ -36,6 +36,8 @@ enum class Workload {
     W3CfitsioTrace
 };
 
+class BenchRuntimeTelemetry;
+
 struct BenchOptions {
     uint64_t fsync_interval_ops = 0;
     bool final_fsync_enabled = true;
@@ -50,6 +52,8 @@ struct BenchOptions {
     uint64_t duration_seconds = 0;
     std::string trace_path;
     std::string golden_path;
+    std::string telemetry_events_path;
+    uint64_t telemetry_window_ops = 256;
 };
 
 struct LatencyPercentiles {
@@ -113,6 +117,7 @@ struct BenchMetrics {
     std::vector<double> write_latencies_us;
     std::vector<double> read_latencies_us;
     std::vector<double> fsync_latencies_us;
+    BenchRuntimeTelemetry* runtime_telemetry = nullptr;
 };
 
 struct TraceOp {
@@ -185,6 +190,52 @@ std::string trim_copy(const std::string& input) {
     }
     const size_t end = input.find_last_not_of(" \t\r\n");
     return input.substr(start, end - start + 1);
+}
+
+uint64_t monotonic_timestamp_ns() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+}
+
+std::string json_escape(const std::string& value) {
+    std::string escaped;
+    escaped.reserve(value.size() + 8);
+    for (unsigned char ch : value) {
+        switch (ch) {
+            case '"':
+                escaped += "\\\"";
+                break;
+            case '\\':
+                escaped += "\\\\";
+                break;
+            case '\b':
+                escaped += "\\b";
+                break;
+            case '\f':
+                escaped += "\\f";
+                break;
+            case '\n':
+                escaped += "\\n";
+                break;
+            case '\r':
+                escaped += "\\r";
+                break;
+            case '\t':
+                escaped += "\\t";
+                break;
+            default:
+                if (ch < 0x20) {
+                    constexpr char kHexDigits[] = "0123456789abcdef";
+                    escaped += "\\u00";
+                    escaped += kHexDigits[(ch >> 4) & 0x0f];
+                    escaped += kHexDigits[ch & 0x0f];
+                } else {
+                    escaped += static_cast<char>(ch);
+                }
+                break;
+        }
+    }
+    return escaped;
 }
 
 std::string strip_comment(const std::string& input) {
@@ -384,6 +435,204 @@ void finalize_metrics(BenchMetrics* metrics) {
     metrics->fsync_latency = summarize_latencies(metrics->fsync_latencies_us);
 }
 
+class BenchRuntimeTelemetry {
+public:
+    bool open(const std::string& path, const std::string& workload, uint64_t window_ops) {
+        if (path.empty()) {
+            return true;
+        }
+        stream_.open(path, std::ios::out | std::ios::trunc);
+        if (!stream_.is_open()) {
+            return false;
+        }
+        workload_name_ = workload;
+        window_ops_ = std::max<uint64_t>(1, window_ops);
+        return true;
+    }
+
+    bool enabled() const {
+        return stream_.is_open();
+    }
+
+    void phase_start(const std::string& phase, const BenchMetrics& metrics) {
+        if (!enabled()) {
+            return;
+        }
+        current_phase_ = phase;
+        emit_basic_event("phase_start", phase, metrics);
+    }
+
+    void phase_end(const std::string& phase, const BenchMetrics& metrics) {
+        if (!enabled()) {
+            return;
+        }
+        flush_window(metrics, "phase_end");
+        emit_basic_event("phase_end", phase, metrics);
+    }
+
+    void barrier_start(const std::string& reason, const BenchMetrics& metrics) {
+        if (!enabled()) {
+            return;
+        }
+        emit_basic_event("barrier_start", current_phase_, metrics, reason.c_str());
+    }
+
+    void barrier_end(const std::string& reason, const BenchMetrics& metrics, double duration_us) {
+        if (!enabled()) {
+            return;
+        }
+        flush_window(metrics, "barrier_end");
+        stream_ << "{\"ts_monotonic_ns\":" << monotonic_timestamp_ns()
+                << ",\"event\":\"barrier_end\""
+                << ",\"workload\":\"" << json_escape(workload_name_) << "\""
+                << ",\"phase\":\"" << json_escape(current_phase_) << "\""
+                << ",\"reason\":\"" << json_escape(reason) << "\""
+                << ",\"completed_ops\":" << completed_ops(metrics)
+                << ",\"write_ops\":" << metrics.write_ops
+                << ",\"read_ops\":" << metrics.read_ops
+                << ",\"fsync_count\":" << metrics.fsync_count
+                << ",\"transfer_bytes\":" << observed_transfer_bytes_
+                << ",\"logical_write_bytes\":" << observed_logical_write_bytes_
+                << ",\"duration_us\":" << duration_us
+                << "}\n";
+        stream_.flush();
+    }
+
+    void record_write(uint64_t bytes, double duration_us, const BenchMetrics& metrics) {
+        if (!enabled()) {
+            return;
+        }
+        observed_transfer_bytes_ += bytes;
+        observed_logical_write_bytes_ += bytes;
+        window_write_latencies_us_.push_back(duration_us);
+        maybe_emit_window(metrics);
+    }
+
+    void record_read(uint64_t bytes, double duration_us, const BenchMetrics& metrics) {
+        if (!enabled()) {
+            return;
+        }
+        observed_transfer_bytes_ += bytes;
+        window_read_latencies_us_.push_back(duration_us);
+        maybe_emit_window(metrics);
+    }
+
+    void record_fsync(double duration_us, const BenchMetrics& metrics) {
+        if (!enabled()) {
+            return;
+        }
+        window_fsync_latencies_us_.push_back(duration_us);
+        maybe_emit_window(metrics);
+    }
+
+    void emit_result(const BenchMetrics& metrics, const std::string& status) {
+        if (!enabled()) {
+            return;
+        }
+        flush_window(metrics, "result");
+        stream_ << "{\"ts_monotonic_ns\":" << monotonic_timestamp_ns()
+                << ",\"event\":\"result\""
+                << ",\"workload\":\"" << json_escape(workload_name_) << "\""
+                << ",\"phase\":\"" << json_escape(current_phase_) << "\""
+                << ",\"status\":\"" << json_escape(status) << "\""
+                << ",\"completed_ops\":" << completed_ops(metrics)
+                << ",\"write_ops\":" << metrics.write_ops
+                << ",\"read_ops\":" << metrics.read_ops
+                << ",\"fsync_count\":" << metrics.fsync_count
+                << ",\"transfer_bytes\":" << observed_transfer_bytes_
+                << ",\"logical_write_bytes\":" << observed_logical_write_bytes_
+                << "}\n";
+        stream_.flush();
+    }
+
+private:
+    uint64_t completed_ops(const BenchMetrics& metrics) const {
+        return metrics.write_ops + metrics.read_ops;
+    }
+
+    void maybe_emit_window(const BenchMetrics& metrics) {
+        const uint64_t current_completed_ops = completed_ops(metrics);
+        if (current_completed_ops == 0) {
+            return;
+        }
+        if (current_completed_ops - last_window_completed_ops_ < window_ops_) {
+            return;
+        }
+        flush_window(metrics, "window_ops");
+    }
+
+    void flush_window(const BenchMetrics& metrics, const char* trigger) {
+        if (!enabled()) {
+            return;
+        }
+        if (window_write_latencies_us_.empty() &&
+            window_read_latencies_us_.empty() &&
+            window_fsync_latencies_us_.empty()) {
+            return;
+        }
+        const LatencyPercentiles write_stats = summarize_latencies(window_write_latencies_us_);
+        const LatencyPercentiles read_stats = summarize_latencies(window_read_latencies_us_);
+        const LatencyPercentiles fsync_stats = summarize_latencies(window_fsync_latencies_us_);
+        stream_ << "{\"ts_monotonic_ns\":" << monotonic_timestamp_ns()
+                << ",\"event\":\"window\""
+                << ",\"workload\":\"" << json_escape(workload_name_) << "\""
+                << ",\"phase\":\"" << json_escape(current_phase_) << "\""
+                << ",\"window_trigger\":\"" << json_escape(trigger) << "\""
+                << ",\"completed_ops\":" << completed_ops(metrics)
+                << ",\"write_ops\":" << metrics.write_ops
+                << ",\"read_ops\":" << metrics.read_ops
+                << ",\"fsync_count\":" << metrics.fsync_count
+                << ",\"transfer_bytes\":" << observed_transfer_bytes_
+                << ",\"logical_write_bytes\":" << observed_logical_write_bytes_
+                << ",\"window_sample_ops\":"
+                << (window_write_latencies_us_.size() + window_read_latencies_us_.size())
+                << ",\"write_p95_us\":" << write_stats.p95_us
+                << ",\"write_p99_us\":" << write_stats.p99_us
+                << ",\"read_p95_us\":" << read_stats.p95_us
+                << ",\"read_p99_us\":" << read_stats.p99_us
+                << ",\"fsync_p95_us\":" << fsync_stats.p95_us
+                << ",\"fsync_p99_us\":" << fsync_stats.p99_us
+                << "}\n";
+        stream_.flush();
+        last_window_completed_ops_ = completed_ops(metrics);
+        window_write_latencies_us_.clear();
+        window_read_latencies_us_.clear();
+        window_fsync_latencies_us_.clear();
+    }
+
+    void emit_basic_event(const char* event,
+                          const std::string& phase,
+                          const BenchMetrics& metrics,
+                          const char* reason = nullptr) {
+        stream_ << "{\"ts_monotonic_ns\":" << monotonic_timestamp_ns()
+                << ",\"event\":\"" << event << "\""
+                << ",\"workload\":\"" << json_escape(workload_name_) << "\""
+                << ",\"phase\":\"" << json_escape(phase) << "\""
+                << ",\"completed_ops\":" << completed_ops(metrics)
+                << ",\"write_ops\":" << metrics.write_ops
+                << ",\"read_ops\":" << metrics.read_ops
+                << ",\"fsync_count\":" << metrics.fsync_count
+                << ",\"transfer_bytes\":" << observed_transfer_bytes_
+                << ",\"logical_write_bytes\":" << observed_logical_write_bytes_;
+        if (reason != nullptr && reason[0] != '\0') {
+            stream_ << ",\"reason\":\"" << json_escape(reason) << "\"";
+        }
+        stream_ << "}\n";
+        stream_.flush();
+    }
+
+    std::ofstream stream_;
+    std::string workload_name_;
+    std::string current_phase_ = "startup";
+    uint64_t window_ops_ = 256;
+    uint64_t last_window_completed_ops_ = 0;
+    uint64_t observed_transfer_bytes_ = 0;
+    uint64_t observed_logical_write_bytes_ = 0;
+    std::vector<double> window_write_latencies_us_;
+    std::vector<double> window_read_latencies_us_;
+    std::vector<double> window_fsync_latencies_us_;
+};
+
 bool timed_write_full(int fd, const char* data, size_t bytes, BenchMetrics* metrics) {
     const auto start = Clock::now();
     const bool ok = write_full(fd, data, bytes);
@@ -395,6 +644,9 @@ bool timed_write_full(int fd, const char* data, size_t bytes, BenchMetrics* metr
     metrics->write_latencies_us.push_back(micros_between(start, end));
     metrics->write_ops += 1;
     metrics->logical_write_bytes += static_cast<uint64_t>(bytes);
+    if (metrics->runtime_telemetry != nullptr) {
+        metrics->runtime_telemetry->record_write(static_cast<uint64_t>(bytes), micros_between(start, end), *metrics);
+    }
     return true;
 }
 
@@ -408,10 +660,16 @@ bool timed_read_full(int fd, char* data, size_t bytes, BenchMetrics* metrics) {
     metrics->read_stage_seconds += seconds_between(start, end);
     metrics->read_latencies_us.push_back(micros_between(start, end));
     metrics->read_ops += 1;
+    if (metrics->runtime_telemetry != nullptr) {
+        metrics->runtime_telemetry->record_read(static_cast<uint64_t>(bytes), micros_between(start, end), *metrics);
+    }
     return true;
 }
 
-bool timed_fsync(int fd, BenchMetrics* metrics) {
+bool timed_fsync(int fd, BenchMetrics* metrics, const char* reason = "fsync") {
+    if (metrics && metrics->runtime_telemetry != nullptr) {
+        metrics->runtime_telemetry->barrier_start(reason ? reason : "fsync", *metrics);
+    }
     const auto start = Clock::now();
     const int rc = ::fsync(fd);
     const auto end = Clock::now();
@@ -422,6 +680,10 @@ bool timed_fsync(int fd, BenchMetrics* metrics) {
         metrics->barrier_seconds += seconds_between(start, end);
         metrics->fsync_latencies_us.push_back(micros_between(start, end));
         metrics->fsync_count += 1;
+        if (metrics->runtime_telemetry != nullptr) {
+            metrics->runtime_telemetry->record_fsync(micros_between(start, end), *metrics);
+            metrics->runtime_telemetry->barrier_end(reason ? reason : "fsync", *metrics, micros_between(start, end));
+        }
     }
     return true;
 }
@@ -436,7 +698,7 @@ bool maybe_run_periodic_fsync(int fd,
     if (options.fsync_interval_ops == 0 || *writes_since_fsync < options.fsync_interval_ops) {
         return true;
     }
-    if (!timed_fsync(fd, metrics)) {
+    if (!timed_fsync(fd, metrics, "periodic_fsync")) {
         return false;
     }
     *writes_since_fsync = 0;
@@ -457,7 +719,21 @@ bool flush_remaining_writes(int fd,
     if (writes_since_fsync == 0 && metrics && metrics->fsync_count > 0) {
         return true;
     }
-    return timed_fsync(fd, metrics);
+    return timed_fsync(fd, metrics, "final_fsync");
+}
+
+void telemetry_phase_start(BenchMetrics* metrics, const char* phase) {
+    if (!metrics || !metrics->runtime_telemetry || !phase) {
+        return;
+    }
+    metrics->runtime_telemetry->phase_start(phase, *metrics);
+}
+
+void telemetry_phase_end(BenchMetrics* metrics, const char* phase) {
+    if (!metrics || !metrics->runtime_telemetry || !phase) {
+        return;
+    }
+    metrics->runtime_telemetry->phase_end(phase, *metrics);
 }
 
 void set_trace_replay_failure(BenchMetrics* metrics, const std::string& status) {
@@ -671,6 +947,7 @@ bool run_sequential(int fd,
 
     uint64_t written = 0;
     uint64_t writes_since_fsync = 0;
+    telemetry_phase_start(out, "write");
     while (written < total_bytes) {
         const size_t chunk = static_cast<size_t>(
             std::min<uint64_t>(total_bytes - written, static_cast<uint64_t>(block_buf.size()))
@@ -685,6 +962,7 @@ bool run_sequential(int fd,
             return false;
         }
     }
+    telemetry_phase_end(out, "write");
 
     if (!flush_remaining_writes(fd, writes_since_fsync, out->write_ops, options, out)) {
         return false;
@@ -696,6 +974,7 @@ bool run_sequential(int fd,
 
     uint64_t read_total = 0;
     uint64_t checksum = 0;
+    telemetry_phase_start(out, "read");
     while (read_total < total_bytes) {
         const size_t chunk = static_cast<size_t>(
             std::min<uint64_t>(total_bytes - read_total, static_cast<uint64_t>(block_buf.size()))
@@ -706,6 +985,7 @@ bool run_sequential(int fd,
         checksum += checksum_bytes(block_buf);
         read_total += static_cast<uint64_t>(chunk);
     }
+    telemetry_phase_end(out, "read");
 
     std::cerr << "PHASE phase=flush_done barrier_seconds=" << out->barrier_seconds
               << " fsync_count=" << out->fsync_count
@@ -739,9 +1019,11 @@ bool run_random64k(int fd,
     out->prefill_fsync_interval_ops = options.prefill_fsync_interval_ops;
     out->prefill_final_fsync_enabled = options.prefill_final_fsync_enabled ? 1U : 0U;
     out->prefill_io_size_bytes = resolve_prefill_io_size_bytes(block_buf.size(), options.prefill_io_size_bytes, block_count);
+    telemetry_phase_start(out, "prefill");
     if (!prefill_blocks(fd, block_count, block_buf.size(), options.prefill_io_size_bytes, options.prefill_fsync_interval_ops, options.prefill_final_fsync_enabled)) {
         return false;
     }
+    telemetry_phase_end(out, "prefill");
 
     std::mt19937_64 rng(seed);
     std::uniform_int_distribution<uint64_t> dist(0, block_count - 1);
@@ -751,6 +1033,7 @@ bool run_random64k(int fd,
     uint64_t writes_since_fsync = 0;
 
     const auto t0 = Clock::now();
+    telemetry_phase_start(out, "steady_state");
     for (uint64_t op = 0; op < op_count; ++op) {
         const uint64_t block_idx = dist(rng);
         const uint64_t offset = block_idx * static_cast<uint64_t>(block_buf.size());
@@ -775,6 +1058,7 @@ bool run_random64k(int fd,
         }
         transfer += static_cast<uint64_t>(block_buf.size());
     }
+    telemetry_phase_end(out, "steady_state");
 
     if (!flush_remaining_writes(fd, writes_since_fsync, out->write_ops, options, out)) {
         return false;
@@ -826,6 +1110,7 @@ bool run_w2_small_random_seek(int fd,
         effective_options.prefill_io_size_bytes,
         block_count
     );
+    telemetry_phase_start(out, "prefill");
     if (!prefill_blocks(
             fd,
             block_count,
@@ -835,6 +1120,7 @@ bool run_w2_small_random_seek(int fd,
             effective_options.prefill_final_fsync_enabled)) {
         return false;
     }
+    telemetry_phase_end(out, "prefill");
 
     std::mt19937_64 rng(seed);
     std::uniform_int_distribution<uint32_t> hot_region_roll(0, 99);
@@ -844,6 +1130,7 @@ bool run_w2_small_random_seek(int fd,
     uint64_t checksum = 0;
 
     const auto t0 = Clock::now();
+    telemetry_phase_start(out, "steady_state");
     while (logical_written_bytes < logical_target_bytes) {
         const uint64_t requested_io_bytes = w2_small_random_seek_write_size(rng, block_buf.size());
         const uint64_t remaining_bytes = logical_target_bytes - logical_written_bytes;
@@ -871,6 +1158,7 @@ bool run_w2_small_random_seek(int fd,
             return false;
         }
     }
+    telemetry_phase_end(out, "steady_state");
 
     out->op_count = out->write_ops;
     if (!flush_remaining_writes(fd, writes_since_fsync, out->write_ops, effective_options, out)) {
@@ -928,10 +1216,12 @@ bool run_mixed(int fd,
     out->prefill_fsync_interval_ops = options.prefill_fsync_interval_ops;
     out->prefill_final_fsync_enabled = options.prefill_final_fsync_enabled ? 1U : 0U;
     out->prefill_io_size_bytes = resolve_prefill_io_size_bytes(block_buf.size(), options.prefill_io_size_bytes, block_count);
+    telemetry_phase_start(out, "prefill");
     if (!prefill_blocks(fd, block_count, block_buf.size(), options.prefill_io_size_bytes, options.prefill_fsync_interval_ops, options.prefill_final_fsync_enabled)) {
         log_mixed_failure(*out, "prefill", 0, 0, 0, 0, 0, errno);
         return false;
     }
+    telemetry_phase_end(out, "prefill");
     out->prefill_seconds = seconds_between(prefill_start, Clock::now());
     std::cerr << "PHASE phase=prefill_done prefill_seconds=" << out->prefill_seconds
               << " working_set_bytes=" << out->working_set_bytes
@@ -961,6 +1251,7 @@ bool run_mixed(int fd,
     uint64_t completed_ops = 0;
 
     const auto t0 = Clock::now();
+    telemetry_phase_start(out, "steady_state");
     while (true) {
         if (options.duration_seconds > 0) {
             if (completed_ops > 0 &&
@@ -1041,6 +1332,7 @@ bool run_mixed(int fd,
         transfer += static_cast<uint64_t>(block_buf.size());
         completed_ops += 1;
     }
+    telemetry_phase_end(out, "steady_state");
 
     out->op_count = completed_ops;
     std::cerr << "PHASE phase=steady_state_done duration_limit_seconds=" << out->duration_limit_seconds
@@ -1099,6 +1391,7 @@ bool run_w3_cfitsio_trace(int fd,
     uint64_t max_offset = 0;
 
     const auto t0 = Clock::now();
+    telemetry_phase_start(out, "trace_replay");
     std::string raw_line;
     while (std::getline(trace_file, raw_line)) {
         const std::string line = trim_copy(strip_comment(raw_line));
@@ -1114,7 +1407,7 @@ bool run_w3_cfitsio_trace(int fd,
         }
 
         if (op.type == TraceOp::Type::Fsync) {
-            if (!timed_fsync(fd, out)) {
+            if (!timed_fsync(fd, out, "trace_fsync")) {
                 mark_trace_consistency_failure(out, "trace_fsync_error");
                 break;
             }
@@ -1158,13 +1451,16 @@ bool run_w3_cfitsio_trace(int fd,
         max_offset = std::max<uint64_t>(max_offset, op.offset + op.size_bytes);
         out->trace_ops_replayed += 1;
     }
+    telemetry_phase_end(out, "trace_replay");
 
     if (out->trace_replay_status == "ok" &&
         !flush_remaining_writes(fd, writes_since_fsync, out->write_ops, options, out)) {
         mark_trace_consistency_failure(out, "trace_flush_error");
     }
     if (out->trace_replay_status == "ok") {
+        telemetry_phase_start(out, "golden_verify");
         verify_golden_output(fd, options, out);
+        telemetry_phase_end(out, "golden_verify");
     }
 
     out->working_set_bytes = std::max<uint64_t>(max_offset, out->golden_bytes);
@@ -1286,6 +1582,24 @@ bool parse_options(int start_index, int argc, char** argv, BenchOptions* options
             ++i;
             continue;
         }
+        if (arg == "--telemetry-events-path") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --telemetry-events-path requires a file path" << std::endl;
+                return false;
+            }
+            options->telemetry_events_path = argv[i + 1];
+            ++i;
+            continue;
+        }
+        if (arg == "--telemetry-window-ops") {
+            if (i + 1 >= argc || !parse_uint64_arg(argv[i + 1], &options->telemetry_window_ops) ||
+                options->telemetry_window_ops == 0) {
+                std::cerr << "Error: --telemetry-window-ops requires a positive integer value" << std::endl;
+                return false;
+            }
+            ++i;
+            continue;
+        }
         std::cerr << "Error: unknown option: " << arg << std::endl;
         return false;
     }
@@ -1301,6 +1615,7 @@ void print_usage(const char* prog) {
               << " [--prefill-fsync-interval-ops N] [--prefill-io-size-bytes N]"
               << " [--skip-prefill-final-fsync] [--duration-seconds N] [--skip-final-fsync]"
               << " [--trace-path PATH] [--golden-path PATH]"
+              << " [--telemetry-events-path PATH] [--telemetry-window-ops N]"
               << std::endl;
 }
 
@@ -1354,6 +1669,14 @@ int main(int argc, char** argv) {
     BenchMetrics metrics{};
     bool ok = false;
     metrics.final_fsync_enabled = options.final_fsync_enabled ? 1U : 0U;
+    BenchRuntimeTelemetry runtime_telemetry;
+    if (!options.telemetry_events_path.empty()) {
+        if (!runtime_telemetry.open(options.telemetry_events_path, workload_name, options.telemetry_window_ops)) {
+            std::cerr << "Error: failed to open telemetry events path: " << options.telemetry_events_path << std::endl;
+            return 1;
+        }
+        metrics.runtime_telemetry = &runtime_telemetry;
+    }
 
     switch (workload) {
         case Workload::Sequential:
@@ -1384,6 +1707,9 @@ int main(int argc, char** argv) {
     }
 
     if (!ok) {
+        if (metrics.runtime_telemetry != nullptr) {
+            metrics.runtime_telemetry->emit_result(metrics, "failed");
+        }
         std::perror("benchmark");
         return 2;
     }
@@ -1479,6 +1805,9 @@ int main(int argc, char** argv) {
     }
 
     std::cout << std::endl;
+    if (metrics.runtime_telemetry != nullptr) {
+        metrics.runtime_telemetry->emit_result(metrics, "ok");
+    }
 
     return 0;
 }

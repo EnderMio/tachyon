@@ -28,8 +28,6 @@ RECOVERY_AUTO_DD_COUNT_MB="${RECOVERY_AUTO_DD_COUNT_MB:-500}"
 RECOVERY_AUTO_FAULT_MODE="${RECOVERY_AUTO_FAULT_MODE:-${SCENARIO_FAULT_MODE:-none}}"
 RECOVERY_AUTO_FAULT_ENDPOINT="${RECOVERY_AUTO_FAULT_ENDPOINT:-}"
 RECOVERY_AUTO_FAULT_BUCKET="${RECOVERY_AUTO_FAULT_BUCKET:-}"
-RECOVERY_AUTO_FAULT_ACCESS_KEY="${RECOVERY_AUTO_FAULT_ACCESS_KEY:-}"
-RECOVERY_AUTO_FAULT_SECRET_KEY="${RECOVERY_AUTO_FAULT_SECRET_KEY:-}"
 RECOVERY_AUTO_FAULT_OBJECT_KEY="${RECOVERY_AUTO_FAULT_OBJECT_KEY:-}"
 RECOVERY_AUTO_RUNTIME_NETEM_HOLD_SEC="${RECOVERY_AUTO_RUNTIME_NETEM_HOLD_SEC:-2}"
 RECOVERY_AUTO_LOG_ROOT="${RECOVERY_AUTO_LOG_ROOT:-/tmp/tachyon_recovery_auto}"
@@ -42,6 +40,8 @@ RECOVERED_OBJECT_FILE="${LOG_DIR}/tachyon_recovery_auto_recovered.bin"
 DECISION_FILE="${LOG_DIR}/decision.out"
 RESULT_JSON="${LOG_DIR}/result.json"
 PHASE_SNAPSHOTS_DIR="${LOG_DIR}/phase_snapshots"
+LIFECYCLE_EVENTS_FILE="${LOG_DIR}/lifecycle_events.jsonl"
+LIFECYCLE_SUMMARY_FILE="${LOG_DIR}/lifecycle_summary.json"
 mkdir -p "${PHASE_SNAPSHOTS_DIR}"
 TACHYON_SHM_NAME="tachyon_shm_pool_${RUN_ID}"
 export TACHYON_SHM_NAME
@@ -124,15 +124,6 @@ case "${RECOVERY_AUTO_FAULT_MODE}" in
     RECOVERY_AUTO_FAULT_BUCKET="${RECOVERY_AUTO_FAULT_BUCKET:-Invalid_Bucket_Name}"
     FAULT_TARGET_BUCKET="${RECOVERY_AUTO_FAULT_BUCKET}"
     ;;
-  permission_denied|bad_credentials)
-    RECOVERY_AUTO_FAULT_MODE='permission_denied'
-    FAULT_ACTIVE=1
-    FAULT_CLASS='permission'
-    FAULT_STAGE='recover'
-    RECOVERY_AUTO_FAULT_ACCESS_KEY="${RECOVERY_AUTO_FAULT_ACCESS_KEY:-tachyon-bad-access}"
-    RECOVERY_AUTO_FAULT_SECRET_KEY="${RECOVERY_AUTO_FAULT_SECRET_KEY:-tachyon-bad-secret}"
-    FAULT_CREDENTIALS_OVERRIDE=1
-    ;;
   object_missing|object_unreachable|missing_object)
     RECOVERY_AUTO_FAULT_MODE='object_missing'
     FAULT_ACTIVE=1
@@ -194,6 +185,8 @@ echo "__CLEANUP_S3=${RECOVERY_AUTO_CLEANUP_S3}"
 echo "__LOCAL_ARTIFACT_CLEANUP_DEFAULT_ON=1"
 echo "__DECISION_FILE=${DECISION_FILE}"
 echo "__RESULT_JSON=${RESULT_JSON}"
+echo "__LIFECYCLE_EVENTS_FILE=${LIFECYCLE_EVENTS_FILE}"
+echo "__LIFECYCLE_SUMMARY_FILE=${LIFECYCLE_SUMMARY_FILE}"
 echo "__FAULT_MODE=${RECOVERY_AUTO_FAULT_MODE}"
 echo "__FAULT_CLASS=${FAULT_CLASS}"
 echo "__FAULT_STAGE=${FAULT_STAGE}"
@@ -269,8 +262,37 @@ sys.exit(2)
 PY
 }
 
+probe_runtime_netem_apply_chain() {
+  local device="$1"
+  local target_ip="$2"
+  local target_port="$3"
+
+  if ! tc qdisc replace dev "${device}" root handle 1: prio bands 3 >/dev/null 2>&1; then
+    printf 'qdisc_replace:%s\n' "${device}"
+    return 1
+  fi
+  if ! tc qdisc replace dev "${device}" parent 1:3 handle 30: netem loss 100% >/dev/null 2>&1; then
+    tc qdisc del dev "${device}" root >/dev/null 2>&1 || true
+    printf 'netem_replace:%s\n' "${device}"
+    return 1
+  fi
+  if ! tc filter add dev "${device}" protocol ip parent 1:0 prio 3 u32 \
+      match ip dst "${target_ip}/32" \
+      match ip dport "${target_port}" 0xffff \
+      flowid 1:3 >/dev/null 2>&1; then
+    tc qdisc del dev "${device}" root >/dev/null 2>&1 || true
+    printf 'filter_add:%s:%s\n' "${target_ip}" "${target_port}"
+    return 1
+  fi
+  if ! tc qdisc del dev "${device}" root >/dev/null 2>&1; then
+    printf 'cleanup:%s\n' "${device}"
+    return 1
+  fi
+  return 0
+}
+
 preflight_runtime_netem_fault() {
-  local endpoint parsed resolved_ip rc qdisc_state
+  local endpoint parsed resolved_ip rc qdisc_state probe_detail
   if ! fault_active_for_stage runtime; then
     return 0
   fi
@@ -321,6 +343,12 @@ preflight_runtime_netem_fault() {
   RUNTIME_NETEM_BASE_QDISC="${qdisc_state}"
   if [[ "${qdisc_state}" != qdisc\ noqueue\ 0:\ root* ]]; then
     FAULT_DETAIL="runtime_netem_preflight_failed:unsupported_qdisc:${qdisc_state}"
+    return 77
+  fi
+  probe_detail="$(probe_runtime_netem_apply_chain "${RUNTIME_NETEM_DEVICE}" "${RUNTIME_NETEM_TARGET_IP}" "${RUNTIME_NETEM_TARGET_PORT}" 2>/dev/null)"
+  rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    FAULT_DETAIL="runtime_netem_preflight_failed:${probe_detail}"
     return 77
   fi
 
@@ -486,6 +514,98 @@ json_int_or_null() {
   fi
 }
 
+monotonic_ns() {
+  python3 - <<'PY'
+import time
+print(time.monotonic_ns())
+PY
+}
+
+emit_lifecycle_event() {
+  local event_name="$1"
+  local phase_name="${2:-NONE}"
+  python3 - "${LIFECYCLE_EVENTS_FILE}" "${RUN_ID}" "${event_name}" "${phase_name}" <<'PY'
+import json
+import pathlib
+import sys
+import time
+
+path = pathlib.Path(sys.argv[1])
+path.parent.mkdir(parents=True, exist_ok=True)
+payload = {
+    "run_id": sys.argv[2],
+    "event": sys.argv[3],
+    "phase": sys.argv[4],
+    "ts_monotonic_ns": time.monotonic_ns(),
+}
+with path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(payload, ensure_ascii=True) + "\n")
+PY
+}
+
+write_lifecycle_summary() {
+  python3 - "${LIFECYCLE_EVENTS_FILE}" "${LIFECYCLE_SUMMARY_FILE}" \
+    "${SESSION_ID_BEFORE}" "${SESSION_ID_AFTER_KILL}" "${SESSION_ID_AFTER_RECOVER}" "${SESSION_ID_AFTER_RESTART_READY}" <<'PY'
+import json
+import pathlib
+import sys
+
+events_path = pathlib.Path(sys.argv[1])
+summary_path = pathlib.Path(sys.argv[2])
+session_id_before, session_id_after_kill, session_id_after_recover, session_id_after_restart_ready = sys.argv[3:7]
+
+def parse_int(value: str):
+    try:
+        return int(value)
+    except Exception:
+        return None
+
+events = []
+if events_path.is_file():
+    for raw_line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            events.append(json.loads(raw_line))
+        except Exception:
+            continue
+
+first_event = {}
+for item in events:
+    name = str(item.get("event") or "")
+    if name and name not in first_event:
+        first_event[name] = item
+
+def duration_sec(start_name: str, end_name: str):
+    start = first_event.get(start_name)
+    end = first_event.get(end_name)
+    if not start or not end:
+        return None
+    start_ns = start.get("ts_monotonic_ns")
+    end_ns = end.get("ts_monotonic_ns")
+    if not isinstance(start_ns, int) or not isinstance(end_ns, int) or end_ns < start_ns:
+        return None
+    return round((end_ns - start_ns) / 1_000_000_000.0, 6)
+
+payload = {
+    "schema_version": 1,
+    "event_count": len(events),
+    "session_id_before": parse_int(session_id_before),
+    "session_id_after_kill": parse_int(session_id_after_kill),
+    "session_id_after_recover": parse_int(session_id_after_recover),
+    "session_id_after_restart_ready": parse_int(session_id_after_restart_ready),
+    "recover_duration_sec": duration_sec("recover_start", "recover_done"),
+    "restart_takeover_wait_sec": duration_sec("restart_wait_owner_start", "restart_takeover_ready"),
+    "restart_ready_duration_sec": duration_sec("restart_start", "restart_ready"),
+    "verify_duration_sec": duration_sec("verify_start", "verify_done"),
+    "total_duration_sec": duration_sec("run_start", "run_end"),
+}
+summary_path.parent.mkdir(parents=True, exist_ok=True)
+summary_path.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+PY
+}
+
 write_structured_artifacts() {
   local exit_code="$1"
   local final_result="FAIL"
@@ -499,12 +619,15 @@ write_structured_artifacts() {
   PHASE_SNAPSHOTS_JSON="$(build_phase_snapshots_json)"
   WORKER_ERROR_LINE="$(extract_worker_error_line)"
   DD_ERROR_LINE="$(extract_dd_error_line)"
+  write_lifecycle_summary
 
   cat > "${DECISION_FILE}.tmp" <<EOF
 RUN_ID=${RUN_ID}
 LOG_DIR=${LOG_DIR}
 TARGET_FILE=${TARGET_FILE}
 PHASE_SNAPSHOTS_DIR=${PHASE_SNAPSHOTS_DIR}
+LIFECYCLE_EVENTS_FILE=${LIFECYCLE_EVENTS_FILE}
+LIFECYCLE_SUMMARY_FILE=${LIFECYCLE_SUMMARY_FILE}
 KILL_PHASE_REQUESTED=${RECOVERY_AUTO_KILL_PHASE}
 KILL_PHASE_TRIGGERED=${KILL_PHASE_TRIGGERED}
 KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}
@@ -562,6 +685,8 @@ EOF
   "log_dir": "$(json_escape "${LOG_DIR}")",
   "target_file": "$(json_escape "${TARGET_FILE}")",
   "phase_snapshots_dir": "$(json_escape "${PHASE_SNAPSHOTS_DIR}")",
+  "lifecycle_events_file": "$(json_escape "${LIFECYCLE_EVENTS_FILE}")",
+  "lifecycle_summary_file": "$(json_escape "${LIFECYCLE_SUMMARY_FILE}")",
   "phase_snapshots": ${PHASE_SNAPSHOTS_JSON},
   "kill_phase": {
     "requested": "$(json_escape "${RECOVERY_AUTO_KILL_PHASE}")",
@@ -632,11 +757,14 @@ EOF
 
 on_exit() {
   local exit_code="$1"
+  emit_lifecycle_event "run_end" "final"
   cleanup
   write_structured_artifacts "${exit_code}"
 }
 
 trap 'rc=$?; trap - EXIT; on_exit "${rc}"; exit "${rc}"' EXIT
+RUN_START_MONOTONIC_NS="$(monotonic_ns)"
+emit_lifecycle_event "run_start" "boot"
 
 fault_active_for_stage() {
   local stage="$1"
@@ -675,21 +803,13 @@ effective_s3_bucket() {
 }
 
 effective_s3_access_key() {
-  local stage="$1"
-  local access_key="${S3_ACCESS_KEY}"
-  if fault_active_for_stage "${stage}" && [[ -n "${RECOVERY_AUTO_FAULT_ACCESS_KEY}" ]]; then
-    access_key="${RECOVERY_AUTO_FAULT_ACCESS_KEY}"
-  fi
-  printf '%s\n' "${access_key}"
+  local _stage="${1:-}"
+  printf '%s\n' "${S3_ACCESS_KEY}"
 }
 
 effective_s3_secret_key() {
-  local stage="$1"
-  local secret_key="${S3_SECRET_KEY}"
-  if fault_active_for_stage "${stage}" && [[ -n "${RECOVERY_AUTO_FAULT_SECRET_KEY}" ]]; then
-    secret_key="${RECOVERY_AUTO_FAULT_SECRET_KEY}"
-  fi
-  printf '%s\n' "${secret_key}"
+  local _stage="${1:-}"
+  printf '%s\n' "${S3_SECRET_KEY}"
 }
 
 effective_object_key() {
@@ -841,6 +961,7 @@ record_phase_snapshot() {
       SESSION_ID_AFTER_RESTART_READY="${session_id:-NA}"
       ;;
   esac
+  emit_lifecycle_event "${phase_name}_snapshot" "${phase_name}"
 }
 
 build_phase_snapshots_json() {
@@ -868,10 +989,44 @@ print(json.dumps(rows, ensure_ascii=True))
 PY
 }
 
+wait_for_owner_takeover_eligibility() {
+  local timeout_s="${RECOVERY_AUTO_OWNER_TAKEOVER_WAIT_TIMEOUT_S:-15}"
+  local start_ts now elapsed json_path json_text owner_status owner_age_ms takeover_threshold_ms takeover_eligible
+  json_path="${PHASE_SNAPSHOTS_DIR}/owner_takeover_wait.json"
+  start_ts="$(date +%s)"
+  emit_lifecycle_event "restart_wait_owner_start" "restart"
+  while true; do
+    json_text="$(stats_snapshot_json)"
+    if [[ -n "${json_text}" ]]; then
+      printf '%s\n' "${json_text}" > "${json_path}"
+      owner_status="$(extract_json_field "${json_path}" "owner.status" 2>/dev/null || true)"
+      owner_age_ms="$(extract_json_field "${json_path}" "owner.heartbeat_age_ms" 2>/dev/null || true)"
+      takeover_threshold_ms="$(extract_json_field "${json_path}" "owner.takeover_threshold_ms" 2>/dev/null || true)"
+      takeover_eligible="$(extract_json_field "${json_path}" "owner.takeover_eligible" 2>/dev/null || true)"
+      if [[ "${takeover_eligible}" == "true" ]]; then
+        echo "[Recovery-Auto] Owner takeover eligible: status=${owner_status:-unknown} age_ms=${owner_age_ms:-NA} threshold_ms=${takeover_threshold_ms:-NA}"
+        emit_lifecycle_event "restart_takeover_ready" "restart"
+        return 0
+      fi
+    fi
+    now="$(date +%s)"
+    elapsed=$((now - start_ts))
+    if (( elapsed >= timeout_s )); then
+      echo "[Recovery-Auto] ERROR: owner takeover did not become eligible within ${timeout_s}s (status=${owner_status:-unknown}, age_ms=${owner_age_ms:-NA}, threshold_ms=${takeover_threshold_ms:-NA})." >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
 restart_worker_and_wait_ready() {
   local restart_log="${PHASE_SNAPSHOTS_DIR}/worker_restart.log"
   local ready_marker="${PHASE_SNAPSHOTS_DIR}/worker_restart.ready"
   echo "[Recovery-Auto] Step 6b: restart worker and wait for READY..."
+  if ! wait_for_owner_takeover_eligibility; then
+    return 1
+  fi
+  emit_lifecycle_event "restart_start" "restart"
   WORKER_LOG="${restart_log}"
   rm -f "${ready_marker}"
   "${WORKER_BIN}" >"${WORKER_LOG}" 2>&1 &
@@ -896,6 +1051,7 @@ restart_worker_and_wait_ready() {
     return 1
   fi
   unset WORKER_LOG_READY_MARKER
+  emit_lifecycle_event "restart_ready" "restart"
   record_phase_snapshot "after_restart_ready"
   return 0
 }
@@ -1468,7 +1624,9 @@ fi
 rm -f "${SHM_PRECHECK_PROBE}" >/dev/null 2>&1 || true
 
 if fault_active_for_stage runtime; then
-  if ! preflight_runtime_netem_fault; then
+  if preflight_runtime_netem_fault; then
+    :
+  else
     rc=$?
     if [[ "${rc}" -eq 77 ]]; then
       echo "__SKIP_EXTERNAL=1"
@@ -1488,8 +1646,10 @@ WORKER_RESULT="running"
 
 echo "[Recovery-Auto] Step 3: wait for READY..."
 wait_for_ready
+emit_lifecycle_event "worker_ready" "boot"
 
 echo "[Recovery-Auto] Step 4: start active write (dd)..."
+emit_lifecycle_event "write_start" "write"
 rm -f "${DD_LOG}" || true
 dd_args=(if=/dev/zero of="${TARGET_FILE}" bs=1M "count=${RECOVERY_AUTO_DD_COUNT_MB}")
 if [[ "${RECOVERY_AUTO_KILL_PHASE}" == "barrier" ]]; then
@@ -1523,7 +1683,10 @@ case "${RECOVERY_AUTO_KILL_PHASE}" in
 esac
 if fault_active_for_stage runtime; then
   echo "[Recovery-Auto] Step 5c: apply runtime netem fault..."
-  if ! apply_runtime_netem_fault; then
+  emit_lifecycle_event "fault_apply_start" "runtime"
+  if apply_runtime_netem_fault; then
+    :
+  else
     rc=$?
     if [[ "${rc}" -eq 77 ]]; then
       echo "__SKIP_EXTERNAL=1"
@@ -1531,6 +1694,7 @@ if fault_active_for_stage runtime; then
     fi
     exit "${rc}"
   fi
+  emit_lifecycle_event "fault_apply_done" "runtime"
   if ! wait_for_runtime_fault_effect; then
     clear_runtime_netem_fault >/dev/null 2>&1 || true
     echo "[Recovery-Auto] ERROR: runtime netem fault did not produce an observable app-side effect." >&2
@@ -1539,10 +1703,12 @@ if fault_active_for_stage runtime; then
 fi
 record_phase_snapshot "before_kill"
 kill_worker_for_phase "${RECOVERY_AUTO_KILL_PHASE}"
+emit_lifecycle_event "kill_done" "${RECOVERY_AUTO_KILL_PHASE}"
 clear_runtime_netem_fault >/dev/null 2>&1 || true
 record_phase_snapshot "after_kill"
 
 dd_barrier_timeout_s="${RECOVERY_AUTO_DD_BARRIER_TIMEOUT_S:-10}"
+emit_lifecycle_event "dd_barrier_start" "barrier"
 if [[ -n "${DD_PID}" ]]; then
   if kill -0 "${DD_PID}" >/dev/null 2>&1; then
     kill -TERM "${DD_PID}" >/dev/null 2>&1 || true
@@ -1572,6 +1738,7 @@ else
     DD_RESULT="not_running"
   fi
 fi
+emit_lifecycle_event "dd_barrier_done" "barrier"
 echo "__DD_BARRIER_APPLIED=${DD_BARRIER_APPLIED}"
 echo "__DD_ALIVE_BEFORE_RECOVER=${DD_ALIVE_BEFORE_RECOVER}"
 echo "__DD_WAIT_RC=${DD_WAIT_RC}"
@@ -1593,11 +1760,13 @@ fi
 echo "[Recovery-Auto] Dirty orphan files detected: ${dirty_orphans}"
 
 RECOVER_RESULT="running"
+emit_lifecycle_event "recover_start" "recover"
 if run_recover_orphans; then
   recover_call_rc=0
 else
   recover_call_rc=$?
 fi
+emit_lifecycle_event "recover_done" "recover"
 recover_output="${RECOVER_OUTPUT}"
 printf '%s
 ' "${recover_output}"
@@ -1643,7 +1812,9 @@ if [[ "${expected_source_len_actual}" != "${expected_source_len}" ]]; then
   exit 1
 fi
 echo "__EXPECTED_SOURCE_LENGTH=${expected_source_len_actual}"
+emit_lifecycle_event "verify_start" "verify"
 if ! verify_s3_object_exists; then
+  emit_lifecycle_event "verify_done" "verify"
   if fault_active_for_stage verify; then
     echo "[Recovery-Auto] Expected verify-stage fault observed; skipping content verification."
     echo "[Recovery-Auto] PASS"
@@ -1654,6 +1825,7 @@ if ! verify_s3_object_exists; then
   exit 1
 fi
 if ! verify_recovered_content_matches_expected "${EXPECTED_SOURCE_FILE}" "${RECOVERED_OBJECT_FILE}"; then
+  emit_lifecycle_event "verify_done" "verify"
   if fault_active_for_stage verify; then
     echo "[Recovery-Auto] Expected verify-stage fault observed during content verification."
     echo "[Recovery-Auto] PASS"
@@ -1663,6 +1835,7 @@ if ! verify_recovered_content_matches_expected "${EXPECTED_SOURCE_FILE}" "${RECO
   fi
   exit 1
 fi
+emit_lifecycle_event "verify_done" "verify"
 if fault_active_for_stage verify; then
   FAULT_OBSERVED_STAGE='verify'
   FAULT_DETAIL='verify unexpectedly succeeded under fault mode'

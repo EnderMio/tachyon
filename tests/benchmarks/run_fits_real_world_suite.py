@@ -18,6 +18,16 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from runtime_telemetry import (
+    RecoverStatsSampler,
+    WorkerTelemetryCapture,
+    build_application_timeseries_from_events,
+    build_runtime_telemetry_paths,
+    should_capture_runtime_telemetry,
+    telemetry_manifest_entry,
+    write_runtime_telemetry_manifest,
+    write_runtime_telemetry_metadata,
+)
 from run_thesis_final_suite import (
     DEFAULT_REPEAT,
     DEFAULT_WARMUP_RUNS,
@@ -413,9 +423,10 @@ def start_isolated_worker(
     repo_root: pathlib.Path,
     log_path: pathlib.Path,
     isolation: Optional[CaseIsolation],
+    worker_capture: Optional[WorkerTelemetryCapture] = None,
 ) -> subprocess.Popen:
     env = None if isolation is None else isolation.env
-    return start_worker(repo_root, log_path, env=env)
+    return start_worker(repo_root, log_path, env=env, worker_capture=worker_capture)
 
 
 def planned_cases(
@@ -1793,6 +1804,7 @@ def write_decision(
 def run_single(
     repo_root: pathlib.Path,
     bench_bin: pathlib.Path,
+    output_dir: pathlib.Path,
     run_id: str,
     backend: str,
     tachyon_experiment_lane: str,
@@ -1836,6 +1848,10 @@ def run_single(
     strace_detail_log = logs_dir / f"{log_stem}.strace_detail.log"
     event_log = logs_dir / f"{log_stem}.events.jsonl"
     strace_summary: Optional[Dict[str, Any]] = None
+    sample_kind = "measured" if sample is None else sample.sample_kind
+    telemetry_paths = None
+    worker_capture: Optional[WorkerTelemetryCapture] = None
+    recover_sampler: Optional[RecoverStatsSampler] = None
     actual_cmd: Optional[List[str]] = None
     elapsed_wall_seconds: Optional[float] = None
     proc: Optional[subprocess.CompletedProcess] = None
@@ -1845,8 +1861,11 @@ def run_single(
 
     try:
         if backend in ("tachyon", "shm_only"):
+            if should_capture_runtime_telemetry(backend, sample_kind):
+                telemetry_paths = build_runtime_telemetry_paths(output_dir, log_stem)
+                worker_capture = WorkerTelemetryCapture(worker_log, telemetry_paths.mechanism_timeseries_csv)
             cleanup_case_isolation(repo_root, isolation)
-            worker_proc = start_isolated_worker(repo_root, worker_log, isolation)
+            worker_proc = start_isolated_worker(repo_root, worker_log, isolation, worker_capture=worker_capture)
             if worker_proc.poll() is not None:
                 row = failed_row(
                     timestamp,
@@ -1859,6 +1878,30 @@ def run_single(
                     height=height,
                     flush_interval_rows=flush_interval_rows,
                 )
+            elif telemetry_paths is not None and extra_env is not None:
+                write_runtime_telemetry_metadata(
+                    telemetry_paths.metadata_json,
+                    {
+                        "schema_version": 1,
+                        "run_id": run_id,
+                        "backend": backend,
+                        "workload": workload,
+                        "sample_kind": sample_kind,
+                        "sample_label": None if sample is None else sample.label,
+                        "case_log_stem": log_stem,
+                        "tracked_paths": [paths.source_path, paths.transformed_path],
+                        "worker_log": str(worker_log),
+                        "pool_timeseries_csv": str(telemetry_paths.pool_timeseries_csv),
+                        "mechanism_timeseries_csv": str(telemetry_paths.mechanism_timeseries_csv),
+                    },
+                )
+                recover_sampler = RecoverStatsSampler(
+                    repo_root,
+                    telemetry_paths.pool_timeseries_csv,
+                    env=extra_env,
+                    tracked_paths=[paths.source_path, paths.transformed_path],
+                )
+                recover_sampler.start()
         if row is None:
             actual_cmd = actual_command(
                 repo_root=repo_root,
@@ -1959,6 +2002,8 @@ def run_single(
                 strace_summary=strace_summary,
             )
     finally:
+        if recover_sampler is not None:
+            recover_sampler.stop()
         if worker_proc is not None:
             worker_rusage = stop_worker_with_rusage(worker_proc)
         cleanup_case_isolation(repo_root, isolation)
@@ -1987,6 +2032,18 @@ def run_single(
         apply_worker_artifact_metrics(row, worker_artifact_metrics)
         finalize_network_evidence_row(row)
         finalize_barrier_semantics(row)
+        if telemetry_paths is not None:
+            application_timeseries_count = 0
+            try:
+                if event_log.is_file():
+                    telemetry_paths.application_events_jsonl.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(event_log, telemetry_paths.application_events_jsonl)
+                    application_timeseries_count = build_application_timeseries_from_events(
+                        telemetry_paths.application_events_jsonl,
+                        telemetry_paths.application_timeseries_csv,
+                    )
+            except OSError as exc:
+                write_case_log(stderr_log, f"failed to copy runtime application events: {exc}\n")
         try:
             write_json(
                 metrics_log,
@@ -2034,6 +2091,25 @@ def run_single(
             )
         except Exception as exc:  # pylint: disable=broad-except
             write_case_log(stderr_log, f"failed to write metrics.json: {exc}\n")
+        if telemetry_paths is not None:
+            write_runtime_telemetry_metadata(
+                telemetry_paths.summary_json,
+                {
+                    "schema_version": 1,
+                    "run_id": run_id,
+                    "backend": backend,
+                    "workload": workload,
+                    "sample_kind": row.sample_kind,
+                    "sample_index": row.sample_index,
+                    "sample_sequence": row.sample_sequence,
+                    "status": row.status,
+                    "error": row.error,
+                    "application_timeseries_sample_count": application_timeseries_count,
+                    "worker_capture": None if worker_capture is None else worker_capture.summary(),
+                    "recover_stats_sampler": None if recover_sampler is None else recover_sampler.summary(),
+                    "application_events_jsonl": str(telemetry_paths.application_events_jsonl),
+                },
+            )
         if cleanup_targets:
             cleanup_case_targets(paths)
     return row
@@ -2275,6 +2351,7 @@ def main() -> int:
     write_env_summary(artifacts.env_summary_path, args, repo_root, artifacts, mode)
 
     rows: List[ResultRow] = []
+    runtime_telemetry_entries: List[Dict[str, Any]] = []
     aggregate_summary: Dict[str, Any] = {}
     status = "FAILED"
     exit_code = 1
@@ -2403,6 +2480,7 @@ def main() -> int:
                             row = run_single(
                                 repo_root=repo_root,
                                 bench_bin=bench_bin,
+                                output_dir=artifacts.output_dir,
                                 run_id=artifacts.run_id,
                                 backend=backend,
                                 tachyon_experiment_lane=effective_lane,
@@ -2419,6 +2497,25 @@ def main() -> int:
                             )
                             apply_protocol_sample(row, sample)
                             rows.append(row)
+                            if should_capture_runtime_telemetry(backend, sample.sample_kind):
+                                stem = case_log_stem(
+                                    backend,
+                                    workload,
+                                    sample,
+                                    tachyon_experiment_lane=effective_lane,
+                                )
+                                runtime_paths = build_runtime_telemetry_paths(artifacts.output_dir, stem)
+                                runtime_telemetry_entries.append(
+                                    telemetry_manifest_entry(
+                                        runtime_paths,
+                                        backend=backend,
+                                        workload=workload,
+                                        sample_kind=sample.sample_kind,
+                                        sample_index=sample.sample_index,
+                                        sample_sequence=sample.sample_sequence,
+                                        case_log_stem=stem,
+                                    )
+                                )
                             if row.status == "ok":
                                 throughput_text = "n/a"
                                 if row.throughput_mib_per_s is not None:
@@ -2493,6 +2590,7 @@ def main() -> int:
             selected_workloads,
             args.tachyon_experiment_lane,
         )
+        write_runtime_telemetry_manifest(artifacts.runtime_telemetry_manifest_path, runtime_telemetry_entries)
         write_decision(
             artifacts.decision_path,
             artifacts,
@@ -2507,6 +2605,7 @@ def main() -> int:
     print(f"Results written to: {artifacts.result_csv}")
     print(f"Aggregate summary written to: {artifacts.aggregate_summary_path}")
     print(f"Manifest written to: {artifacts.manifest_path}")
+    print(f"Runtime telemetry manifest written to: {artifacts.runtime_telemetry_manifest_path}")
     print(f"Decision written to: {artifacts.decision_path}")
     for line in format_aggregate_summary_lines(
         aggregate_summary,

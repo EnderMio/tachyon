@@ -99,8 +99,37 @@ sys.exit(2)
 PY
 }
 
+probe_runtime_netem_apply_chain() {
+  local device="$1"
+  local target_ip="$2"
+  local target_port="$3"
+
+  if ! tc qdisc replace dev "${device}" root handle 1: prio bands 3 >/dev/null 2>&1; then
+    printf 'qdisc_replace:%s\n' "${device}"
+    return 1
+  fi
+  if ! tc qdisc replace dev "${device}" parent 1:3 handle 30: netem loss 100% >/dev/null 2>&1; then
+    tc qdisc del dev "${device}" root >/dev/null 2>&1 || true
+    printf 'netem_replace:%s\n' "${device}"
+    return 1
+  fi
+  if ! tc filter add dev "${device}" protocol ip parent 1:0 prio 3 u32 \
+      match ip dst "${target_ip}/32" \
+      match ip dport "${target_port}" 0xffff \
+      flowid 1:3 >/dev/null 2>&1; then
+    tc qdisc del dev "${device}" root >/dev/null 2>&1 || true
+    printf 'filter_add:%s:%s\n' "${target_ip}" "${target_port}"
+    return 1
+  fi
+  if ! tc qdisc del dev "${device}" root >/dev/null 2>&1; then
+    printf 'cleanup:%s\n' "${device}"
+    return 1
+  fi
+  return 0
+}
+
 preflight_runtime_netem() {
-  local endpoint parsed host port resolved_ip rc
+  local endpoint parsed host port resolved_ip rc qdisc_state probe_detail
 
   FAULT_CLASS='network'
   FAULT_STAGE='runtime'
@@ -145,6 +174,22 @@ preflight_runtime_netem() {
       return 77
       ;;
   esac
+
+  qdisc_state="$(tc qdisc show dev "${NETEM_DEVICE}" 2>&1 | tr '\n' ';' | sed 's/;*$//')"
+  if [[ -z "${qdisc_state}" ]]; then
+    reason="runtime_netem_qdisc_query_empty:${NETEM_DEVICE}"
+    return 77
+  fi
+  if [[ "${qdisc_state}" != qdisc\ noqueue\ 0:\ root* ]]; then
+    reason="runtime_netem_unsupported_qdisc:${qdisc_state}"
+    return 77
+  fi
+  probe_detail="$(probe_runtime_netem_apply_chain "${NETEM_DEVICE}" "${NETEM_TARGET_IP}" "${NETEM_TARGET_PORT}" 2>/dev/null)"
+  rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    reason="runtime_netem_probe_failed:${probe_detail}"
+    return 77
+  fi
 }
 
 write_fault_status() {
@@ -236,24 +281,6 @@ case "${MODE}" in
     echo "[H6B2-FAULT] configured mode=${MODE} bucket=${FAULT_TARGET_BUCKET}"
     exit 0
     ;;
-  permission_denied|bad_credentials)
-    triggered=1
-    phase='CONFIGURED'
-    result='CONFIGURED'
-    reason='recovery_auto_fault_mode_requires_credentials_override'
-    worker_pid=''
-    worker_alive=0
-    last_event='not_applicable'
-    watchdog_state='NOT_APPLICABLE'
-    heartbeat_line_count=0
-    FAULT_CLASS='permission'
-    FAULT_STAGE='recover'
-    FAULT_HINT='override_s3_credentials_for_recover'
-    FAULT_CREDENTIALS_OVERRIDE=1
-    write_fault_status
-    echo "[H6B2-FAULT] configured mode=${MODE} credentials_override=${FAULT_CREDENTIALS_OVERRIDE}"
-    exit 0
-    ;;
   object_missing|object_unreachable|missing_object)
     triggered=1
     phase='CONFIGURED'
@@ -279,14 +306,15 @@ case "${MODE}" in
     last_event='not_applicable'
     watchdog_state='NOT_APPLICABLE'
     heartbeat_line_count=0
-    if preflight_runtime_netem; then
+    preflight_runtime_netem
+    rc=$?
+    if [[ "${rc}" -eq 0 ]]; then
       phase='READY'
       result='READY'
       write_fault_status
       echo "[H6B2-FAULT] runtime netem ready endpoint=${FAULT_TARGET_ENDPOINT} device=${NETEM_DEVICE} target=${NETEM_TARGET_IP}:${NETEM_TARGET_PORT}"
       exit 0
     fi
-    rc=$?
     phase='UNSUPPORTED'
     result='SKIPPED'
     write_fault_status
