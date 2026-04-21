@@ -196,8 +196,14 @@ inline bool pressure_authority_transition_is_valid(const PressureAuthoritySnapsh
                 next.original_failure_errno != 0 ||
                 next.original_failure_class != 0 ||
                 next.original_failure_signature != 0 ||
-                next.lease_deadline_ns == 0 ||
-                next.episode_id <= current.episode_id) {
+                next.lease_deadline_ns == 0) {
+                return false;
+            }
+            if (current.phase == PressureAuthorityPhase::THROTTLED) {
+                return next.episode_id == current.episode_id &&
+                       next.lease_deadline_ns > current.lease_deadline_ns;
+            }
+            if (next.episode_id <= current.episode_id) {
                 return false;
             }
             return current.phase == PressureAuthorityPhase::IDLE ||

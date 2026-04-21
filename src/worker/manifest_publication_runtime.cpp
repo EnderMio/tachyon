@@ -3,6 +3,7 @@
 #include <iostream>
 #include <limits>
 
+#include "core/file_crc32.hpp"
 #include "core/layout.hpp"
 
 std::atomic<tachyon::worker::ImmutableExtentCatalog*> g_immutable_extent_catalog{nullptr};
@@ -32,7 +33,7 @@ tachyon::worker::manifest_journal::ManifestPublicationState* ensure_manifest_pub
 }
 
 bool maybe_publish_manifest_generation(uint32_t meta_offset,
-                                       const FileMeta* meta,
+                                       FileMeta* meta,
                                        const char* reason_tag,
                                        std::string* error) {
     auto* publication_registry = g_manifest_publication_registry.load(std::memory_order_acquire);
@@ -127,6 +128,13 @@ bool maybe_publish_manifest_generation(uint32_t meta_offset,
     }
 
     const auto& committed_head = publication_state->visible_head();
+    meta->sync_requested_generation.store(
+        committed_head.generation.generation,
+        std::memory_order_release);
+    meta->sync_acked_generation.store(
+        committed_head.generation.generation,
+        std::memory_order_release);
+    meta->file_crc32_file_size.store(committed_head.visible_file_size, std::memory_order_release);
     std::cout << "[Worker] Manifest publish committed"
               << " reason=" << (reason_tag ? reason_tag : "UNKNOWN")
               << " file=" << meta->filename

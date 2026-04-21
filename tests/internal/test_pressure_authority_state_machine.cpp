@@ -128,9 +128,56 @@ bool case_terminal_open_requires_fresh_episode_not_terminal_bit_only() {
            snapshot.original_failure_class == 0 && snapshot.original_failure_signature == 0;
 }
 
+bool case_throttled_episode_can_extend_its_lease_without_opening_new_episode() {
+    SuperBlock sb{};
+    initialize_pressure_authority_state(&sb.pressure_authority);
+
+    const PressureAuthorityTransition throttled{
+        .owner = PressureAuthorityOwner::WORKER,
+        .phase = PressureAuthorityPhase::THROTTLED,
+        .terminal_outcome = PressureAuthorityTerminalOutcome::NONE,
+        .episode_id = 2,
+        .lease_deadline_ns = 1000,
+        .terminal_errno = 0,
+        .original_failure_errno = 0,
+        .original_failure_class = 0,
+        .original_failure_signature = 0,
+    };
+    if (!transition_pressure_authority_state(&sb.pressure_authority, throttled)) {
+        return false;
+    }
+
+    const PressureAuthorityTransition renewed{
+        .owner = PressureAuthorityOwner::WORKER,
+        .phase = PressureAuthorityPhase::THROTTLED,
+        .terminal_outcome = PressureAuthorityTerminalOutcome::NONE,
+        .episode_id = 2,
+        .lease_deadline_ns = 2000,
+        .terminal_errno = 0,
+        .original_failure_errno = 0,
+        .original_failure_class = 0,
+        .original_failure_signature = 0,
+    };
+    if (!transition_pressure_authority_state(&sb.pressure_authority, renewed)) {
+        return false;
+    }
+
+    const PressureAuthoritySnapshot snapshot = read_pressure_authority_snapshot(&sb);
+    return snapshot.owner == PressureAuthorityOwner::WORKER &&
+           snapshot.phase == PressureAuthorityPhase::THROTTLED &&
+           snapshot.terminal_outcome == PressureAuthorityTerminalOutcome::NONE &&
+           snapshot.episode_id == 2 &&
+           snapshot.lease_deadline_ns == 2000;
+}
+
 }
 
 int main() {
+    if (!case_throttled_episode_can_extend_its_lease_without_opening_new_episode()) {
+        std::cerr << "[FAIL] pressure authority lease contract missing: worker could not renew the lease for an in-flight THROTTLED episode." << std::endl;
+        return 1;
+    }
+
     if (!case_terminal_open_requires_fresh_episode_not_terminal_bit_only()) {
         std::cerr << "[FAIL] pressure authority state machine contract missing: worker-owned OPEN terminal snapshot did not preserve same-episode zero-provenance metadata for shim freshness checks." << std::endl;
         return 1;

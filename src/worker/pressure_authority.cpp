@@ -175,6 +175,34 @@ void maybe_begin_pressure_authority_throttled_episode(SuperBlock* sb, const char
 
     const PressureAuthoritySnapshot authority = read_pressure_authority_snapshot(sb);
     if (authority.phase == PressureAuthorityPhase::THROTTLED) {
+        const uint64_t now_ns = pressure_authority_now_ns();
+        if (authority.lease_deadline_ns > now_ns &&
+            authority.lease_deadline_ns - now_ns >= (kPressureAuthorityDefaultLeaseNs / 2U)) {
+            return;
+        }
+
+        const PressureAuthorityTransition renewed{
+            .owner = PressureAuthorityOwner::WORKER,
+            .phase = PressureAuthorityPhase::THROTTLED,
+            .terminal_outcome = PressureAuthorityTerminalOutcome::NONE,
+            .episode_id = authority.episode_id,
+            .lease_deadline_ns = now_ns + kPressureAuthorityDefaultLeaseNs,
+            .terminal_errno = 0,
+            .original_failure_errno = 0,
+            .original_failure_class = 0,
+            .original_failure_signature = 0,
+        };
+        if (!transition_pressure_authority_state(sb, renewed)) {
+            return;
+        }
+
+        std::cout << "[Worker][PressureAuthority] event=renew_throttled"
+                  << " source=" << (source_tag ? source_tag : "unknown")
+                  << " owner=" << pressure_authority_owner_to_cstr(renewed.owner)
+                  << " phase=" << pressure_authority_phase_to_cstr(renewed.phase)
+                  << " episode_id=" << renewed.episode_id
+                  << " lease_deadline_ns=" << renewed.lease_deadline_ns
+                  << std::endl;
         return;
     }
 

@@ -30,6 +30,6 @@ tachyon::worker::manifest_journal::ManifestPublicationState* ensure_manifest_pub
     uint32_t meta_offset);
 
 bool maybe_publish_manifest_generation(uint32_t meta_offset,
-                                       const FileMeta* meta,
+                                       FileMeta* meta,
                                        const char* reason_tag,
                                        std::string* error);
