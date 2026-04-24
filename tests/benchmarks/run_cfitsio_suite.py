@@ -38,7 +38,13 @@ from run_thesis_final_suite import (
 
 WORKLOADS = ("create", "update")
 BACKENDS = ("native_posix", "shm_only", "tachyon")
-MATRIX_PROFILES = ("single", "w4_create_v2", "w4_update_v2", "w4_smoke")
+MATRIX_PROFILES = ("single", "w4_create_v2", "w4_update_v2", "w4_smoke", "paper_w4_create_v1", "paper_w4_update_v1")
+SUPPORTED_TACHYON_EXPERIMENT_LANES = (
+    "baseline",
+    "sync_persist",
+    "upload_done_ack",
+    "frontend_managed_off",
+)
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
 KIB_BYTES = 1024
 MIB_BYTES = 1024 * 1024
@@ -322,6 +328,7 @@ class CaseConfig:
     profile: str
     backend: str
     workload: str
+    tachyon_experiment_lane: str
     target_path: str
     image_bytes: int
     block_bytes: int
@@ -529,6 +536,16 @@ def parse_workloads(raw: str) -> List[str]:
     return selected
 
 
+def parse_tachyon_experiment_lane(raw: str) -> str:
+    lane = raw.strip()
+    if lane not in SUPPORTED_TACHYON_EXPERIMENT_LANES:
+        raise argparse.ArgumentTypeError(
+            "Unsupported --tachyon-experiment-lane "
+            f"'{raw}'. Expected one of: {', '.join(SUPPORTED_TACHYON_EXPERIMENT_LANES)}"
+        )
+    return lane
+
+
 def format_bytes_label(value: int) -> str:
     for unit_bytes, unit_name in ((GIB_BYTES, "gb"), (MIB_BYTES, "mb"), (KIB_BYTES, "kb")):
         if value >= unit_bytes and value % unit_bytes == 0:
@@ -570,6 +587,7 @@ def build_case_config(
     profile: str,
     backend: str,
     workload: str,
+    tachyon_experiment_lane: str,
     image_bytes: int,
     block_bytes: int,
     header_update_interval_bytes: int,
@@ -594,6 +612,7 @@ def build_case_config(
         profile=profile,
         backend=backend,
         workload=workload,
+        tachyon_experiment_lane=tachyon_experiment_lane,
         target_path=workload_target_path(backend, workload, run_id, case_id, target_root),
         image_bytes=image_bytes,
         block_bytes=block_bytes,
@@ -631,6 +650,7 @@ def build_cases(
                     profile=profile,
                     backend=backend,
                     workload=workload,
+                    tachyon_experiment_lane=args.tachyon_experiment_lane,
                     image_bytes=image_bytes,
                     block_bytes=block_bytes,
                     header_update_interval_bytes=header_update_interval_bytes,
@@ -716,6 +736,39 @@ def build_cases(
         )
         return cases
 
+    if args.matrix_profile == "paper_w4_create_v1":
+        for image_bytes in (256 * MIB_BYTES, 1 * GIB_BYTES):
+            for block_bytes in (64 * KIB_BYTES, 1 * MIB_BYTES):
+                for header_update_interval_bytes in (16 * MIB_BYTES, 64 * MIB_BYTES):
+                    flush_interval_ops = 0
+                    add_case(
+                        profile="paper_w4_create_v1",
+                        workload="create",
+                        image_bytes=image_bytes,
+                        block_bytes=block_bytes,
+                        header_update_interval_bytes=header_update_interval_bytes,
+                        flush_interval_ops=flush_interval_ops,
+                        update_bytes=args.update_bytes,
+                        update_count=args.update_count,
+                    )
+        return cases
+
+    if args.matrix_profile == "paper_w4_update_v1":
+        for image_bytes in (256 * MIB_BYTES, 1 * GIB_BYTES):
+            for update_bytes in (512, 4 * KIB_BYTES, 16 * KIB_BYTES):
+                for flush_interval_ops in (100, 1000):
+                    add_case(
+                        profile="paper_w4_update_v1",
+                        workload="update",
+                        image_bytes=image_bytes,
+                        block_bytes=args.block_bytes,
+                        header_update_interval_bytes=args.header_update_interval_bytes,
+                        flush_interval_ops=flush_interval_ops,
+                        update_bytes=update_bytes,
+                        update_count=10000,
+                    )
+        return cases
+
     raise ValueError(f"Unsupported matrix profile: {args.matrix_profile}")
 
 
@@ -726,6 +779,7 @@ def planned_cases(cases: Sequence[CaseConfig]) -> List[Dict[str, Any]]:
             "profile": case.profile,
             "backend": case.backend,
             "workload": case.workload,
+            "tachyon_experiment_lane": case.tachyon_experiment_lane,
             "target_path": case.target_path,
             "image_bytes": case.image_bytes,
             "block_bytes": case.block_bytes,
@@ -879,6 +933,21 @@ def build_worker_isolation(run_id: str, case: CaseConfig) -> Optional[WorkerIsol
     env["TACHYON_SHM_NAME"] = shm_name
     if case.backend == "shm_only":
         env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
+    elif case.tachyon_experiment_lane != "baseline":
+        if case.tachyon_experiment_lane == "sync_persist":
+            env["TACHYON_EXPERIMENT_WRITEBACK_MODE"] = "sync_persist"
+        elif case.tachyon_experiment_lane == "upload_done_ack":
+            env["TACHYON_EXPERIMENT_CONFIRMATION_MODE"] = "upload_done_ack"
+        elif case.tachyon_experiment_lane == "frontend_managed_off":
+            env["TACHYON_EXPERIMENT_FRONTEND_MANAGED"] = "off"
+            env["TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT"] = str(
+                pathlib.Path("/tmp")
+                / "tachyon_frontend_stage"
+                / sanitize_shm_token(run_id)
+                / sanitize_shm_token(case_log_stem(case))
+            )
+        else:
+            raise ValueError(f"Unsupported tachyon experiment lane: {case.tachyon_experiment_lane}")
     return WorkerIsolation(
         shm_name=shm_name,
         shm_object_path=f"/dev/shm/{shm_name.lstrip('/')}",
@@ -888,6 +957,9 @@ def build_worker_isolation(run_id: str, case: CaseConfig) -> Optional[WorkerIsol
 
 def cleanup_worker_isolation(isolation: WorkerIsolation) -> None:
     remove_if_exists(isolation.shm_object_path)
+    stage_root = isolation.env.get("TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT", "").strip()
+    if stage_root:
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def start_isolated_worker(
@@ -2695,6 +2767,15 @@ def parse_args() -> argparse.Namespace:
         type=parse_workloads,
         default=list(WORKLOADS),
         help="Comma-separated workload list to run. Defaults to create,update.",
+    )
+    parser.add_argument(
+        "--tachyon-experiment-lane",
+        type=parse_tachyon_experiment_lane,
+        default="baseline",
+        help=(
+            "Experimental-only Tachyon lane. One of: "
+            f"{', '.join(SUPPORTED_TACHYON_EXPERIMENT_LANES)}."
+        ),
     )
     parser.add_argument(
         "--matrix-profile",

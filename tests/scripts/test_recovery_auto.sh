@@ -17,6 +17,7 @@ RECOVER_BIN="./build/src/tachyon_recover"
 SHIM_LIB="./build/src/libtachyon_shim.so"
 DD_PID=""
 WORKER_PID=""
+PAYLOAD_WRITER_PID=""
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 RUN_ID="${RECOVERY_AUTO_RUN_ID:-${RUN_TS}_$$_${RANDOM}}"
 TARGET_FILE="${RECOVERY_AUTO_TARGET_FILE:-/tachyon/recovery_auto_${RUN_ID}.dat}"
@@ -37,6 +38,7 @@ WORKER_LOG="${LOG_DIR}/tachyon_recovery_auto_worker.log"
 DD_LOG="${LOG_DIR}/tachyon_recovery_auto_dd.log"
 EXPECTED_SOURCE_FILE="${LOG_DIR}/tachyon_recovery_auto_expected.bin"
 RECOVERED_OBJECT_FILE="${LOG_DIR}/tachyon_recovery_auto_recovered.bin"
+WRITE_PAYLOAD_FIFO="${LOG_DIR}/tachyon_recovery_auto_payload.fifo"
 DECISION_FILE="${LOG_DIR}/decision.out"
 RESULT_JSON="${LOG_DIR}/result.json"
 PHASE_SNAPSHOTS_DIR="${LOG_DIR}/phase_snapshots"
@@ -441,6 +443,13 @@ cleanup() {
       DD_RESULT="cleanup_killed"
     fi
   fi
+  if [[ -n "${PAYLOAD_WRITER_PID}" ]]; then
+    kill -TERM "${PAYLOAD_WRITER_PID}" >/dev/null 2>&1 || true
+    set +e
+    wait "${PAYLOAD_WRITER_PID}" 2>/dev/null
+    set -e
+    PAYLOAD_WRITER_PID=""
+  fi
   if [[ -n "${WORKER_PID}" ]]; then
     kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
     set +e
@@ -455,6 +464,7 @@ cleanup() {
     fi
   fi
   rm -f "${SHM_OBJECT_PATH}" >/dev/null 2>&1 || true
+  rm -f "${WRITE_PAYLOAD_FIFO}" >/dev/null 2>&1 || true
 
   if [[ "${RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS}" == "1" ]]; then
     local_artifact_keep_reason="RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS=1"
@@ -873,6 +883,36 @@ run_recover_orphans() {
   return 0
 }
 
+write_deterministic_bytes() {
+  local out_path="$1"
+  local total_bytes="$2"
+  local allow_epipe="${3:-0}"
+  python3 - "${out_path}" "${total_bytes}" "${allow_epipe}" <<'PY'
+import errno
+import pathlib
+import sys
+
+out_path = pathlib.Path(sys.argv[1])
+total_bytes = int(sys.argv[2])
+allow_epipe = sys.argv[3] == "1"
+pattern = bytes(((i % 251) + 1) for i in range(1024 * 1024))
+
+remaining = total_bytes
+try:
+    with out_path.open('wb') as fh:
+        while remaining > 0:
+            chunk = pattern[:min(len(pattern), remaining)]
+            fh.write(chunk)
+            remaining -= len(chunk)
+except BrokenPipeError:
+    if not allow_epipe:
+        raise
+except OSError as exc:
+    if not (allow_epipe and exc.errno == errno.EPIPE):
+        raise
+PY
+}
+
 require_bin() {
   local path="$1"
   if [[ ! -x "${path}" ]]; then
@@ -962,6 +1002,14 @@ record_phase_snapshot() {
       ;;
   esac
   emit_lifecycle_event "${phase_name}_snapshot" "${phase_name}"
+}
+
+capture_close_phase_prekill_session_id() {
+  local session_id=""
+  session_id="$(printf '%s\n' "${KILL_PHASE_LINE}" | sed -n 's/.*session_id=\([0-9][0-9]*\).*/\1/p' | tail -n1)"
+  if [[ -n "${session_id}" ]]; then
+    SESSION_ID_BEFORE="${session_id}"
+  fi
 }
 
 build_phase_snapshots_json() {
@@ -1109,27 +1157,98 @@ wait_for_ready() {
   done
 }
 
-wait_for_pool_usage_gt_zero() {
-  local timeout_s=20
-  local start_ts now elapsed stats used
+extract_write_phase_observation() {
+  local json_text="$1"
+  python3 - "${TARGET_FILE}" "${json_text}" <<'PY'
+import json
+import sys
+
+target = sys.argv[1]
+raw = sys.argv[2].strip()
+if not raw:
+    print("invalid_json")
+    sys.exit(0)
+try:
+    payload = json.loads(raw)
+except Exception:
+    print("invalid_json")
+    sys.exit(0)
+
+for row in payload.get("tracked_files") or []:
+    if str(row.get("filename") or "") != target:
+        continue
+    file_size = int(row.get("file_size") or 0)
+    sync_req = int(row.get("sync_request_seq") or 0)
+    sync_ack = int(row.get("sync_ack_seq") or 0)
+    if file_size == 0 and sync_req == 0 and sync_ack == 0:
+        print(f"tracked_prewrite|file_size={file_size} sync_req={sync_req} sync_ack={sync_ack}")
+    elif file_size > 0 and sync_req == 0:
+        print(f"write_active|file_size={file_size} sync_req={sync_req} sync_ack={sync_ack}")
+    else:
+        print(f"tracked_postwrite|file_size={file_size} sync_req={sync_req} sync_ack={sync_ack}")
+    break
+else:
+    print("not_found")
+PY
+}
+
+wait_for_write_phase() {
+  local timeout_s="${RECOVERY_AUTO_WRITE_GATE_TIMEOUT_S:-20}"
+  local start_ts now elapsed json_text observed marker line
   start_ts="$(date +%s)"
   while true; do
-    stats="$(stats_snapshot)"
-    used="$(printf '%s\n' "${stats}" | extract_pool_used)"
-    used="${used:-0}"
-    if [[ "${used}" =~ ^[0-9]+$ ]] && (( used > 0 )); then
-      echo "[Recovery-Auto] Detected SHM data usage: used_pages=${used}"
+    json_text="$(stats_snapshot_json)"
+    observed="$(extract_write_phase_observation "${json_text}")"
+    if [[ "${observed}" == write_active\|* ]]; then
+      marker="${observed%%|*}"
+      line="${observed#*|}"
+      KILL_PHASE_GATE_OK=1
+      KILL_PHASE_MARKER="${marker}"
+      KILL_PHASE_LINE="${line}"
+      echo "__KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}"
+      echo "__KILL_PHASE_MARKER=${KILL_PHASE_MARKER}"
+      echo "[Recovery-Auto] Write phase observed: ${KILL_PHASE_LINE}"
       return 0
+    fi
+    if [[ "${observed}" == tracked_postwrite\|* ]]; then
+      KILL_PHASE_MARKER="write_window_missed"
+      KILL_PHASE_LINE="${observed#*|}"
+      echo "[Recovery-Auto] ERROR: target file reached sync boundary before write-phase kill gate fired (${KILL_PHASE_LINE})." >&2
+      return 1
+    fi
+    if [[ -n "${DD_PID}" ]] && ! kill -0 "${DD_PID}" >/dev/null 2>&1; then
+      set +e
+      wait "${DD_PID}" 2>/dev/null
+      DD_WAIT_RC=$?
+      set -e
+      DD_PID=""
+      DD_RESULT="exited_before_write_phase"
+      KILL_PHASE_MARKER="dd_exited_before_write"
+      echo "[Recovery-Auto] ERROR: dd exited before write phase was observed." >&2
+      return 1
+    fi
+    if ! kill -0 "${WORKER_PID}" >/dev/null 2>&1; then
+      set +e
+      wait "${WORKER_PID}" 2>/dev/null
+      WORKER_WAIT_RC=$?
+      set -e
+      WORKER_PID=""
+      WORKER_RESULT="exited_before_write_phase"
+      KILL_PHASE_MARKER="worker_exited_before_write"
+      echo "[Recovery-Auto] ERROR: worker exited before write phase was observed." >&2
+      tail -n 120 "${WORKER_LOG}" >&2 || true
+      return 1
     fi
     now="$(date +%s)"
     elapsed=$((now - start_ts))
     if (( elapsed >= timeout_s )); then
-      echo "[Recovery-Auto] ERROR: pool usage did not exceed 0 within ${timeout_s}s." >&2
-      echo "[Recovery-Auto] Last stats:" >&2
-      printf '%s\n' "${stats}" >&2
+      KILL_PHASE_MARKER="write_timeout"
+      KILL_PHASE_LINE="${observed}"
+      echo "[Recovery-Auto] ERROR: write phase not observed within ${timeout_s}s." >&2
+      echo "[Recovery-Auto] Last write-phase observation: ${observed}" >&2
       return 1
     fi
-    sleep 0.2
+    sleep 0.05
   done
 }
 
@@ -1191,6 +1310,18 @@ wait_for_barrier_phase() {
   local start_ts now elapsed observed marker line
   start_ts="$(date +%s)"
   while true; do
+    observed="$(extract_barrier_phase_observation || true)"
+    if [[ -n "${observed}" ]]; then
+      marker="${observed%%|*}"
+      line="${observed#*|}"
+      KILL_PHASE_GATE_OK=1
+      KILL_PHASE_MARKER="${marker}"
+      KILL_PHASE_LINE="${line}"
+      echo "__KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}"
+      echo "__KILL_PHASE_MARKER=${KILL_PHASE_MARKER}"
+      echo "[Recovery-Auto] Barrier phase observed: ${KILL_PHASE_MARKER}"
+      return 0
+    fi
     if [[ -n "${DD_PID}" ]] && ! kill -0 "${DD_PID}" >/dev/null 2>&1; then
       set +e
       wait "${DD_PID}" 2>/dev/null
@@ -1213,18 +1344,6 @@ wait_for_barrier_phase() {
       echo "[Recovery-Auto] ERROR: worker exited before barrier phase was observed." >&2
       tail -n 120 "${WORKER_LOG}" >&2 || true
       return 1
-    fi
-    observed="$(extract_barrier_phase_observation || true)"
-    if [[ -n "${observed}" ]]; then
-      marker="${observed%%|*}"
-      line="${observed#*|}"
-      KILL_PHASE_GATE_OK=1
-      KILL_PHASE_MARKER="${marker}"
-      KILL_PHASE_LINE="${line}"
-      echo "__KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}"
-      echo "__KILL_PHASE_MARKER=${KILL_PHASE_MARKER}"
-      echo "[Recovery-Auto] Barrier phase observed: ${KILL_PHASE_MARKER}"
-      return 0
     fi
     now="$(date +%s)"
     elapsed=$((now - start_ts))
@@ -1651,7 +1770,17 @@ emit_lifecycle_event "worker_ready" "boot"
 echo "[Recovery-Auto] Step 4: start active write (dd)..."
 emit_lifecycle_event "write_start" "write"
 rm -f "${DD_LOG}" || true
-dd_args=(if=/dev/zero of="${TARGET_FILE}" bs=1M "count=${RECOVERY_AUTO_DD_COUNT_MB}")
+rm -f "${WRITE_PAYLOAD_FIFO}" || true
+mkfifo "${WRITE_PAYLOAD_FIFO}"
+dd_args=(if=/dev/zero of="${TARGET_FILE}")
+if [[ "${RECOVERY_AUTO_KILL_PHASE}" == "write" ]]; then
+  dd_args+=(bs=4K "count=$((RECOVERY_AUTO_DD_COUNT_MB * 256))")
+else
+  dd_args+=(bs=1M "count=${RECOVERY_AUTO_DD_COUNT_MB}")
+fi
+dd_args[0]="if=${WRITE_PAYLOAD_FIFO}"
+# FIFO reads may return short blocks; keep dd count semantics tied to full blocks.
+dd_args+=(iflag=fullblock)
 if [[ "${RECOVERY_AUTO_KILL_PHASE}" == "barrier" ]]; then
   dd_args+=(conv=fsync)
 fi
@@ -1659,18 +1788,17 @@ dd_env=(LD_PRELOAD="${SHIM_LIB}")
 if [[ "${RECOVERY_AUTO_KILL_PHASE}" == "close" || "${FAULT_STAGE}" == "runtime" ]]; then
   dd_env+=(TACHYON_SHIM_CLOSE_TRACE=1)
 fi
+write_deterministic_bytes "${WRITE_PAYLOAD_FIFO}" "$((RECOVERY_AUTO_DD_COUNT_MB * 1024 * 1024))" 1 >>"${DD_LOG}" 2>&1 &
+PAYLOAD_WRITER_PID="$!"
 env "${dd_env[@]}" dd "${dd_args[@]}" >"${DD_LOG}" 2>&1 &
 DD_PID="$!"
 DD_RESULT="running"
 
-echo "[Recovery-Auto] Step 5: wait for SHM usage then kill worker..."
-wait_for_pool_usage_gt_zero
+echo "[Recovery-Auto] Step 5: wait for requested kill phase then kill worker..."
 case "${RECOVERY_AUTO_KILL_PHASE}" in
   write)
-    KILL_PHASE_GATE_OK=1
-    KILL_PHASE_MARKER="write_pool_usage_gt_zero"
-    echo "__KILL_PHASE_GATE_OK=${KILL_PHASE_GATE_OK}"
-    echo "__KILL_PHASE_MARKER=${KILL_PHASE_MARKER}"
+    echo "[Recovery-Auto] Step 5b: wait for write phase..."
+    wait_for_write_phase
     ;;
   barrier)
     echo "[Recovery-Auto] Step 5b: wait for barrier phase..."
@@ -1701,7 +1829,11 @@ if fault_active_for_stage runtime; then
     exit 1
   fi
 fi
-record_phase_snapshot "before_kill"
+if [[ "${RECOVERY_AUTO_KILL_PHASE}" == "close" ]]; then
+  capture_close_phase_prekill_session_id
+else
+  record_phase_snapshot "before_kill"
+fi
 kill_worker_for_phase "${RECOVERY_AUTO_KILL_PHASE}"
 emit_lifecycle_event "kill_done" "${RECOVERY_AUTO_KILL_PHASE}"
 clear_runtime_netem_fault >/dev/null 2>&1 || true
@@ -1805,7 +1937,7 @@ if [[ ! "${expected_source_len}" =~ ^[0-9]+$ ]] || (( expected_source_len <= 0 )
   echo "[Recovery-Auto] ERROR: unable to derive expected source length from recover-orphans output." >&2
   exit 1
 fi
-head -c "${expected_source_len}" /dev/zero > "${EXPECTED_SOURCE_FILE}"
+write_deterministic_bytes "${EXPECTED_SOURCE_FILE}" "${expected_source_len}"
 expected_source_len_actual="$(wc -c < "${EXPECTED_SOURCE_FILE}" | tr -d '[:space:]')"
 if [[ "${expected_source_len_actual}" != "${expected_source_len}" ]]; then
   echo "[Recovery-Auto] ERROR: expected source file length mismatch (expected=${expected_source_len}, actual=${expected_source_len_actual})." >&2

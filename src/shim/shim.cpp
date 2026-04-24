@@ -543,6 +543,12 @@ uint64_t shim_elapsed_ms(const std::chrono::steady_clock::time_point& start,
         std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count());
 }
 
+uint64_t shim_pressure_authority_now_ns() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
 bool shim_wait_detect_connection_reset(TachyonHandle* handle,
                                        TachyonShimContext& ctx,
                                        SharedMemoryState* out_state,
@@ -771,6 +777,49 @@ bool wait_for_page_reclaim_retry(TachyonShimContext& ctx,
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     return true;
+}
+
+uint64_t shim_last_committed_file_size(const FileMeta* meta) {
+    if (!meta) {
+        return 0;
+    }
+    return meta->file_crc32_file_size.load(std::memory_order_acquire);
+}
+
+bool shim_has_no_committed_file_baseline(const FileMeta* meta) {
+    if (!meta) {
+        return true;
+    }
+    if (meta->sync_acked_generation.load(std::memory_order_acquire) != 0) {
+        return false;
+    }
+    return shim_last_committed_file_size(meta) == 0;
+}
+
+bool buffer_is_all_zero(const char* buf, size_t len) {
+    if (!buf) {
+        return false;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        if (buf[i] != '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool shim_missing_page_maps_to_implicit_zeros(const FileMeta* meta,
+                                              uint64_t page_file_offset) {
+    return page_file_offset >= shim_last_committed_file_size(meta);
+}
+
+bool shim_can_skip_sparse_zero_write(const FileMeta* meta,
+                                     uint64_t page_file_offset,
+                                     const char* buf,
+                                     size_t len) {
+    return len > 0 &&
+           shim_missing_page_maps_to_implicit_zeros(meta, page_file_offset) &&
+           buffer_is_all_zero(buf, len);
 }
 
 bool shim_push_ring_event_bounded(TachyonShimContext& ctx,
@@ -1342,8 +1391,32 @@ void maybe_apply_backpressure_env_config(TachyonShimContext& ctx) {
 
 bool handle_wait_budget_exhausted_without_terminal_outcome(uint32_t used_pages,
                                                            const BackpressureSnapshot& snapshot,
+                                                           const PressureAuthoritySnapshot* authority_snapshot,
                                                            BackpressureGateState observed_state,
                                                            uint64_t wait_timeout_ms) {
+    const bool worker_throttle_lease_active =
+        authority_snapshot &&
+        authority_snapshot->owner == PressureAuthorityOwner::WORKER &&
+        authority_snapshot->phase == PressureAuthorityPhase::THROTTLED &&
+        authority_snapshot->terminal_outcome == PressureAuthorityTerminalOutcome::NONE &&
+        authority_snapshot->lease_deadline_ns != 0 &&
+        shim_pressure_authority_now_ns() < authority_snapshot->lease_deadline_ns;
+    if (worker_throttle_lease_active) {
+        std::fprintf(stderr,
+                     "[Shim][Backpressure] event=wait_budget_exhausted_continue used_pages=%u high_pages=%u low_pages=%u "
+                     "wait_timeout_ms=%llu gate_state=%s owner=%s authority_phase=%s episode_id=%llu lease_deadline_ns=%llu action=continue_wait\n",
+                     used_pages,
+                     snapshot.high_watermark_pages,
+                     snapshot.low_watermark_pages,
+                     static_cast<unsigned long long>(wait_timeout_ms),
+                     backpressure_gate_state_to_cstr(observed_state),
+                     pressure_authority_owner_to_cstr(authority_snapshot->owner),
+                     pressure_authority_phase_to_cstr(authority_snapshot->phase),
+                     static_cast<unsigned long long>(authority_snapshot->episode_id),
+                     static_cast<unsigned long long>(authority_snapshot->lease_deadline_ns));
+        return true;
+    }
+
     errno = EAGAIN;
     std::fprintf(stderr,
                  "[Shim][Backpressure] event=wait_budget_exhausted used_pages=%u high_pages=%u low_pages=%u "
@@ -1386,7 +1459,9 @@ extern "C++" bool wait_for_backpressure_gate_open_impl(
             return true;
         }
 
-        PressureAuthoritySnapshot authority_snapshot;
+        const PressureAuthoritySnapshot authority_state_snapshot =
+            read_pressure_authority_snapshot(sb);
+        PressureAuthoritySnapshot authority_snapshot{};
         int authority_errno = 0;
         const bool have_authority_terminal = shim_consume_pressure_authority_outcome(sb,
                                                                                       &authority_snapshot,
@@ -1481,6 +1556,7 @@ extern "C++" bool wait_for_backpressure_gate_open_impl(
         if (std::chrono::steady_clock::now() >= deadline) {
             if (!handle_wait_budget_exhausted_without_terminal_outcome(used_pages,
                                                                        snapshot,
+                                                                       &authority_state_snapshot,
                                                                        observed_state,
                                                                        wait_timeout_ms)) {
                 return false;
@@ -1530,6 +1606,7 @@ extern "C" bool tachyon_test_handle_wait_budget_exhausted_without_terminal_outco
     const bool retryable_without_terminal_outcome =
         handle_wait_budget_exhausted_without_terminal_outcome(100,
                                                               snapshot,
+                                                              nullptr,
                                                               BackpressureGateState::THROTTLED,
                                                               3000);
     if (out_errno) {
@@ -2109,30 +2186,40 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
 
     auto* handle = static_cast<TachyonHandle*>(cookie);
     auto& ctx = TachyonShimContext::Get();
+    const auto cookie_write_error_result = [](size_t bytes_written, int fallback_errno) -> ssize_t {
+        if (fallback_errno != 0 && errno == 0) {
+            errno = fallback_errno;
+        }
+        // fopencookie() write hooks must not return a negative value.
+        return bytes_written > 0 ? static_cast<ssize_t>(bytes_written) : 0;
+    };
 
-    if (!ctx.ready) return -1;
+    if (!ctx.ready) {
+        errno = EIO;
+        return 0;
+    }
     if (!handle || !handle->meta) {
         errno = EBADF;
-        return -1;
+        return 0;
     }
 
     // Check 1: 入口检查僵尸写入
     if (handle->session_id != ctx.sb->session_id.load(std::memory_order_relaxed)) {
         fprintf(stderr, "[Shim] Error: Stale file handle (Epoch mismatch)!\n");
         errno = EIO; 
-        return -1;
+        return 0;
     }
 
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
     if (!resolve_meta_offset(ctx, handle, &meta_offset)) {
-        return -1;
+        return 0;
     }
 
     PerFileRWLockTable lock_table(ctx.shm->get_base());
     if (handle_uses_frontend_stage(handle)) {
         PerFileWriteGuard write_guard;
         if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
-            return -1;
+            return 0;
         }
 
         size_t bytes_written = 0;
@@ -2146,11 +2233,11 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
                 if (errno == EINTR) {
                     continue;
                 }
-                return bytes_written > 0 ? static_cast<ssize_t>(bytes_written) : -1;
+                return cookie_write_error_result(bytes_written, 0);
             }
             if (rc == 0) {
                 errno = EIO;
-                return bytes_written > 0 ? static_cast<ssize_t>(bytes_written) : -1;
+                return cookie_write_error_result(bytes_written, EIO);
             }
             bytes_written += static_cast<size_t>(rc);
         }
@@ -2170,11 +2257,11 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
                                               TachyonConfig::NULL_OFFSET,
                                               meta_offset,
                                               "publish_intent_retry")) {
-                return bytes_written > 0 ? static_cast<ssize_t>(bytes_written) : -1;
+                return cookie_write_error_result(bytes_written, 0);
             }
         }
         if (shim_sync_persist_written_bytes(handle, ctx, meta_offset, bytes_written) != 0) {
-            return -1;
+            return cookie_write_error_result(bytes_written, 0);
         }
         return static_cast<ssize_t>(bytes_written);
     }
@@ -2189,27 +2276,62 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         // Do not hold the per-file write lock while waiting for backpressure relief;
         // worker-side reclaim paths (for example EMERGENCY_FLUSH / FSYNC) need the same lock.
         if (!wait_for_backpressure_gate_open(ctx)) {
-            return -1;
+            return cookie_write_error_result(bytes_written, 0);
         }
+
+        const uint64_t target_page_offset = (handle->cursor / page_size) * page_size;
+        const size_t initial_offset_in_page = handle->cursor % page_size;
+        const size_t space_in_page = page_size - initial_offset_in_page;
+        const size_t requested_write_bytes = std::min(remaining, space_in_page);
 
         Page* page = nullptr;
         size_t offset_in_page = 0;
         uint32_t page_addr_offset = TachyonConfig::NULL_OFFSET;
         int allocation_retry_count = 0;
         const auto allocation_retry_start = std::chrono::steady_clock::now();
+        bool skipped_sparse_zero_write = false;
         PerFileWriteGuard write_guard;
         while (true) {
             if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
-                return -1;
+                return cookie_write_error_result(bytes_written, 0);
             }
 
             bool allocation_failed = false;
             page_addr_offset = try_get_page_for_cursor(
                 handle,
-                true,
+                false,
                 &page,
                 &offset_in_page,
                 &allocation_failed);
+            if (page_addr_offset == TachyonConfig::NULL_OFFSET &&
+                shim_can_skip_sparse_zero_write(
+                    handle->meta,
+                    target_page_offset,
+                    src,
+                    requested_write_bytes)) {
+                if (!crc_metadata_invalidated) {
+                    invalidate_file_crc32_metadata(handle->meta);
+                    crc_metadata_invalidated = true;
+                }
+                handle->cursor += requested_write_bytes;
+                bytes_written += requested_write_bytes;
+                remaining -= requested_write_bytes;
+                src += requested_write_bytes;
+                if (handle->cursor > handle->meta->file_size) {
+                    handle->meta->file_size = handle->cursor;
+                }
+                write_guard.release();
+                skipped_sparse_zero_write = true;
+                break;
+            }
+            if (page_addr_offset == TachyonConfig::NULL_OFFSET) {
+                page_addr_offset = try_get_page_for_cursor(
+                    handle,
+                    true,
+                    &page,
+                    &offset_in_page,
+                    &allocation_failed);
+            }
             if (page_addr_offset != TachyonConfig::NULL_OFFSET) {
                 break;
             }
@@ -2222,9 +2344,13 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
                                              allocation_retry_count,
                                              "write_alloc_reclaim_retry",
                                              allocation_retry_start)) {
-                return bytes_written > 0 ? static_cast<ssize_t>(bytes_written) : -1;
+                return cookie_write_error_result(bytes_written, 0);
             }
             allocation_retry_count += 1;
+        }
+
+        if (skipped_sparse_zero_write) {
+            continue;
         }
 
         // 获取或创建页
@@ -2237,12 +2363,11 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         if (ctx.sb->session_id.load(std::memory_order_relaxed) != handle->session_id) {
              unpin_page_for_io(page);
              errno = EIO;
-             return -1;
+             return cookie_write_error_result(bytes_written, EIO);
         }
 
         // 计算当前页能写多少
-        size_t space_in_page = page_size - offset_in_page;
-        size_t to_write = std::min(remaining, space_in_page);
+        size_t to_write = std::min(remaining, page_size - offset_in_page);
 
         if (to_write > 0 && !crc_metadata_invalidated) {
             invalidate_file_crc32_metadata(handle->meta);
@@ -2252,11 +2377,11 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         const uint64_t page_file_offset = (handle->cursor / page_size) * page_size;
         page->file_offset = page_file_offset;
 
-        const uint64_t visible_file_size = handle->meta->file_size;
+        const uint64_t committed_file_size = shim_last_committed_file_size(handle->meta);
         const uint64_t existing_page_bytes =
-            is_unknown_remote_file_size(visible_file_size) || page_file_offset >= visible_file_size
+            page_file_offset >= committed_file_size
                 ? 0
-                : std::min<uint64_t>(page_size, visible_file_size - page_file_offset);
+                : std::min<uint64_t>(page_size, committed_file_size - page_file_offset);
 
         PageState page_state = page->state.load(std::memory_order_acquire);
         const bool overwrites_existing_page =
@@ -2270,19 +2395,16 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
             write_guard.release();
             if (!trigger_read_miss_and_wait(handle, page, page_addr_offset, meta_offset)) {
                 unpin_page_for_io(page);
-                if (bytes_written > 0) {
-                    return bytes_written;
-                }
-                return -1;
+                return cookie_write_error_result(bytes_written, 0);
             }
             if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
                 unpin_page_for_io(page);
-                return -1;
+                return cookie_write_error_result(bytes_written, 0);
             }
             if (ctx.sb->session_id.load(std::memory_order_relaxed) != handle->session_id) {
                 unpin_page_for_io(page);
                 errno = EIO;
-                return -1;
+                return cookie_write_error_result(bytes_written, EIO);
             }
             page_state = page->state.load(std::memory_order_acquire);
         }
@@ -2307,7 +2429,7 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
                                                       meta_offset,
                                                       "publish_intent_retry")) {
                         unpin_page_for_io(page);
-                        return bytes_written > 0 ? static_cast<ssize_t>(bytes_written) : -1;
+                        return cookie_write_error_result(bytes_written, 0);
                     }
                 }
             }
@@ -2327,7 +2449,7 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
     }
 
     if (shim_sync_persist_written_bytes(handle, ctx, meta_offset, bytes_written) != 0) {
-        return -1;
+        return cookie_write_error_result(bytes_written, 0);
     }
 
     return bytes_written;
@@ -2426,19 +2548,42 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
             return -1;
         }
 
+        const uint64_t target_page_offset = (handle->cursor / page_size) * page_size;
+        const size_t initial_offset_in_page = handle->cursor % page_size;
+        const size_t to_process_total =
+            std::min(remaining, page_size - initial_offset_in_page);
+        if (to_process_total == 0) {
+            read_guard.release();
+            break;
+        }
+
         Page* page = nullptr;
         size_t offset_in_page = 0;
         uint32_t page_addr = TachyonConfig::NULL_OFFSET;
         int allocation_retry_count = 0;
         const auto allocation_retry_start = std::chrono::steady_clock::now();
+        bool sparse_zero_read = false;
         while (true) {
             bool allocation_failed = false;
             page_addr = try_get_page_for_cursor(
                 handle,
-                true,
+                false,
                 &page,
                 &offset_in_page,
                 &allocation_failed);
+            if (page_addr == TachyonConfig::NULL_OFFSET &&
+                shim_missing_page_maps_to_implicit_zeros(handle->meta, target_page_offset)) {
+                sparse_zero_read = true;
+                break;
+            }
+            if (page_addr == TachyonConfig::NULL_OFFSET) {
+                page_addr = try_get_page_for_cursor(
+                    handle,
+                    true,
+                    &page,
+                    &offset_in_page,
+                    &allocation_failed);
+            }
             if (page_addr != TachyonConfig::NULL_OFFSET) {
                 break;
             }
@@ -2463,6 +2608,16 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
                 }
                 return -1;
             }
+        }
+
+        if (sparse_zero_read) {
+            read_guard.release();
+            std::memset(dst, 0, to_process_total);
+            dst += to_process_total;
+            handle->cursor += to_process_total;
+            bytes_read += to_process_total;
+            remaining -= to_process_total;
+            continue;
         }
 
         // OOM 检查
@@ -2531,14 +2686,6 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
         // 此时我们假设状态是 READY。
         // 但我们不再假设 page->data_len 完美覆盖了我们要读的区域。
         
-        // 本次循环计划处理的总字节数 (受限于页边界)
-        size_t space_in_page = page_size - offset_in_page;
-        size_t to_process_total = std::min(remaining, space_in_page);
-        if (to_process_total == 0) {
-            unpin_page_for_io(page);
-            break;
-        }
-
         // 计算物理内存中实际有多少有效数据
         // 如果 offset_in_page 已经超过了 data_len，说明我们读到了页内的"空洞"区域
         size_t bytes_actually_available = 0;

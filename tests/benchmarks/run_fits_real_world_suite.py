@@ -173,9 +173,16 @@ class ResultRow:
     elapsed_seconds: Optional[float]
     write_seconds: Optional[float]
     read_transform_seconds: Optional[float]
+    source_read_seconds: Optional[float]
+    transform_compute_seconds: Optional[float]
+    transform_write_seconds: Optional[float]
     verify_seconds: Optional[float]
     flush_seconds: Optional[float]
     close_seconds: Optional[float]
+    source_create_close_seconds: Optional[float]
+    source_read_close_seconds: Optional[float]
+    transform_close_seconds: Optional[float]
+    verify_close_seconds: Optional[float]
     source_write_ops: Optional[int]
     source_read_ops: Optional[int]
     transform_write_ops: Optional[int]
@@ -1079,9 +1086,16 @@ def result_columns() -> List[str]:
         "elapsed_seconds",
         "write_seconds",
         "read_transform_seconds",
+        "source_read_seconds",
+        "transform_compute_seconds",
+        "transform_write_seconds",
         "verify_seconds",
         "flush_seconds",
         "close_seconds",
+        "source_create_close_seconds",
+        "source_read_close_seconds",
+        "transform_close_seconds",
+        "verify_close_seconds",
         "source_write_ops",
         "source_read_ops",
         "transform_write_ops",
@@ -1173,9 +1187,16 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.elapsed_seconds is None else f"{row.elapsed_seconds:.6f}",
         "" if row.write_seconds is None else f"{row.write_seconds:.6f}",
         "" if row.read_transform_seconds is None else f"{row.read_transform_seconds:.6f}",
+        "" if row.source_read_seconds is None else f"{row.source_read_seconds:.6f}",
+        "" if row.transform_compute_seconds is None else f"{row.transform_compute_seconds:.6f}",
+        "" if row.transform_write_seconds is None else f"{row.transform_write_seconds:.6f}",
         "" if row.verify_seconds is None else f"{row.verify_seconds:.6f}",
         "" if row.flush_seconds is None else f"{row.flush_seconds:.6f}",
         "" if row.close_seconds is None else f"{row.close_seconds:.6f}",
+        "" if row.source_create_close_seconds is None else f"{row.source_create_close_seconds:.6f}",
+        "" if row.source_read_close_seconds is None else f"{row.source_read_close_seconds:.6f}",
+        "" if row.transform_close_seconds is None else f"{row.transform_close_seconds:.6f}",
+        "" if row.verify_close_seconds is None else f"{row.verify_close_seconds:.6f}",
         "" if row.source_write_ops is None else str(row.source_write_ops),
         "" if row.source_read_ops is None else str(row.source_read_ops),
         "" if row.transform_write_ops is None else str(row.transform_write_ops),
@@ -1457,9 +1478,16 @@ def failed_row(
         elapsed_seconds=elapsed_seconds,
         write_seconds=None,
         read_transform_seconds=None,
+        source_read_seconds=None,
+        transform_compute_seconds=None,
+        transform_write_seconds=None,
         verify_seconds=None,
         flush_seconds=None,
         close_seconds=None,
+        source_create_close_seconds=None,
+        source_read_close_seconds=None,
+        transform_close_seconds=None,
+        verify_close_seconds=None,
         source_write_ops=None,
         source_read_ops=None,
         transform_write_ops=None,
@@ -1608,8 +1636,15 @@ def result_row_from_parsed(
         [value for value in (source_read_p99_us, verify_read_p99_us) if value is not None],
         default=None,
     )
+    source_read_seconds = first_present_float(parsed, "source_read_seconds")
+    transform_compute_seconds = first_present_float(parsed, "transform_compute_seconds")
+    transform_write_seconds = first_present_float(parsed, "transform_write_seconds")
     flush_seconds = first_present_float(parsed, "flush_seconds")
     close_seconds = first_present_float(parsed, "close_seconds")
+    source_create_close_seconds = first_present_float(parsed, "source_create_close_seconds")
+    source_read_close_seconds = first_present_float(parsed, "source_read_close_seconds")
+    transform_close_seconds = first_present_float(parsed, "transform_close_seconds")
+    verify_close_seconds = first_present_float(parsed, "verify_close_seconds")
     sync_wait_seconds = None
     if flush_seconds is not None or close_seconds is not None:
         sync_wait_seconds = float(flush_seconds or 0.0) + float(close_seconds or 0.0)
@@ -1630,9 +1665,16 @@ def result_row_from_parsed(
         elapsed_seconds=elapsed_seconds,
         write_seconds=first_present_float(parsed, "write_seconds", "write_stage_seconds"),
         read_transform_seconds=first_present_float(parsed, "read_transform_seconds", "read_stage_seconds"),
+        source_read_seconds=source_read_seconds,
+        transform_compute_seconds=transform_compute_seconds,
+        transform_write_seconds=transform_write_seconds,
         verify_seconds=first_present_float(parsed, "verify_seconds"),
         flush_seconds=flush_seconds,
         close_seconds=close_seconds,
+        source_create_close_seconds=source_create_close_seconds,
+        source_read_close_seconds=source_read_close_seconds,
+        transform_close_seconds=transform_close_seconds,
+        verify_close_seconds=verify_close_seconds,
         source_write_ops=first_present_int(parsed, "source_write_ops"),
         source_read_ops=first_present_int(parsed, "source_read_ops"),
         transform_write_ops=first_present_int(parsed, "transform_write_ops"),
@@ -2145,9 +2187,16 @@ def build_dry_run_rows(
                 elapsed_seconds=None,
                 write_seconds=None,
                 read_transform_seconds=None,
+                source_read_seconds=None,
+                transform_compute_seconds=None,
+                transform_write_seconds=None,
                 verify_seconds=None,
                 flush_seconds=None,
                 close_seconds=None,
+                source_create_close_seconds=None,
+                source_read_close_seconds=None,
+                transform_close_seconds=None,
+                verify_close_seconds=None,
                 source_write_ops=None,
                 source_read_ops=None,
                 transform_write_ops=None,

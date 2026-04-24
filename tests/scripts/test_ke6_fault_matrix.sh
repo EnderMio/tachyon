@@ -28,6 +28,7 @@ MATRIX_RESULT_TSV="${MATRIX_DIR}/result.tsv"
 MATRIX_RESULT_JSON="${MATRIX_DIR}/result.json"
 SCENARIO_TIMEOUT_SEC="${KE6_FAULT_MATRIX_SCENARIO_TIMEOUT_SEC:-180}"
 DD_COUNT_MB="${KE6_FAULT_MATRIX_DD_COUNT_MB:-64}"
+KILL_WRITE_MIN_DD_COUNT_MB="${KE6_KILL_WRITE_MIN_DD_COUNT_MB:-256}"
 
 mkdir -p "${MATRIX_DIR}"
 
@@ -54,11 +55,15 @@ configure_scenario() {
   SCENARIO_INJECTOR_MODE=''
   SCENARIO_FAULT_MODE='none'
   SCENARIO_KILL_PHASE='write'
+  SCENARIO_DD_COUNT_MB="${DD_COUNT_MB}"
 
   case "${scenario}" in
     kill_worker|kill_write)
       SCENARIO_INJECTOR_MODE='kill_write'
       SCENARIO_KILL_PHASE='write'
+      if [[ "${SCENARIO_DD_COUNT_MB}" =~ ^[0-9]+$ ]] && [[ "${KILL_WRITE_MIN_DD_COUNT_MB}" =~ ^[0-9]+$ ]] && (( SCENARIO_DD_COUNT_MB < KILL_WRITE_MIN_DD_COUNT_MB )); then
+        SCENARIO_DD_COUNT_MB="${KILL_WRITE_MIN_DD_COUNT_MB}"
+      fi
       ;;
     kill_barrier)
       SCENARIO_INJECTOR_MODE='kill_barrier'
@@ -73,9 +78,15 @@ configure_scenario() {
       SCENARIO_FAULT_MODE='runtime_netem_blackhole'
       SCENARIO_KILL_PHASE='close'
       ;;
-    endpoint_unreachable|bucket_invalid|object_missing)
+    endpoint_unreachable|bucket_invalid)
       SCENARIO_INJECTOR_MODE="${scenario}"
       SCENARIO_FAULT_MODE="${scenario}"
+      SCENARIO_KILL_PHASE='close'
+      ;;
+    object_missing)
+      SCENARIO_INJECTOR_MODE="${scenario}"
+      SCENARIO_FAULT_MODE="${scenario}"
+      SCENARIO_KILL_PHASE='close'
       ;;
     *)
       echo "[KE6-Matrix] ERROR: unsupported scenario '${scenario}'." >&2
@@ -114,6 +125,7 @@ for scenario in "${SCENARIOS[@]}"; do
   scenario_injector_mode="${SCENARIO_INJECTOR_MODE}"
   scenario_fault_mode="${SCENARIO_FAULT_MODE}"
   scenario_kill_phase="${SCENARIO_KILL_PHASE}"
+  scenario_dd_count_mb="${SCENARIO_DD_COUNT_MB}"
   scenario_dir="${MATRIX_DIR}/${scenario}"
   scenario_log="${scenario_dir}/recovery_auto.log"
   injector_log="${scenario_dir}/fault_injector.log"
@@ -134,7 +146,7 @@ for scenario in "${SCENARIOS[@]}"; do
     SCENARIO_KILL_PHASE="${scenario_kill_phase}" \
     RECOVERY_AUTO_RUN_ID="ke6_${MATRIX_RUN_ID}_${scenario}" \
     RECOVERY_AUTO_LOG_ROOT="${scenario_dir}" \
-    RECOVERY_AUTO_DD_COUNT_MB="${DD_COUNT_MB}" \
+    RECOVERY_AUTO_DD_COUNT_MB="${scenario_dd_count_mb}" \
     RECOVERY_AUTO_KEEP_LOCAL_ARTIFACTS=1 \
     RECOVERY_AUTO_LOCAL_ARTIFACT_CLEANUP=0 \
     RECOVERY_AUTO_KILL_PHASE="${scenario_kill_phase}" \

@@ -1215,7 +1215,15 @@ bool run_workload(const Options& options, Metrics* metrics) {
         }
     } else {
         Metrics prepare_metrics;
-        if (!create_image_file(options, &prepare_metrics, &updates, &metrics->prepare_seconds, &logger, "prepare")) {
+        Options prepare_options = options;
+        prepare_options.flush_interval_ops = 0;
+        if (!create_image_file(
+                prepare_options,
+                &prepare_metrics,
+                &updates,
+                &metrics->prepare_seconds,
+                &logger,
+                "prepare")) {
             return false;
         }
         metrics->close_seconds = 0.0;

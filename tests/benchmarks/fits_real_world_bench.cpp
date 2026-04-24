@@ -47,9 +47,16 @@ struct BenchResult {
     uint64_t logical_write_bytes = 0;
     double write_seconds = 0.0;
     double read_transform_seconds = 0.0;
+    double source_read_seconds = 0.0;
+    double transform_compute_seconds = 0.0;
+    double transform_write_seconds = 0.0;
     double verify_seconds = 0.0;
     double flush_seconds = 0.0;
     double close_seconds = 0.0;
+    double source_create_close_seconds = 0.0;
+    double source_read_close_seconds = 0.0;
+    double transform_close_seconds = 0.0;
+    double verify_close_seconds = 0.0;
     double total_seconds = 0.0;
     uint64_t source_write_ops = 0;
     uint64_t source_read_ops = 0;
@@ -408,6 +415,28 @@ bool maybe_flush(fitsfile* file_ptr,
                "flush", label, path, target, completed_rows, flush_interval_rows, nullptr, -1, flush_duration_us);
 }
 
+void accumulate_close_bucket(BenchResult* out_result, const char* stage, double close_seconds_delta) {
+    if (out_result == nullptr || stage == nullptr) {
+        return;
+    }
+    const std::string stage_text(stage);
+    if (stage_text == "fits_close_file(source)" || stage_text == "fits_close_file(source-abort)") {
+        out_result->source_create_close_seconds += close_seconds_delta;
+        return;
+    }
+    if (stage_text == "fits_close_file(source-read)" || stage_text == "fits_close_file(source-read-abort)") {
+        out_result->source_read_close_seconds += close_seconds_delta;
+        return;
+    }
+    if (stage_text == "fits_close_file(transform)" || stage_text == "fits_close_file(transform-abort)") {
+        out_result->transform_close_seconds += close_seconds_delta;
+        return;
+    }
+    if (stage_text == "fits_close_file(transform-verify)") {
+        out_result->verify_close_seconds += close_seconds_delta;
+    }
+}
+
 bool close_with_timing(fitsfile* file_ptr,
                        const char* stage,
                        BenchResult* out_result,
@@ -422,7 +451,9 @@ bool close_with_timing(fitsfile* file_ptr,
     const auto close_start = Clock::now();
     fits_close_file(file_ptr, &status);
     const double close_duration_us = duration_us_since(close_start);
-    out_result->close_seconds += close_duration_us / 1000000.0;
+    const double close_seconds_delta = close_duration_us / 1000000.0;
+    out_result->close_seconds += close_seconds_delta;
+    accumulate_close_bucket(out_result, stage, close_seconds_delta);
     if (!report_fits_error(stage, status)) {
         return false;
     }
@@ -650,6 +681,7 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, 
         const auto row_read_start = Clock::now();
         fits_read_pix(source_reader, TINT, fpixel, options.width, nullptr, row.data(), &anynul, &status);
         const double row_read_us = duration_us_since(row_read_start);
+        out_result->source_read_seconds += row_read_us / 1000000.0;
         source_read_latencies_us.push_back(row_read_us);
         if (!report_fits_error("fits_read_pix(source)", status)) {
             close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
@@ -660,15 +692,18 @@ bool run_single_case(const SingleCaseOptions& options, BenchResult* out_result, 
             }
             return false;
         }
+        const auto transform_compute_start = Clock::now();
         for (long x = 0; x < options.width; ++x) {
             const int32_t transformed = transform_pixel(row[static_cast<size_t>(x)], x, y);
             row[static_cast<size_t>(x)] = transformed;
             checksum += static_cast<uint64_t>(static_cast<uint32_t>(transformed));
         }
+        out_result->transform_compute_seconds += duration_us_since(transform_compute_start) / 1000000.0;
         if (!options.skip_transform_write) {
             const auto transform_write_start = Clock::now();
             fits_write_pix(transformed_writer, TINT, fpixel, options.width, row.data(), &status);
             const double transform_write_us = duration_us_since(transform_write_start);
+            out_result->transform_write_seconds += transform_write_us / 1000000.0;
             transform_write_latencies_us.push_back(transform_write_us);
             if (!report_fits_error("fits_write_pix(transform)", status)) {
                 close_with_timing(source_reader, "fits_close_file(source-read-abort)", out_result, event_logger,
@@ -758,9 +793,16 @@ void print_result_line(const SingleCaseOptions& options, const BenchResult& resu
         << " skip_transform_write=" << (options.skip_transform_write ? 1 : 0)
         << " write_seconds=" << result.write_seconds
         << " read_transform_seconds=" << result.read_transform_seconds
+        << " source_read_seconds=" << result.source_read_seconds
+        << " transform_compute_seconds=" << result.transform_compute_seconds
+        << " transform_write_seconds=" << result.transform_write_seconds
         << " verify_seconds=" << result.verify_seconds
         << " flush_seconds=" << result.flush_seconds
         << " close_seconds=" << result.close_seconds
+        << " source_create_close_seconds=" << result.source_create_close_seconds
+        << " source_read_close_seconds=" << result.source_read_close_seconds
+        << " transform_close_seconds=" << result.transform_close_seconds
+        << " verify_close_seconds=" << result.verify_close_seconds
         << " source_write_ops=" << result.source_write_ops
         << " source_read_ops=" << result.source_read_ops
         << " transform_write_ops=" << result.transform_write_ops
