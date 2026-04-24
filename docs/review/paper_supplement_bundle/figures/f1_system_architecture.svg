@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="500" viewBox="0 0 1180 500">
+<rect width="100%" height="100%" fill="#fffdf8"/>
+<text x="590.0" y="38" text-anchor="middle" font-size="24" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">系统总体架构图</text>
+<line x1="230.0" y1="246.0" x2="295.0" y2="246.0" stroke="#64748b" stroke-width="1.8"/>
+<polygon points="295.0,246.0 287.2,250.5 287.2,241.5" fill="#64748b"/>
+<text x="262.5" y="238.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">LD_PRELOAD</text>
+<line x1="445.0" y1="246.0" x2="515.0" y2="171.0" stroke="#64748b" stroke-width="1.8"/>
+<polygon points="515.0,171.0 512.9,179.8 506.4,173.7" fill="#64748b"/>
+<text x="480.0" y="200.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">受管路径</text>
+<line x1="445.0" y1="246.0" x2="515.0" y2="321.0" stroke="#64748b" stroke-width="1.8"/>
+<polygon points="515.0,321.0 506.4,318.3 512.9,312.2" fill="#64748b"/>
+<text x="480.0" y="275.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">非受管路径</text>
+<line x1="685.0" y1="171.0" x2="765.0" y2="171.0" stroke="#64748b" stroke-width="1.8"/>
+<polygon points="765.0,171.0 757.2,175.5 757.2,166.5" fill="#64748b"/>
+<line x1="925.0" y1="171.0" x2="990.0" y2="171.0" stroke="#64748b" stroke-width="1.8"/>
+<polygon points="990.0,171.0 982.2,175.5 982.2,166.5" fill="#64748b"/>
+<line x1="765.0" y1="321.0" x2="685.0" y2="171.0" stroke="#64748b" stroke-width="1.8"/>
+<polygon points="685.0,171.0 692.6,175.8 684.7,180.0" fill="#64748b"/>
+<line x1="925.0" y1="321.0" x2="990.0" y2="171.0" stroke="#64748b" stroke-width="1.8"/>
+<polygon points="990.0,171.0 991.0,179.9 982.8,176.4" fill="#64748b"/>
+<rect x="60.0" y="210.0" width="170.0" height="72.0" rx="12.0" fill="#eff6ff" stroke="#d8d1c7" stroke-width="1.4"/>
+<text x="145.0" y="240.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">Legacy App</text>
+<text x="145.0" y="259.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">CFITSIO / POSIX</text>
+<rect x="295.0" y="210.0" width="150.0" height="72.0" rx="12.0" fill="#fff7ed" stroke="#d8d1c7" stroke-width="1.4"/>
+<text x="370.0" y="240.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">LD_PRELOAD</text>
+<text x="370.0" y="259.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">shim</text>
+<rect x="515.0" y="135.0" width="170.0" height="72.0" rx="12.0" fill="#ecfdf5" stroke="#d8d1c7" stroke-width="1.4"/>
+<text x="600.0" y="165.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">共享内存</text>
+<text x="600.0" y="184.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">数据平面</text>
+<rect x="515.0" y="285.0" width="170.0" height="72.0" rx="12.0" fill="#f8fafc" stroke="#d8d1c7" stroke-width="1.4"/>
+<text x="600.0" y="315.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">host libc</text>
+<text x="600.0" y="334.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">kernel VFS</text>
+<rect x="765.0" y="135.0" width="160.0" height="72.0" rx="12.0" fill="#fef3c7" stroke="#d8d1c7" stroke-width="1.4"/>
+<text x="845.0" y="165.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">worker</text>
+<text x="845.0" y="184.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">后台写回</text>
+<rect x="990.0" y="135.0" width="150.0" height="72.0" rx="12.0" fill="#ede9fe" stroke="#d8d1c7" stroke-width="1.4"/>
+<text x="1065.0" y="165.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">S3 兼容</text>
+<text x="1065.0" y="184.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">对象后端</text>
+<rect x="765.0" y="285.0" width="160.0" height="72.0" rx="12.0" fill="#fee2e2" stroke="#d8d1c7" stroke-width="1.4"/>
+<text x="845.0" y="315.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">recover</text>
+<text x="845.0" y="334.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">恢复工具</text>
+</svg>

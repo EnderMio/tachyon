@@ -1,3 +1,0 @@
-ts_since_start_sec,max_write_epoch,max_committed_epoch,commit_lag,tracked_path
-5.120243,64,0,64,/tachyon/tachyon_thesis_sequential.dat
-5.633101,64,64,0,/tachyon/tachyon_thesis_sequential.dat

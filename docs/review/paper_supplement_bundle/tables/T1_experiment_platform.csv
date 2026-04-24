@@ -1,7 +1,7 @@
 字段,当前值,来源
 CPU 型号/核数,12th Gen Intel(R) Core(TM) i9-12900H; 20 logical CPUs; 14 cores/socket; 1 socket(s),lscpu
 内存,"31Gi RAM, 8.0Gi swap",free -h
-磁盘/文件系统,"/dev/nvme0n1p6, ext4, total=83G, avail=34G, mount=/home",df -Th /home
+磁盘/文件系统,"/dev/nvme0n1p6, ext4, total=83G, avail=7.8G, mount=/home",df -Th /home
 对象存储后端类型/版本,localstack_s3; endpoint=${S3_ENDPOINT:-http://127.0.0.1:4566}; bucket=${S3_BUCKET:-tachyon-data},tachyon.env
 网络环境,单机 loopback，本地 S3 兼容服务,tachyon.env
 Linux 版本,Linux ender-xubuntu 6.17.0-14-generic #14-Ubuntu SMP PREEMPT_DYNAMIC Fri Jan  9 17:01:16 UTC 2026 x86_64 GNU/Linux,uname -a

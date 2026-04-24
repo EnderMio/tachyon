@@ -10,32 +10,27 @@
 
 当前限制：
 - T3 同时保留长表和宽表。宽表中的 `avg/p95/p99 latency` 取同一 backend 下读写两侧均值中的较大值，读写拆分列也一并保留。
-- T5 已完成最小真实版：三条 lane 均为真实 run，当前表基于 thesis sequential + FITS pipeline_transform 两个最小 workload。
-- 运行过程图已接入结构化 runtime telemetry 子流水线；本次额外生成 13 张 runtime figure。
-- F5 当前覆盖 working-set 规模、LT2 阶段长度、sync-frequency、backend fluctuation 四条真实轴。
-- 收益边界相关主张已有四条单轴趋势和 X8 联合 sweep 共同支撑。
+- T4 的 KE6 表按产品相关故障口径纳入 7 个 scenario；当前统计为 7 PASS。
 - 当前已经覆盖补图清单中的全部图项。
 
 已生成图：
-- `docs/review/paper_supplement_bundle/figures/f1_system_architecture.md`
-- `docs/review/paper_supplement_bundle/figures/f2_write_path_sequence.md`
-- `docs/review/paper_supplement_bundle/figures/f3_recovery_flow.md`
-- `docs/review/paper_supplement_bundle/figures/f6_research_problem_scope.md`
-- `docs/review/paper_supplement_bundle/figures/f7_three_layer_tension.md`
-- `docs/review/paper_supplement_bundle/figures/f8_stage_synchronous_timeline.md`
-- `docs/review/paper_supplement_bundle/figures/f9_minimal_contract_layers.md`
-- `docs/review/paper_supplement_bundle/figures/f10_state_transition.md`
-- `docs/review/paper_supplement_bundle/figures/f11_confirmation_boundary.md`
-- `docs/review/paper_supplement_bundle/figures/f12_module_observability_map.md`
-- `docs/review/paper_supplement_bundle/figures/f13_observation_pipeline.md`
+- `docs/review/paper_supplement_bundle/figures/f1_system_architecture.svg`
+- `docs/review/paper_supplement_bundle/figures/f2_write_path_sequence.svg`
+- `docs/review/paper_supplement_bundle/figures/f3_recovery_flow.svg`
+- `docs/review/paper_supplement_bundle/figures/f6_research_problem_scope.svg`
+- `docs/review/paper_supplement_bundle/figures/f7_three_layer_tension.svg`
+- `docs/review/paper_supplement_bundle/figures/f8_stage_synchronous_timeline.svg`
+- `docs/review/paper_supplement_bundle/figures/f9_minimal_contract_layers.svg`
+- `docs/review/paper_supplement_bundle/figures/f10_state_transition.svg`
+- `docs/review/paper_supplement_bundle/figures/f11_confirmation_boundary.svg`
+- `docs/review/paper_supplement_bundle/figures/f12_module_observability_map.svg`
+- `docs/review/paper_supplement_bundle/figures/f13_observation_pipeline.svg`
 - `docs/review/paper_supplement_bundle/figures/f4_thesis_elapsed.svg`
 - `docs/review/paper_supplement_bundle/figures/f4_realworld_throughput.svg`
 - `docs/review/paper_supplement_bundle/figures/f4_realworld_write_p95.svg`
 - `docs/review/paper_supplement_bundle/figures/f4_realworld_sync_wait.svg`
 - `docs/review/paper_supplement_bundle/figures/f5_workingset_throughput.svg`
 - `docs/review/paper_supplement_bundle/figures/f5_workingset_read_p99.svg`
-- `docs/review/paper_supplement_bundle/figures/f5_stage_length_throughput.svg`
-- `docs/review/paper_supplement_bundle/figures/f5_stage_length_read_p99.svg`
 - `docs/review/paper_supplement_bundle/figures/f5_backend_fluctuation_throughput.svg`
 - `docs/review/paper_supplement_bundle/figures/f5_backend_fluctuation_sync_wait.svg`
 - `docs/review/paper_supplement_bundle/figures/x9_backend_fluctuation_sync_wait.svg`
@@ -45,8 +40,6 @@
 - `docs/review/paper_supplement_bundle/figures/f5_sync_frequency_sync_wait.svg`
 - `docs/review/paper_supplement_bundle/figures/f23_workingset_offset_heatmap.svg`
 - `docs/review/paper_supplement_bundle/figures/x8_workingset_sync_heatmap.svg`
-- `docs/review/paper_supplement_bundle/figures/f15_frontend_resource_evolution.svg`
-- `docs/review/paper_supplement_bundle/figures/f16_backend_writeback_evolution.svg`
 - `docs/review/paper_supplement_bundle/figures/f22_ablation_contribution.svg`
 - `docs/review/paper_supplement_bundle/figures/f14_runtime_overview.svg`
 - `docs/review/paper_supplement_bundle/figures/f17_sync_sequence.svg`
@@ -63,4 +56,6 @@
 - `docs/review/paper_supplement_bundle/figures/x10_abnormal_sample_snapshots.svg`
 - `docs/review/paper_supplement_bundle/figures/f26_applicability_map.svg`
 - `docs/review/paper_supplement_bundle/figures/x5_ke6_fault_heatmap.svg`
+- `docs/review/paper_supplement_bundle/figures/w4_tachyon_matrix.svg`
+- `docs/review/paper_supplement_bundle/figures/w4_backend_comparison_matrix.svg`
 

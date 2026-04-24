@@ -1,0 +1,195 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1460" height="1846.0" viewBox="0 0 1460 1846.0">
+<rect width="100%" height="100%" fill="#fffdf8"/>
+<text x="730.0" y="38" text-anchor="middle" font-size="24" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">CFITSIO 参数矩阵：不同 backend 的完成情况与吞吐对照</text>
+<text x="631.0" y="88.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">POSIX</text>
+<text x="841.0" y="88.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">RAMFS</text>
+<text x="1051.0" y="88.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">Tachyon</text>
+<text x="64" y="120.0" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">Create</text>
+<text x="512.0" y="149.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=1GiB | block=1MiB</text>
+<text x="512.0" y="164.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=0</text>
+<text x="512.0" y="180.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 1024</text>
+<rect x="526.0" y="148.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="167.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">569.3 MiB/s</text>
+<rect x="736.0" y="148.5" width="202.0" height="30.0" fill="#e5e7eb" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="167.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">-</text>
+<rect x="946.0" y="148.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="167.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">57.9 MiB/s</text>
+<text x="512.0" y="226.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=1GiB | block=1MiB</text>
+<text x="512.0" y="241.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=64MiB | flush=0</text>
+<text x="512.0" y="257.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 1024</text>
+<rect x="526.0" y="225.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="244.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">565.2 MiB/s</text>
+<rect x="736.0" y="225.5" width="202.0" height="30.0" fill="#e5e7eb" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="244.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">-</text>
+<rect x="946.0" y="225.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="244.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">62.1 MiB/s</text>
+<text x="512.0" y="303.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=1GiB | block=64KiB</text>
+<text x="512.0" y="318.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=0</text>
+<text x="512.0" y="334.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 1024</text>
+<rect x="526.0" y="302.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="321.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">542.5 MiB/s</text>
+<rect x="736.0" y="302.5" width="202.0" height="30.0" fill="#e5e7eb" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="321.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">-</text>
+<rect x="946.0" y="302.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="321.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">52.6 MiB/s</text>
+<text x="512.0" y="380.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=1GiB | block=64KiB</text>
+<text x="512.0" y="395.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=64MiB | flush=0</text>
+<text x="512.0" y="411.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 1024</text>
+<rect x="526.0" y="379.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="398.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">517.0 MiB/s</text>
+<rect x="736.0" y="379.5" width="202.0" height="30.0" fill="#e5e7eb" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="398.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">-</text>
+<rect x="946.0" y="379.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="398.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">63.3 MiB/s</text>
+<text x="512.0" y="457.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=256MiB | block=1MiB</text>
+<text x="512.0" y="472.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=0</text>
+<text x="512.0" y="488.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 1024</text>
+<rect x="526.0" y="456.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="475.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">550.7 MiB/s</text>
+<rect x="736.0" y="456.5" width="202.0" height="30.0" fill="#dbeafe" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="475.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">467.2 MiB/s</text>
+<rect x="946.0" y="456.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="475.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">30.6 MiB/s</text>
+<text x="512.0" y="534.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=256MiB | block=1MiB</text>
+<text x="512.0" y="549.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=64MiB | flush=0</text>
+<text x="512.0" y="565.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 1024</text>
+<rect x="526.0" y="533.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="552.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">556.3 MiB/s</text>
+<rect x="736.0" y="533.5" width="202.0" height="30.0" fill="#dbeafe" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="552.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">462.7 MiB/s</text>
+<rect x="946.0" y="533.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="552.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">29.8 MiB/s</text>
+<text x="512.0" y="611.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=256MiB | block=64KiB</text>
+<text x="512.0" y="626.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=0</text>
+<text x="512.0" y="642.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 1024</text>
+<rect x="526.0" y="610.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="629.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">543.6 MiB/s</text>
+<rect x="736.0" y="610.5" width="202.0" height="30.0" fill="#dbeafe" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="629.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">454.1 MiB/s</text>
+<rect x="946.0" y="610.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="629.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">30.6 MiB/s</text>
+<text x="512.0" y="688.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=256MiB | block=64KiB</text>
+<text x="512.0" y="703.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=64MiB | flush=0</text>
+<text x="512.0" y="719.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 1024</text>
+<rect x="526.0" y="687.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="706.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">540.8 MiB/s</text>
+<rect x="736.0" y="687.5" width="202.0" height="30.0" fill="#dbeafe" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="706.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">458.5 MiB/s</text>
+<rect x="946.0" y="687.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="706.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">30.1 MiB/s</text>
+<text x="64" y="786.0" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">Update</text>
+<text x="512.0" y="815.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=1GiB | block=64KiB</text>
+<text x="512.0" y="830.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=100</text>
+<text x="512.0" y="846.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=16KiB x 10000</text>
+<rect x="526.0" y="814.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="833.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">269.4 MiB/s</text>
+<rect x="736.0" y="814.5" width="202.0" height="30.0" fill="#e5e7eb" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="833.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">-</text>
+<rect x="946.0" y="814.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="833.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">0.9 MiB/s</text>
+<text x="512.0" y="892.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=1GiB | block=64KiB</text>
+<text x="512.0" y="907.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=100</text>
+<text x="512.0" y="923.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 10000</text>
+<rect x="526.0" y="891.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="910.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">101.5 MiB/s</text>
+<rect x="736.0" y="891.5" width="202.0" height="30.0" fill="#e5e7eb" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="910.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">-</text>
+<rect x="946.0" y="891.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="910.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">0.3 MiB/s</text>
+<text x="512.0" y="969.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=1GiB | block=64KiB</text>
+<text x="512.0" y="984.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=100</text>
+<text x="512.0" y="1000.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=512B x 10000</text>
+<rect x="526.0" y="968.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="987.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">16.7 MiB/s</text>
+<rect x="736.0" y="968.5" width="202.0" height="30.0" fill="#e5e7eb" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="987.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">-</text>
+<rect x="946.0" y="968.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="987.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">0.0 MiB/s</text>
+<text x="512.0" y="1046.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=1GiB | block=64KiB</text>
+<text x="512.0" y="1061.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=1000</text>
+<text x="512.0" y="1077.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=16KiB x 10000</text>
+<rect x="526.0" y="1045.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="1064.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">266.6 MiB/s</text>
+<rect x="736.0" y="1045.5" width="202.0" height="30.0" fill="#e5e7eb" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="1064.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">-</text>
+<rect x="946.0" y="1045.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="1064.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">0.9 MiB/s</text>
+<text x="512.0" y="1123.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=1GiB | block=64KiB</text>
+<text x="512.0" y="1138.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=1000</text>
+<text x="512.0" y="1154.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 10000</text>
+<rect x="526.0" y="1122.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="1141.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">100.9 MiB/s</text>
+<rect x="736.0" y="1122.5" width="202.0" height="30.0" fill="#e5e7eb" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="1141.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">-</text>
+<rect x="946.0" y="1122.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="1141.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">0.3 MiB/s</text>
+<text x="512.0" y="1200.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=1GiB | block=64KiB</text>
+<text x="512.0" y="1215.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=1000</text>
+<text x="512.0" y="1231.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=512B x 10000</text>
+<rect x="526.0" y="1199.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="1218.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">16.9 MiB/s</text>
+<rect x="736.0" y="1199.5" width="202.0" height="30.0" fill="#e5e7eb" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="1218.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">-</text>
+<rect x="946.0" y="1199.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="1218.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">0.0 MiB/s</text>
+<text x="512.0" y="1277.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=256MiB | block=64KiB</text>
+<text x="512.0" y="1292.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=100</text>
+<text x="512.0" y="1308.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=16KiB x 10000</text>
+<rect x="526.0" y="1276.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="1295.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">274.7 MiB/s</text>
+<rect x="736.0" y="1276.5" width="202.0" height="30.0" fill="#dbeafe" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="1295.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">249.8 MiB/s</text>
+<rect x="946.0" y="1276.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="1295.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">36.8 MiB/s</text>
+<text x="512.0" y="1354.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=256MiB | block=64KiB</text>
+<text x="512.0" y="1369.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=100</text>
+<text x="512.0" y="1385.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 10000</text>
+<rect x="526.0" y="1353.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="1372.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">104.2 MiB/s</text>
+<rect x="736.0" y="1353.5" width="202.0" height="30.0" fill="#dbeafe" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="1372.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">90.3 MiB/s</text>
+<rect x="946.0" y="1353.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="1372.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">10.1 MiB/s</text>
+<text x="512.0" y="1431.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=256MiB | block=64KiB</text>
+<text x="512.0" y="1446.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=100</text>
+<text x="512.0" y="1462.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=512B x 10000</text>
+<rect x="526.0" y="1430.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="1449.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">17.7 MiB/s</text>
+<rect x="736.0" y="1430.5" width="202.0" height="30.0" fill="#dbeafe" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="1449.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">15.2 MiB/s</text>
+<rect x="946.0" y="1430.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="1449.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">1.3 MiB/s</text>
+<text x="512.0" y="1508.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=256MiB | block=64KiB</text>
+<text x="512.0" y="1523.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=1000</text>
+<text x="512.0" y="1539.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=16KiB x 10000</text>
+<rect x="526.0" y="1507.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="1526.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">271.5 MiB/s</text>
+<rect x="736.0" y="1507.5" width="202.0" height="30.0" fill="#dbeafe" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="1526.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">249.9 MiB/s</text>
+<rect x="946.0" y="1507.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="1526.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">36.1 MiB/s</text>
+<text x="512.0" y="1585.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=256MiB | block=64KiB</text>
+<text x="512.0" y="1600.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=1000</text>
+<text x="512.0" y="1616.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=4KiB x 10000</text>
+<rect x="526.0" y="1584.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="1603.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">102.1 MiB/s</text>
+<rect x="736.0" y="1584.5" width="202.0" height="30.0" fill="#dbeafe" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="1603.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">88.1 MiB/s</text>
+<rect x="946.0" y="1584.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="1603.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">9.4 MiB/s</text>
+<text x="512.0" y="1662.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">image=256MiB | block=64KiB</text>
+<text x="512.0" y="1677.5" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">header=16MiB | flush=1000</text>
+<text x="512.0" y="1693.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">update=512B x 10000</text>
+<rect x="526.0" y="1661.5" width="202.0" height="30.0" fill="#e2e8f0" stroke="#d6cdbf" rx="4"/>
+<text x="627.0" y="1680.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">17.2 MiB/s</text>
+<rect x="736.0" y="1661.5" width="202.0" height="30.0" fill="#dbeafe" stroke="#d6cdbf" rx="4"/>
+<text x="837.0" y="1680.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">15.1 MiB/s</text>
+<rect x="946.0" y="1661.5" width="202.0" height="30.0" fill="#d1fae5" stroke="#d6cdbf" rx="4"/>
+<text x="1047.0" y="1680.5" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">1.3 MiB/s</text>
+<rect x="48.0" y="1792.0" width="18" height="12" fill="#d1fae5" stroke="#d6cdbf"/>
+<text x="74.0" y="1802.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">正常完成</text>
+<rect x="262.0" y="1792.0" width="18" height="12" fill="#e5e7eb" stroke="#d6cdbf"/>
+<text x="288.0" y="1802.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">RAMFS -</text>
+<rect x="476.0" y="1792.0" width="18" height="12" fill="#fecaca" stroke="#d6cdbf"/>
+<text x="502.0" y="1802.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">真实失败</text>
+</svg>

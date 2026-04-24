@@ -1,7 +1,7 @@
 主张,证据类型,章节,图表编号,状态,当前证据
 前端接纳语义,架构规格 + 白盒测试,第3/4章,F2/T6,已支撑,docs/architecture/TACHYON_CURRENT_IMPLEMENTATION_SPEC.md; tests/internal/test_sync_barrier_recovery.cpp
 局部可见性,架构规格 + 白盒测试,第3/4章,F2/F3/T6,已支撑,docs/architecture/TACHYON_CURRENT_IMPLEMENTATION_SPEC.md; tests/internal/test_overlay_read_visibility.cpp
-阶段确认语义,恢复证据 + KE6 matrix,第4章,T4/F3/T6,已支撑,paper_t4_smoke_20260416_e; paper_t4_ke6_full_20260416_fixnetem (product-scope KE6: 7 PASS)
+阶段确认语义,恢复证据 + KE6 matrix,第4章,T4/F3/T6,已支撑,paper_t4_smoke_20260416_e; paper_d2_t4_ke6_20260422_r13 (product-scope KE6: 7 PASS)
 已确认版本安全,恢复证据 + formal/spec,第4章,T4/F3/T6,已支撑,paper_t4_smoke_20260416_e; docs/formal/H5I_SPEC.md
 性能收益区间,主结果表 + 性能图组,第5章,T3/F4/T6,已支撑,thesis_r4 + realworld_r4_homefs + W4
 收益边界,边界趋势图 + 联合 sweep,第5/6章,F5/X8/T6,已支撑,bpv1_full_after_off_fix_20260415 working-set 轴 + LT2 stage-length runs + paper_f5_syncfreq_v2/v3 同步频率轴 + paper_f5_backend_fluctuation_20260416 backend fluctuation 轴 + X8_workingset_sync_heatmap.csv + x8_workingset_sync_heatmap.svg

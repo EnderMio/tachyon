@@ -1,26 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" viewBox="0 0 960 420">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="492" viewBox="0 0 960 492">
 <rect width="100%" height="100%" fill="#fffdf8"/>
-<text x="480.0" y="24" text-anchor="middle" font-size="20" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">Real-World 吞吐</text>
-<text x="18" y="170.0" transform="rotate(-90 18 170.0)" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">MiB/s</text>
-<line x1="70" y1="300.0" x2="940" y2="300.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="304.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.0</text>
-<line x1="70" y1="248.0" x2="940" y2="248.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="252.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">53.2</text>
-<line x1="70" y1="196.0" x2="940" y2="196.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="200.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">106.4</text>
-<line x1="70" y1="144.0" x2="940" y2="144.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="148.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">159.5</text>
-<line x1="70" y1="92.0" x2="940" y2="92.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="96.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">212.7</text>
-<line x1="70" y1="40.0" x2="940" y2="40.0" stroke="#e8e1d8" stroke-width="1"/>
-<text x="62" y="44.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">265.9</text>
-<rect x="120.8" y="102.8" width="188.5" height="197.2" fill="#5b8ff9" stroke="#6b5b4d" stroke-width="0.5"/>
-<text x="215.0" y="96.8" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">201.71</text>
-<text x="215.0" y="318.0" transform="rotate(35 215.0 318.0)" text-anchor="start" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">native_posix</text>
-<rect x="410.8" y="40.0" width="188.5" height="260.0" fill="#61dDAa" stroke="#6b5b4d" stroke-width="0.5"/>
-<text x="505.0" y="34.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">265.90</text>
-<text x="505.0" y="318.0" transform="rotate(35 505.0 318.0)" text-anchor="start" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">shm_only</text>
-<rect x="700.8" y="51.9" width="188.5" height="248.1" fill="#f6bd16" stroke="#6b5b4d" stroke-width="0.5"/>
-<text x="795.0" y="45.9" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">253.70</text>
-<text x="795.0" y="318.0" transform="rotate(35 795.0 318.0)" text-anchor="start" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">tachyon</text>
+<text x="34.0" y="214.0" transform="rotate(-90 34.0 214.0)" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">吞吐 (MiB/s)</text>
+<text x="480.0" y="38" text-anchor="middle" font-size="24" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">Real-World 吞吐</text>
+<line x1="104" y1="340.0" x2="904" y2="340.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="96" y="344.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0</text>
+<line x1="104" y1="289.6" x2="904" y2="289.6" stroke="#e8e1d8" stroke-width="1"/>
+<text x="96" y="293.6" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">53.18</text>
+<line x1="104" y1="239.2" x2="904" y2="239.2" stroke="#e8e1d8" stroke-width="1"/>
+<text x="96" y="243.2" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">106.4</text>
+<line x1="104" y1="188.8" x2="904" y2="188.8" stroke="#e8e1d8" stroke-width="1"/>
+<text x="96" y="192.8" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">159.5</text>
+<line x1="104" y1="138.4" x2="904" y2="138.4" stroke="#e8e1d8" stroke-width="1"/>
+<text x="96" y="142.4" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">212.7</text>
+<line x1="104" y1="88.0" x2="904" y2="88.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="96" y="92.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">265.9</text>
+<rect x="150.7" y="148.8" width="173.3" height="191.2" fill="#475569" stroke="#6b5b4d" stroke-width="0.5"/>
+<text x="237.3" y="140.8" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">201.7</text>
+<text x="237.3" y="366.0" transform="rotate(35 237.3 366.0)" text-anchor="start" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">POSIX</text>
+<rect x="417.3" y="88.0" width="173.3" height="252.0" fill="#1d4ed8" stroke="#6b5b4d" stroke-width="0.5"/>
+<text x="504.0" y="80.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">265.9</text>
+<text x="504.0" y="366.0" transform="rotate(35 504.0 366.0)" text-anchor="start" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">RAMFS</text>
+<rect x="684.0" y="99.6" width="173.3" height="240.4" fill="#0f766e" stroke="#6b5b4d" stroke-width="0.5"/>
+<text x="770.7" y="91.6" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">253.7</text>
+<text x="770.7" y="366.0" transform="rotate(35 770.7 366.0)" text-anchor="start" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">Tachyon</text>
 </svg>
