@@ -21,7 +21,7 @@
 - 网络调用必须在 `allocator_lock` 临界区外执行。上传、complete、recover 等慢路径不能扩大共享内存临界区。
 - Per-file 锁超时语义应统一，典型为 `errno=ETIMEDOUT`。不要让同一类争用在不同入口映射成不同错误。
 - 恢复相关原语只用于恢复或上传收敛，不应用来重写前台正常 I/O 语义。`recover-orphans`、clean 标记、dirty 扫描、提交前一致性检查都属于 recovery-only primitives。
-- `fsync`、`FILE_CLOSE`、`EMERGENCY_FLUSH` 这类显式同步屏障可以触发上传收敛。普通 `WRITE_PAGE` 背景路径应避免直接和前台写路径竞争同一把写锁。
+- `fsync`、`FILE_CLOSE`、`EMERGENCY_LOCAL_DURABLE_STAGE` 这类显式同步屏障可以触发上传收敛。普通 `WRITE_PAGE` 背景路径应避免直接和前台写路径竞争同一把写锁。
 
 ## 4. CRC 一致性约束
 

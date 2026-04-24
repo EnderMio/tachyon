@@ -1,4 +1,6 @@
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -8,6 +10,8 @@
 
 #include <unistd.h>
 
+#include "core/layout.hpp"
+#include "worker/manifest_publication_runtime.hpp"
 #include "worker/manifest_journal.hpp"
 
 namespace {
@@ -28,6 +32,7 @@ std::filesystem::path make_unique_catalog_journal_path(const char* case_name) {
 void cleanup_file(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".payload"), ec);
 }
 
 bool stage_literal(ImmutableExtentCatalog& catalog,
@@ -370,6 +375,365 @@ bool case_publish_isolated_per_meta_offset() {
            visible_b.visible_extents[0].extent.extent_id == extent_b;
 }
 
+bool case_local_durable_publish_advances_visible_generation() {
+    const auto journal_path = make_unique_catalog_journal_path("local_durable_success");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationRegistry registry{};
+    registry.journal_path = journal_path;
+    registry.catalog = &catalog;
+
+    auto* old_catalog = g_immutable_extent_catalog.exchange(&catalog, std::memory_order_acq_rel);
+    auto* old_registry =
+        g_manifest_publication_registry.exchange(&registry, std::memory_order_acq_rel);
+
+    FileMeta meta{};
+    std::strncpy(meta.filename, "/tachyon/local_durable_success.dat", sizeof(meta.filename) - 1);
+    meta.file_size = 4;
+    meta.sync_requested_generation.store(0, std::memory_order_release);
+    meta.sync_acked_generation.store(0, std::memory_order_release);
+    meta.local_visible_generation.store(0, std::memory_order_release);
+    meta.remote_committed_generation.store(0, std::memory_order_release);
+    meta.remote_closeout_reserved_generation.store(0, std::memory_order_release);
+    meta.file_crc32_file_size.store(0, std::memory_order_release);
+
+    uint64_t extent_id = 0;
+    std::string error;
+    const bool staged = stage_literal(catalog, 61, 0, "DATA", &extent_id);
+    const bool published =
+        staged && maybe_publish_manifest_generation(61, &meta, "LOCAL_DURABLE_STAGE", &error);
+
+    const auto* state =
+        ensure_manifest_publication_state_locked(&registry, 61);
+    const bool ok =
+        published &&
+        error.empty() &&
+        state != nullptr &&
+        state->visible_head().has_visible_generation &&
+        state->visible_head().generation.generation == 1 &&
+        state->visible_head().visible_file_size == 4 &&
+        state->visible_head().visible_extents.size() == 1 &&
+        state->visible_head().visible_extents[0].extent.extent_id == extent_id &&
+        meta.sync_requested_generation.load(std::memory_order_acquire) == 1 &&
+        meta.sync_acked_generation.load(std::memory_order_acquire) == 1 &&
+        meta.local_visible_generation.load(std::memory_order_acquire) == 1 &&
+        meta.remote_committed_generation.load(std::memory_order_acquire) == 0 &&
+        meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0 &&
+        meta.file_crc32_file_size.load(std::memory_order_acquire) == 0 &&
+        catalog.snapshot_staged_extents(61).empty();
+
+    g_manifest_publication_registry.store(old_registry, std::memory_order_release);
+    g_immutable_extent_catalog.store(old_catalog, std::memory_order_release);
+    cleanup_file(journal_path);
+    return ok;
+}
+
+bool case_local_durable_publish_reports_publish_failure() {
+    const auto journal_path = make_unique_catalog_journal_path("local_durable_failure");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationRegistry registry{};
+    registry.journal_path = journal_path;
+    registry.catalog = &catalog;
+
+    auto* old_catalog = g_immutable_extent_catalog.exchange(&catalog, std::memory_order_acq_rel);
+    auto* old_registry =
+        g_manifest_publication_registry.exchange(&registry, std::memory_order_acq_rel);
+
+    FileMeta meta{};
+    std::strncpy(meta.filename, "/tachyon/local_durable_failure.dat", sizeof(meta.filename) - 1);
+    meta.file_size = 4;
+    meta.sync_requested_generation.store(0, std::memory_order_release);
+    meta.sync_acked_generation.store(0, std::memory_order_release);
+    meta.local_visible_generation.store(0, std::memory_order_release);
+    meta.remote_committed_generation.store(0, std::memory_order_release);
+    meta.remote_closeout_reserved_generation.store(0, std::memory_order_release);
+    meta.file_crc32_file_size.store(0, std::memory_order_release);
+
+    std::string setup_error;
+    if (!stage_literal(catalog, 62, 0, "FAIL", nullptr)) {
+        g_manifest_publication_registry.store(old_registry, std::memory_order_release);
+        g_immutable_extent_catalog.store(old_catalog, std::memory_order_release);
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(registry.mutex);
+        auto* publication_state = ensure_manifest_publication_state_locked(&registry, 62);
+        if (!publication_state) {
+            g_manifest_publication_registry.store(old_registry, std::memory_order_release);
+            g_immutable_extent_catalog.store(old_catalog, std::memory_order_release);
+            cleanup_file(journal_path);
+            return false;
+        }
+        publication_state->set_journal_appender(
+            [](const std::filesystem::path&, const ManifestPublishedGenerationRecord&, std::string* out_error) {
+                if (out_error) {
+                    *out_error = "injected manifest journal append failure";
+                }
+                return false;
+            });
+    }
+
+    std::string error;
+    const bool published =
+        maybe_publish_manifest_generation(62, &meta, "LOCAL_DURABLE_STAGE", &error);
+
+    const auto* state =
+        ensure_manifest_publication_state_locked(&registry, 62);
+    const bool ok =
+        !published &&
+        error == "injected manifest journal append failure" &&
+        state != nullptr &&
+        !state->visible_head().has_visible_generation &&
+        meta.sync_requested_generation.load(std::memory_order_acquire) == 0 &&
+        meta.sync_acked_generation.load(std::memory_order_acquire) == 0 &&
+        meta.local_visible_generation.load(std::memory_order_acquire) == 0 &&
+        meta.remote_committed_generation.load(std::memory_order_acquire) == 0 &&
+        meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0 &&
+        meta.file_crc32_file_size.load(std::memory_order_acquire) == 0 &&
+        catalog.snapshot_staged_extents(62).size() == 1;
+
+    g_manifest_publication_registry.store(old_registry, std::memory_order_release);
+    g_immutable_extent_catalog.store(old_catalog, std::memory_order_release);
+    cleanup_file(journal_path);
+    return ok;
+}
+
+bool case_bootstrap_recovery_hydrates_file_meta_visible_generation_on_publish_fast_path() {
+    const auto journal_path = make_unique_catalog_journal_path("bootstrap_hydrate_fast_path");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationRegistry registry{};
+    registry.journal_path = journal_path;
+    registry.catalog = &catalog;
+
+    tachyon::worker::manifest_journal::ManifestRecoveredFileState recovered{};
+    recovered.has_visible_generation = true;
+    recovered.visible_generation = ManifestGenerationId{7, 6};
+    recovered.visible_file_size = 4;
+    registry.bootstrap_recovery_states_by_meta_offset.emplace(63, recovered);
+
+    auto* old_catalog = g_immutable_extent_catalog.exchange(&catalog, std::memory_order_acq_rel);
+    auto* old_registry =
+        g_manifest_publication_registry.exchange(&registry, std::memory_order_acq_rel);
+
+    FileMeta meta{};
+    std::strncpy(meta.filename, "/tachyon/bootstrap_hydrate_fast_path.dat", sizeof(meta.filename) - 1);
+    meta.file_size = 4;
+    meta.sync_requested_generation.store(0, std::memory_order_release);
+    meta.sync_acked_generation.store(0, std::memory_order_release);
+    meta.local_visible_generation.store(0, std::memory_order_release);
+    meta.remote_committed_generation.store(0, std::memory_order_release);
+    meta.remote_closeout_reserved_generation.store(0, std::memory_order_release);
+
+    std::string error;
+    const bool published =
+        maybe_publish_manifest_generation(63, &meta, "BOOTSTRAP_FAST_PATH", &error);
+
+    const auto* state =
+        ensure_manifest_publication_state_locked(&registry, 63);
+    const bool ok =
+        published &&
+        error.empty() &&
+        state != nullptr &&
+        state->visible_head().has_visible_generation &&
+        state->visible_head().generation.generation == 7 &&
+        state->visible_head().generation.parent_generation == 6 &&
+        state->visible_head().visible_file_size == 4 &&
+        meta.local_visible_generation.load(std::memory_order_acquire) == 7 &&
+        meta.remote_committed_generation.load(std::memory_order_acquire) == 0 &&
+        meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0 &&
+        meta.sync_requested_generation.load(std::memory_order_acquire) == 0 &&
+        meta.sync_acked_generation.load(std::memory_order_acquire) == 0;
+
+    g_manifest_publication_registry.store(old_registry, std::memory_order_release);
+    g_immutable_extent_catalog.store(old_catalog, std::memory_order_release);
+    cleanup_file(journal_path);
+    return ok;
+}
+
+bool case_snapshot_for_generation_stays_frozen_after_later_publish() {
+    const auto journal_path = make_unique_catalog_journal_path("frozen_snapshot");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+
+    uint64_t extent_v1 = 0;
+    if (!stage_literal(catalog, 64, 0, "OLD!", &extent_v1)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string error;
+    if (!publication.publish(
+            64,
+            ManifestGenerationId{1, 0},
+            4,
+            ManifestStageBudgetReservation{4, 4, 1, 1, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestVisibleHead frozen_generation_one{};
+    if (!publication.copy_visible_generation(1, &frozen_generation_one, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    uint64_t extent_v2 = 0;
+    if (!stage_literal(catalog, 64, 0, "NEW!", &extent_v2)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    if (!publication.publish(
+            64,
+            ManifestGenerationId{2, 1},
+            4,
+            ManifestStageBudgetReservation{4, 4, 1, 1, 1, 1},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const ManifestVisibleHead live_head = publication.visible_head();
+    cleanup_file(journal_path);
+
+    return frozen_generation_one.has_visible_generation &&
+           frozen_generation_one.generation.generation == 1 &&
+           frozen_generation_one.visible_file_size == 4 &&
+           frozen_generation_one.visible_extents.size() == 1 &&
+           frozen_generation_one.visible_extents[0].extent.extent_id == extent_v1 &&
+           visible_bytes(frozen_generation_one.visible_extents[0]) == "OLD!" &&
+           live_head.has_visible_generation &&
+           live_head.generation.generation == 2 &&
+           live_head.visible_extents.size() == 1 &&
+           live_head.visible_extents[0].extent.extent_id == extent_v2 &&
+           visible_bytes(live_head.visible_extents[0]) == "NEW!";
+}
+
+bool case_unpinned_visible_generations_are_pruned_after_publish() {
+    const auto journal_path = make_unique_catalog_journal_path("prune_unpinned_generations");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+    std::string error;
+
+    for (uint64_t generation = 1; generation <= 4; ++generation) {
+        uint64_t extent_id = 0;
+        const std::string payload = "G" + std::to_string(generation) + "!!";
+        if (!stage_literal(catalog, 64, 0, payload, &extent_id)) {
+            cleanup_file(journal_path);
+            return false;
+        }
+        (void)extent_id;
+        if (!publication.publish(
+                64,
+                ManifestGenerationId{generation, generation - 1},
+                payload.size(),
+                ManifestStageBudgetReservation{payload.size(), payload.size(), 1, 1, 1, 1},
+                &error)) {
+            cleanup_file(journal_path);
+            return false;
+        }
+    }
+
+    ManifestVisibleHead old_generation{};
+    const bool old_generation_found =
+        publication.copy_visible_generation(1, &old_generation, &error);
+    ManifestVisibleHead current_generation{};
+    const bool current_generation_found =
+        publication.copy_visible_generation(4, &current_generation, &error);
+    const bool ok =
+        publication.retained_visible_generation_count() == 1 &&
+        !old_generation_found &&
+        current_generation_found &&
+        current_generation.generation.generation == 4;
+
+    cleanup_file(journal_path);
+    return ok;
+}
+
+bool case_pinned_visible_generation_is_pruned_after_unpin() {
+    const auto journal_path = make_unique_catalog_journal_path("prune_after_unpin");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+    std::string error;
+
+    uint64_t extent_v1 = 0;
+    if (!stage_literal(catalog, 65, 0, "GEN1", &extent_v1)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    (void)extent_v1;
+    if (!publication.publish(
+            65,
+            ManifestGenerationId{1, 0},
+            4,
+            ManifestStageBudgetReservation{4, 4, 1, 1, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    uint64_t pin_v1 = 0;
+    if (!publication.pin_visible_generation(&pin_v1, nullptr)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    uint64_t extent_v2 = 0;
+    if (!stage_literal(catalog, 65, 0, "GEN2", &extent_v2)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    (void)extent_v2;
+    if (!publication.publish(
+            65,
+            ManifestGenerationId{2, 1},
+            4,
+            ManifestStageBudgetReservation{4, 4, 1, 1, 1, 1},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestVisibleHead pinned_generation{};
+    const bool pinned_generation_found =
+        publication.copy_visible_generation(1, &pinned_generation, &error);
+    const bool retained_while_pinned =
+        pinned_generation_found &&
+        pinned_generation.generation.generation == 1 &&
+        publication.retained_visible_generation_count() == 2;
+
+    publication.unpin_visible_generation(pin_v1, nullptr);
+
+    ManifestVisibleHead old_generation{};
+    const bool old_generation_found =
+        publication.copy_visible_generation(1, &old_generation, &error);
+    ManifestVisibleHead current_generation{};
+    const bool current_generation_found =
+        publication.copy_visible_generation(2, &current_generation, &error);
+    const bool ok =
+        retained_while_pinned &&
+        publication.retained_visible_generation_count() == 1 &&
+        !old_generation_found &&
+        current_generation_found &&
+        current_generation.generation.generation == 2;
+
+    cleanup_file(journal_path);
+    return ok;
+}
+
 }
 
 int main() {
@@ -391,6 +755,36 @@ int main() {
     }
     if (!case_publish_isolated_per_meta_offset()) {
         std::cerr << "[FAIL] publish state should stay isolated per meta_offset." << std::endl;
+        return 1;
+    }
+    if (!case_local_durable_publish_advances_visible_generation()) {
+        std::cerr << "[FAIL] local durable publish path should advance visible manifest generation on success."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_local_durable_publish_reports_publish_failure()) {
+        std::cerr << "[FAIL] local durable publish path should fail if manifest publish cannot commit."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_bootstrap_recovery_hydrates_file_meta_visible_generation_on_publish_fast_path()) {
+        std::cerr << "[FAIL] bootstrap-recovered visible head should hydrate FileMeta visible generation"
+                  << " even when manifest publish fast-path skips a new publish." << std::endl;
+        return 1;
+    }
+    if (!case_snapshot_for_generation_stays_frozen_after_later_publish()) {
+        std::cerr << "[FAIL] manifest should expose frozen snapshots for claimed visible generations."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_unpinned_visible_generations_are_pruned_after_publish()) {
+        std::cerr << "[FAIL] unpinned manifest generations should not accumulate after publish."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_pinned_visible_generation_is_pruned_after_unpin()) {
+        std::cerr << "[FAIL] pinned manifest generations should be pruned after the reader unpins."
+                  << std::endl;
         return 1;
     }
 

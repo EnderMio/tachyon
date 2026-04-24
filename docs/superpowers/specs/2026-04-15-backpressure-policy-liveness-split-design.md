@@ -26,7 +26,7 @@
   - `action=fail_wait`
   - bench 侧 `errno=11`
 
-根因不是 worker 完全不做压力救援。实际现场里仍然能看到 `EMERGENCY_FLUSH` 和 `EMERGENCY_FINALIZE`。问题在于：
+根因不是 worker 完全不做压力救援。实际现场里仍然能看到 `EMERGENCY_LOCAL_DURABLE_STAGE` 和 `EMERGENCY_FINALIZE`。问题在于：
 
 1. `off` 会把 shim 的 gate 直接置为 `DISABLED`；
 2. shim 不再进入正式的等待/唤醒/authority 协议，只剩“轮询到超时后返回 `EAGAIN`”；
@@ -71,7 +71,7 @@ worker 为恢复空闲页而执行的一切压力维护动作，包括：
 
 - clean reclaim
 - uploaded-clean reclaim
-- emergency flush
+- emergency local-durable stage
 - emergency finalize
 - contended maintenance
 - 明确失败裁决

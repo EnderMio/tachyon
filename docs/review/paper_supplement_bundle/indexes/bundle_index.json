@@ -33,6 +33,7 @@
     "figures/f4_realworld_sync_wait.svg",
     "figures/f4_realworld_throughput.svg",
     "figures/f4_realworld_write_p95.svg",
+    "figures/f4_realworld_write_p95_refactored.svg",
     "figures/f4_thesis_elapsed.svg",
     "figures/f5_backend_fluctuation_sync_wait.svg",
     "figures/f5_backend_fluctuation_throughput.svg",
@@ -60,6 +61,8 @@
   "data": [
     "data/D2_summary_statistics.csv",
     "data/D4_recovery_contract_summary.csv",
+    "data/F4_realworld_write_p95_refactored.csv",
+    "data/F4_realworld_write_p95_refactored_comparison.csv",
     "data/F14_runtime_overview.csv",
     "data/F15_frontend_resource_evolution.csv",
     "data/F16_backend_writeback_evolution.csv",
@@ -94,6 +97,7 @@
   "sources": {
     "thesis": "tests/benchmarks/runs/paper_t3_thesis_r4_20260416",
     "realworld": "tests/benchmarks/runs/paper_t3_realworld_r4_20260416_homefs",
+    "f4_realworld_write_p95_refactored": "tests/benchmarks/runs/realworld-write-p95-512m-disk-source-20260424-2",
     "w4": "tests/benchmarks/runs/v2_protocol/paper_t3_w4_r1_20260416",
     "recovery": ".tachyon-validation/recovery_smokes/paper_t4_smoke_20260416_e",
     "ke6": ".tachyon-validation/ke6_smokes/paper_t4_ke6_full_20260416_fixnetem",

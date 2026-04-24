@@ -239,14 +239,14 @@ wait_cache_reclaim_barrier() {
       else
         echo "__BARRIER_STATUS=NOT_FOUND" >>"${log_file}"
       fi
-      if [[ -n "${status_line}" ]] && printf "%s\n" "${status_line}" | grep -Fq "Synced (S3)"; then
+      if [[ -n "${status_line}" ]] && printf "%s\n" "${status_line}" | grep -Fq "Foreground Complete, Background Complete"; then
         echo "__CACHE_RECLAIM_BARRIER_OK=1"
         return 0
       fi
 
       if [[ "${force_reclaim_attempted}" -ne 1 ]] && \
          [[ -n "${status_line}" ]] && \
-         printf "%s\n" "${status_line}" | grep -Fq "Dirty (RAM)"; then
+         printf "%s\n" "${status_line}" | grep -Fq "Foreground Pending Local Durable"; then
         file_id="$(printf "%s\n" "${status_line}" | awk '{print $1}')"
         if [[ "${file_id}" =~ ^[0-9]+$ ]]; then
           local recover_orphans_out=""

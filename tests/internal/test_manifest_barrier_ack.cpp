@@ -20,6 +20,14 @@ extern "C" bool tachyon_test_consume_sync_worker_outcome(const FileMeta* meta,
                                                            int* out_sync_errno,
                                                            uint32_t* out_observed_ack_seq);
 
+extern "C" bool tachyon_test_should_enqueue_publish_intent_after_write(PageState page_state,
+                                                                        uint32_t write_epoch,
+                                                                        uint32_t local_durable_epoch);
+
+extern "C" void tachyon_test_merge_page_local_durable_dirty_range(Page* page,
+                                                                  uint32_t start,
+                                                                  uint32_t end);
+
 int wait_sync_outcome_with_timeout(const FileMeta* meta,
                                    uint32_t req_seq,
                                    ManifestBarrierBookkeeping* barrier,
@@ -128,6 +136,60 @@ bool case_timeout_retry_and_recovery_preserve_generation_authority() {
            retry_acked_generation == 101;
 }
 
+bool case_ready_page_rewrite_requires_local_durable_publish_intent() {
+    const bool ready_rewrite_needs_intent =
+        tachyon_test_should_enqueue_publish_intent_after_write(PageState::READY, 8, 7);
+    const bool ready_already_durable_skips_intent =
+        tachyon_test_should_enqueue_publish_intent_after_write(PageState::READY, 8, 8);
+    const bool allocated_write_skips_intent_until_visible =
+        tachyon_test_should_enqueue_publish_intent_after_write(PageState::ALLOCATED, 8, 7);
+
+    return ready_rewrite_needs_intent &&
+           !ready_already_durable_skips_intent &&
+           !allocated_write_skips_intent_until_visible;
+}
+
+bool case_write_path_merges_local_durable_dirty_range() {
+    Page page{};
+    page.local_durable_dirty_start.store(0, std::memory_order_release);
+    page.local_durable_dirty_end.store(0, std::memory_order_release);
+
+    tachyon_test_merge_page_local_durable_dirty_range(&page, 64, 128);
+    const bool first_range =
+        page.local_durable_dirty_start.load(std::memory_order_acquire) == 64 &&
+        page.local_durable_dirty_end.load(std::memory_order_acquire) == 128;
+
+    tachyon_test_merge_page_local_durable_dirty_range(&page, 128, 192);
+    const bool appended_range =
+        page.local_durable_dirty_start.load(std::memory_order_acquire) == 64 &&
+        page.local_durable_dirty_end.load(std::memory_order_acquire) == 192;
+
+    tachyon_test_merge_page_local_durable_dirty_range(&page, 16, 32);
+    const bool left_extended_range =
+        page.local_durable_dirty_start.load(std::memory_order_acquire) == 16 &&
+        page.local_durable_dirty_end.load(std::memory_order_acquire) == 192;
+
+    return first_range && appended_range && left_extended_range;
+}
+
+bool case_write_path_preserves_dirty_range_starting_at_zero() {
+    Page page{};
+    page.local_durable_dirty_start.store(0, std::memory_order_release);
+    page.local_durable_dirty_end.store(0, std::memory_order_release);
+
+    tachyon_test_merge_page_local_durable_dirty_range(&page, 0, 64);
+    const bool first_range =
+        page.local_durable_dirty_start.load(std::memory_order_acquire) == 0 &&
+        page.local_durable_dirty_end.load(std::memory_order_acquire) == 64;
+
+    tachyon_test_merge_page_local_durable_dirty_range(&page, 64, 128);
+    const bool appended_range =
+        page.local_durable_dirty_start.load(std::memory_order_acquire) == 0 &&
+        page.local_durable_dirty_end.load(std::memory_order_acquire) == 128;
+
+    return first_range && appended_range;
+}
+
 }
 
 int main() {
@@ -138,6 +200,19 @@ int main() {
 
     if (!case_timeout_retry_and_recovery_preserve_generation_authority()) {
         std::cerr << "[FAIL] Sync barrier outcome consumption violated timeout/retry/recovery generation contract." << std::endl;
+        return 1;
+    }
+
+    if (!case_ready_page_rewrite_requires_local_durable_publish_intent()) {
+        std::cerr << "[FAIL] READY page rewrites must enqueue local durable publish intent." << std::endl;
+        return 1;
+    }
+    if (!case_write_path_merges_local_durable_dirty_range()) {
+        std::cerr << "[FAIL] shim writes must merge the page-local durable dirty byte range." << std::endl;
+        return 1;
+    }
+    if (!case_write_path_preserves_dirty_range_starting_at_zero()) {
+        std::cerr << "[FAIL] shim writes must preserve a dirty byte range that starts at page offset zero." << std::endl;
         return 1;
     }
 

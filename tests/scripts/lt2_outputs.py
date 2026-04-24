@@ -95,6 +95,20 @@ def make_base_payload(
         'all_profile_recommendations_ready': 0,
         'all_correctness_clean': 0,
         'all_manifest_truth_clean': 0,
+        'foreground_completion_time_sec_max': None,
+        'foreground_completion_source_summary': '',
+        'background_object_store_completion_time_sec_max': None,
+        'background_object_store_completion_source_summary': '',
+        'background_object_store_completion_after_foreground_time_sec_max': None,
+        'background_object_store_completion_observed_all': 0,
+        'background_completion_checkpoint_all_reached': 0,
+        'background_completion_contract_status_summary': '',
+        'backend_drain_completed_all': 0,
+        'backend_drain_activity_observed_all': 0,
+        'backend_drain_completion_time_sec_max': None,
+        'backend_drain_after_foreground_time_sec_max': None,
+        'backend_drain_last_queue_pending_max': None,
+        'backend_drain_last_queue_inflight_max': None,
         'manifest_truth_status': 'unknown',
         'manifest_truth_summary': 'not_evaluated',
         'pressure_liveness_status': 'unknown',
@@ -484,6 +498,32 @@ def write_lt2_outputs(
         'LT2_PRESSURE_BACKPRESSURE_WAIT_TIMEOUT_TOTAL_MAX': payload.get('pressure_backpressure_wait_timeout_total_max'),
         'LT2_PRESSURE_QUEUE_PENDING_MAX': payload.get('pressure_queue_pending_max'),
         'LT2_PRESSURE_QUEUE_INFLIGHT_MAX': payload.get('pressure_queue_inflight_max'),
+        'LT2_FOREGROUND_COMPLETION_TIME_SEC_MAX': payload.get('foreground_completion_time_sec_max'),
+        'LT2_FOREGROUND_COMPLETION_SOURCE_SUMMARY': payload.get('foreground_completion_source_summary'),
+        'LT2_BACKGROUND_OBJECT_STORE_COMPLETION_TIME_SEC_MAX': payload.get('background_object_store_completion_time_sec_max'),
+        'LT2_BACKGROUND_OBJECT_STORE_COMPLETION_SOURCE_SUMMARY': payload.get(
+            'background_object_store_completion_source_summary'
+        ),
+        'LT2_BACKGROUND_OBJECT_STORE_COMPLETION_AFTER_FOREGROUND_TIME_SEC_MAX': payload.get(
+            'background_object_store_completion_after_foreground_time_sec_max'
+        ),
+        'LT2_BACKGROUND_OBJECT_STORE_COMPLETION_OBSERVED_ALL': payload.get(
+            'background_object_store_completion_observed_all'
+        ),
+        'LT2_BACKGROUND_COMPLETION_CHECKPOINT_ALL_REACHED': payload.get(
+            'background_completion_checkpoint_all_reached'
+        ),
+        'LT2_BACKGROUND_COMPLETION_CONTRACT_STATUS_SUMMARY': payload.get(
+            'background_completion_contract_status_summary'
+        ),
+        'LT2_BACKEND_DRAIN_COMPLETED_ALL': payload.get('backend_drain_completed_all'),
+        'LT2_BACKEND_DRAIN_ACTIVITY_OBSERVED_ALL': payload.get('backend_drain_activity_observed_all'),
+        'LT2_BACKEND_DRAIN_COMPLETION_TIME_SEC_MAX': payload.get('backend_drain_completion_time_sec_max'),
+        'LT2_BACKEND_DRAIN_AFTER_FOREGROUND_TIME_SEC_MAX': payload.get(
+            'backend_drain_after_foreground_time_sec_max'
+        ),
+        'LT2_BACKEND_DRAIN_LAST_QUEUE_PENDING_MAX': payload.get('backend_drain_last_queue_pending_max'),
+        'LT2_BACKEND_DRAIN_LAST_QUEUE_INFLIGHT_MAX': payload.get('backend_drain_last_queue_inflight_max'),
     }
     if include_matrix_artifacts or payload.get('matrix_rc') is not None:
         status_payload.update({
@@ -561,6 +601,26 @@ def write_lt2_outputs(
         'pressure_backpressure_wait_timeout_total_max': payload.get('pressure_backpressure_wait_timeout_total_max'),
         'pressure_queue_pending_max': payload.get('pressure_queue_pending_max'),
         'pressure_queue_inflight_max': payload.get('pressure_queue_inflight_max'),
+        'foreground_completion_time_sec_max': payload.get('foreground_completion_time_sec_max'),
+        'foreground_completion_source_summary': payload.get('foreground_completion_source_summary'),
+        'background_object_store_completion_time_sec_max': payload.get('background_object_store_completion_time_sec_max'),
+        'background_object_store_completion_source_summary': payload.get(
+            'background_object_store_completion_source_summary'
+        ),
+        'background_object_store_completion_after_foreground_time_sec_max': payload.get(
+            'background_object_store_completion_after_foreground_time_sec_max'
+        ),
+        'background_object_store_completion_observed_all': payload.get('background_object_store_completion_observed_all'),
+        'background_completion_checkpoint_all_reached': payload.get('background_completion_checkpoint_all_reached'),
+        'background_completion_contract_status_summary': payload.get(
+            'background_completion_contract_status_summary'
+        ),
+        'backend_drain_completed_all': payload.get('backend_drain_completed_all'),
+        'backend_drain_activity_observed_all': payload.get('backend_drain_activity_observed_all'),
+        'backend_drain_completion_time_sec_max': payload.get('backend_drain_completion_time_sec_max'),
+        'backend_drain_after_foreground_time_sec_max': payload.get('backend_drain_after_foreground_time_sec_max'),
+        'backend_drain_last_queue_pending_max': payload.get('backend_drain_last_queue_pending_max'),
+        'backend_drain_last_queue_inflight_max': payload.get('backend_drain_last_queue_inflight_max'),
     }
     if include_matrix_artifacts:
         decision_payload.update({
@@ -575,6 +635,18 @@ def write_lt2_outputs(
     append_runtime_guard_env(decision_payload, payload, 'LT2')
     append_lt2_runtime_capacity_guard_env(decision_payload, payload, 'LT2')
     append_capacity_env(decision_payload, payload, 'LT2')
+    decision_payload.update({
+        'LT2_FOREGROUND_COMPLETION_SOURCE_SUMMARY': payload.get('foreground_completion_source_summary'),
+        'LT2_BACKGROUND_OBJECT_STORE_COMPLETION_SOURCE_SUMMARY': payload.get(
+            'background_object_store_completion_source_summary'
+        ),
+        'LT2_BACKGROUND_COMPLETION_CONTRACT_STATUS_SUMMARY': payload.get(
+            'background_completion_contract_status_summary'
+        ),
+        'LT2_BACKEND_DRAIN_ACTIVITY_OBSERVED_ALL': payload.get('backend_drain_activity_observed_all'),
+        'LT2_BACKEND_DRAIN_LAST_QUEUE_PENDING_MAX': payload.get('backend_drain_last_queue_pending_max'),
+        'LT2_BACKEND_DRAIN_LAST_QUEUE_INFLIGHT_MAX': payload.get('backend_drain_last_queue_inflight_max'),
+    })
     decision_payload.update({
         'capacity_model_version': payload.get('capacity_model_version'),
         'capacity_plan_report': payload.get('capacity_plan_report'),
@@ -692,6 +764,22 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
         f"- manifest_truth_status: `{payload.get('manifest_truth_status', 'unknown')}`",
         f"- manifest_truth_summary: `{payload.get('manifest_truth_summary', 'unknown')}`",
         '',
+        '## Completion Contract',
+        f"- foreground_completion_time_sec_max: `{payload.get('foreground_completion_time_sec_max')}`",
+        f"- foreground_completion_source_summary: `{payload.get('foreground_completion_source_summary', '')}`",
+        f"- background_object_store_completion_time_sec_max: `{payload.get('background_object_store_completion_time_sec_max')}`",
+        f"- background_object_store_completion_source_summary: `{payload.get('background_object_store_completion_source_summary', '')}`",
+        f"- background_object_store_completion_after_foreground_time_sec_max: `{payload.get('background_object_store_completion_after_foreground_time_sec_max')}`",
+        f"- background_object_store_completion_observed_all: `{payload.get('background_object_store_completion_observed_all')}`",
+        f"- background_completion_checkpoint_all_reached: `{payload.get('background_completion_checkpoint_all_reached')}`",
+        f"- background_completion_contract_status_summary: `{payload.get('background_completion_contract_status_summary', '')}`",
+        f"- backend_drain_completed_all: `{payload.get('backend_drain_completed_all')}`",
+        f"- backend_drain_activity_observed_all: `{payload.get('backend_drain_activity_observed_all')}`",
+        f"- backend_drain_completion_time_sec_max: `{payload.get('backend_drain_completion_time_sec_max')}`",
+        f"- backend_drain_after_foreground_time_sec_max: `{payload.get('backend_drain_after_foreground_time_sec_max')}`",
+        f"- backend_drain_last_queue_pending_max: `{payload.get('backend_drain_last_queue_pending_max')}`",
+        f"- backend_drain_last_queue_inflight_max: `{payload.get('backend_drain_last_queue_inflight_max')}`",
+        '',
         '## Pressure liveness',
         f"- pressure_liveness_status: `{payload.get('pressure_liveness_status', 'unknown')}`",
         f"- pressure_liveness_summary: `{payload.get('pressure_liveness_summary', 'unknown')}`",
@@ -722,7 +810,7 @@ def render_report(path: pathlib.Path, payload: Dict[str, Any], profile_rows: Lis
     ]
     for row in profile_rows:
         lines.append(
-            f"- `{row['profile']}`: ws_scope=`{row['ws_scope']}` run_rc=`{row['run_rc']}` recommendation=`{row['recommendation']}` read_miss_max=`{row['read_miss_max']}` range_get_requests_max=`{row['range_get_requests_max']}` queue_depth_peak_max=`{row['queue_depth_peak_max']}` oldest_dirty_age_proxy_sec_max=`{row['oldest_dirty_age_proxy_sec_max']}` rss_max_kib=`{row['worker_rss_kib_max']}` fd_max=`{row['worker_fd_count_max']}` correctness=`{row['bench_correctness_summary']}` mechanism_consistency=`{row.get('mechanism_consistency_summary', '')}`"
+            f"- `{row['profile']}`: ws_scope=`{row['ws_scope']}` run_rc=`{row['run_rc']}` recommendation=`{row['recommendation']}` foreground_completion_time_sec=`{row.get('foreground_completion_time_sec')}` foreground_completion_source=`{row.get('foreground_completion_source', '')}` background_object_store_completion_time_sec=`{row.get('background_object_store_completion_time_sec')}` background_object_store_completion_source=`{row.get('background_object_store_completion_source', '')}` background_object_store_completion_after_foreground_time_sec=`{row.get('background_object_store_completion_after_foreground_time_sec')}` background_completion_checkpoint_reached=`{row.get('background_completion_checkpoint_reached')}` background_completion_contract_status=`{row.get('background_completion_contract_status', '')}` drain_completed=`{row.get('backend_drain_completed')}` drain_activity_observed=`{row.get('backend_drain_activity_observed')}` drain_last_queue_pending=`{row.get('backend_drain_last_queue_pending')}` drain_last_queue_inflight=`{row.get('backend_drain_last_queue_inflight')}` read_miss_max=`{row['read_miss_max']}` range_get_requests_max=`{row['range_get_requests_max']}` queue_depth_peak_max=`{row['queue_depth_peak_max']}` oldest_dirty_age_proxy_sec_max=`{row['oldest_dirty_age_proxy_sec_max']}` rss_max_kib=`{row['worker_rss_kib_max']}` fd_max=`{row['worker_fd_count_max']}` correctness=`{row['bench_correctness_summary']}` mechanism_consistency=`{row.get('mechanism_consistency_summary', '')}`"
         )
     lines.extend([
         '',

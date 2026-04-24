@@ -20,7 +20,7 @@
 #include "core/shm_manager.hpp"
 #include "worker/manifest_journal.hpp"
 
-class BackgroundFlushPool;
+class BackgroundTaskPool;
 
 struct ReadMissManifestPlan {
     std::vector<tachyon::worker::manifest_journal::ManifestReadSegment> segments;
@@ -31,7 +31,7 @@ struct ReadMissManifestPlan {
 using ReadMissSpearPrefetchFn = void (*)(
     SharedMemoryManager&,
     PageAllocator&,
-    BackgroundFlushPool*,
+    BackgroundTaskPool*,
     FileMeta*,
     uint32_t,
     uint32_t,
@@ -75,7 +75,7 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
                       uint32_t page_offset,
                       uint32_t meta_offset,
                       PageAllocator& allocator,
-                      BackgroundFlushPool* prefetch_pool,
+                      BackgroundTaskPool* prefetch_pool,
                       bool enable_spear_prefetch,
                       ReadMissSpearPrefetchFn maybe_issue_spear_prefetch_fn = nullptr);
 void run_shm_only_event_loop(SharedMemoryManager& shm,

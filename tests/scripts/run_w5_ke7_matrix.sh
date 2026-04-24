@@ -397,7 +397,7 @@ compute_target_bytes() {
 }
 
 write_index_header() {
-  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	bp_high_pages	bp_low_pages	bp_wait_timeout_ms	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	decision_present	decision_evidence_status	mechanism_sample_count	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync	bench_seq_read_ops_total	bench_rand_read_ops_total	bench_hot_write_ops_total	bench_cold_write_ops_total	bench_mixed_split_summary	bench_mixed_read_verify_ok_total	bench_mixed_read_verify_samples_total	bench_mixed_read_verify_mismatches_total	bench_mixed_read_verify_sample_stride_max	bench_mixed_read_verify_expected_tag_bytes_max	bench_correctness_summary	mechanism_file_dirty_pages_max	mechanism_file_pinned_pages_max	mechanism_queue_depth_samples_max	mechanism_queue_depth_sum_max	mechanism_queue_pending_max	mechanism_queue_inflight_max	mechanism_queue_pending_peak_max	mechanism_queue_inflight_peak_max	mechanism_queue_depth_nonzero_samples_max	mechanism_queue_depth_ge_2_samples_max	mechanism_queue_depth_ge_4_samples_max	mechanism_backpressure_notify_open_total_max	mechanism_backpressure_enter_throttled_total_max	mechanism_backpressure_exit_throttled_total_max	mechanism_backpressure_wait_wakeup_total_max	mechanism_backpressure_wait_timeout_total_max	mechanism_dirty_pinned_summary	mechanism_queue_backpressure_summary	mechanism_consistency_summary	original_failure_class	original_failure_stage	original_failure_signature	original_failure_rc	original_failure_source	original_failure_reason' > "${INDEX_FILE}"
+  printf '%s\n' 'profile	ws_scope	read_pct	write_pct	target_bytes	io_size_bytes	hot_region_bytes	bp_high_pages	bp_low_pages	bp_wait_timeout_ms	run_dir	decision_file	tail_latency_timeseries	pool_timeseries	mechanism_timeseries	status_file	run_rc	recommendation	decision_present	decision_evidence_status	mechanism_sample_count	read_miss_max	range_get_requests_max	range_get_bytes_max	range_get_avg_bytes_max	queue_depth_peak_max	pool_min_free_pages	pool_max_dirty_pages	pool_max_pinned_pages	pool_gate_throttled_count	tail_latency_sample_count	tail_latency_drift_summary	mechanism_last_gate_state	target_sec	bench_duration_sec	bench_timeout_sec	prefill_io_size_bytes	prefill_fsync_interval_ops	skip_prefill_final_fsync	bench_seq_read_ops_total	bench_rand_read_ops_total	bench_hot_write_ops_total	bench_cold_write_ops_total	bench_mixed_split_summary	bench_mixed_read_verify_ok_total	bench_mixed_read_verify_samples_total	bench_mixed_read_verify_mismatches_total	bench_mixed_read_verify_sample_stride_max	bench_mixed_read_verify_expected_tag_bytes_max	bench_correctness_summary	mechanism_file_pending_remote_commit_pages_max	mechanism_file_pinned_pages_max	mechanism_queue_depth_samples_max	mechanism_queue_depth_sum_max	mechanism_queue_pending_max	mechanism_queue_inflight_max	mechanism_queue_pending_peak_max	mechanism_queue_inflight_peak_max	mechanism_queue_depth_nonzero_samples_max	mechanism_queue_depth_ge_2_samples_max	mechanism_queue_depth_ge_4_samples_max	mechanism_backpressure_notify_open_total_max	mechanism_backpressure_enter_throttled_total_max	mechanism_backpressure_exit_throttled_total_max	mechanism_backpressure_wait_wakeup_total_max	mechanism_backpressure_wait_timeout_total_max	mechanism_dirty_pinned_summary	mechanism_queue_backpressure_summary	mechanism_consistency_summary	original_failure_class	original_failure_stage	original_failure_signature	original_failure_rc	original_failure_source	original_failure_reason' > "${INDEX_FILE}"
 }
 
 append_index_row() {
@@ -527,7 +527,7 @@ run_profile() {
   local bench_mixed_split_summary bench_mixed_read_verify_ok_total bench_mixed_read_verify_samples_total
   local bench_mixed_read_verify_mismatches_total bench_mixed_read_verify_sample_stride_max
   local bench_mixed_read_verify_expected_tag_bytes_max bench_correctness_summary
-  local mechanism_file_dirty_pages_max mechanism_file_pinned_pages_max
+  local mechanism_file_pending_remote_commit_pages_max mechanism_file_pinned_pages_max
   local mechanism_queue_depth_samples_max mechanism_queue_depth_sum_max
   local mechanism_queue_pending_max mechanism_queue_inflight_max
   local mechanism_queue_pending_peak_max mechanism_queue_inflight_peak_max
@@ -615,7 +615,7 @@ run_profile() {
     bench_mixed_read_verify_sample_stride_max="$(read_key "${decision_file}" 'H6B2_BENCH_MIXED_READ_VERIFY_SAMPLE_STRIDE_MAX' '0')"
     bench_mixed_read_verify_expected_tag_bytes_max="$(read_key "${decision_file}" 'H6B2_BENCH_MIXED_READ_VERIFY_EXPECTED_TAG_BYTES_MAX' '0')"
     bench_correctness_summary="$(read_key "${decision_file}" 'H6B2_BENCH_CORRECTNESS_SUMMARY' 'NA')"
-    mechanism_file_dirty_pages_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_FILE_DIRTY_PAGES' '0')"
+    mechanism_file_pending_remote_commit_pages_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_FILE_PENDING_REMOTE_COMMIT_PAGES' '0')"
     mechanism_file_pinned_pages_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_FILE_PINNED_PAGES' '0')"
     mechanism_queue_depth_samples_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SAMPLES' '0')"
     mechanism_queue_depth_sum_max="$(read_key "${decision_file}" 'H6B2_MECHANISM_TIMESERIES_MAX_MPU_QUEUE_DEPTH_SUM' '0')"
@@ -667,7 +667,7 @@ run_profile() {
     bench_mixed_read_verify_sample_stride_max='NA'
     bench_mixed_read_verify_expected_tag_bytes_max='NA'
     bench_correctness_summary='MISSING_DECISION'
-    mechanism_file_dirty_pages_max='NA'
+    mechanism_file_pending_remote_commit_pages_max='NA'
     mechanism_file_pinned_pages_max='NA'
     mechanism_queue_depth_samples_max='NA'
     mechanism_queue_depth_sum_max='NA'
@@ -719,7 +719,7 @@ run_profile() {
     bench_mixed_read_verify_sample_stride_max='NA'
     bench_mixed_read_verify_expected_tag_bytes_max='NA'
     bench_correctness_summary='MISSING_STATUS_AND_DECISION'
-    mechanism_file_dirty_pages_max='NA'
+    mechanism_file_pending_remote_commit_pages_max='NA'
     mechanism_file_pinned_pages_max='NA'
     mechanism_queue_depth_samples_max='NA'
     mechanism_queue_depth_sum_max='NA'
@@ -812,7 +812,7 @@ run_profile() {
     "${bench_mixed_read_verify_sample_stride_max}" \
     "${bench_mixed_read_verify_expected_tag_bytes_max}" \
     "${bench_correctness_summary}" \
-    "${mechanism_file_dirty_pages_max}" \
+    "${mechanism_file_pending_remote_commit_pages_max}" \
     "${mechanism_file_pinned_pages_max}" \
     "${mechanism_queue_depth_samples_max}" \
     "${mechanism_queue_depth_sum_max}" \

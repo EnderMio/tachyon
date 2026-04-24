@@ -7,11 +7,12 @@ namespace Aws::S3 {
 class S3Client;
 }
 
-class BackgroundFlushPool;
+class BackgroundTaskPool;
 class PageAllocator;
 class PerFileRWLockTable;
 class SharedMemoryManager;
 struct FileMeta;
+enum class ManifestEventType : uint32_t;
 struct MPURuntimeContext;
 struct SuperBlock;
 
@@ -21,10 +22,10 @@ struct WorkerCloseoutContext {
     SuperBlock* sb;
     const std::string& bucket_name;
     PageAllocator& allocator;
-    BackgroundFlushPool& flush_pool;
-    BackgroundFlushPool& read_miss_pool;
-    BackgroundFlushPool& prefetch_pool;
-    BackgroundFlushPool& mpu_part_pool;
+    BackgroundTaskPool& read_miss_pool;
+    BackgroundTaskPool& prefetch_pool;
+    BackgroundTaskPool& local_durable_pool;
+    BackgroundTaskPool& remote_closeout_pool;
     PerFileRWLockTable& per_file_lock_table;
     MPURuntimeContext& mpu_ctx;
 };

@@ -15,10 +15,11 @@
 
 #include <aws/s3/S3Client.h>
 #include <aws/s3/model/PutObjectRequest.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "core/allocator.hpp"
 #include "core/config.hpp"
-#include "core/frontend_stage_path.hpp"
 #include "core/file_crc32.hpp"
 #include "core/layout.hpp"
 #include "core/shm_manager.hpp"
@@ -27,6 +28,7 @@
 #include "worker/active_mpu_runtime.hpp"
 #include "worker/cache_pressure_policy.hpp"
 #include "worker/manifest_publication_runtime.hpp"
+#include "worker/local_durable_small_file.hpp"
 #include "worker/mpu_finalize.hpp"
 #include "worker/mpu_part_upload.hpp"
 #include "worker/page_cache_state.hpp"
@@ -150,114 +152,6 @@ std::shared_ptr<std::mutex> get_or_create_upload_lock(MPURuntimeContext& mpu_ctx
     return lock_ptr;
 }
 
-bool upload_frontend_stage_file_to_s3(Aws::S3::S3Client& s3_client,
-                                      SharedMemoryManager& shm,
-                                      const SuperBlock* sb,
-                                      const std::string& bucket_name,
-                                      FileMeta* meta,
-                                      const char* reason_tag,
-                                      bool finalize_upload) {
-    if (!meta) {
-        errno = EINVAL;
-        return false;
-    }
-
-    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
-    if (!resolve_meta_offset(shm, sb, meta, &meta_offset)) {
-        return false;
-    }
-
-    const TachyonConfig& config = TachyonConfig::Get();
-    std::filesystem::path stage_path;
-    std::string stage_err;
-    if (!resolve_frontend_stage_path(config, meta->filename, &stage_path, &stage_err)) {
-        errno = EINVAL;
-        std::cerr << "[Upload][" << reason_tag << "] Failed to resolve frontend stage path for "
-                  << meta->filename << ": " << stage_err << std::endl;
-        return false;
-    }
-
-    std::error_code stat_ec;
-    const uint64_t stage_size =
-        std::filesystem::exists(stage_path, stat_ec) && !stat_ec
-            ? static_cast<uint64_t>(std::filesystem::file_size(stage_path, stat_ec))
-            : 0;
-    if (stat_ec) {
-        errno = EIO;
-        std::cerr << "[Upload][" << reason_tag << "] Failed to stat frontend stage file "
-                  << stage_path << ": " << stat_ec.message() << std::endl;
-        return false;
-    }
-
-    meta->file_size = stage_size;
-    const Aws::String key_name = key_from_meta(meta);
-    BenchQ3UploadCounters local_bench_q3;
-    local_bench_q3.retry_max = bench_q3_retry_max();
-
-    Aws::S3::Model::PutObjectRequest request;
-    request.SetBucket(bucket_name.c_str());
-    request.SetKey(key_name);
-    auto stream_ptr = Aws::MakeShared<Aws::FStream>(
-        "FrontendStageInputStream",
-        stage_path.c_str(),
-        std::ios_base::in | std::ios_base::binary);
-    if (!stream_ptr->good()) {
-        errno = ENOENT;
-        std::cerr << "[Upload][" << reason_tag << "] Failed to open frontend stage file "
-                  << stage_path << std::endl;
-        return false;
-    }
-    request.SetBody(stream_ptr);
-    request.SetContentLength(static_cast<long long>(stage_size));
-
-    local_bench_q3.put_object_requests++;
-    auto outcome = s3_client.PutObject(request);
-    if (!outcome.IsSuccess()) {
-        errno = EIO;
-        emit_bench_q3_v1(
-            std::cerr,
-            reason_tag,
-            "failure",
-            "put_object",
-            key_name,
-            meta_offset,
-            finalize_upload,
-            local_bench_q3,
-            capture_bench_q3_mechanism_snapshot(shm, sb, meta, nullptr),
-            stage_size,
-            0);
-        std::cerr << "[Upload][" << reason_tag << "] Frontend stage PutObject failed for "
-                  << key_name << ": " << outcome.GetError().GetMessage() << std::endl;
-        return false;
-    }
-
-    if (finalize_upload) {
-        std::string publish_error;
-        if (!maybe_publish_manifest_generation(meta_offset, meta, reason_tag, &publish_error)) {
-            errno = EIO;
-            std::cerr << "[Upload][" << reason_tag << "] Frontend stage manifest publish failed for "
-                      << key_name << ": " << publish_error << std::endl;
-            return false;
-        }
-    }
-
-    emit_bench_q3_v1(
-        std::cout,
-        reason_tag,
-        "success",
-        "put_object",
-        key_name,
-        meta_offset,
-        finalize_upload,
-        local_bench_q3,
-        capture_bench_q3_mechanism_snapshot(shm, sb, meta, nullptr),
-        stage_size,
-        stage_size);
-    std::cout << "[Upload][" << reason_tag << "] Frontend stage success: " << key_name
-              << " (PutObject)" << std::endl;
-    return true;
-}
-
 }  // namespace
 
 bool collect_dirty_part_plans(SharedMemoryManager& shm,
@@ -266,6 +160,7 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
                               uint64_t part_size,
                               bool allow_sub_min_tail_part,
                               bool include_clean_parts,
+                              DirtyPlanSelection selection,
                               std::vector<DirtyPartPlan>& out_plans,
                               std::string* err_msg) {
     out_plans.clear();
@@ -330,7 +225,12 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
         current = page->next_offset;
 
-        if (!page_has_unflushed_writes(page)) {
+        const bool has_remote_commit_debt = page_has_remote_commit_debt(page);
+        const bool has_non_local_durable_writes = page_has_non_local_durable_writes(page);
+        if (selection == DirtyPlanSelection::REMOTE_UNCOMMITTED && !has_remote_commit_debt) {
+            continue;
+        }
+        if (selection == DirtyPlanSelection::NON_LOCAL_DURABLE && !has_non_local_durable_writes) {
             continue;
         }
         if (page->state.load(std::memory_order_acquire) != PageState::READY) {
@@ -396,121 +296,7 @@ bool collect_dirty_part_plans(SharedMemoryManager& shm,
 void mark_uploaded_pages_clean(SharedMemoryManager& shm,
                                const SuperBlock* sb,
                                const std::vector<DirtyPageCommitInfo>& dirty_pages) {
-    if (dirty_pages.empty()) {
-        return;
-    }
-
-    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
-    WorkerAllocatorLockGuard guard(sb_mut->allocator_lock);
-    for (const DirtyPageCommitInfo& info : dirty_pages) {
-        const uint32_t page_offset = info.page_offset;
-        if (!is_valid_page_offset(sb, page_offset)) {
-            std::cerr << "[Worker] CRITICAL: Invalid page offset while marking uploaded pages clean: "
-                      << page_offset << std::endl;
-#ifndef NDEBUG
-            std::abort();
-#endif
-            continue;
-        }
-        Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
-        uint32_t expected = info.write_epoch;
-        if (!page->write_epoch.compare_exchange_strong(
-                expected,
-                expected,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-            continue;
-        }
-
-        uint32_t committed = page->committed_epoch.load(std::memory_order_acquire);
-        while (committed < info.write_epoch) {
-            if (page->committed_epoch.compare_exchange_weak(
-                    committed,
-                    info.write_epoch,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                break;
-            }
-        }
-    }
-}
-
-size_t enqueue_dirty_part_tasks(BackgroundFlushPool* mpu_part_pool,
-                                uint32_t meta_offset,
-                                const std::shared_ptr<MPUState>& state,
-                                const std::vector<DirtyPartPlan>& plans) {
-    if (!mpu_part_pool || !state) {
-        return 0;
-    }
-
-    size_t scheduled = 0;
-    for (const auto& plan : plans) {
-        bool should_submit = false;
-        {
-            std::lock_guard<std::mutex> guard(state->mutex);
-            if (state->failed) {
-                break;
-            }
-            std::string part_count_err;
-            if (plan.part_number == 0 ||
-                !ensure_part_trackers_unlocked(*state, plan.part_number, &part_count_err)) {
-                state->failed = true;
-                state->error_message = part_count_err.empty()
-                    ? "invalid part number while scheduling dirty MPU plans"
-                    : part_count_err;
-                break;
-            }
-
-            const size_t idx = static_cast<size_t>(plan.part_number - 1);
-            if (state->inflight_parts[idx]) {
-                continue;
-            }
-
-            state->inflight_parts[idx] = true;
-            state->pending_parts++;
-            state->bench_q3.logical_dirty_bytes += plan.logical_dirty_bytes;
-            should_submit = true;
-        }
-
-        if (!should_submit) {
-            continue;
-        }
-
-        PageFlushTask task;
-        task.kind = FlushTaskKind::MPU_UPLOAD_PART;
-        task.page_offset = plan.part_number;
-        task.meta_offset = meta_offset;
-        task.mpu_state = state;
-        task.part_number = plan.part_number;
-        task.part_offset = plan.part_offset;
-        task.part_size = plan.part_size;
-        task.dirty_pages_for_commit = plan.dirty_pages;
-
-        if (mpu_part_pool->submit(task) != FlushTaskSubmitResult::ACCEPTED) {
-            std::lock_guard<std::mutex> guard(state->mutex);
-            const size_t idx = static_cast<size_t>(plan.part_number - 1);
-            state->inflight_parts[idx] = false;
-            if (state->pending_parts == 0) {
-                std::cerr << "[Worker] CRITICAL: pending_parts underflow while reverting unscheduled MPU task."
-                          << std::endl;
-#ifndef NDEBUG
-                std::abort();
-#endif
-            } else {
-                state->pending_parts--;
-            }
-            if (state->bench_q3.logical_dirty_bytes >= plan.logical_dirty_bytes) {
-                state->bench_q3.logical_dirty_bytes -= plan.logical_dirty_bytes;
-            } else {
-                state->bench_q3.logical_dirty_bytes = 0;
-            }
-            continue;
-        }
-
-        scheduled++;
-    }
-
-    return scheduled;
+    mark_pages_remote_committed_to_local_durable_epoch(shm, sb, dirty_pages);
 }
 
 uint32_t reclaim_uploaded_clean_pages_for_uploaded_state(SharedMemoryManager& shm,
@@ -571,7 +357,7 @@ uint32_t reclaim_uploaded_clean_pages_for_uploaded_state(SharedMemoryManager& sh
         const uint32_t pin_count = page->pin_count.load(std::memory_order_acquire);
         const uint32_t page_idx = static_cast<uint32_t>(page->file_offset / page_size);
         const bool can_reclaim = (page_state == PageState::READY) &&
-                                 !page_has_unflushed_writes(page) &&
+                                 !page_has_pending_remote_commit_writes(page) &&
                                  (pin_count == 0) &&
                                  (!low_value_only || is_low_value_page_for_eviction(meta, page_idx)) &&
                                  page_range_fully_within_uploaded_part(
@@ -623,15 +409,183 @@ bool remote_base_object_covers_range(uint64_t remote_base_object_size,
     return range_size <= (remote_base_object_size - range_start);
 }
 
+bool schedule_file_local_durable_work(SharedMemoryManager& shm,
+                                      const SuperBlock* sb,
+                                      FileMeta* meta,
+                                      BackgroundTaskPool* local_durable_pool,
+                                      const char* reason_tag,
+                                      bool* out_scheduled_dirty_work,
+                                      bool wait_for_local_durable) {
+    errno = 0;
+    if (out_scheduled_dirty_work) {
+        *out_scheduled_dirty_work = false;
+    }
+
+    if (!meta || meta->file_size == 0 || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return true;
+    }
+    if (!local_durable_pool) {
+        errno = EIO;
+        std::cerr << "[Upload][" << reason_tag << "] Local durable pool is not available." << std::endl;
+        return false;
+    }
+
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(shm, sb, meta, &meta_offset)) {
+        const int resolve_errno = errno;
+        std::cerr << "[Upload][" << reason_tag << "] Invalid meta offset for file "
+                  << meta->filename << ": " << std::strerror(resolve_errno) << std::endl;
+        errno = resolve_errno;
+        return false;
+    }
+
+    const Aws::String key_name = key_from_meta(meta);
+    const std::string key_name_str = key_name.c_str();
+    const uint64_t file_size = meta->file_size;
+    BenchQ3UploadCounters local_bench_q3;
+    local_bench_q3.retry_max = bench_q3_retry_max();
+    auto capture_mechanism_snapshot = [&]() {
+        return capture_bench_q3_mechanism_snapshot(shm, sb, meta, nullptr);
+    };
+    PerFileRWLockTable lock_table(shm.get_base());
+    const std::string obs_path = meta->filename;
+    PerFileWriteGuard precheck_guard;
+    if (!acquire_per_file_write_guard_with_obs(
+            &lock_table,
+            sb,
+            meta_offset,
+            reason_tag,
+            reason_tag,
+            "upload_precheck",
+            obs_path,
+            0,
+            0,
+            &precheck_guard)) {
+        const int precheck_errno = errno;
+        std::cerr << "[Upload][" << reason_tag << "] Failed to acquire per-file lock for precheck: "
+                  << std::strerror(precheck_errno) << " (meta_offset=" << meta_offset << ")" << std::endl;
+        errno = precheck_errno;
+        return false;
+    }
+
+    const bool has_non_local_durable = file_has_non_local_durable_pages(shm, sb, meta);
+    const uint64_t logical_dirty_bytes =
+        has_non_local_durable
+            ? compute_file_non_local_durable_bytes(shm, sb, meta, TachyonConfig::Get().page_size)
+            : 0;
+    local_bench_q3.logical_dirty_bytes = logical_dirty_bytes;
+    if (!has_non_local_durable) {
+        precheck_guard.release();
+        return true;
+    }
+
+    precheck_guard.release();
+    WorkerTask local_durable_task;
+    local_durable_task.kind = WorkerTaskKind::LOCAL_DURABLE_STAGE;
+    local_durable_task.page_offset = meta_offset;
+    local_durable_task.meta_offset = meta_offset;
+    local_durable_task.coalesce_before_run =
+        !wait_for_local_durable && reason_tag && std::strcmp(reason_tag, "PUBLISH_INTENT") == 0;
+    const WorkerTaskSubmitResult submit_result = local_durable_pool->submit(local_durable_task);
+    if (submit_result == WorkerTaskSubmitResult::INVALID ||
+        submit_result == WorkerTaskSubmitResult::STOPPING) {
+        errno = EIO;
+        std::cerr << "[Upload][" << reason_tag << "] Local durable stage enqueue failed for "
+                  << key_name << " result=" << worker_task_submit_result_to_cstr(submit_result)
+                  << std::endl;
+        return false;
+    }
+    const bool scheduled_dirty_work =
+        (submit_result == WorkerTaskSubmitResult::ACCEPTED ||
+         submit_result == WorkerTaskSubmitResult::DUPLICATE);
+    if (wait_for_local_durable) {
+        local_durable_pool->wait_for_file(meta_offset);
+        if (file_has_non_local_durable_pages(shm, sb, meta)) {
+            errno = EIO;
+            std::cerr << "[Upload][" << reason_tag << "] Local durable stage did not complete for "
+                      << key_name << std::endl;
+            return false;
+        }
+    }
+    if (out_scheduled_dirty_work) {
+        *out_scheduled_dirty_work = scheduled_dirty_work;
+    }
+    emit_bench_q3_v1(
+        std::cout,
+        reason_tag,
+        "scheduled",
+        "local_durable",
+        key_name,
+        meta_offset,
+        false,
+        local_bench_q3,
+        capture_mechanism_snapshot(),
+        file_size,
+        0);
+    return true;
+}
+
+bool dispatch_publish_intent_to_local_durable_work(SharedMemoryManager& shm,
+                                                   const SuperBlock* sb,
+                                                   uint32_t payload_offset,
+                                                   uint32_t meta_offset,
+                                                   BackgroundTaskPool* local_durable_pool,
+                                                   bool* out_scheduled_dirty_work) {
+    if (out_scheduled_dirty_work) {
+        *out_scheduled_dirty_work = false;
+    }
+    if (!sb || !local_durable_pool) {
+        errno = EINVAL;
+        return false;
+    }
+
+    uint32_t resolved_meta_offset = meta_offset;
+    if (!is_valid_meta_offset(sb, resolved_meta_offset)) {
+        resolved_meta_offset = find_meta_offset_for_page(shm, sb, payload_offset);
+    }
+    if (resolved_meta_offset == TachyonConfig::NULL_OFFSET) {
+        errno = EINVAL;
+        return false;
+    }
+
+    FileMeta* meta = meta_from_offset(shm, sb, resolved_meta_offset);
+    if (!meta || !meta->is_valid) {
+        errno = ENOENT;
+        return false;
+    }
+
+    WorkerTask local_durable_task;
+    local_durable_task.kind = WorkerTaskKind::LOCAL_DURABLE_STAGE;
+    local_durable_task.page_offset = resolved_meta_offset;
+    local_durable_task.meta_offset = resolved_meta_offset;
+    local_durable_task.coalesce_before_run = true;
+
+    const WorkerTaskSubmitResult submit_result = local_durable_pool->submit(local_durable_task);
+    if (submit_result == WorkerTaskSubmitResult::INVALID ||
+        submit_result == WorkerTaskSubmitResult::STOPPING) {
+        errno = EIO;
+        std::cerr << "[Upload][PUBLISH_INTENT] Local durable stage enqueue failed for "
+                  << meta->filename
+                  << " result=" << worker_task_submit_result_to_cstr(submit_result)
+                  << std::endl;
+        return false;
+    }
+    if (out_scheduled_dirty_work) {
+        *out_scheduled_dirty_work =
+            (submit_result == WorkerTaskSubmitResult::ACCEPTED ||
+             submit_result == WorkerTaskSubmitResult::DUPLICATE);
+    }
+    return true;
+}
+
 bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                        SharedMemoryManager& shm,
                        const SuperBlock* sb,
                        const std::string& bucket_name,
                        FileMeta* meta,
-                       BackgroundFlushPool* mpu_part_pool,
+                       BackgroundTaskPool* mpu_part_pool,
                        MPURuntimeContext& mpu_ctx,
                        const char* reason_tag,
-                       bool finalize_upload,
                        FinalizeFailureInfo* out_finalize_failure,
                        bool* out_scheduled_dirty_work) {
     errno = 0;
@@ -640,17 +594,6 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     }
     if (out_scheduled_dirty_work) {
         *out_scheduled_dirty_work = false;
-    }
-
-    if (experimental_frontend_managed_off(TachyonConfig::Get())) {
-        return upload_frontend_stage_file_to_s3(
-            s3_client,
-            shm,
-            sb,
-            bucket_name,
-            meta,
-            reason_tag,
-            finalize_upload);
     }
 
     if (!meta || meta->file_size == 0 || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
@@ -704,28 +647,25 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     const std::string key_name_str = key_name.c_str();
     const uint64_t file_size = meta->file_size;
     const bool has_active_mpu = static_cast<bool>(find_active_mpu_state(mpu_ctx, meta_offset));
-    const bool has_dirty_pages = file_has_dirty_pages(shm, sb, meta);
+    const bool has_remote_commit_debt = file_has_remote_commit_debt_pages(shm, sb, meta);
     const uint64_t logical_dirty_bytes =
-        has_dirty_pages ? compute_file_logical_dirty_bytes(shm, sb, meta, TachyonConfig::Get().page_size) : 0;
+        has_remote_commit_debt
+            ? compute_file_remote_debt_bytes(shm, sb, meta, TachyonConfig::Get().page_size)
+            : 0;
     local_bench_q3.logical_dirty_bytes = logical_dirty_bytes;
-    if (!has_dirty_pages && !has_active_mpu) {
+    if (!has_remote_commit_debt && !has_active_mpu) {
         precheck_guard.release();
         return true;
     }
 
-    if (finalize_upload && !verify_file_crc32_before_upload(shm, sb, meta, reason_tag, key_name)) {
+    if (!verify_file_crc32_before_upload(shm, sb, meta, reason_tag, key_name)) {
         return false;
     }
 
-    std::vector<DirtyPageCommitInfo> small_file_dirty_pages;
+    std::vector<DirtyPageCommitInfo> small_file_pending_remote_commit_pages;
+    tachyon::worker::PreparedSmallFileLocalDurableSnapshot small_file_local_durable_snapshot;
+    bool has_small_file_local_durable_snapshot = false;
     if (file_size < kS3MultipartMinPartSize) {
-        const bool force_small_file_sync =
-            finalize_upload || (reason_tag && std::strcmp(reason_tag, "EMERGENCY_FLUSH") == 0);
-        if (!force_small_file_sync) {
-            precheck_guard.release();
-            return true;
-        }
-
         std::vector<DirtyPartPlan> small_file_plans;
         std::string small_file_scan_err;
         if (!collect_dirty_part_plans(
@@ -735,6 +675,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 file_size,
                 true,
                 true,
+                DirtyPlanSelection::NON_LOCAL_DURABLE,
                 small_file_plans,
                 &small_file_scan_err)) {
             errno = EIO;
@@ -744,13 +685,62 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         }
 
         if (!small_file_plans.empty()) {
-            small_file_dirty_pages = std::move(small_file_plans.front().dirty_pages);
+            small_file_pending_remote_commit_pages =
+                std::move(small_file_plans.front().dirty_pages);
         }
+
+        auto* extent_catalog = g_immutable_extent_catalog.load(std::memory_order_acquire);
+        if (!extent_catalog) {
+            errno = EIO;
+            std::cerr << "[Upload][" << reason_tag << "] Immutable extent catalog unavailable for "
+                      << key_name << std::endl;
+            return false;
+        }
+
+        std::string local_durable_error;
+        if (!tachyon::worker::prepare_small_file_local_durable_snapshot(
+                shm,
+                sb,
+                meta,
+                meta_offset,
+                small_file_pending_remote_commit_pages,
+                &small_file_local_durable_snapshot,
+                &local_durable_error)) {
+            errno = EIO;
+            std::cerr << "[Upload][" << reason_tag << "] Failed to capture small-file local durable snapshot for "
+                      << key_name << ": " << local_durable_error << std::endl;
+            return false;
+        }
+        has_small_file_local_durable_snapshot = true;
     }
 
     precheck_guard.release();
 
     if (file_size < kS3MultipartMinPartSize) {
+        auto* extent_catalog = g_immutable_extent_catalog.load(std::memory_order_acquire);
+        if (!extent_catalog) {
+            errno = EIO;
+            std::cerr << "[Upload][" << reason_tag << "] Immutable extent catalog unavailable for "
+                      << key_name << std::endl;
+            return false;
+        }
+
+        uint64_t staged_extent_id = 0;
+        std::string local_durable_error;
+        if (!has_small_file_local_durable_snapshot ||
+            !tachyon::worker::stage_prepared_small_file_extent(
+                *extent_catalog,
+                small_file_local_durable_snapshot,
+                &staged_extent_id,
+                &local_durable_error)) {
+            errno = EIO;
+            std::cerr << "[Upload][" << reason_tag << "] Failed to stage small-file local durable payload for "
+                      << key_name << ": " << local_durable_error << std::endl;
+            return false;
+        }
+
+        const uint64_t snapshot_content_length =
+            tachyon::worker::small_file_snapshot_content_length(small_file_local_durable_snapshot);
         const int retry_limit = g_worker_runtime_tuning.upload_retry_count.value;
         const int retry_base_delay_ms = g_worker_runtime_tuning.upload_retry_base_delay_ms.value;
         for (int attempt = 0; attempt < retry_limit; ++attempt) {
@@ -769,13 +759,10 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             request.SetBucket(bucket_name.c_str());
             request.SetKey(key_name);
 
-            auto stream_ptr = Aws::MakeShared<TachyonStream>(
-                "PutObjectInputStream",
-                shm,
-                meta->first_page_offset,
-                meta->file_size);
+            auto stream_ptr =
+                tachyon::worker::make_small_file_snapshot_body_stream(small_file_local_durable_snapshot);
             request.SetBody(stream_ptr);
-            request.SetContentLength(static_cast<long long>(meta->file_size));
+            request.SetContentLength(static_cast<long long>(snapshot_content_length));
 
             if (!verify_network_call_outside_allocator_lock(reason_tag, "PutObject")) {
                 std::cerr << "[Upload][" << reason_tag << "] PutObject blocked by lock-order check for "
@@ -786,7 +773,11 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             local_bench_q3.put_object_requests++;
             auto outcome = s3_client.PutObject(request);
             if (outcome.IsSuccess()) {
-                mark_uploaded_pages_clean(shm, sb, small_file_dirty_pages);
+                mark_uploaded_pages_clean(shm, sb, small_file_pending_remote_commit_pages);
+                tachyon::worker::mark_prepared_small_file_locally_durable(
+                    shm,
+                    sb,
+                    small_file_local_durable_snapshot);
                 emit_bench_q3_v1(
                     std::cout,
                     reason_tag,
@@ -794,11 +785,11 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                     "put_object",
                     key_name,
                     meta_offset,
-                    finalize_upload,
+                    true,
                     local_bench_q3,
                     capture_mechanism_snapshot(),
-                    meta->file_size,
-                    meta->file_size);
+                    snapshot_content_length,
+                    snapshot_content_length);
                 std::cout << "[Upload][" << reason_tag << "] Success: " << key_name << " (PutObject)"
                           << std::endl;
                 return true;
@@ -816,10 +807,10 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             "put_object",
             key_name,
             meta_offset,
-            finalize_upload,
+            true,
             local_bench_q3,
             capture_mechanism_snapshot(),
-            meta->file_size,
+            snapshot_content_length,
             0);
         return false;
     }
@@ -840,7 +831,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             &state,
             &ensure_state_err,
             &ensure_state_failure_info)) {
-        if (finalize_upload && out_finalize_failure) {
+        if (out_finalize_failure) {
             if (!ensure_state_failure_info.has_failure()) {
                 const FinalizeFailureClass failure_class =
                     ensure_state_err.find("HeadObject failed:") != std::string::npos
@@ -861,7 +852,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             "mpu",
             key_name,
             meta_offset,
-            finalize_upload,
+            true,
             local_bench_q3,
             capture_mechanism_snapshot(),
             meta->file_size,
@@ -886,7 +877,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             ensure_state_failure = state->error_message;
         }
     }
-    if (!ensure_state_failure.empty() && !finalize_upload) {
+    if (!ensure_state_failure.empty()) {
         std::cerr << "[Upload][" << reason_tag << "] " << ensure_state_failure
                   << " for " << key_name << std::endl;
         return false;
@@ -921,8 +912,9 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
                 sb,
                 meta,
                 state->part_size,
-                finalize_upload,
+                true,
                 false,
+                DirtyPlanSelection::REMOTE_UNCOMMITTED,
                 plans,
                 &scan_err)) {
             if (out_err) {
@@ -937,114 +929,82 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
         if (plans.empty()) {
             return true;
         }
-        if (finalize_upload) {
-            std::cerr << "[Upload][" << reason_tag << "] Finalize dirty plan count=" << plans.size()
-                      << std::endl;
-            size_t scheduled_parts = 0;
-            for (const auto& plan : plans) {
-                {
-                    std::lock_guard<std::mutex> guard(state->mutex);
-                    if (state->failed) {
-                        const FinalizeFailureInfo state_failure_info = state->last_failure_info;
-                        if (out_failure && state_failure_info.has_failure()) {
-                            *out_failure = state_failure_info;
-                        }
-                        if (out_err) {
-                            *out_err = state->error_message.empty()
-                                           ? "finalize dirty scheduling observed sticky MPU failure"
-                                           : state->error_message;
-                        }
-                        return false;
-                    }
-                    std::string part_count_err;
-                    if (plan.part_number == 0 ||
-                        !ensure_part_trackers_unlocked(*state, plan.part_number, &part_count_err)) {
-                        state->failed = true;
-                        state->error_message = part_count_err.empty()
-                            ? "invalid part number while scheduling finalize MPU plans"
-                            : part_count_err;
-                        if (out_failure) {
-                            set_finalize_failure_info(
-                                out_failure,
-                                FinalizeFailureClass::GENERAL,
-                                false,
-                                state->error_message,
-                                plan.part_number,
-                                plan.part_offset,
-                                plan.part_size);
-                        }
-                        if (out_err) {
-                            *out_err = state->error_message;
-                        }
-                        return false;
-                    }
-                    const size_t idx = static_cast<size_t>(plan.part_number - 1);
-                    state->inflight_parts[idx] = true;
-                    state->pending_parts++;
-                    state->bench_q3.logical_dirty_bytes += plan.logical_dirty_bytes;
-                }
-
-                PageFlushTask task;
-                task.kind = FlushTaskKind::MPU_UPLOAD_PART;
-                task.page_offset = plan.part_number;
-                task.meta_offset = meta_offset;
-                task.mpu_state = state;
-                task.part_number = plan.part_number;
-                task.part_offset = plan.part_offset;
-                task.part_size = plan.part_size;
-                task.dirty_pages_for_commit = plan.dirty_pages;
-                handle_mpu_upload_part(s3_client, shm, sb, bucket_name, task);
-
+        std::cerr << "[Upload][" << reason_tag << "] Finalize dirty plan count=" << plans.size()
+                  << std::endl;
+        size_t scheduled_parts = 0;
+        for (const auto& plan : plans) {
+            {
                 std::lock_guard<std::mutex> guard(state->mutex);
                 if (state->failed) {
-                    if (out_failure && state->last_failure_info.has_failure()) {
-                        *out_failure = state->last_failure_info;
+                    const FinalizeFailureInfo state_failure_info = state->last_failure_info;
+                    if (out_failure && state_failure_info.has_failure()) {
+                        *out_failure = state_failure_info;
                     }
                     if (out_err) {
                         *out_err = state->error_message.empty()
-                                       ? "finalize dirty scheduling left MPU state failed"
+                                       ? "finalize dirty scheduling observed sticky MPU failure"
                                        : state->error_message;
                     }
                     return false;
                 }
-                scheduled_parts++;
+                std::string part_count_err;
+                if (plan.part_number == 0 ||
+                    !ensure_part_trackers_unlocked(*state, plan.part_number, &part_count_err)) {
+                    state->failed = true;
+                    state->error_message = part_count_err.empty()
+                        ? "invalid part number while scheduling finalize MPU plans"
+                        : part_count_err;
+                    if (out_failure) {
+                        set_finalize_failure_info(
+                            out_failure,
+                            FinalizeFailureClass::GENERAL,
+                            false,
+                            state->error_message,
+                            plan.part_number,
+                            plan.part_offset,
+                            plan.part_size);
+                    }
+                    if (out_err) {
+                        *out_err = state->error_message;
+                    }
+                    return false;
+                }
+                const size_t idx = static_cast<size_t>(plan.part_number - 1);
+                state->inflight_parts[idx] = true;
+                state->pending_parts++;
+                state->bench_q3.logical_dirty_bytes += plan.logical_dirty_bytes;
             }
-            if (out_scheduled_parts) {
-                *out_scheduled_parts = scheduled_parts;
+
+            WorkerTask task;
+            task.kind = WorkerTaskKind::MPU_UPLOAD_PART;
+            task.page_offset = plan.part_number;
+            task.meta_offset = meta_offset;
+            task.mpu_state = state;
+            task.part_number = plan.part_number;
+            task.part_offset = plan.part_offset;
+            task.part_size = plan.part_size;
+            task.dirty_pages_for_commit = plan.dirty_pages;
+            handle_mpu_upload_part(s3_client, shm, sb, bucket_name, task);
+
+            std::lock_guard<std::mutex> guard(state->mutex);
+            if (state->failed) {
+                if (out_failure && state->last_failure_info.has_failure()) {
+                    *out_failure = state->last_failure_info;
+                }
+                if (out_err) {
+                    *out_err = state->error_message.empty()
+                                   ? "finalize dirty scheduling left MPU state failed"
+                                   : state->error_message;
+                }
+                return false;
             }
-            return true;
+            scheduled_parts++;
         }
-        const size_t scheduled_parts = enqueue_dirty_part_tasks(mpu_part_pool, meta_offset, state, plans);
         if (out_scheduled_parts) {
             *out_scheduled_parts = scheduled_parts;
         }
         return true;
     };
-
-    if (!finalize_upload) {
-        size_t scheduled_dirty_parts = 0;
-        if (!schedule_dirty_once(nullptr, nullptr, &scheduled_dirty_parts)) {
-            return false;
-        }
-        if (out_scheduled_dirty_work) {
-            *out_scheduled_dirty_work = scheduled_dirty_parts > 0;
-        }
-        const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
-        emit_bench_q3_v1(
-            std::cout,
-            reason_tag,
-            "scheduled",
-            "mpu",
-            key_name,
-            meta_offset,
-            finalize_upload,
-            snapshot.counters,
-            capture_mechanism_snapshot(),
-            snapshot.file_size,
-            snapshot.upload_bytes);
-        std::lock_guard<std::mutex> guard(state->mutex);
-        return !state->failed;
-    }
 
     auto emit_finalize_bench_q3 = [&](std::ostream& os, const char* result) {
         const BenchQ3UploadSnapshot snapshot = snapshot_bench_q3_upload(state);
@@ -1055,7 +1015,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
             "mpu",
             key_name,
             meta_offset,
-            finalize_upload,
+            true,
             snapshot.counters,
             capture_mechanism_snapshot(),
             snapshot.file_size,

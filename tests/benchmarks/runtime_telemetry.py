@@ -26,7 +26,14 @@ MECHANISM_TIMESERIES_FIELDS = (
     "pool_free_pages",
     "mpu_queue_pending",
     "mpu_queue_inflight",
+    "remote_closeout_queue_observed",
+    "remote_closeout_queue_pending",
+    "remote_closeout_queue_inflight",
+    "put_object_requests",
+    "create_multipart_upload_requests",
     "upload_part_requests",
+    "complete_multipart_upload_requests",
+    "abort_multipart_upload_requests",
     "range_get_requests",
     "range_get_bytes",
     "event_read_miss_total",
@@ -63,7 +70,7 @@ POOL_TIMESERIES_FIELDS = (
     "max_committed_epoch",
     "commit_lag",
     "resident_pages",
-    "file_dirty_pages",
+    "file_pending_remote_commit_pages",
     "file_pinned_pages",
     "dirty_orphan",
 )
@@ -244,6 +251,15 @@ def optional_int(value: Any) -> Optional[int]:
         return None
 
 
+def optional_float(value: Any) -> Optional[float]:
+    if value in (None, ""):
+        return None
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
 def monotonic_now_ns() -> int:
     return time.monotonic_ns()
 
@@ -267,6 +283,117 @@ def load_sourced_env(env_path: pathlib.Path) -> Dict[str, str]:
         key, value = entry.split(b"=", 1)
         parsed[key.decode("utf-8", errors="ignore")] = value.decode("utf-8", errors="ignore")
     return parsed
+
+
+def build_recover_env(repo_root: pathlib.Path, env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    merged = dict(os.environ)
+    merged.update(load_sourced_env(repo_root / "tachyon.env"))
+    if env:
+        merged.update(env)
+    return merged
+
+
+def run_recover_stats_json(
+    repo_root: pathlib.Path,
+    *,
+    env: Optional[Dict[str, str]] = None,
+    timeout_sec: float = 5.0,
+) -> Dict[str, Any]:
+    recover_bin = repo_root / "build/src/tachyon_recover"
+    if not recover_bin.is_file():
+        raise RuntimeError(f"missing recover binary: {recover_bin}")
+    proc = subprocess.run(
+        [str(recover_bin), "stats", "--json"],
+        cwd=str(repo_root),
+        env=build_recover_env(repo_root, env),
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        raise RuntimeError(f"tachyon_recover stats --json failed: {detail[:240]}")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"tachyon_recover stats --json decode failed: {exc}") from exc
+
+
+def find_tracked_file_state(stats_payload: Dict[str, Any], tracked_path: str) -> Optional[Dict[str, Any]]:
+    for item in stats_payload.get("tracked_files") or []:
+        if str(item.get("filename") or "") == tracked_path:
+            return item
+    return None
+
+
+def wait_for_background_object_store_completion(
+    repo_root: pathlib.Path,
+    *,
+    env: Optional[Dict[str, str]],
+    tracked_path: str,
+    timeout_sec: float = 35.0,
+) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "status": "not_started",
+        "tracked_path": tracked_path,
+        "slot_id": None,
+        "target_generation": None,
+        "remote_committed_generation_before": None,
+        "remote_committed_generation_after": None,
+        "stats_session_id": None,
+        "stdout": "",
+        "stderr": "",
+    }
+
+    stats_payload = run_recover_stats_json(repo_root, env=env)
+    result["stats_session_id"] = optional_int(stats_payload.get("session_id"))
+    tracked = find_tracked_file_state(stats_payload, tracked_path)
+    if tracked is None:
+        result["status"] = "tracked_path_not_found"
+        return result
+
+    slot_id = optional_int(tracked.get("slot_id"))
+    target_generation = optional_int(tracked.get("local_visible_generation"))
+    remote_before = optional_int(tracked.get("remote_committed_generation"))
+    result["slot_id"] = slot_id
+    result["target_generation"] = target_generation
+    result["remote_committed_generation_before"] = remote_before
+
+    if slot_id is None:
+        result["status"] = "slot_id_missing"
+        return result
+    if target_generation is None or target_generation <= 0:
+        result["status"] = "target_generation_missing"
+        return result
+
+    recover_bin = repo_root / "build/src/tachyon_recover"
+    proc = subprocess.run(
+        [str(recover_bin), "commit_complete", str(slot_id), str(target_generation)],
+        cwd=str(repo_root),
+        env=build_recover_env(repo_root, env),
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+    )
+    result["stdout"] = proc.stdout
+    result["stderr"] = proc.stderr
+
+    try:
+        after_payload = run_recover_stats_json(repo_root, env=env)
+        tracked_after = find_tracked_file_state(after_payload, tracked_path)
+        if tracked_after is not None:
+            result["remote_committed_generation_after"] = optional_int(
+                tracked_after.get("remote_committed_generation")
+            )
+    except RuntimeError as exc:
+        if proc.returncode == 0:
+            result["status"] = f"post_stats_failed:{exc}"
+            return result
+
+    result["status"] = "ok" if proc.returncode == 0 else f"commit_complete_failed:{proc.returncode}"
+    return result
 
 
 class WorkerTelemetryCapture:
@@ -324,7 +451,14 @@ class WorkerTelemetryCapture:
             "pool_free_pages": optional_int(parsed.get("pool_free_pages")),
             "mpu_queue_pending": optional_int(parsed.get("mpu_queue_pending")),
             "mpu_queue_inflight": optional_int(parsed.get("mpu_queue_inflight")),
+            "remote_closeout_queue_observed": optional_int(parsed.get("remote_closeout_queue_observed")),
+            "remote_closeout_queue_pending": optional_int(parsed.get("remote_closeout_queue_pending")),
+            "remote_closeout_queue_inflight": optional_int(parsed.get("remote_closeout_queue_inflight")),
+            "put_object_requests": optional_int(parsed.get("put_object_requests")),
+            "create_multipart_upload_requests": optional_int(parsed.get("create_multipart_upload_requests")),
             "upload_part_requests": optional_int(parsed.get("upload_part_requests")),
+            "complete_multipart_upload_requests": optional_int(parsed.get("complete_multipart_upload_requests")),
+            "abort_multipart_upload_requests": optional_int(parsed.get("abort_multipart_upload_requests")),
             "range_get_requests": optional_int(parsed.get("range_get_requests")),
             "range_get_bytes": optional_int(parsed.get("range_get_bytes")),
             "event_read_miss_total": optional_int(parsed.get("event_read_miss_total")),
@@ -383,9 +517,7 @@ class RecoverStatsSampler:
         self._repo_root = repo_root
         self._recover_bin = repo_root / "build/src/tachyon_recover"
         self._pool_csv_path = pool_csv_path
-        self._env = dict(os.environ)
-        self._env.update(load_sourced_env(repo_root / "tachyon.env"))
-        self._env.update(env)
+        self._env = build_recover_env(repo_root, env)
         self._tracked_paths = [path for path in tracked_paths if path]
         self._sample_interval_sec = sample_interval_sec
         self._stop_event = threading.Event()
@@ -425,30 +557,10 @@ class RecoverStatsSampler:
             self._stop_event.wait(self._sample_interval_sec)
 
     def _sample_once(self) -> None:
-        if not self._recover_bin.is_file():
-            self._record_error(f"missing recover binary: {self._recover_bin}")
-            return
         try:
-            proc = subprocess.run(
-                [str(self._recover_bin), "stats", "--json"],
-                cwd=str(self._repo_root),
-                env=self._env,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
+            payload = run_recover_stats_json(self._repo_root, env=self._env, timeout_sec=5.0)
         except Exception as exc:
-            self._record_error(f"stats invocation failed: {exc}")
-            return
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
-            self._record_error(f"stats returned {proc.returncode}: {detail[:240]}")
-            return
-        try:
-            payload = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
-            self._record_error(f"stats json decode failed: {exc}")
+            self._record_error(str(exc))
             return
         self._append_rows(payload)
 
@@ -518,7 +630,7 @@ class RecoverStatsSampler:
                     else max(0, max_write_epoch - max_committed_epoch)
                 ),
                 "resident_pages": optional_int(item.get("resident_pages")),
-                "file_dirty_pages": optional_int(item.get("dirty_pages")),
+                "file_pending_remote_commit_pages": optional_int(item.get("dirty_pages")),
                 "file_pinned_pages": optional_int(item.get("pinned_pages")),
                 "dirty_orphan": item.get("dirty_orphan"),
             }
@@ -540,3 +652,174 @@ class RecoverStatsSampler:
             "tracked_paths": list(self._tracked_paths),
             "sample_interval_sec": self._sample_interval_sec,
         }
+
+
+def derive_runtime_completion_contract(
+    application_events_path: pathlib.Path,
+    mechanism_csv_path: pathlib.Path,
+) -> Dict[str, Any]:
+    contract: Dict[str, Any] = {
+        "foreground_completion_seconds": None,
+        "foreground_completion_event": "",
+        "foreground_completion_observed": 0,
+        "background_object_store_completion_seconds": None,
+        "background_object_store_completion_source": "",
+        "background_completion_checkpoint_reached": 0,
+        "backend_drain_completed": 0,
+        "backend_drain_completion_seconds": None,
+        "background_completion_after_foreground_seconds": None,
+        "backend_drain_after_foreground_seconds": None,
+        "completion_contract_status": "insufficient_evidence",
+    }
+
+    app_base_ts: Optional[int] = None
+    app_completion_ts: Optional[int] = None
+    app_completion_event = ""
+    try:
+        app_lines = application_events_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        app_lines = []
+    for raw_line in app_lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        ts_monotonic_ns = optional_int(event.get("ts_monotonic_ns"))
+        if ts_monotonic_ns is None:
+            continue
+        if app_base_ts is None:
+            app_base_ts = ts_monotonic_ns
+        app_completion_ts = ts_monotonic_ns
+        event_name = str(event.get("event") or "").strip().lower()
+        if event_name == "result":
+            app_completion_event = event_name
+            break
+        if not app_completion_event:
+            app_completion_event = event_name or "event"
+    if app_base_ts is not None and app_completion_ts is not None:
+        contract["foreground_completion_seconds"] = (
+            float(app_completion_ts - app_base_ts) / 1_000_000_000.0
+        )
+        contract["foreground_completion_event"] = app_completion_event or "last_event"
+        contract["foreground_completion_observed"] = 1
+
+    mechanism_rows: List[Dict[str, Any]] = []
+    try:
+        with mechanism_csv_path.open("r", encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                ts_monotonic_ns = optional_int(row.get("ts_monotonic_ns"))
+                ts_since_start_sec = optional_float(row.get("ts_since_start_sec"))
+                mechanism_rows.append(
+                    {
+                        "ts_monotonic_ns": ts_monotonic_ns,
+                        "ts_since_start_sec": ts_since_start_sec,
+                        "put_object_requests": optional_int(row.get("put_object_requests")),
+                        "complete_multipart_upload_requests": optional_int(row.get("complete_multipart_upload_requests")),
+                        "upload_part_requests": optional_int(row.get("upload_part_requests")),
+                        "mpu_queue_pending": optional_int(row.get("mpu_queue_pending")),
+                        "mpu_queue_inflight": optional_int(row.get("mpu_queue_inflight")),
+                        "remote_closeout_queue_observed": optional_int(row.get("remote_closeout_queue_observed")),
+                        "remote_closeout_queue_pending": optional_int(row.get("remote_closeout_queue_pending")),
+                        "remote_closeout_queue_inflight": optional_int(row.get("remote_closeout_queue_inflight")),
+                    }
+                )
+    except OSError:
+        mechanism_rows = []
+
+    if not mechanism_rows:
+        return contract
+
+    max_put = max((int(row["put_object_requests"] or 0) for row in mechanism_rows), default=0)
+    max_complete = max((int(row["complete_multipart_upload_requests"] or 0) for row in mechanism_rows), default=0)
+    completion_row: Optional[Dict[str, Any]] = None
+    completion_idx = -1
+    completion_source = ""
+    if max_complete > 0:
+        for idx, row in enumerate(mechanism_rows):
+            if int(row["complete_multipart_upload_requests"] or 0) >= max_complete:
+                completion_row = row
+                completion_idx = idx
+                completion_source = "complete_multipart_upload"
+                break
+    elif max_put > 0:
+        for idx, row in enumerate(mechanism_rows):
+            if int(row["put_object_requests"] or 0) >= max_put:
+                completion_row = row
+                completion_idx = idx
+                completion_source = "put_object"
+                break
+
+    completion_seconds: Optional[float] = None
+    completion_ts_monotonic_ns: Optional[int] = None
+    if completion_row is not None:
+        completion_ts_monotonic_ns = optional_int(completion_row.get("ts_monotonic_ns"))
+        if app_base_ts is not None and completion_ts_monotonic_ns is not None:
+            completion_seconds = float(completion_ts_monotonic_ns - app_base_ts) / 1_000_000_000.0
+        else:
+            completion_seconds = optional_float(completion_row.get("ts_since_start_sec"))
+        contract["background_completion_checkpoint_reached"] = 1
+        contract["background_object_store_completion_source"] = completion_source
+
+    contract["background_object_store_completion_seconds"] = completion_seconds
+
+    drain_row: Optional[Dict[str, Any]] = None
+    if completion_idx >= 0:
+        remote_queue_required = False
+        for row in mechanism_rows[completion_idx:]:
+            pending = row.get("mpu_queue_pending")
+            inflight = row.get("mpu_queue_inflight")
+            remote_pending = row.get("remote_closeout_queue_pending")
+            remote_inflight = row.get("remote_closeout_queue_inflight")
+            if pending is None or inflight is None:
+                continue
+            remote_observed = int(row.get("remote_closeout_queue_observed") or 0) == 1
+            if remote_observed:
+                remote_queue_required = True
+            elif remote_queue_required:
+                continue
+            remote_pending_value = int(remote_pending) if remote_observed and remote_pending is not None else 0
+            remote_inflight_value = int(remote_inflight) if remote_observed and remote_inflight is not None else 0
+            if (
+                int(pending) == 0
+                and int(inflight) == 0
+                and remote_pending_value == 0
+                and remote_inflight_value == 0
+            ):
+                drain_row = row
+                break
+    if drain_row is not None:
+        contract["backend_drain_completed"] = 1
+        drain_ts_monotonic_ns = optional_int(drain_row.get("ts_monotonic_ns"))
+        if app_base_ts is not None and drain_ts_monotonic_ns is not None:
+            contract["backend_drain_completion_seconds"] = (
+                float(drain_ts_monotonic_ns - app_base_ts) / 1_000_000_000.0
+            )
+        else:
+            contract["backend_drain_completion_seconds"] = optional_float(drain_row.get("ts_since_start_sec"))
+
+    if app_completion_ts is not None and completion_ts_monotonic_ns is not None:
+        contract["background_completion_after_foreground_seconds"] = (
+            float(completion_ts_monotonic_ns - app_completion_ts) / 1_000_000_000.0
+        )
+    if app_completion_ts is not None and drain_row is not None:
+        drain_ts = optional_int(drain_row.get("ts_monotonic_ns"))
+        if drain_ts is not None:
+            contract["backend_drain_after_foreground_seconds"] = (
+                float(drain_ts - app_completion_ts) / 1_000_000_000.0
+            )
+
+    if (
+        int(contract["foreground_completion_observed"] or 0) == 1
+        and int(contract["background_completion_checkpoint_reached"] or 0) == 1
+        and int(contract["backend_drain_completed"] or 0) == 1
+    ):
+        contract["completion_contract_status"] = "ok"
+    elif int(contract["background_completion_checkpoint_reached"] or 0) == 1:
+        contract["completion_contract_status"] = "checkpoint_only"
+    else:
+        contract["completion_contract_status"] = "insufficient_evidence"
+    return contract

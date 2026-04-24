@@ -53,11 +53,13 @@ PressureRescuePolicyDecision make_pressure_rescue_explicit_fail(
 }
 
 bool active_mpu_page_must_stay_resident(const ActiveMpuPageVisibility& inputs) {
-    return inputs.active_mpu_present && inputs.overlaps_uploaded_part;
+    (void)inputs;
+    return false;
 }
 
 bool active_mpu_page_runtime_evictable(const ActiveMpuPageVisibility& inputs) {
-    return !active_mpu_page_must_stay_resident(inputs);
+    (void)inputs;
+    return true;
 }
 
 bool active_mpu_page_overlaps_committed_parts(uint64_t file_offset,

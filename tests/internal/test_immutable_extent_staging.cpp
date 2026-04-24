@@ -25,9 +25,14 @@ std::filesystem::path make_unique_catalog_journal_path(const char* case_name) {
                    std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
 }
 
+std::filesystem::path payload_store_path_for_journal(const std::filesystem::path& journal_path) {
+    return std::filesystem::path(journal_path.string() + ".payload");
+}
+
 void cleanup_file(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
+    std::filesystem::remove(payload_store_path_for_journal(path), ec);
 }
 
 bool stage_literal(ImmutableExtentCatalog& catalog,
@@ -97,6 +102,53 @@ bool case_append_stages_multiple_non_overlapping_extents() {
            extents[1].record.logical_offset == 4 &&
            extents[1].record.logical_length == 4 &&
            view_bytes(extents[1]) == "BBBB";
+}
+
+bool case_append_only_staging_appends_one_journal_record_per_new_extent() {
+    const auto journal_path = make_unique_catalog_journal_path("append_journal_growth");
+    cleanup_file(journal_path);
+    ImmutableExtentCatalog catalog(journal_path);
+    std::error_code ec;
+
+    uint64_t extent_a = 0;
+    uint64_t extent_b = 0;
+    uint64_t extent_c = 0;
+    if (!stage_literal(catalog, 117, 0, "AAAA", &extent_a)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    const uintmax_t size_after_first = std::filesystem::file_size(journal_path, ec);
+    if (ec) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    if (!stage_literal(catalog, 117, 4, "BBBB", &extent_b)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    const uintmax_t size_after_second = std::filesystem::file_size(journal_path, ec);
+    if (ec) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    if (!stage_literal(catalog, 117, 8, "CCCC", &extent_c)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    const uintmax_t size_after_third = std::filesystem::file_size(journal_path, ec);
+    if (ec) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const auto extents = catalog.snapshot_staged_extents(117);
+    cleanup_file(journal_path);
+
+    return extent_a != 0 &&
+           extent_b != 0 &&
+           extent_c != 0 &&
+           extents.size() == 3 &&
+           (size_after_second - size_after_first) == (size_after_third - size_after_second);
 }
 
 bool case_overwrite_replaces_prior_extent_for_same_range() {
@@ -196,11 +248,74 @@ bool case_aborted_stage_keeps_extents_invisible() {
     return extents.empty() && !found_a && !found_b;
 }
 
+bool case_stage_writes_payload_to_local_durable_store() {
+    const auto journal_path = make_unique_catalog_journal_path("durable_payload");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+
+    uint64_t extent_id = 0;
+    if (!stage_literal(catalog, 21, 0, "DATA", &extent_id)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const std::filesystem::path payload_path = payload_store_path_for_journal(journal_path);
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(payload_path, ec);
+    if (ec) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    const uintmax_t payload_size = std::filesystem::file_size(payload_path, ec);
+    if (ec) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    tachyon::worker::ImmutableExtentView view{};
+    const bool found = catalog.try_get_extent(extent_id, &view);
+
+    cleanup_file(journal_path);
+    return found && exists && payload_size >= 4;
+}
+
+bool case_materialize_staged_range_uses_latest_frozen_overlay() {
+    const auto journal_path = make_unique_catalog_journal_path("materialize_range");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+
+    uint64_t old_extent = 0;
+    uint64_t new_extent = 0;
+    if (!stage_literal(catalog, 22, 0, "ABCDEF", &old_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    if (!stage_literal(catalog, 22, 2, "XY", &new_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::vector<char> materialized;
+    std::string error;
+    const bool ok = catalog.materialize_staged_range(22, 0, 6, &materialized, &error);
+    cleanup_file(journal_path);
+    return ok &&
+           error.empty() &&
+           std::string(materialized.begin(), materialized.end()) == "ABXYEF";
+}
+
 }
 
 int main() {
     if (!case_append_stages_multiple_non_overlapping_extents()) {
         std::cerr << "[FAIL] append staging should produce immutable non-overlapping extents." << std::endl;
+        return 1;
+    }
+    if (!case_append_only_staging_appends_one_journal_record_per_new_extent()) {
+        std::cerr << "[FAIL] append-only staging should not re-append unchanged prior extents."
+                  << std::endl;
         return 1;
     }
     if (!case_overwrite_replaces_prior_extent_for_same_range()) {
@@ -213,6 +328,16 @@ int main() {
     }
     if (!case_aborted_stage_keeps_extents_invisible()) {
         std::cerr << "[FAIL] aborted staging should keep extents invisible." << std::endl;
+        return 1;
+    }
+    if (!case_stage_writes_payload_to_local_durable_store()) {
+        std::cerr << "[FAIL] staging should persist immutable payload bytes into local durable storage."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_materialize_staged_range_uses_latest_frozen_overlay()) {
+        std::cerr << "[FAIL] materialized staged range should use latest frozen overlay bytes."
+                  << std::endl;
         return 1;
     }
 

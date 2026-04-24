@@ -54,7 +54,8 @@ uint64_t pressure_authority_now_ns() {
 BenchQ3MechanismSnapshot capture_bench_q3_mechanism_snapshot(SharedMemoryManager& shm,
                                                              const SuperBlock* sb,
                                                              FileMeta* meta,
-                                                             BackgroundFlushPool* mpu_part_pool) {
+                                                             BackgroundTaskPool* remote_mpu_upload_pool,
+                                                             BackgroundTaskPool* remote_closeout_pool) {
     BenchQ3MechanismSnapshot snapshot;
     snapshot.multipart_part_size_bytes = g_worker_runtime_tuning.s3_multipart_part_size_bytes.value;
     snapshot.upload_parallelism = static_cast<uint64_t>(g_worker_runtime_tuning.upload_parallelism.value);
@@ -70,12 +71,13 @@ BenchQ3MechanismSnapshot capture_bench_q3_mechanism_snapshot(SharedMemoryManager
             : 0;
 
     if (meta) {
-        snapshot.file_dirty_pages = count_file_dirty_pages(shm, sb, meta);
+        snapshot.file_pending_remote_commit_pages =
+            count_file_pending_remote_commit_pages(shm, sb, meta);
         snapshot.file_pinned_pages = count_file_pinned_pages(shm, sb, meta);
     }
 
-    if (mpu_part_pool) {
-        const BackgroundFlushPoolStats pool_stats = mpu_part_pool->stats();
+    if (remote_mpu_upload_pool) {
+        const BackgroundTaskPoolStats pool_stats = remote_mpu_upload_pool->stats();
         snapshot.mpu_queue_pending = pool_stats.pending;
         snapshot.mpu_queue_inflight = pool_stats.inflight;
         snapshot.mpu_queue_pending_peak = pool_stats.pending_peak;
@@ -86,6 +88,20 @@ BenchQ3MechanismSnapshot capture_bench_q3_mechanism_snapshot(SharedMemoryManager
         snapshot.mpu_queue_depth_ge_2_samples = pool_stats.depth_ge_2_samples;
         snapshot.mpu_queue_depth_ge_4_samples = pool_stats.depth_ge_4_samples;
         snapshot.mpu_queue_depth_peak = pool_stats.depth_peak;
+    }
+    if (remote_closeout_pool) {
+        const BackgroundTaskPoolStats pool_stats = remote_closeout_pool->stats();
+        snapshot.remote_closeout_queue_observed = true;
+        snapshot.remote_closeout_queue_pending = pool_stats.pending;
+        snapshot.remote_closeout_queue_inflight = pool_stats.inflight;
+        snapshot.remote_closeout_queue_pending_peak = pool_stats.pending_peak;
+        snapshot.remote_closeout_queue_inflight_peak = pool_stats.inflight_peak;
+        snapshot.remote_closeout_queue_depth_samples = pool_stats.depth_samples;
+        snapshot.remote_closeout_queue_depth_sum = pool_stats.depth_sum;
+        snapshot.remote_closeout_queue_depth_nonzero_samples = pool_stats.depth_nonzero_samples;
+        snapshot.remote_closeout_queue_depth_ge_2_samples = pool_stats.depth_ge_2_samples;
+        snapshot.remote_closeout_queue_depth_ge_4_samples = pool_stats.depth_ge_4_samples;
+        snapshot.remote_closeout_queue_depth_peak = pool_stats.depth_peak;
     }
 
     observe_bench_q3_backpressure(sb);
@@ -109,14 +125,14 @@ BenchQ3MechanismSnapshot capture_bench_q3_mechanism_snapshot(SharedMemoryManager
     snapshot.range_get_bytes = g_bench_q3_range_get_bytes.load(std::memory_order_acquire);
     snapshot.event_fsync_total = g_bench_q3_event_fsync_total.load(std::memory_order_acquire);
     snapshot.event_close_total = g_bench_q3_event_close_total.load(std::memory_order_acquire);
-    snapshot.emergency_flush_total = g_bench_q3_emergency_flush_total.load(std::memory_order_acquire);
+    snapshot.emergency_local_durable_stage_total = g_bench_q3_emergency_local_durable_stage_total.load(std::memory_order_acquire);
     snapshot.emergency_finalize_total = g_bench_q3_emergency_finalize_total.load(std::memory_order_acquire);
     snapshot.emergency_no_progress_total =
         g_bench_q3_emergency_no_progress_total.load(std::memory_order_acquire);
     snapshot.emergency_abort_total = g_bench_q3_emergency_abort_total.load(std::memory_order_acquire);
-    if (BackgroundFlushPool* read_miss_pool =
+    if (BackgroundTaskPool* read_miss_pool =
             g_bench_q3_read_miss_pool_observer.load(std::memory_order_acquire)) {
-        const BackgroundFlushPoolStats read_miss_stats = read_miss_pool->stats();
+        const BackgroundTaskPoolStats read_miss_stats = read_miss_pool->stats();
         snapshot.read_miss_pool_pending = read_miss_stats.pending;
         snapshot.read_miss_pool_inflight = read_miss_stats.inflight;
         snapshot.read_miss_pool_pending_peak = read_miss_stats.pending_peak;

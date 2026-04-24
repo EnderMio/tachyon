@@ -50,38 +50,9 @@ DEFAULT_F5_BACKEND_FLUCTUATION_DIR = REPO_ROOT / ".tachyon-validation/experiment
 DEFAULT_X8_JOINT_SWEEP_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_x8_joint_sweep_v1"
 X8_EXPECTED_WORKING_SET_MIB: Sequence[int] = (8, 16, 24, 32)
 X8_EXPECTED_FSYNC_INTERVAL_OPS: Sequence[int] = (0, 1, 8, 32)
-DEFAULT_T5_THESIS_RUNS: Dict[str, pathlib.Path] = {
-    "baseline": REPO_ROOT / "tests/benchmarks/runs/paper_t5_thesis_baseline_20260416",
-    "sync_persist": REPO_ROOT / "tests/benchmarks/runs/paper_t5_thesis_sync_persist_20260416",
-    "upload_done_ack": REPO_ROOT / "tests/benchmarks/runs/paper_t5_thesis_upload_done_ack_20260416",
-    "frontend_managed_off": REPO_ROOT / "tests/benchmarks/runs/paper_t5_thesis_frontend_managed_off_20260416",
-}
-DEFAULT_T5_REALWORLD_RUNS: Dict[str, pathlib.Path] = {
-    "baseline": REPO_ROOT / "tests/benchmarks/runs/paper_t5_realworld_baseline_20260416",
-    "sync_persist": REPO_ROOT / "tests/benchmarks/runs/paper_t5_realworld_sync_persist_20260416",
-    "upload_done_ack": REPO_ROOT / "tests/benchmarks/runs/paper_t5_realworld_upload_done_ack_20260416",
-    "frontend_managed_off": REPO_ROOT / "tests/benchmarks/runs/paper_t5_realworld_frontend_managed_off_20260416",
-}
-T5_LANE_METADATA: Dict[str, Dict[str, str]] = {
-    "sync_persist": {
-        "ablation_item": "去掉异步写回",
-        "benefit_breakdown": "收益主要来自异步写回把对象上传从应用关键路径移走；关闭后，写入后的同步等待与 close/barrier 等待重新回到前台。",
-        "lane_definition": "TACHYON_EXPERIMENT_WRITEBACK_MODE=sync_persist",
-        "validity_note": "真实 lane；同一产品代码路径下运行，不使用 shm_only/native_posix 代替。当前数值来自最小 workload，适合说明方向与收益来源，不直接替代主结果量级。",
-    },
-    "upload_done_ack": {
-        "ablation_item": "改变阶段确认策略",
-        "benefit_breakdown": "收益主要来自把确认点前移到上传完成，减少应用等待 manifest publish 的时间；代价是确认语义不再等同于严格 publish-ack。",
-        "lane_definition": "TACHYON_EXPERIMENT_CONFIRMATION_MODE=upload_done_ack",
-        "validity_note": "真实 lane；它改变的是 ack 时点，不代表更强语义，必须与 baseline 的 strict_publish_ack 区分解释。当前数值来自最小 workload，适合说明方向与收益来源，不直接替代主结果量级。",
-    },
-    "frontend_managed_off": {
-        "ablation_item": "去掉前端受管状态",
-        "benefit_breakdown": "收益主要来自前端受管页态、共享页池与后台数据面复用；关闭后，前端改为本地 stage 文件，再由 worker 整文件提交到对象存储。",
-        "lane_definition": "TACHYON_EXPERIMENT_FRONTEND_MANAGED=off + TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT=<run-specific stage root>",
-        "validity_note": "真实 lane；不使用 native_posix/shm_only 冒充。当前实现用本地 stage 文件替代前端共享页态，保留 worker/S3 后端链路，属于工程上最接近目标语义的最小实现。当前数值来自最小 workload，适合说明方向与收益来源，不直接替代主结果量级。",
-    },
-}
+DEFAULT_T5_THESIS_RUNS: Dict[str, pathlib.Path] = {}
+DEFAULT_T5_REALWORLD_RUNS: Dict[str, pathlib.Path] = {}
+T5_LANE_METADATA: Dict[str, Dict[str, str]] = {}
 
 T1_FIELDS = (
     "CPU 型号/核数",
@@ -131,6 +102,34 @@ T4_KE6_PRODUCT_SCENARIOS: Sequence[str] = (
     "object_missing",
 )
 T4_KE6_PRODUCT_SCENARIO_SET = frozenset(T4_KE6_PRODUCT_SCENARIOS)
+SPLIT_COMPLETION_METRICS: Dict[str, str] = {
+    "foreground_completion_seconds": "foreground_completion_seconds",
+    "background_object_store_completion_seconds": "background_object_store_completion_seconds",
+    "background_completion_after_foreground_seconds": "background_completion_after_foreground_seconds",
+    "backend_drain_completion_seconds": "backend_drain_completion_seconds",
+    "backend_drain_after_foreground_seconds": "backend_drain_after_foreground_seconds",
+}
+T3_MAIN_RESULT_FIELDS: Tuple[str, ...] = (
+    "workload",
+    "backend",
+    "elapsed_seconds_mean",
+    "throughput_mib_per_s_mean",
+    "write_avg_latency_us_mean",
+    "read_avg_latency_us_mean",
+    "write_p95_us_mean",
+    "write_p99_us_mean",
+    "read_p95_us_mean",
+    "read_p99_us_mean",
+    "sync_wait_seconds_mean",
+    "foreground_completion_seconds_mean",
+    "background_object_store_completion_seconds_mean",
+    "background_completion_after_foreground_seconds_mean",
+    "backend_drain_completion_seconds_mean",
+    "backend_drain_after_foreground_seconds_mean",
+    "completion_contract_ok_count",
+    "completion_contract_checkpoint_only_count",
+    "completion_contract_insufficient_evidence_count",
+)
 T4_KE6_EXPECTED_RESULTS: Dict[str, str] = {
     "kill_write": "recover_success_and_restart_ready",
     "kill_barrier": "recover_success_and_restart_ready",
@@ -424,6 +423,7 @@ def collect_t2_rows() -> List[Tuple[str, str, str, str, str, str, str, str, str,
 
 def aggregate_metric_groups(rows: Sequence[Dict[str, str]], group_keys: Sequence[str], metrics: Dict[str, str]) -> List[Dict[str, Any]]:
     grouped: Dict[Tuple[str, ...], Dict[str, List[float]]] = {}
+    status_counts: Dict[Tuple[str, ...], Dict[str, int]] = {}
     for row in rows:
         if row.get("status") not in ("ok", "SUCCESS", "PASS", None, ""):
             continue
@@ -437,10 +437,15 @@ def aggregate_metric_groups(rows: Sequence[Dict[str, str]], group_keys: Sequence
                 bucket[metric_name].append(float(value))
             except ValueError:
                 continue
+        contract_status = str(row.get("completion_contract_status") or "").strip()
+        if contract_status:
+            counts = status_counts.setdefault(key, defaultdict(int))
+            counts[contract_status] += 1
     result: List[Dict[str, Any]] = []
     for key, metric_lists in sorted(grouped.items()):
         item: Dict[str, Any] = {group_keys[idx]: key[idx] for idx in range(len(group_keys))}
         item["metrics"] = {name: stats_summary(values) for name, values in metric_lists.items() if values}
+        item["completion_contract_status_counts"] = dict(status_counts.get(key, {}))
         result.append(item)
     return result
 
@@ -515,6 +520,14 @@ def build_t3_long_rows(thesis_dir: pathlib.Path, realworld_dir: pathlib.Path, w4
                 format_num(m.get("read_p95_us", {}).get("mean")),
                 format_num(m.get("read_p99_us", {}).get("mean")),
                 format_num(m.get("sync_wait_seconds", {}).get("mean"), 6),
+                format_num(m.get("foreground_completion_seconds", {}).get("mean"), 6),
+                format_num(m.get("background_object_store_completion_seconds", {}).get("mean"), 6),
+                format_num(m.get("background_completion_after_foreground_seconds", {}).get("mean"), 6),
+                format_num(m.get("backend_drain_completion_seconds", {}).get("mean"), 6),
+                format_num(m.get("backend_drain_after_foreground_seconds", {}).get("mean"), 6),
+                str(int(group.get("completion_contract_status_counts", {}).get("ok", 0))),
+                str(int(group.get("completion_contract_status_counts", {}).get("checkpoint_only", 0))),
+                str(int(group.get("completion_contract_status_counts", {}).get("insufficient_evidence", 0))),
             )
         )
     return rows
@@ -541,6 +554,7 @@ def collect_t3_group_entries(thesis_dir: pathlib.Path,
                     "read_p95_us": "read_p95_us",
                     "read_p99_us": "read_p99_us",
                     "sync_wait_seconds": "sync_wait_seconds",
+                    **SPLIT_COMPLETION_METRICS,
                 },
             ),
         ),
@@ -560,6 +574,7 @@ def collect_t3_group_entries(thesis_dir: pathlib.Path,
                     "read_p95_us": "read_p95_latency_us",
                     "read_p99_us": "read_p99_latency_us",
                     "sync_wait_seconds": "sync_wait_seconds",
+                    **SPLIT_COMPLETION_METRICS,
                 },
             ),
         ),
@@ -579,6 +594,7 @@ def collect_t3_group_entries(thesis_dir: pathlib.Path,
                     "read_p95_us": "read_p95_us",
                     "read_p99_us": "read_p99_us",
                     "sync_wait_seconds": "sync_wait_seconds",
+                    **SPLIT_COMPLETION_METRICS,
                 },
             ),
         ),
@@ -666,6 +682,8 @@ def build_t5_suite_summary(run_dirs: Dict[str, pathlib.Path],
 
 
 def build_t5_rows() -> List[Tuple[str, ...]]:
+    if not DEFAULT_T5_THESIS_RUNS or not DEFAULT_T5_REALWORLD_RUNS:
+        return []
     if not t5_run_dirs_complete(DEFAULT_T5_THESIS_RUNS):
         return []
     if not t5_run_dirs_complete(DEFAULT_T5_REALWORLD_RUNS):
@@ -682,7 +700,7 @@ def build_t5_rows() -> List[Tuple[str, ...]]:
             if baseline_entry is None:
                 continue
             baseline_metrics = baseline_entry["metrics"]
-            for lane in ("frontend_managed_off", "sync_persist", "upload_done_ack"):
+            for lane in tuple(T5_LANE_METADATA.keys()):
                 variant_entry = lane_entries.get(lane)
                 if variant_entry is None:
                     continue
@@ -1774,7 +1792,9 @@ def choose_primary_tracked_path(pool_rows: Sequence[Dict[str, str]]) -> str:
         if row.get("sync_request_seq") not in ("", None):
             scores[tracked_path] += 8.0
         scores[tracked_path] += (optional_float(row.get("resident_pages")) or 0.0) / 16.0
-        scores[tracked_path] += (optional_float(row.get("file_dirty_pages")) or 0.0) / 16.0
+        scores[tracked_path] += (
+            optional_float(row.get("file_pending_remote_commit_pages")) or 0.0
+        ) / 16.0
     if not scores:
         return ""
     return max(scores.items(), key=lambda item: item[1])[0]
@@ -3957,11 +3977,13 @@ def collect_f5_backend_fluctuation_sample_rows(fluctuation_dir: pathlib.Path) ->
             queue_depth_samples = optional_float(row.get("mpu_queue_depth_samples"))
             barrier_seconds = optional_float(row.get("barrier_seconds"))
             throughput = optional_float(row.get("throughput_mib_per_s"))
-            file_dirty_pages = optional_float(row.get("file_dirty_pages"))
+            file_pending_remote_commit_pages = optional_float(
+                row.get("file_pending_remote_commit_pages")
+            )
             pool_total_pages = optional_float(row.get("pool_total_pages"))
             dirty_ratio = None
-            if file_dirty_pages is not None and pool_total_pages not in (None, 0.0):
-                dirty_ratio = file_dirty_pages / pool_total_pages
+            if file_pending_remote_commit_pages is not None and pool_total_pages not in (None, 0.0):
+                dirty_ratio = file_pending_remote_commit_pages / pool_total_pages
             queue_depth_mean = None
             if queue_depth_sum is not None and queue_depth_samples not in (None, 0.0):
                 queue_depth_mean = queue_depth_sum / queue_depth_samples
@@ -3977,7 +3999,7 @@ def collect_f5_backend_fluctuation_sample_rows(fluctuation_dir: pathlib.Path) ->
                     "queue_depth_mean": queue_depth_mean,
                     "sync_wait_seconds": barrier_seconds,
                     "throughput_mib_per_s": throughput,
-                    "dirty_pages": file_dirty_pages,
+                    "dirty_pages": file_pending_remote_commit_pages,
                     "pool_total_pages": pool_total_pages,
                     "dirty_ratio": dirty_ratio,
                     "point_label": f"{group['label']}-s{row.get('sample_index')}",
@@ -4679,7 +4701,7 @@ def main() -> int:
     t3_rows = build_t3_long_rows(thesis_dir, realworld_dir, w4_dir)
     write_csv(
         output_dir / "tables/T3_main_results.csv",
-        ("workload", "backend", "elapsed_seconds_mean", "throughput_mib_per_s_mean", "write_avg_latency_us_mean", "read_avg_latency_us_mean", "write_p95_us_mean", "write_p99_us_mean", "read_p95_us_mean", "read_p99_us_mean", "sync_wait_seconds_mean"),
+        T3_MAIN_RESULT_FIELDS,
         t3_rows,
     )
     write_csv(

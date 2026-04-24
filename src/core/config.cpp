@@ -45,42 +45,13 @@ static std::string normalize_persistence_mode(const std::string& raw_mode) {
     std::abort();
 }
 
-static ExperimentalFrontendManagedMode normalize_experimental_frontend_managed_mode(
-    const std::string& raw_mode) {
-    if (raw_mode.empty() || raw_mode == "on") {
-        return ExperimentalFrontendManagedMode::ON;
+static void reject_removed_experimental_env(const char* env_name) {
+    const char* value = std::getenv(env_name);
+    if (!value || value[0] == '\0') {
+        return;
     }
-    if (raw_mode == "off") {
-        return ExperimentalFrontendManagedMode::OFF;
-    }
-    std::cerr << "[Config] FATAL: Unsupported TACHYON_EXPERIMENT_FRONTEND_MANAGED='"
-              << raw_mode << "'. Expected 'on' or 'off'." << std::endl;
-    std::abort();
-}
-
-static ExperimentalWritebackMode normalize_experimental_writeback_mode(
-    const std::string& raw_mode) {
-    if (raw_mode.empty() || raw_mode == "async") {
-        return ExperimentalWritebackMode::ASYNC;
-    }
-    if (raw_mode == "sync_persist") {
-        return ExperimentalWritebackMode::SYNC_PERSIST;
-    }
-    std::cerr << "[Config] FATAL: Unsupported TACHYON_EXPERIMENT_WRITEBACK_MODE='"
-              << raw_mode << "'. Expected 'async' or 'sync_persist'." << std::endl;
-    std::abort();
-}
-
-static ExperimentalConfirmationMode normalize_experimental_confirmation_mode(
-    const std::string& raw_mode) {
-    if (raw_mode.empty() || raw_mode == "strict_publish_ack") {
-        return ExperimentalConfirmationMode::STRICT_PUBLISH_ACK;
-    }
-    if (raw_mode == "upload_done_ack") {
-        return ExperimentalConfirmationMode::UPLOAD_DONE_ACK;
-    }
-    std::cerr << "[Config] FATAL: Unsupported TACHYON_EXPERIMENT_CONFIRMATION_MODE='"
-              << raw_mode << "'. Expected 'strict_publish_ack' or 'upload_done_ack'."
+    std::cerr << "[Config] FATAL: Removed experimental env '" << env_name
+              << "' is no longer supported. Current mainline semantics are fixed."
               << std::endl;
     std::abort();
 }
@@ -175,34 +146,14 @@ TachyonConfig::TachyonConfig() {
         normalize_s3_endpoint(&s3_endpoint, &s3_force_http_scheme);
     }
     s3_use_virtual_addressing = get_env_bool("S3_VIRTUAL_HOST", false);
-
-    experiment.frontend_managed = normalize_experimental_frontend_managed_mode(
-        get_env_string("TACHYON_EXPERIMENT_FRONTEND_MANAGED", "on")
-    );
-    experiment.writeback_mode = normalize_experimental_writeback_mode(
-        get_env_string("TACHYON_EXPERIMENT_WRITEBACK_MODE", "async")
-    );
-    experiment.confirmation_mode = normalize_experimental_confirmation_mode(
-        get_env_string("TACHYON_EXPERIMENT_CONFIRMATION_MODE", "strict_publish_ack")
-    );
-    experiment.frontend_stage_root =
-        get_env_string("TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT", "");
+    reject_removed_experimental_env("TACHYON_EXPERIMENT_WRITEBACK_MODE");
+    reject_removed_experimental_env("TACHYON_EXPERIMENT_CONFIRMATION_MODE");
 
     // 打印配置以便调试 (仅在非 Release 模式下或通过环境变量控制)
     if (std::getenv("TACHYON_DEBUG")) {
         std::cout << "[Config] Pool: " << pool_size << ", Page: " << page_size
                   << ", Persistence: " << persistence_mode
                   << ", S3 Endpoint: " << s3_endpoint
-                  << ", Experiment frontend_managed="
-                  << (experiment.frontend_managed == ExperimentalFrontendManagedMode::OFF ? "off" : "on")
-                  << ", writeback_mode="
-                  << (experiment.writeback_mode == ExperimentalWritebackMode::SYNC_PERSIST
-                          ? "sync_persist"
-                          : "async")
-                  << ", confirmation_mode="
-                  << (experiment.confirmation_mode == ExperimentalConfirmationMode::UPLOAD_DONE_ACK
-                          ? "upload_done_ack"
-                          : "strict_publish_ack")
                   << std::endl;
     }
 }

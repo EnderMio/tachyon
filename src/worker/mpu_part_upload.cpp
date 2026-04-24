@@ -24,8 +24,10 @@
 #include "core/shm_manager.hpp"
 #include "worker/active_mpu_runtime.hpp"
 #include "worker/manifest_publication_runtime.hpp"
+#include "worker/manifest_range_materialization.hpp"
 #include "worker/pressure_authority.hpp"
 #include "worker/remote_base_fetch_guard.hpp"
+#include "worker/s3_read_miss.hpp"
 #include "worker/shared_memory_owner.hpp"
 #include "worker/upload_pipeline.hpp"
 #include "worker/worker_file_locking.hpp"
@@ -127,6 +129,8 @@ bool collect_pinned_pages_for_range(SharedMemoryManager& shm,
     return true;
 }
 
+}  // namespace
+
 bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
                                     const std::string& bucket_name,
                                     const Aws::String& key_name,
@@ -134,7 +138,7 @@ bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
                                     size_t range_len,
                                     char* dst,
                                     std::string* err_msg,
-                                    FinalizeFailureInfo* out_failure = nullptr) {
+                                    FinalizeFailureInfo* out_failure) {
     if (range_len == 0) {
         return true;
     }
@@ -203,6 +207,8 @@ bool fetch_object_range_into_buffer(Aws::S3::S3Client& s3_client,
     g_bench_q3_range_get_requests.fetch_add(1, std::memory_order_acq_rel);
     return true;
 }
+
+namespace {
 
 bool build_upload_part_segments(Aws::S3::S3Client& s3_client,
                                 SharedMemoryManager& shm,
@@ -434,14 +440,97 @@ bool materialize_upload_segments(const std::vector<ScatterGatherSegment>& segmen
     return true;
 }
 
+bool materialize_visible_manifest_range(Aws::S3::S3Client& s3_client,
+                                        const std::string& bucket_name,
+                                        const Aws::String& key_name,
+                                        uint32_t meta_offset,
+                                        uint64_t range_start,
+                                        uint64_t range_size,
+                                        std::shared_ptr<std::vector<char>>* out_payload,
+                                        std::string* err_msg,
+                                        FinalizeFailureInfo* out_failure = nullptr) {
+    if (!out_payload) {
+        if (err_msg) {
+            *err_msg = "visible manifest range output pointer is null";
+        }
+        return false;
+    }
+    out_payload->reset();
+    if (range_size == 0) {
+        *out_payload = std::make_shared<std::vector<char>>();
+        return true;
+    }
+    if (range_size > static_cast<uint64_t>(SIZE_MAX)) {
+        if (err_msg) {
+            *err_msg = "visible manifest range exceeds addressable memory";
+        }
+        return false;
+    }
+
+    ReadMissManifestPlan plan;
+    std::string plan_error;
+    if (!plan_read_miss_from_visible_manifest(
+            meta_offset,
+            range_start,
+            range_size,
+            &plan,
+            &plan_error)) {
+        if (err_msg) {
+            *err_msg = plan_error;
+        }
+        return false;
+    }
+
+    std::string local_error;
+    std::vector<char> materialized;
+    const tachyon::worker::PersistedBaseRangeReader persisted_base_reader =
+        [&](uint64_t logical_offset, size_t length, char* dst, std::string* error) {
+            return fetch_object_range_into_buffer(
+                s3_client,
+                bucket_name,
+                key_name,
+                logical_offset,
+                length,
+                dst,
+                error,
+                out_failure);
+        };
+    const bool ok = tachyon::worker::materialize_visible_manifest_segments(
+        plan.segments,
+        range_start,
+        range_size,
+        persisted_base_reader,
+        &materialized,
+        &local_error);
+
+    release_read_miss_manifest_pin(meta_offset, plan.reader_pin_token);
+    if (!ok) {
+        if (err_msg) {
+            *err_msg = local_error;
+        }
+        return false;
+    }
+    if (plan.planned_bytes != range_size) {
+        if (err_msg) {
+            *err_msg = "visible manifest range did not cover requested upload part";
+        }
+        return false;
+    }
+    *out_payload = std::make_shared<std::vector<char>>(std::move(materialized));
+    if (err_msg) {
+        err_msg->clear();
+    }
+    return true;
+}
+
 }  // namespace
 
 void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
                             SharedMemoryManager& shm,
                             const SuperBlock* sb,
                             const std::string& bucket_name,
-                            const PageFlushTask& task) {
-    if (task.kind != FlushTaskKind::MPU_UPLOAD_PART || !task.mpu_state) {
+                            const WorkerTask& task) {
+    if (task.kind != WorkerTaskKind::MPU_UPLOAD_PART || !task.mpu_state) {
         return;
     }
     auto state = task.mpu_state;
@@ -485,8 +574,6 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
         return;
     }
 
-    std::vector<PinnedPageSnapshot> pinned_pages;
-    std::vector<ScatterGatherSegment> segments;
     uint64_t remote_base_object_size = 0;
     bool remote_base_reprobe_required = false;
     {
@@ -531,9 +618,27 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
         }
         remote_base_object_size = remote_base_ready ? reprobed_remote_base_size : 0;
     }
-    std::string payload_err;
+
+    std::shared_ptr<std::vector<char>> upload_payload;
+    std::string staged_range_error;
+    FinalizeFailureInfo staged_failure_info;
+    if (!materialize_visible_manifest_range(s3_client,
+                                            bucket_name,
+                                            state->key,
+                                            task.meta_offset,
+                                            task.part_offset,
+                                            task.part_size,
+                                            &upload_payload,
+                                            &staged_range_error,
+                                            &staged_failure_info)) {
+        upload_payload.reset();
+    }
+
+    std::vector<PinnedPageSnapshot> pinned_pages;
+    std::vector<ScatterGatherSegment> segments;
+    std::string payload_err = staged_range_error;
     FinalizeFailureInfo payload_failure_info;
-    if (!build_upload_part_segments(
+    if (!upload_payload && !build_upload_part_segments(
             s3_client,
             shm,
             sb,
@@ -586,8 +691,8 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
         return;
     }
 
-    std::shared_ptr<std::vector<char>> staged_payload;
-    if (!materialize_upload_segments(segments, task.part_size, &staged_payload, &payload_err)) {
+    if (!upload_payload &&
+        !materialize_upload_segments(segments, task.part_size, &upload_payload, &payload_err)) {
         FinalizeFailureInfo failure_info;
         set_finalize_failure_info(
             &failure_info,
@@ -612,111 +717,13 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
     pinned_pages.clear();
     segments.clear();
 
-    auto* extent_catalog = g_immutable_extent_catalog.load(std::memory_order_acquire);
-    if (!extent_catalog) {
+    if (!upload_payload || upload_payload->size() != task.part_size) {
         FinalizeFailureInfo failure_info;
         set_finalize_failure_info(
             &failure_info,
             FinalizeFailureClass::GENERAL,
             false,
-            "immutable extent catalog is not initialized",
-            task.part_number,
-            task.part_offset,
-            task.part_size);
-        finish_mpu_part_task(state,
-                             task.part_number,
-                             false,
-                             Aws::String(),
-                             0,
-                             failure_info.detail,
-                             MPUPartFailureDisposition::STICKY_FATAL,
-                             &failure_info);
-        return;
-    }
-
-    uint64_t staged_extent_id = 0;
-    std::string stage_error;
-    if (!extent_catalog->stage_extent(task.meta_offset,
-                                      task.part_offset,
-                                      task.part_offset,
-                                      staged_payload->data(),
-                                      staged_payload->size(),
-                                      &staged_extent_id,
-                                      &stage_error)) {
-        FinalizeFailureInfo failure_info;
-        set_finalize_failure_info(
-            &failure_info,
-            FinalizeFailureClass::GENERAL,
-            false,
-            "failed to stage immutable MPU extent: " + stage_error,
-            task.part_number,
-            task.part_offset,
-            task.part_size);
-        finish_mpu_part_task(state,
-                             task.part_number,
-                             false,
-                             Aws::String(),
-                             0,
-                             failure_info.detail,
-                             MPUPartFailureDisposition::STICKY_FATAL,
-                             &failure_info);
-        return;
-    }
-
-    tachyon::worker::ImmutableExtentView staged_extent;
-    if (!extent_catalog->try_get_extent(staged_extent_id, &staged_extent) ||
-        !staged_extent.payload) {
-        FinalizeFailureInfo failure_info;
-        set_finalize_failure_info(
-            &failure_info,
-            FinalizeFailureClass::GENERAL,
-            false,
-            "failed to materialize staged immutable extent view",
-            task.part_number,
-            task.part_offset,
-            task.part_size);
-        finish_mpu_part_task(state,
-                             task.part_number,
-                             false,
-                             Aws::String(),
-                             0,
-                             failure_info.detail,
-                             MPUPartFailureDisposition::STICKY_FATAL,
-                             &failure_info);
-        return;
-    }
-
-    if (staged_extent.record.logical_length != task.part_size) {
-        FinalizeFailureInfo failure_info;
-        set_finalize_failure_info(
-            &failure_info,
-            FinalizeFailureClass::GENERAL,
-            false,
-            "staged immutable extent length mismatch",
-            task.part_number,
-            task.part_offset,
-            task.part_size);
-        finish_mpu_part_task(state,
-                             task.part_number,
-                             false,
-                             Aws::String(),
-                             0,
-                             failure_info.detail,
-                             MPUPartFailureDisposition::STICKY_FATAL,
-                             &failure_info);
-        return;
-    }
-
-    const size_t staged_extent_offset = static_cast<size_t>(staged_extent.payload_offset);
-    const size_t staged_extent_length = static_cast<size_t>(staged_extent.record.logical_length);
-    if (staged_extent_offset > staged_extent.payload->size() ||
-        staged_extent_length > staged_extent.payload->size() - staged_extent_offset) {
-        FinalizeFailureInfo failure_info;
-        set_finalize_failure_info(
-            &failure_info,
-            FinalizeFailureClass::GENERAL,
-            false,
-            "staged immutable extent payload bounds are invalid",
+            "materialized MPU payload length mismatch",
             task.part_number,
             task.part_offset,
             task.part_size);
@@ -741,12 +748,10 @@ void handle_mpu_upload_part(Aws::S3::S3Client& s3_client,
         request.SetKey(state->key);
         request.SetUploadId(state->upload_id);
         request.SetPartNumber(static_cast<int>(task.part_number));
-        request.SetContentLength(static_cast<long long>(staged_extent_length));
+        request.SetContentLength(static_cast<long long>(upload_payload->size()));
 
-        const char* staged_extent_data =
-            staged_extent.payload->data() + staged_extent_offset;
-        auto body = Aws::MakeShared<Aws::StringStream>("TachyonImmutableExtentBody");
-        body->write(staged_extent_data, static_cast<std::streamsize>(staged_extent_length));
+        auto body = Aws::MakeShared<Aws::StringStream>("TachyonMpuPartBody");
+        body->write(upload_payload->data(), static_cast<std::streamsize>(upload_payload->size()));
         body->seekg(0, std::ios::beg);
         request.SetBody(body);
 

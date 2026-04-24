@@ -77,7 +77,7 @@ STRACE_DERIVED_FIELD_NAMES = (
     "strace_syscalls_per_million_logical_ops",
 )
 WORKER_ARTIFACT_FIELD_NAMES = (
-    "flush_trigger_reason",
+    "background_trigger_reason",
     "object_putobject_calls",
     "object_multipart_create_calls",
     "object_upload_part_calls",
@@ -91,7 +91,7 @@ WORKER_ARTIFACT_FIELD_NAMES = (
     "pool_total_pages",
     "pool_used_pages",
     "pool_free_pages",
-    "file_dirty_pages",
+    "file_pending_remote_commit_pages",
     "file_pinned_pages",
     "mpu_queue_pending",
     "mpu_queue_inflight",
@@ -402,7 +402,7 @@ class ResultRow:
     app_network_rx_bytes: Optional[int] = None
     worker_network_request_calls: Optional[int] = None
     worker_network_upload_bytes: Optional[int] = None
-    flush_trigger_reason: Optional[str] = None
+    background_trigger_reason: Optional[str] = None
     object_putobject_calls: Optional[int] = None
     object_multipart_create_calls: Optional[int] = None
     object_upload_part_calls: Optional[int] = None
@@ -416,7 +416,7 @@ class ResultRow:
     pool_total_pages: Optional[int] = None
     pool_used_pages: Optional[int] = None
     pool_free_pages: Optional[int] = None
-    file_dirty_pages: Optional[int] = None
+    file_pending_remote_commit_pages: Optional[int] = None
     file_pinned_pages: Optional[int] = None
     mpu_queue_pending: Optional[int] = None
     mpu_queue_inflight: Optional[int] = None
@@ -1354,7 +1354,7 @@ def default_worker_artifact_metrics(backend: str) -> Dict[str, Optional[Any]]:
     if backend == "native_posix":
         return {field: None for field in WORKER_ARTIFACT_FIELD_NAMES}
     return {
-        "flush_trigger_reason": None,
+        "background_trigger_reason": None,
         "object_putobject_calls": 0,
         "object_multipart_create_calls": 0,
         "object_upload_part_calls": 0,
@@ -1368,7 +1368,7 @@ def default_worker_artifact_metrics(backend: str) -> Dict[str, Optional[Any]]:
         "pool_total_pages": 0,
         "pool_used_pages": 0,
         "pool_free_pages": 0,
-        "file_dirty_pages": 0,
+        "file_pending_remote_commit_pages": 0,
         "file_pinned_pages": 0,
         "mpu_queue_pending": 0,
         "mpu_queue_inflight": 0,
@@ -1739,15 +1739,22 @@ def parse_worker_artifact_metrics(
             reason = parsed.get("reason_tag")
             if reason and reason not in reasons:
                 reasons.append(reason)
-            metrics["object_putobject_calls"] = int(metrics["object_putobject_calls"] or 0) + int(parsed.get("put_object_requests", "0"))
-            metrics["object_multipart_create_calls"] = int(metrics["object_multipart_create_calls"] or 0) + int(parsed.get("create_multipart_upload_requests", "0"))
-            metrics["object_upload_part_calls"] = int(metrics["object_upload_part_calls"] or 0) + int(parsed.get("upload_part_requests", "0"))
-            metrics["object_complete_multipart_calls"] = int(metrics["object_complete_multipart_calls"] or 0) + int(parsed.get("complete_multipart_upload_requests", "0"))
-            metrics["object_abort_multipart_calls"] = int(metrics["object_abort_multipart_calls"] or 0) + int(parsed.get("abort_multipart_upload_requests", "0"))
-            metrics["logical_dirty_bytes"] = int(metrics["logical_dirty_bytes"] or 0) + int(parsed.get("logical_dirty_bytes", "0"))
-            metrics["upload_bytes"] = int(metrics["upload_bytes"] or 0) + int(parsed.get("upload_bytes", "0"))
-            metrics["worker_retry_events"] = int(metrics["worker_retry_events"] or 0) + int(parsed.get("retries_triggered", "0"))
-            metrics["worker_retry_max"] = max(int(metrics["worker_retry_max"] or 0), int(parsed.get("retry_max", "0")))
+            for metric_key, parsed_key in (
+                ("object_putobject_calls", "put_object_requests"),
+                ("object_multipart_create_calls", "create_multipart_upload_requests"),
+                ("object_upload_part_calls", "upload_part_requests"),
+                ("object_complete_multipart_calls", "complete_multipart_upload_requests"),
+                ("object_abort_multipart_calls", "abort_multipart_upload_requests"),
+                ("logical_dirty_bytes", "logical_dirty_bytes"),
+                ("upload_bytes", "upload_bytes"),
+                ("worker_retry_events", "retries_triggered"),
+            ):
+                parsed_value = optional_int(parsed.get(parsed_key))
+                if parsed_value is not None:
+                    metrics[metric_key] = int(metrics[metric_key] or 0) + parsed_value
+            retry_max = optional_int(parsed.get("retry_max"))
+            if retry_max is not None:
+                metrics["worker_retry_max"] = max(int(metrics["worker_retry_max"] or 0), retry_max)
             for field in (
                 "pool_total_pages",
                 "pool_used_pages",
@@ -1761,7 +1768,7 @@ def parse_worker_artifact_metrics(
                 if parsed_value is not None:
                     metrics[field] = parsed_value
             for field in (
-                "file_dirty_pages",
+                "file_pending_remote_commit_pages",
                 "file_pinned_pages",
                 "mpu_queue_pending_peak",
                 "mpu_queue_inflight_peak",
@@ -1790,7 +1797,7 @@ def parse_worker_artifact_metrics(
 
         logical_dirty_bytes = int(metrics["logical_dirty_bytes"] or 0)
         upload_bytes = int(metrics["upload_bytes"] or 0)
-        metrics["flush_trigger_reason"] = ",".join(reasons) if reasons else None
+        metrics["background_trigger_reason"] = ",".join(reasons) if reasons else None
         metrics["write_amplification"] = 0.0 if logical_dirty_bytes <= 0 else upload_bytes / logical_dirty_bytes
         return metrics
 
@@ -1811,8 +1818,8 @@ def parse_worker_artifact_metrics(
         reason_match = WORKER_UPLOAD_REASON_RE.search(line)
         if reason_match is not None:
             last_reason = reason_match.group("reason")
-        elif "[SPEAR][Evict] Emergency flush" in line:
-            last_reason = "EMERGENCY_FLUSH"
+        elif "[SPEAR][Evict] Emergency local-durable stage" in line:
+            last_reason = "EMERGENCY_LOCAL_DURABLE_STAGE"
 
         retry_match = WORKER_RETRY_OBS_RE.search(line)
         if retry_match is not None:
@@ -1869,7 +1876,7 @@ def parse_worker_artifact_metrics(
             continue
 
     if last_reason is not None:
-        metrics["flush_trigger_reason"] = last_reason
+        metrics["background_trigger_reason"] = last_reason
 
     if putobject_calls > 0:
         metrics["object_putobject_calls"] = putobject_calls
@@ -2122,7 +2129,7 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.app_network_rx_bytes is None else str(row.app_network_rx_bytes),
         "" if row.worker_network_request_calls is None else str(row.worker_network_request_calls),
         "" if row.worker_network_upload_bytes is None else str(row.worker_network_upload_bytes),
-        "" if row.flush_trigger_reason is None else row.flush_trigger_reason,
+        "" if row.background_trigger_reason is None else row.background_trigger_reason,
         "" if row.object_putobject_calls is None else str(row.object_putobject_calls),
         ""
         if row.object_multipart_create_calls is None
@@ -2142,7 +2149,7 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.pool_total_pages is None else str(row.pool_total_pages),
         "" if row.pool_used_pages is None else str(row.pool_used_pages),
         "" if row.pool_free_pages is None else str(row.pool_free_pages),
-        "" if row.file_dirty_pages is None else str(row.file_dirty_pages),
+        "" if row.file_pending_remote_commit_pages is None else str(row.file_pending_remote_commit_pages),
         "" if row.file_pinned_pages is None else str(row.file_pinned_pages),
         "" if row.mpu_queue_pending is None else str(row.mpu_queue_pending),
         "" if row.mpu_queue_inflight is None else str(row.mpu_queue_inflight),

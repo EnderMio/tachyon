@@ -373,7 +373,8 @@ bool can_merge_read_segments(const ManifestReadSegment& previous,
         return false;
     }
 
-    if (previous.source == ManifestReadSource::PERSISTED_BASE) {
+    if (previous.source == ManifestReadSource::PERSISTED_BASE ||
+        previous.source == ManifestReadSource::ZERO_FILL) {
         return true;
     }
 
@@ -636,13 +637,9 @@ bool resolve_read_segments_for_visible_manifest(const ManifestVisibleHead& visib
                 return false;
             }
         } else {
-            if (!visible_head.persisted_base_visible) {
-                assign_error(
-                    error,
-                    "manifest read encountered uncovered range without persisted base visibility");
-                return false;
-            }
-            segment.source = ManifestReadSource::PERSISTED_BASE;
+            segment.source = visible_head.persisted_base_visible
+                ? ManifestReadSource::PERSISTED_BASE
+                : ManifestReadSource::ZERO_FILL;
         }
 
         if (!append_or_merge_segment(segment, out_segments, error)) {
@@ -683,6 +680,8 @@ bool append_manifest_staged_extent(const std::filesystem::path& journal_path,
     payload.logical_length = record.logical_length;
     payload.storage_offset = record.storage_offset;
     payload.storage_length = record.storage_length;
+    payload.durable_payload_offset = record.durable_payload_offset;
+    payload.durable_payload_length = record.durable_payload_length;
 
     std::vector<uint8_t> encoded(sizeof(payload));
     std::memcpy(encoded.data(), &payload, sizeof(payload));
@@ -848,6 +847,8 @@ ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::pa
                 staged.logical_length = staged_payload.logical_length;
                 staged.storage_offset = staged_payload.storage_offset;
                 staged.storage_length = staged_payload.storage_length;
+                staged.durable_payload_offset = staged_payload.durable_payload_offset;
+                staged.durable_payload_length = staged_payload.durable_payload_length;
                 staged_extents[staged.extent_id] = staged;
                 out_state->staged_extents_by_id[staged.extent_id] = staged;
             } else if (record_header.type == ManifestJournalRecordType::PUBLISHED_GENERATION) {
@@ -922,7 +923,8 @@ ManifestPublicationState::ManifestPublicationState(std::filesystem::path journal
       budget_validator_(default_budget_validator),
       journal_appender_(append_manifest_published_generation) {}
 
-void ManifestPublicationState::seed_visible_head(const ManifestJournalRecoveryState& recovery_state) {
+bool ManifestPublicationState::seed_visible_head(const ManifestJournalRecoveryState& recovery_state,
+                                                 std::string* error) {
     ManifestRecoveredFileState recovered_file{};
     recovered_file.has_visible_generation = recovery_state.has_visible_generation;
     recovered_file.visible_generation = recovery_state.visible_generation;
@@ -931,11 +933,13 @@ void ManifestPublicationState::seed_visible_head(const ManifestJournalRecoverySt
     recovered_file.visible_extent_ids = recovery_state.visible_extent_ids;
     recovered_file.retired_extent_ids = recovery_state.retired_extent_ids;
     recovered_file.visible_extents = recovery_state.visible_extents;
-    seed_visible_head(recovered_file);
+    return seed_visible_head(recovered_file, error);
 }
 
-void ManifestPublicationState::seed_visible_head(const ManifestRecoveredFileState& recovery_state) {
+bool ManifestPublicationState::seed_visible_head(const ManifestRecoveredFileState& recovery_state,
+                                                 std::string* error) {
     visible_head_ = ManifestVisibleHead{};
+    visible_generations_.clear();
     visible_head_.has_visible_generation = recovery_state.has_visible_generation;
     visible_head_.generation = recovery_state.visible_generation;
     visible_head_.visible_file_size = recovery_state.visible_file_size;
@@ -950,7 +954,38 @@ void ManifestPublicationState::seed_visible_head(const ManifestRecoveredFileStat
         visible.extent.logical_length = extent.logical_length;
         visible.extent.storage_offset = extent.storage_offset;
         visible.extent.storage_length = extent.storage_length;
+        if (catalog_) {
+            tachyon::worker::ImmutableExtentView hydrated{};
+            std::string hydrate_error;
+            if (catalog_->hydrate_extent_view(
+                    ImmutableExtentRecord{
+                        .extent_id = extent.extent_id,
+                        .meta_offset = 0,
+                        .logical_offset = extent.logical_offset,
+                        .logical_length = extent.logical_length,
+                        .storage_offset = extent.storage_offset,
+                        .storage_length = extent.storage_length,
+                        .durable_payload_offset = extent.durable_payload_offset,
+                        .durable_payload_length = extent.durable_payload_length,
+                    },
+                    &hydrated,
+                    &hydrate_error)) {
+                visible.payload_offset = hydrated.payload_offset;
+                visible.payload = hydrated.payload;
+            } else {
+                assign_error(
+                    error,
+                    "manifest bootstrap hydrate failed for extent_id=" +
+                        std::to_string(extent.extent_id) + ": " + hydrate_error);
+                visible_head_ = ManifestVisibleHead{};
+                return false;
+            }
+        }
         visible_head_.visible_extents.push_back(std::move(visible));
+    }
+
+    if (visible_head_.has_visible_generation) {
+        visible_generations_[visible_head_.generation.generation] = visible_head_;
     }
 
     std::lock_guard<std::mutex> guard(reader_pin_mutex_);
@@ -966,6 +1001,7 @@ void ManifestPublicationState::seed_visible_head(const ManifestRecoveredFileStat
             sum_visible_extent_bytes(visible_head_.visible_extents),
         };
     }
+    return true;
 }
 
 void ManifestPublicationState::set_budget_validator(ManifestBudgetValidator validator) {
@@ -978,6 +1014,31 @@ void ManifestPublicationState::set_journal_appender(ManifestJournalAppender appe
 
 const ManifestVisibleHead& ManifestPublicationState::visible_head() const {
     return visible_head_;
+}
+
+bool ManifestPublicationState::copy_visible_generation(uint64_t generation,
+                                                       ManifestVisibleHead* out_visible_head,
+                                                       std::string* error) const {
+    if (!out_visible_head) {
+        assign_error(error, "manifest visible generation copy output is null");
+        return false;
+    }
+
+    const auto it = visible_generations_.find(generation);
+    if (it == visible_generations_.end()) {
+        assign_error(error, "manifest visible generation snapshot not found");
+        return false;
+    }
+
+    *out_visible_head = it->second;
+    if (error) {
+        error->clear();
+    }
+    return true;
+}
+
+size_t ManifestPublicationState::retained_visible_generation_count() const {
+    return visible_generations_.size();
 }
 
 uint64_t ManifestPublicationState::visible_head_extent_bytes() const {
@@ -1033,6 +1094,18 @@ ManifestReaderPinAccounting ManifestPublicationState::build_reader_pin_accountin
         std::min<uint64_t>(pinned_extent_total, std::numeric_limits<uint32_t>::max()));
     accounting.pinned_bytes = pinned_bytes_total;
     return accounting;
+}
+
+void ManifestPublicationState::prune_unpinned_visible_generations_locked(uint64_t current_generation) {
+    for (auto it = visible_generations_.begin(); it != visible_generations_.end();) {
+        const bool is_current_visible = it->first == current_generation;
+        const bool has_pin = reader_pins_by_generation_.find(it->first) != reader_pins_by_generation_.end();
+        if (!is_current_visible && !has_pin) {
+            it = visible_generations_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 bool ManifestPublicationState::pin_visible_generation(uint64_t* out_pin_token,
@@ -1097,6 +1170,9 @@ void ManifestPublicationState::unpin_visible_generation(uint64_t pin_token,
         if (!has_visible_head_generation &&
             reader_pins_by_generation_.find(generation) == reader_pins_by_generation_.end()) {
             generation_stats_.erase(generation);
+        }
+        if (visible_head_.has_visible_generation) {
+            prune_unpinned_visible_generations_locked(visible_head_.generation.generation);
         }
     }
 
@@ -1203,6 +1279,7 @@ bool ManifestPublicationState::publish(uint32_t meta_offset,
     visible_head_.persisted_base_visible = persisted_base_visible;
     visible_head_.visible_extents = std::move(next_visible_extents);
     visible_head_.retired_extent_ids = std::move(retired_extent_ids);
+    visible_generations_[generation.generation] = visible_head_;
 
     {
         std::lock_guard<std::mutex> guard(reader_pin_mutex_);
@@ -1222,6 +1299,7 @@ bool ManifestPublicationState::publish(uint32_t meta_offset,
                 ++it;
             }
         }
+        prune_unpinned_visible_generations_locked(generation.generation);
     }
 
     catalog_->discard_staged_extents(meta_offset);
