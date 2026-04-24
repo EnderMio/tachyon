@@ -1,0 +1,7 @@
+series,backend,write_p95_us,source_write_p95_us,transform_write_p95_us,source,measured_samples_us,source_samples_us,transform_samples_us,path_contract
+previous_f4,native_posix,216.669000,,,docs/review/paper_supplement_bundle/tables/T3_main_results.csv,,,,historical_previous_mixed_methodology_not_recomputed_with_source_init_excluded
+previous_f4,shm_only,168.229000,,,docs/review/paper_supplement_bundle/tables/T3_main_results.csv,,,,historical_previous_mixed_methodology_not_recomputed_with_source_init_excluded
+previous_f4,tachyon,172.687000,,,docs/review/paper_supplement_bundle/tables/T3_main_results.csv,,,,historical_previous_mixed_methodology_not_recomputed_with_source_init_excluded
+refactored_disk_source_512m,native_posix,36.535000,37.771667,36.535000,realworld-write-p95-512m-disk-source-20260424-2,36.305;36.990;36.310,37.451;38.381;37.483,36.305;36.990;36.310,source_initialization_excluded_var_tmp_ext4_no_tmp_rooted_paths
+refactored_disk_source_512m,shm_only,27.841667,37.714667,27.841667,realworld-write-p95-512m-disk-source-20260424-2,28.608;27.158;27.759,38.296;37.473;37.375,28.608;27.158;27.759,source_initialization_excluded_var_tmp_ext4_no_tmp_rooted_paths
+refactored_disk_source_512m,tachyon,37.464333,38.555667,37.464333,realworld-write-p95-512m-disk-source-20260424-2,39.576;35.523;37.294,38.675;38.018;38.974,39.576;35.523;37.294,source_initialization_excluded_var_tmp_ext4_no_tmp_rooted_paths

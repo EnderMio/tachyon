@@ -3,10 +3,12 @@
 #include <atomic>
 #include <cstdint>
 #include <thread>
+#include <vector>
 
 #include "core/config.hpp"
 #include "core/layout.hpp"
 #include "core/shm_manager.hpp"
+#include "worker/background_task_pool.hpp"
 
 extern thread_local uint32_t g_worker_allocator_lock_depth;
 
@@ -37,18 +39,39 @@ uint32_t page_desc_area_start(const SuperBlock* sb);
 bool is_valid_page_offset(const SuperBlock* sb, uint32_t page_offset);
 bool is_valid_meta_offset(const SuperBlock* sb, uint32_t meta_offset);
 FileMeta* meta_from_offset(SharedMemoryManager& shm, const SuperBlock* sb, uint32_t meta_offset);
-inline bool page_has_unflushed_writes(const Page* page) {
+inline bool page_has_pending_remote_commit_writes(const Page* page) {
     const uint32_t write_epoch = page->write_epoch.load(std::memory_order_acquire);
     const uint32_t committed_epoch = page->committed_epoch.load(std::memory_order_acquire);
     return write_epoch != committed_epoch;
 }
+inline bool page_has_non_local_durable_writes(const Page* page) {
+    const uint32_t write_epoch = page->write_epoch.load(std::memory_order_acquire);
+    const uint32_t local_durable_epoch =
+        page->local_durable_epoch.load(std::memory_order_acquire);
+    return write_epoch != local_durable_epoch;
+}
+inline bool page_has_remote_commit_debt(const Page* page) {
+    const uint32_t local_durable_epoch =
+        page->local_durable_epoch.load(std::memory_order_acquire);
+    const uint32_t committed_epoch = page->committed_epoch.load(std::memory_order_acquire);
+    return local_durable_epoch != committed_epoch;
+}
+void mark_pages_locally_durable(SharedMemoryManager& shm,
+                                const SuperBlock* sb,
+                                const std::vector<DirtyPageCommitInfo>& dirty_pages);
+void mark_pages_remote_committed_to_local_durable_epoch(
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    const std::vector<DirtyPageCommitInfo>& dirty_pages);
 bool resolve_meta_offset(SharedMemoryManager& shm,
                          const SuperBlock* sb,
                          FileMeta* meta,
                          uint32_t* out_meta_offset);
 uint32_t read_used_pages_with_allocator_lock(const SuperBlock* sb);
 uint32_t count_file_resident_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta);
-uint32_t count_file_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta);
+uint32_t count_file_pending_remote_commit_pages(SharedMemoryManager& shm,
+                                                const SuperBlock* sb,
+                                                FileMeta* meta);
 uint32_t count_file_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta);
 uint64_t worker_lock_owner_session_id(const SuperBlock* sb);
 bool file_contains_page(SharedMemoryManager& shm,

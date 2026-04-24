@@ -378,7 +378,7 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
                       uint32_t page_offset,
                       uint32_t meta_offset,
                       PageAllocator& allocator,
-                      BackgroundFlushPool* prefetch_pool,
+                      BackgroundTaskPool* prefetch_pool,
                       bool enable_spear_prefetch,
                       ReadMissSpearPrefetchFn maybe_issue_spear_prefetch_fn) {
     auto& config = TachyonConfig::Get();
@@ -481,6 +481,9 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
     if (manifest_plan.planned_bytes == 0) {
         page->data_len = 0;
         const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
+        page->local_durable_epoch.store(current_epoch, std::memory_order_release);
+        page->local_durable_dirty_start.store(0, std::memory_order_release);
+        page->local_durable_dirty_end.store(0, std::memory_order_release);
         page->committed_epoch.store(current_epoch, std::memory_order_release);
         page->state.store(PageState::READY, std::memory_order_release);
         emit_lt2_read_miss_trace(
@@ -538,6 +541,13 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
                 data_ptr + bytes_copied,
                 segment.payload->data() + segment.payload_offset,
                 static_cast<size_t>(segment.logical_length));
+            bytes_copied += segment.logical_length;
+            continue;
+        }
+
+        if (segment.source ==
+            tachyon::worker::manifest_journal::ManifestReadSource::ZERO_FILL) {
+            std::memset(data_ptr + bytes_copied, 0, static_cast<size_t>(segment.logical_length));
             bytes_copied += segment.logical_length;
             continue;
         }
@@ -640,6 +650,9 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
 
     page->data_len = static_cast<uint32_t>(bytes_copied);
     const uint32_t current_epoch = page->write_epoch.load(std::memory_order_acquire);
+    page->local_durable_epoch.store(current_epoch, std::memory_order_release);
+    page->local_durable_dirty_start.store(0, std::memory_order_release);
+    page->local_durable_dirty_end.store(0, std::memory_order_release);
     page->committed_epoch.store(current_epoch, std::memory_order_release);
     page->state.store(PageState::READY, std::memory_order_release);
     emit_lt2_read_miss_trace(

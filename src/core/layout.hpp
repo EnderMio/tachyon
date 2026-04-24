@@ -7,6 +7,7 @@
 #include "core/ring_buffer.hpp"
 
 constexpr uint32_t TACHYON_MAGIC = 0x54414348;
+constexpr uint32_t TACHYON_SHM_ABI_VERSION = 3;
 
 // 共享内存生命周期状态机
 enum class SharedMemoryState : uint32_t {
@@ -178,12 +179,30 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) FileMeta {
     std::atomic<uint64_t> sync_requested_generation;
     std::atomic<uint64_t> sync_acked_generation;
 
+    // 文件级显式远端欠账状态
+    // local_visible_generation: 最近一次已在本地 publish 并对读取可见的 generation
+    // remote_committed_generation: 最近一次已完成远端提交/清账的 generation
+    // remote_closeout_reserved_generation: 后台 REMOTE_CLOSEOUT 已领取但尚未清账的 generation
+    std::atomic<uint64_t> local_visible_generation;
+    std::atomic<uint64_t> remote_committed_generation;
+    std::atomic<uint64_t> remote_closeout_reserved_generation;
+
     // 文件级 CRC32 元数据 (E4)
+    // 注意：file_crc32_file_size 仅表达 CRC32 快照对应的逻辑文件大小，不再承载远端提交语义。
     // state: 0=UNKNOWN, 1=VALID
     std::atomic<uint32_t> file_crc32;
     std::atomic<uint64_t> file_crc32_file_size;
     std::atomic<uint32_t> file_crc32_state;
 };
+
+inline void reset_file_remote_debt_state(FileMeta* meta) {
+    if (!meta) {
+        return;
+    }
+    meta->local_visible_generation.store(0, std::memory_order_relaxed);
+    meta->remote_committed_generation.store(0, std::memory_order_relaxed);
+    meta->remote_closeout_reserved_generation.store(0, std::memory_order_relaxed);
+}
 
 // 1. 内存页描述符 (Page Descriptor)
 // 注意：现在这是一个定长的小结构体，大约几十字节
@@ -192,8 +211,13 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
     uint32_t data_offset;    // 【新增】指向实际数据区的偏移量
     
     uint32_t data_len;       // 有效数据长度
-    // 每次写入都递增；脏页判定: write_epoch != committed_epoch
+    // 每次写入都递增；前端可恢复前，写入还不属于远端提交债务。
     std::atomic<uint32_t> write_epoch;
+    // 已经成功落到本地可恢复存储的最新写入版本
+    std::atomic<uint32_t> local_durable_epoch;
+    // 页内尚未落入本地可恢复存储的字节范围 [start, end)；空范围表示回退到整页 epoch 判定。
+    std::atomic<uint32_t> local_durable_dirty_start;
+    std::atomic<uint32_t> local_durable_dirty_end;
     // 已经成功提交到 S3 的最新写入版本
     std::atomic<uint32_t> committed_epoch;
 
@@ -205,13 +229,15 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
 
     // 文件逻辑偏移量 (用于 S3 Range Get)
     uint64_t file_offset;
+
+    uint8_t _padding[48];
     
     // // 填充对齐 (保持 32 或 64 字节对齐)
     // uint8_t _padding[48]; 
 };
 
 // 编译期断言，防止意外修改导致布局破坏
-static_assert(sizeof(Page) == TACHYON_CACHE_LINE_SIZE, "Page descriptor size must be 64 bytes");
+static_assert(sizeof(Page) == TACHYON_CACHE_LINE_SIZE, "Page descriptor size must stay one cache line");
 static_assert(sizeof(std::atomic<PageState>) == 4, "Atomic PageState must be 4 bytes");
 
 // 2. 超级块 (SuperBlock)

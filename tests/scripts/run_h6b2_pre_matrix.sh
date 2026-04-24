@@ -52,8 +52,8 @@ RETRY_BACKOFF_BASE_MS="${H6B2PRE_RETRY_BACKOFF_BASE_MS:-10}"
 DEFAULT_PAGE_SIZE_BYTES="${TACHYON_PAGE_SIZE:-4194304}"
 DEFAULT_PART_SIZE_BYTES_RAW="${TACHYON_S3_MULTIPART_PART_SIZE_BYTES:-}"
 DEFAULT_UPLOAD_PARALLELISM_RAW="${TACHYON_UPLOAD_PARALLELISM:-}"
-DEFAULT_BACKGROUND_FLUSH_MIN_THREADS="${TACHYON_BACKGROUND_FLUSH_MIN_THREADS:-10}"
-DEFAULT_BACKGROUND_FLUSH_MAX_THREADS="${TACHYON_BACKGROUND_FLUSH_MAX_THREADS:-16}"
+DEFAULT_BACKGROUND_TASK_MIN_THREADS="${TACHYON_BACKGROUND_TASK_MIN_THREADS:-10}"
+DEFAULT_BACKGROUND_TASK_MAX_THREADS="${TACHYON_BACKGROUND_TASK_MAX_THREADS:-16}"
 S3_MULTIPART_MIN_PART_SIZE_BYTES=$((5 * 1024 * 1024))
 S3_MULTIPART_PREFERRED_PART_SIZE_BYTES=$((8 * 1024 * 1024))
 RUNTIME_KNOB_HELPER="tests/scripts/collect_h6b2_runtime_knobs.py"
@@ -185,8 +185,8 @@ fi
 if [[ -n "${DEFAULT_UPLOAD_PARALLELISM_RAW}" ]]; then
   require_positive_integer "TACHYON_UPLOAD_PARALLELISM" "${DEFAULT_UPLOAD_PARALLELISM_RAW}"
 fi
-require_positive_integer "TACHYON_BACKGROUND_FLUSH_MIN_THREADS" "${DEFAULT_BACKGROUND_FLUSH_MIN_THREADS}"
-require_positive_integer "TACHYON_BACKGROUND_FLUSH_MAX_THREADS" "${DEFAULT_BACKGROUND_FLUSH_MAX_THREADS}"
+require_positive_integer "TACHYON_BACKGROUND_TASK_MIN_THREADS" "${DEFAULT_BACKGROUND_TASK_MIN_THREADS}"
+require_positive_integer "TACHYON_BACKGROUND_TASK_MAX_THREADS" "${DEFAULT_BACKGROUND_TASK_MAX_THREADS}"
 require_positive_integer "H6B2PRE_BP_HIGH_PAGES" "${BP_HIGH_PAGES}"
 require_positive_integer "H6B2PRE_BP_LOW_PAGES" "${BP_LOW_PAGES}"
 require_positive_integer "H6B2PRE_BP_WAIT_TIMEOUT_MS" "${BP_WAIT_TIMEOUT_MS}"
@@ -197,8 +197,8 @@ if (( BP_HIGH_PAGES <= BP_LOW_PAGES )); then
   echo "[H6B2PRE] ERROR: H6B2PRE_BP_HIGH_PAGES must be greater than H6B2PRE_BP_LOW_PAGES." >&2
   exit 1
 fi
-if (( DEFAULT_BACKGROUND_FLUSH_MAX_THREADS < DEFAULT_BACKGROUND_FLUSH_MIN_THREADS )); then
-  echo "[H6B2PRE] ERROR: TACHYON_BACKGROUND_FLUSH_MAX_THREADS must be >= TACHYON_BACKGROUND_FLUSH_MIN_THREADS." >&2
+if (( DEFAULT_BACKGROUND_TASK_MAX_THREADS < DEFAULT_BACKGROUND_TASK_MIN_THREADS )); then
+  echo "[H6B2PRE] ERROR: TACHYON_BACKGROUND_TASK_MAX_THREADS must be >= TACHYON_BACKGROUND_TASK_MIN_THREADS." >&2
   exit 1
 fi
 
@@ -275,8 +275,8 @@ compute_default_upload_parallelism() {
   local min_threads="$2"
   local max_threads="$3"
   local derived
-  require_positive_integer "background_flush_min_threads" "${min_threads}"
-  require_positive_integer "background_flush_max_threads" "${max_threads}"
+  require_positive_integer "background_task_min_threads" "${min_threads}"
+  require_positive_integer "background_task_max_threads" "${max_threads}"
   if (( hardware_threads > 0 )); then
     derived=$(( hardware_threads / 2 ))
   else
@@ -304,7 +304,7 @@ baseline_upload_parallelism() {
   if [[ -n "${DEFAULT_UPLOAD_PARALLELISM_RAW}" ]]; then
     printf '%s\n' "${DEFAULT_UPLOAD_PARALLELISM_RAW}"
   else
-    compute_default_upload_parallelism "${HOST_HARDWARE_THREADS}" "${DEFAULT_BACKGROUND_FLUSH_MIN_THREADS}" "${DEFAULT_BACKGROUND_FLUSH_MAX_THREADS}"
+    compute_default_upload_parallelism "${HOST_HARDWARE_THREADS}" "${DEFAULT_BACKGROUND_TASK_MIN_THREADS}" "${DEFAULT_BACKGROUND_TASK_MAX_THREADS}"
   fi
 }
 

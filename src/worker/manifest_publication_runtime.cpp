@@ -2,12 +2,91 @@
 
 #include <iostream>
 #include <limits>
+#include <ostream>
 
 #include "core/file_crc32.hpp"
 #include "core/layout.hpp"
 
 std::atomic<tachyon::worker::ImmutableExtentCatalog*> g_immutable_extent_catalog{nullptr};
 std::atomic<ManifestPublicationRegistry*> g_manifest_publication_registry{nullptr};
+
+namespace {
+
+void reset_file_remote_completion_state_to_visible_gap(FileMeta* meta) {
+    if (!meta) {
+        return;
+    }
+    meta->remote_committed_generation.store(0, std::memory_order_release);
+    meta->remote_closeout_reserved_generation.store(0, std::memory_order_release);
+}
+
+void publish_visible_generation_sync_ack(FileMeta* meta, uint64_t visible_generation) {
+    if (!meta || visible_generation == 0) {
+        return;
+    }
+    meta->sync_requested_generation.store(visible_generation, std::memory_order_release);
+    meta->sync_acked_generation.store(visible_generation, std::memory_order_release);
+}
+
+}  // namespace
+
+void hydrate_file_local_visible_state_from_recovered_manifest(
+    FileMeta* meta,
+    const tachyon::worker::manifest_journal::ManifestRecoveredFileState& recovered_state) {
+    if (!meta) {
+        return;
+    }
+
+    const uint64_t visible_generation =
+        recovered_state.has_visible_generation ? recovered_state.visible_generation.generation : 0;
+    meta->local_visible_generation.store(visible_generation, std::memory_order_release);
+}
+
+void hydrate_file_local_visible_state_from_visible_head(
+    FileMeta* meta,
+    const tachyon::worker::manifest_journal::ManifestVisibleHead& visible_head) {
+    if (!meta) {
+        return;
+    }
+
+    const uint64_t visible_generation =
+        visible_head.has_visible_generation ? visible_head.generation.generation : 0;
+    meta->local_visible_generation.store(visible_generation, std::memory_order_release);
+}
+
+void hydrate_file_remote_completion_state_from_recovered_manifest(
+    FileMeta* meta,
+    const tachyon::worker::manifest_journal::ManifestRecoveredFileState& recovered_state) {
+    hydrate_file_local_visible_state_from_recovered_manifest(meta, recovered_state);
+    reset_file_remote_completion_state_to_visible_gap(meta);
+}
+
+ForegroundVisibleGenerationCheckpoint capture_foreground_visible_generation_checkpoint(FileMeta* meta) {
+    if (!meta) {
+        return {};
+    }
+
+    return ForegroundVisibleGenerationCheckpoint{
+        meta->local_visible_generation.load(std::memory_order_acquire),
+    };
+}
+
+bool has_remote_object_store_completion_reached_generation(FileMeta* meta, uint64_t generation) {
+    if (generation == 0) {
+        return true;
+    }
+    if (!meta) {
+        return false;
+    }
+
+    return meta->remote_committed_generation.load(std::memory_order_acquire) >= generation;
+}
+
+bool has_remote_object_store_completion_reached_checkpoint(
+    FileMeta* meta,
+    ForegroundVisibleGenerationCheckpoint checkpoint) {
+    return has_remote_object_store_completion_reached_generation(meta, checkpoint.generation);
+}
 
 tachyon::worker::manifest_journal::ManifestPublicationState* ensure_manifest_publication_state_locked(
     ManifestPublicationRegistry* publication_registry,
@@ -26,16 +105,23 @@ tachyon::worker::manifest_journal::ManifestPublicationState* ensure_manifest_pub
         const auto recovery_it =
             publication_registry->bootstrap_recovery_states_by_meta_offset.find(meta_offset);
         if (recovery_it != publication_registry->bootstrap_recovery_states_by_meta_offset.end()) {
-            publication_state->seed_visible_head(recovery_it->second);
+            std::string seed_error;
+            if (!publication_state->seed_visible_head(recovery_it->second, &seed_error)) {
+                std::cerr << "[Worker] Manifest bootstrap hydrate failed for meta_offset="
+                          << meta_offset << ": " << seed_error << std::endl;
+                publication_registry->states_by_meta_offset.erase(it);
+                return nullptr;
+            }
         }
     }
     return publication_state;
 }
 
-bool maybe_publish_manifest_generation(uint32_t meta_offset,
-                                       FileMeta* meta,
-                                       const char* reason_tag,
-                                       std::string* error) {
+bool maybe_publish_manifest_generation_for_file_size(uint32_t meta_offset,
+                                                     FileMeta* meta,
+                                                     uint64_t visible_file_size,
+                                                     const char* reason_tag,
+                                                     std::string* error) {
     auto* publication_registry = g_manifest_publication_registry.load(std::memory_order_acquire);
     auto* extent_catalog = g_immutable_extent_catalog.load(std::memory_order_acquire);
     if (!publication_registry) {
@@ -57,94 +143,243 @@ bool maybe_publish_manifest_generation(uint32_t meta_offset,
         return false;
     }
 
-    tachyon::worker::manifest_journal::ManifestPublicationState* publication_state = nullptr;
+    const auto staged_extents = extent_catalog->snapshot_staged_extents(meta_offset);
+    tachyon::worker::manifest_journal::ManifestVisibleHead published_visible_head;
     {
         std::lock_guard<std::mutex> guard(publication_registry->mutex);
-        publication_state = ensure_manifest_publication_state_locked(publication_registry, meta_offset);
-    }
-    if (!publication_state) {
-        if (error) {
-            *error = "manifest publication state unavailable";
-        }
-        return false;
-    }
-
-    const auto staged_extents = extent_catalog->snapshot_staged_extents(meta_offset);
-    const auto& visible_head = publication_state->visible_head();
-    const bool needs_initial_base_visibility_publish =
-        !visible_head.has_visible_generation &&
-        staged_extents.empty() &&
-        meta->file_size > 0;
-    const bool needs_publish =
-        needs_initial_base_visibility_publish ||
-        !staged_extents.empty() ||
-        (visible_head.has_visible_generation && visible_head.visible_file_size != meta->file_size);
-    if (!needs_publish) {
-        return true;
-    }
-
-    if (staged_extents.size() > UINT32_MAX ||
-        visible_head.visible_extents.size() > UINT32_MAX) {
-        if (error) {
-            *error = "manifest publish extent count overflow";
-        }
-        return false;
-    }
-
-    uint64_t staged_bytes = 0;
-    for (const auto& staged : staged_extents) {
-        if (staged_bytes > UINT64_MAX - staged.record.logical_length) {
+        auto* publication_state =
+            ensure_manifest_publication_state_locked(publication_registry, meta_offset);
+        if (!publication_state) {
             if (error) {
-                *error = "manifest publish staged byte count overflow";
+                *error = "manifest publication state unavailable";
             }
             return false;
         }
-        staged_bytes += staged.record.logical_length;
-    }
 
-    const uint64_t parent_generation =
-        visible_head.has_visible_generation ? visible_head.generation.generation : 0;
-    if (parent_generation == std::numeric_limits<uint64_t>::max()) {
-        if (error) {
-            *error = "manifest generation overflow";
+        const auto visible_head = publication_state->visible_head();
+        hydrate_file_local_visible_state_from_visible_head(meta, visible_head);
+        const bool needs_initial_base_visibility_publish =
+            !visible_head.has_visible_generation &&
+            staged_extents.empty() &&
+            visible_file_size > 0;
+        const bool needs_publish =
+            needs_initial_base_visibility_publish ||
+            !staged_extents.empty() ||
+            (visible_head.has_visible_generation &&
+             visible_head.visible_file_size != visible_file_size);
+        if (!needs_publish) {
+            hydrate_file_local_visible_state_from_visible_head(meta, visible_head);
+            return true;
         }
-        return false;
+
+        if (staged_extents.size() > UINT32_MAX ||
+            visible_head.visible_extents.size() > UINT32_MAX) {
+            if (error) {
+                *error = "manifest publish extent count overflow";
+            }
+            return false;
+        }
+
+        uint64_t staged_bytes = 0;
+        for (const auto& staged : staged_extents) {
+            if (staged_bytes > UINT64_MAX - staged.record.logical_length) {
+                if (error) {
+                    *error = "manifest publish staged byte count overflow";
+                }
+                return false;
+            }
+            staged_bytes += staged.record.logical_length;
+        }
+
+        const uint64_t parent_generation =
+            visible_head.has_visible_generation ? visible_head.generation.generation : 0;
+        if (parent_generation == std::numeric_limits<uint64_t>::max()) {
+            if (error) {
+                *error = "manifest generation overflow";
+            }
+            return false;
+        }
+
+        ManifestGenerationId generation{};
+        generation.parent_generation = parent_generation;
+        generation.generation = parent_generation + 1;
+
+        ManifestStageBudgetReservation reservation{};
+        reservation.reserved_bytes = staged_bytes;
+        reservation.validated_bytes = staged_bytes;
+        reservation.reserved_extent_count = static_cast<uint32_t>(staged_extents.size());
+        reservation.staged_extent_count = static_cast<uint32_t>(staged_extents.size());
+        reservation.retired_extent_count = static_cast<uint32_t>(visible_head.visible_extents.size());
+        reservation.reclaimable_extent_count = reservation.retired_extent_count;
+
+        if (!publication_state->publish(meta_offset, generation, visible_file_size, reservation, error)) {
+            return false;
+        }
+
+        published_visible_head = publication_state->visible_head();
     }
 
-    ManifestGenerationId generation{};
-    generation.parent_generation = parent_generation;
-    generation.generation = parent_generation + 1;
-
-    ManifestStageBudgetReservation reservation{};
-    reservation.reserved_bytes = staged_bytes;
-    reservation.validated_bytes = staged_bytes;
-    reservation.reserved_extent_count = static_cast<uint32_t>(staged_extents.size());
-    reservation.staged_extent_count = static_cast<uint32_t>(staged_extents.size());
-    reservation.retired_extent_count = static_cast<uint32_t>(visible_head.visible_extents.size());
-    reservation.reclaimable_extent_count = reservation.retired_extent_count;
-
-    if (!publication_state->publish(meta_offset, generation, meta->file_size, reservation, error)) {
-        return false;
-    }
-
-    const auto& committed_head = publication_state->visible_head();
-    meta->sync_requested_generation.store(
-        committed_head.generation.generation,
-        std::memory_order_release);
-    meta->sync_acked_generation.store(
-        committed_head.generation.generation,
-        std::memory_order_release);
-    meta->file_crc32_file_size.store(committed_head.visible_file_size, std::memory_order_release);
+    hydrate_file_local_visible_state_from_visible_head(meta, published_visible_head);
+    publish_visible_generation_sync_ack(meta, published_visible_head.generation.generation);
     std::cout << "[Worker] Manifest publish committed"
               << " reason=" << (reason_tag ? reason_tag : "UNKNOWN")
               << " file=" << meta->filename
               << " meta_offset=" << meta_offset
-              << " generation=" << committed_head.generation.generation
-              << " parent_generation=" << committed_head.generation.parent_generation
-              << " visible_file_size=" << committed_head.visible_file_size
-              << " visible_extent_count=" << committed_head.visible_extents.size()
+              << " generation=" << published_visible_head.generation.generation
+              << " parent_generation=" << published_visible_head.generation.parent_generation
+              << " visible_file_size=" << published_visible_head.visible_file_size
+              << " visible_extent_count=" << published_visible_head.visible_extents.size()
+              << " remote_committed_generation="
+              << meta->remote_committed_generation.load(std::memory_order_acquire)
+              << " remote_closeout_reserved_generation="
+              << meta->remote_closeout_reserved_generation.load(std::memory_order_acquire)
               << " staged_extent_count=" << staged_extents.size()
-              << " retired_extent_count=" << committed_head.retired_extent_ids.size()
+              << " retired_extent_count=" << published_visible_head.retired_extent_ids.size()
               << std::endl;
+    return true;
+}
+
+bool maybe_publish_manifest_generation(uint32_t meta_offset,
+                                       FileMeta* meta,
+                                       const char* reason_tag,
+                                       std::string* error) {
+    if (!meta) {
+        if (error) {
+            *error = "file metadata unavailable for manifest publish";
+        }
+        return false;
+    }
+    return maybe_publish_manifest_generation_for_file_size(
+        meta_offset,
+        meta,
+        meta->file_size,
+        reason_tag,
+        error);
+}
+
+bool claim_remote_closeout_generation(uint32_t meta_offset,
+                                      FileMeta* meta,
+                                      RemoteCloseoutClaim* out_claim,
+                                      std::string* error) {
+    if (out_claim) {
+        *out_claim = RemoteCloseoutClaim{};
+    }
+    if (!meta) {
+        if (error) {
+            *error = "file metadata unavailable for remote closeout claim";
+        }
+        return false;
+    }
+
+    const uint64_t local_visible_generation =
+        meta->local_visible_generation.load(std::memory_order_acquire);
+    const uint64_t remote_committed_generation =
+        meta->remote_committed_generation.load(std::memory_order_acquire);
+    const uint64_t reserved_generation =
+        meta->remote_closeout_reserved_generation.load(std::memory_order_acquire);
+    if (local_visible_generation == 0 || local_visible_generation <= remote_committed_generation) {
+        if (error) {
+            error->clear();
+        }
+        return false;
+    }
+    if (reserved_generation != 0) {
+        if (error) {
+            error->clear();
+        }
+        return false;
+    }
+
+    auto* publication_registry = g_manifest_publication_registry.load(std::memory_order_acquire);
+    if (!publication_registry) {
+        if (error) {
+            *error = "manifest publication registry unavailable for visible-generation closeout claim";
+        }
+        return false;
+    }
+
+    std::lock_guard<std::mutex> guard(publication_registry->mutex);
+    auto* publication_state = ensure_manifest_publication_state_locked(publication_registry, meta_offset);
+    if (!publication_state) {
+        if (error) {
+            *error = "manifest publication state unavailable for visible-generation closeout claim";
+        }
+        return false;
+    }
+
+    const uint64_t refreshed_local_visible =
+        meta->local_visible_generation.load(std::memory_order_acquire);
+    const uint64_t refreshed_remote_committed =
+        meta->remote_committed_generation.load(std::memory_order_acquire);
+    const uint64_t refreshed_reserved =
+        meta->remote_closeout_reserved_generation.load(std::memory_order_acquire);
+    if (refreshed_local_visible == 0 ||
+        refreshed_local_visible <= refreshed_remote_committed ||
+        refreshed_reserved != 0) {
+        if (error) {
+            error->clear();
+        }
+        return false;
+    }
+
+    RemoteCloseoutClaim claim{};
+    claim.meta_offset = meta_offset;
+    claim.generation = refreshed_local_visible;
+    if (!publication_state->copy_visible_generation(claim.generation, &claim.visible_head, error)) {
+        return false;
+    }
+
+    meta->remote_closeout_reserved_generation.store(claim.generation, std::memory_order_release);
+    if (out_claim) {
+        *out_claim = std::move(claim);
+    }
+    if (error) {
+        error->clear();
+    }
+    return true;
+}
+
+bool cancel_remote_closeout_generation_claim(FileMeta* meta,
+                                             uint64_t claimed_generation) {
+    if (!meta || claimed_generation == 0) {
+        return false;
+    }
+
+    const uint64_t reserved_generation =
+        meta->remote_closeout_reserved_generation.load(std::memory_order_acquire);
+    if (reserved_generation == 0) {
+        return true;
+    }
+    if (reserved_generation != claimed_generation) {
+        return false;
+    }
+
+    meta->remote_closeout_reserved_generation.store(0, std::memory_order_release);
+    return true;
+}
+
+bool complete_remote_closeout_generation(FileMeta* meta,
+                                         uint64_t claimed_generation,
+                                         bool success) {
+    if (!meta || claimed_generation == 0) {
+        return false;
+    }
+
+    const uint64_t reserved_generation =
+        meta->remote_closeout_reserved_generation.load(std::memory_order_acquire);
+    const uint64_t committed_generation =
+        meta->remote_committed_generation.load(std::memory_order_acquire);
+
+    if (reserved_generation == 0) {
+        return success ? claimed_generation <= committed_generation : false;
+    }
+    if (reserved_generation != claimed_generation) {
+        return false;
+    }
+
+    if (success && claimed_generation > committed_generation) {
+        meta->remote_committed_generation.store(claimed_generation, std::memory_order_release);
+    }
+    meta->remote_closeout_reserved_generation.store(0, std::memory_order_release);
     return true;
 }

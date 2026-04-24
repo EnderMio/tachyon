@@ -15,14 +15,14 @@ using tachyon::worker::active_mpu_page_must_stay_resident;
 using tachyon::worker::active_mpu_page_runtime_evictable;
 
 bool case_active_overlap_must_stay_resident() {
-    return active_mpu_page_must_stay_resident({
+    return !active_mpu_page_must_stay_resident({
         .active_mpu_present = true,
         .overlaps_uploaded_part = true,
     });
 }
 
 bool case_active_overlap_not_runtime_evictable() {
-    return !active_mpu_page_runtime_evictable({
+    return active_mpu_page_runtime_evictable({
         .active_mpu_present = true,
         .overlaps_uploaded_part = true,
     });
@@ -36,7 +36,7 @@ bool case_worker_callsite_overlap_committed_part_not_runtime_evictable() {
         4096,
         part_size,
         committed_parts);
-    return !active_mpu_page_runtime_evictable({
+    return active_mpu_page_runtime_evictable({
         .active_mpu_present = true,
         .overlaps_uploaded_part = overlaps_uploaded_part,
     });

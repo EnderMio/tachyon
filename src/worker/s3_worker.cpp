@@ -61,10 +61,11 @@
 #include "core/s3_multipart_limits.hpp"
 #include "worker/active_mpu_policy.hpp"
 #include "worker/active_mpu_runtime.hpp"
-#include "worker/background_flush_pool.hpp"
+#include "worker/background_task_pool.hpp"
 #include "worker/cache_pressure_policy.hpp"
 #include "worker/closeout_dispatch.hpp"
 #include "worker/immutable_extent_catalog.hpp"
+#include "worker/local_durable_stage.hpp"
 #include "worker/manifest_publication_runtime.hpp"
 #include "worker/manifest_journal.hpp"
 #include "worker/page_cache_state.hpp"
@@ -72,6 +73,7 @@
 #include "worker/pressure_authority.hpp"
 #include "worker/pressure_rescue.hpp"
 #include "worker/mpu_part_upload.hpp"
+#include "worker/remote_closeout.hpp"
 #include "worker/remote_base_fetch_guard.hpp"
 #include "worker/s3_read_miss.hpp"
 #include "worker/shared_memory_owner.hpp"
@@ -95,7 +97,7 @@ std::atomic<uint64_t> g_bench_q3_range_get_requests{0};
 std::atomic<uint64_t> g_bench_q3_range_get_bytes{0};
 std::atomic<uint64_t> g_bench_q3_event_fsync_total{0};
 std::atomic<uint64_t> g_bench_q3_event_close_total{0};
-std::atomic<uint64_t> g_bench_q3_emergency_flush_total{0};
+std::atomic<uint64_t> g_bench_q3_emergency_local_durable_stage_total{0};
 std::atomic<uint64_t> g_bench_q3_emergency_finalize_total{0};
 std::atomic<uint64_t> g_bench_q3_emergency_no_progress_total{0};
 std::atomic<uint64_t> g_bench_q3_emergency_abort_total{0};
@@ -104,7 +106,7 @@ std::atomic<uint64_t> g_bench_q3_dispatcher_fsync_total_ms_max{0};
 std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_wait_pending_ms_max{0};
 std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_total_ms_max{0};
 std::atomic<uint64_t> g_bench_q3_dispatcher_eviction_pressure_ms_max{0};
-std::atomic<BackgroundFlushPool*> g_bench_q3_read_miss_pool_observer{nullptr};
+std::atomic<BackgroundTaskPool*> g_bench_q3_read_miss_pool_observer{nullptr};
 
 BenchQ3BackpressureObserverState g_bench_q3_backpressure_observer_state;
 
@@ -151,6 +153,15 @@ int tachyon_worker_main() {
 
         if (sb->magic != TACHYON_MAGIC) {
             std::cerr << "[Worker] Error: Invalid Magic Number!" << std::endl;
+            Aws::ShutdownAPI(options);
+            return 1;
+        }
+        if (sb->version != TACHYON_SHM_ABI_VERSION) {
+            std::cerr << "[Worker] Error: Shared-memory ABI version mismatch."
+                      << " expected=" << TACHYON_SHM_ABI_VERSION
+                      << " actual=" << sb->version << std::endl;
+            sb->last_error.store(static_cast<uint32_t>(TachyonError::VERSION_MISMATCH),
+                                 std::memory_order_release);
             Aws::ShutdownAPI(options);
             return 1;
         }
@@ -262,6 +273,28 @@ int tachyon_worker_main() {
             manifest_publication_registry.bootstrap_recovery_states_by_meta_offset =
                 manifest_recovery_state.visible_heads_by_meta_offset;
 
+            auto* metas =
+                reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+            for (const auto& entry : manifest_publication_registry.bootstrap_recovery_states_by_meta_offset) {
+                const uint32_t meta_offset = entry.first;
+                if (meta_offset < sb->meta_area_offset) {
+                    continue;
+                }
+                const uint32_t delta = meta_offset - sb->meta_area_offset;
+                if (delta % sizeof(FileMeta) != 0) {
+                    continue;
+                }
+                const uint32_t slot = delta / sizeof(FileMeta);
+                if (slot >= sb->max_files) {
+                    continue;
+                }
+                FileMeta* meta = &metas[slot];
+                if (!meta->is_valid) {
+                    continue;
+                }
+                hydrate_file_remote_completion_state_from_recovered_manifest(meta, entry.second);
+            }
+
             const SyncBarrierRecoveryStats barrier_recovery =
                 abort_stale_sync_barriers(shm.get_base(), ECONNRESET);
             std::cout << "[Worker] Crash recovery sync barrier sweep: scanned_valid_files="
@@ -328,12 +361,12 @@ int tachyon_worker_main() {
         const size_t upload_parallelism = g_worker_runtime_tuning.upload_parallelism.value;
         const size_t background_threads = derive_default_upload_parallelism(
             hardware_threads,
-            g_worker_runtime_tuning.background_flush_min_threads.value,
-            g_worker_runtime_tuning.background_flush_max_threads.value
+            g_worker_runtime_tuning.background_task_min_threads.value,
+            g_worker_runtime_tuning.background_task_max_threads.value
         );
         std::cout << "[Worker] Upload runtime knobs:"
                   << " upload_parallelism=" << upload_parallelism
-                  << " background_threads_default=" << background_threads
+                  << " background_task_threads_default=" << background_threads
                   << " multipart_part_size_bytes="
                   << g_worker_runtime_tuning.s3_multipart_part_size_bytes.value
                   << " s3_max_connections=" << g_worker_runtime_tuning.s3_max_connections.value
@@ -355,10 +388,9 @@ int tachyon_worker_main() {
                       << reset_slots << std::endl;
         }
 
-        BackgroundFlushPool* mpu_part_pool_ptr = nullptr;
-        BackgroundFlushPool mpu_part_pool(
+        BackgroundTaskPool remote_mpu_upload_pool(
             upload_parallelism,
-            [&](const PageFlushTask& task) {
+            [&](const WorkerTask& task) {
                 handle_mpu_upload_part(
                     s3_client,
                     shm,
@@ -368,19 +400,78 @@ int tachyon_worker_main() {
                 );
             }
         );
-        mpu_part_pool_ptr = &mpu_part_pool;
+
+        BackgroundTaskPool* local_durable_pool_ptr = nullptr;
+        BackgroundTaskPool remote_closeout_pool(
+            std::max<size_t>(1, std::min<size_t>(2, upload_parallelism)),
+            [&](const WorkerTask& task) {
+                if (task.kind != WorkerTaskKind::REMOTE_CLOSEOUT) {
+                    return;
+                }
+                FileMeta* meta = meta_from_offset(shm, sb, task.meta_offset);
+                if (!meta || !meta->is_valid) {
+                    return;
+                }
+                if (local_durable_pool_ptr) {
+                    local_durable_pool_ptr->wait_for_file(task.meta_offset);
+                }
+                remote_mpu_upload_pool.wait_for_file(task.meta_offset);
+                handle_remote_closeout_task(
+                    s3_client,
+                    shm,
+                    sb,
+                    config.s3_bucket,
+                    remote_closeout_pool,
+                    meta,
+                    task.meta_offset,
+                    task.generation);
+            }
+        );
+
+        BackgroundTaskPool local_durable_pool(
+            upload_parallelism,
+            [&](const WorkerTask& task) {
+                if (task.kind != WorkerTaskKind::LOCAL_DURABLE_STAGE) {
+                    return;
+                }
+                FileMeta* meta = meta_from_offset(shm, sb, task.meta_offset);
+                if (!meta || !meta->is_valid) {
+                    return;
+                }
+                if (task.coalesce_before_run &&
+                    g_worker_runtime_tuning.local_durable_publish_intent_coalesce_ms.value > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(
+                        g_worker_runtime_tuning.local_durable_publish_intent_coalesce_ms.value));
+                }
+
+                tachyon::worker::LocalDurableStageResult stage_result{};
+                std::string stage_error;
+                if (!tachyon::worker::stage_file_pages_locally_durable_and_enqueue_remote_closeout(
+                        shm,
+                        sb,
+                        &remote_closeout_pool,
+                        meta,
+                        task.meta_offset,
+                        "BACKGROUND",
+                        &stage_result,
+                        &stage_error)) {
+                    std::cerr << "[Upload][LOCAL_DURABLE_STAGE] Failed for "
+                              << meta->filename
+                              << " meta_offset=" << task.meta_offset
+                              << " detail=" << stage_error << std::endl;
+                    return;
+                }
+            }
+        );
+        local_durable_pool_ptr = &local_durable_pool;
 
         if (!shm.is_creator()) {
             const StartupDirtyOrphanRecoveryStats orphan_recovery =
                 recover_dirty_orphan_files_on_startup(
-                    s3_client,
                     shm,
                     sb,
                     allocator,
-                    config.s3_bucket,
-                    mpu_part_pool_ptr,
-                    mpu_ctx,
-                    upload_file_to_s3);
+                    &remote_closeout_pool);
             std::cout << "[Worker] Crash recovery orphan sweep: dirty_orphan_files="
                       << orphan_recovery.dirty_orphan_files
                       << " recovered_files=" << orphan_recovery.recovered_files
@@ -438,107 +529,20 @@ int tachyon_worker_main() {
         std::cout << "[Worker] State transitioned to READY. System fully operational." << std::endl;
         std::cout << "[Worker] S3 Client Ready. Watching RingBuffer..." << std::endl;
 
-        std::mutex flush_debounce_mutex;
-        std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_flush_time_by_meta;
-        std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_pressure_defer_time_by_meta;
-
         initialize_bench_q3_backpressure_observer(sb);
 
-        BackgroundFlushPool* read_miss_pool_ptr = nullptr;
-        BackgroundFlushPool flush_pool(
-            upload_parallelism,
-            [&](const PageFlushTask& task) {
-                FileMeta* meta = meta_from_offset(shm, sb, task.meta_offset);
-                if (!meta || !meta->is_valid) {
-                    return;
-                }
-
-                const bool frontend_managed_off_enabled =
-                    experimental_frontend_managed_off(config);
-                if (!frontend_managed_off_enabled) {
-                    if (!is_valid_page_offset(sb, task.page_offset)) {
-                        return;
-                    }
-
-                    if (!file_contains_page(shm, sb, meta, task.page_offset)) {
-                        return;
-                    }
-
-                    Page* page = reinterpret_cast<Page*>(shm.get_ptr(task.page_offset));
-                    const PageState page_state = page->state.load(std::memory_order_acquire);
-                    if (page_state != PageState::READY || !page_has_unflushed_writes(page)) {
-                        return;
-                    }
-                }
-
-                const auto now = std::chrono::steady_clock::now();
-                const uint32_t total_pages = allocator.get_total_count();
-                const uint32_t free_pages = allocator.get_free_count();
-                const uint32_t target_free_pages =
-                    target_free_pages_for_adaptive_eviction(sb, total_pages);
-                const bool pressure_window = total_pages > 0 && free_pages < target_free_pages;
-                const bool same_file_demand_read_miss_active =
-                    read_miss_pool_ptr && read_miss_pool_ptr->has_pending_or_inflight(task.meta_offset);
-                if (pressure_window && same_file_demand_read_miss_active) {
-                    bool emit_log = false;
-                    {
-                        std::lock_guard<std::mutex> guard(flush_debounce_mutex);
-                        auto& last_defer = last_pressure_defer_time_by_meta[task.meta_offset];
-                        if (last_defer == std::chrono::steady_clock::time_point::min() ||
-                            (now - last_defer) >= std::chrono::seconds(1)) {
-                            last_defer = now;
-                            emit_log = true;
-                        }
-                    }
-                    if (emit_log) {
-                        std::cout << "[Upload][BACKGROUND] Deferring same-file background flush under read-miss pressure"
-                                  << " file=" << meta->filename
-                                  << " free_pages=" << free_pages
-                                  << " target_free_pages=" << target_free_pages
-                                  << std::endl;
-                    }
-                    return;
-                }
-                {
-                    std::lock_guard<std::mutex> guard(flush_debounce_mutex);
-                    auto it = last_flush_time_by_meta.find(task.meta_offset);
-                    if (it != last_flush_time_by_meta.end() &&
-                        (now - it->second) <
-                            std::chrono::milliseconds(g_worker_runtime_tuning.background_flush_debounce_ms.value)) {
-                        return;
-                    }
-                    last_flush_time_by_meta[task.meta_offset] = now;
-                }
-
-                const bool success = upload_file_to_s3(
-                    s3_client,
-                    shm,
-                    sb,
-                    config.s3_bucket,
-                    meta,
-                    mpu_part_pool_ptr,
-                    mpu_ctx,
-                    "BACKGROUND",
-                    false
-                );
-                if (!success) {
-                    std::cerr << "[Upload][BACKGROUND] Deferred flush failed for " << meta->filename
-                              << ". Dirty data remains in memory." << std::endl;
-                }
-            }
-        );
-
-        BackgroundFlushPool* prefetch_pool_ptr = nullptr;
-        BackgroundFlushPool prefetch_pool(
+        BackgroundTaskPool* read_miss_pool_ptr = nullptr;
+        BackgroundTaskPool* prefetch_pool_ptr = nullptr;
+        BackgroundTaskPool prefetch_pool(
             background_threads,
-            [&](const PageFlushTask& task) {
+            [&](const WorkerTask& task) {
                 FileMeta* trace_meta = meta_from_offset(shm, sb, task.meta_offset);
                 Page* trace_page = is_valid_page_offset(sb, task.page_offset)
                     ? reinterpret_cast<Page*>(shm.get_ptr(task.page_offset))
                     : nullptr;
                 if (trace_meta) {
-                    const BackgroundFlushPoolStats prefetch_stats =
-                        prefetch_pool_ptr ? prefetch_pool_ptr->stats() : BackgroundFlushPoolStats{};
+                    const BackgroundTaskPoolStats prefetch_stats =
+                        prefetch_pool_ptr ? prefetch_pool_ptr->stats() : BackgroundTaskPoolStats{};
                     std::ostringstream trace_extra;
                     trace_extra << " queue_pending=" << prefetch_stats.pending
                                 << " queue_inflight=" << prefetch_stats.inflight
@@ -568,16 +572,16 @@ int tachyon_worker_main() {
             }
         );
         prefetch_pool_ptr = &prefetch_pool;
-        BackgroundFlushPool read_miss_pool(
+        BackgroundTaskPool read_miss_pool(
             background_threads,
-            [&](const PageFlushTask& task) {
+            [&](const WorkerTask& task) {
                 FileMeta* trace_meta = meta_from_offset(shm, sb, task.meta_offset);
                 Page* trace_page = is_valid_page_offset(sb, task.page_offset)
                     ? reinterpret_cast<Page*>(shm.get_ptr(task.page_offset))
                     : nullptr;
                 if (trace_meta) {
-                    const BackgroundFlushPoolStats read_miss_stats =
-                        read_miss_pool_ptr ? read_miss_pool_ptr->stats() : BackgroundFlushPoolStats{};
+                    const BackgroundTaskPoolStats read_miss_stats =
+                        read_miss_pool_ptr ? read_miss_pool_ptr->stats() : BackgroundTaskPoolStats{};
                     std::ostringstream trace_extra;
                     trace_extra << " queue_pending=" << read_miss_stats.pending
                                 << " queue_inflight=" << read_miss_stats.inflight
@@ -615,10 +619,10 @@ int tachyon_worker_main() {
             sb,
             config.s3_bucket,
             allocator,
-            flush_pool,
             read_miss_pool,
             prefetch_pool,
-            mpu_part_pool,
+            local_durable_pool,
+            remote_closeout_pool,
             per_file_lock_table,
             mpu_ctx,
         };
@@ -637,7 +641,7 @@ int tachyon_worker_main() {
                     handle_file_close_event(closeout_ctx, evt.payload_offset, evt.meta_offset);
                 }
                 else if (type == ManifestEventType::READER_PIN_ACCOUNTING) {
-                    PageFlushTask read_miss_task;
+                    WorkerTask read_miss_task;
                     read_miss_task.page_offset = evt.payload_offset;
                     read_miss_task.meta_offset = evt.meta_offset;
                     read_miss_task.is_speculative = false;
@@ -654,12 +658,12 @@ int tachyon_worker_main() {
                         trace_page,
                         evt.payload_offset,
                         false);
-                    const FlushTaskSubmitResult submit_result = read_miss_pool.submit(read_miss_task);
+                    const WorkerTaskSubmitResult submit_result = read_miss_pool.submit(read_miss_task);
                     if (trace_meta) {
-                        const BackgroundFlushPoolStats read_miss_stats = read_miss_pool.stats();
+                        const BackgroundTaskPoolStats read_miss_stats = read_miss_pool.stats();
                         std::ostringstream trace_extra;
                         trace_extra << " submit_result="
-                                    << flush_task_submit_result_to_cstr(submit_result)
+                                    << worker_task_submit_result_to_cstr(submit_result)
                                     << " queue_pending=" << read_miss_stats.pending
                                     << " queue_inflight=" << read_miss_stats.inflight
                                     << " queue_pending_peak=" << read_miss_stats.pending_peak
@@ -675,25 +679,32 @@ int tachyon_worker_main() {
                             false,
                             trace_extra.str());
                     }
-                    if (submit_result == FlushTaskSubmitResult::INVALID ||
-                        submit_result == FlushTaskSubmitResult::STOPPING) {
+                    if (submit_result == WorkerTaskSubmitResult::INVALID ||
+                        submit_result == WorkerTaskSubmitResult::STOPPING) {
                         rollback_fetching_read_miss_page(shm, sb, evt.payload_offset);
                     }
                 }
                 else if (type == ManifestEventType::PUBLISH_INTENT) {
-                    uint32_t resolved_meta_offset = evt.meta_offset;
-                    if (!is_valid_meta_offset(sb, resolved_meta_offset)) {
-                        resolved_meta_offset = find_meta_offset_for_page(shm, sb, evt.payload_offset);
+                    bool scheduled_dirty_work = false;
+                    const bool ok = dispatch_publish_intent_to_local_durable_work(
+                        shm,
+                        sb,
+                        evt.payload_offset,
+                        evt.meta_offset,
+                        &local_durable_pool,
+                        &scheduled_dirty_work);
+                    if (!ok) {
+                        std::cerr << "[Upload][PUBLISH_INTENT] Failed to route local durable work"
+                                  << " payload_offset=" << evt.payload_offset
+                                  << " meta_offset=" << evt.meta_offset
+                                  << " errno=" << ((errno != 0) ? errno : EIO)
+                                  << std::endl;
+                    } else if (!scheduled_dirty_work) {
+                        std::cout << "[Upload][PUBLISH_INTENT] No local durable work was schedulable"
+                                  << " payload_offset=" << evt.payload_offset
+                                  << " meta_offset=" << evt.meta_offset
+                                  << std::endl;
                     }
-
-                    if (resolved_meta_offset == TachyonConfig::NULL_OFFSET) {
-                        continue;
-                    }
-
-                    PageFlushTask write_page_task;
-                    write_page_task.page_offset = evt.payload_offset;
-                    write_page_task.meta_offset = resolved_meta_offset;
-                    flush_pool.submit(write_page_task);
                 }
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -708,12 +719,33 @@ int tachyon_worker_main() {
                     sb,
                     allocator,
                     config.s3_bucket,
-                    &flush_pool,
                     &read_miss_pool,
                     &prefetch_pool,
-                    &mpu_part_pool,
+                    &local_durable_pool,
+                    &remote_mpu_upload_pool,
                     mpu_ctx,
-                    upload_file_to_s3
+                    [](Aws::S3::S3Client& finalize_s3_client,
+                       SharedMemoryManager& finalize_shm,
+                       const SuperBlock* finalize_sb,
+                       const std::string& finalize_bucket_name,
+                       FileMeta* finalize_meta,
+                       BackgroundTaskPool* finalize_remote_mpu_upload_pool,
+                       MPURuntimeContext& finalize_mpu_ctx,
+                       const char* finalize_reason_tag,
+                       FinalizeFailureInfo* out_finalize_failure,
+                       bool* out_scheduled_dirty_work) -> bool {
+                        return upload_file_to_s3(
+                            finalize_s3_client,
+                            finalize_shm,
+                            finalize_sb,
+                            finalize_bucket_name,
+                            finalize_meta,
+                            finalize_remote_mpu_upload_pool,
+                            finalize_mpu_ctx,
+                            finalize_reason_tag,
+                            out_finalize_failure,
+                            out_scheduled_dirty_work);
+                    }
                 );
                 last_eviction_tick = now;
             }
@@ -724,8 +756,9 @@ int tachyon_worker_main() {
         g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
         read_miss_pool.stop();
         prefetch_pool.stop();
-        flush_pool.stop();
-        mpu_part_pool.stop();
+        local_durable_pool.stop();
+        remote_closeout_pool.stop();
+        remote_mpu_upload_pool.stop();
 
     } catch (const std::exception& e) {
         std::cerr << "[Worker] Exception: " << e.what() << std::endl;

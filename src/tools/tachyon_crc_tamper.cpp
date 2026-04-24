@@ -48,6 +48,12 @@ int main(int argc, char** argv) {
             std::cerr << "[CRC Tamper] Invalid shared memory magic." << std::endl;
             return 1;
         }
+        if (sb->version != TACHYON_SHM_ABI_VERSION) {
+            std::cerr << "[CRC Tamper] Shared-memory ABI version mismatch: expected="
+                      << TACHYON_SHM_ABI_VERSION
+                      << " actual=" << sb->version << std::endl;
+            return 1;
+        }
 
         FileMeta* metas = reinterpret_cast<FileMeta*>(
             static_cast<char*>(shm.get_base()) + sb->meta_area_offset

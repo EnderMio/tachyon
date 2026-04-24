@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="480" viewBox="0 0 1080 480">
+<rect width="100%" height="100%" fill="#fffdf8"/>
+<text x="540.0" y="28" text-anchor="middle" font-size="20" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">F4-3 Real-World 目标写 p95 延迟：重构后 disk-source cohort</text>
+<text x="22" y="203.0" transform="rotate(-90 22 203.0)" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">us</text>
+<line x1="80" y1="348.0" x2="1052" y2="348.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="72" y="352.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.0</text>
+<line x1="80" y1="290.0" x2="1052" y2="290.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="72" y="294.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">8.8</text>
+<line x1="80" y1="232.0" x2="1052" y2="232.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="72" y="236.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">17.7</text>
+<line x1="80" y1="174.0" x2="1052" y2="174.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="72" y="178.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">26.5</text>
+<line x1="80" y1="116.0" x2="1052" y2="116.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="72" y="120.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">35.4</text>
+<line x1="80" y1="58.0" x2="1052" y2="58.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="72" y="62.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">44.2</text>
+<rect x="660" y="34" width="16" height="10" fill="#5b8ff9" stroke="#6b5b4d" stroke-width="0.5"/>
+<text x="684" y="44" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">native_posix</text>
+<rect x="792" y="34" width="16" height="10" fill="#61dDAa" stroke="#6b5b4d" stroke-width="0.5"/>
+<text x="816" y="44" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">shm_only</text>
+<rect x="910" y="34" width="16" height="10" fill="#f6bd16" stroke="#6b5b4d" stroke-width="0.5"/>
+<text x="934" y="44" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">tachyon</text>
+<rect x="194.0" y="108.3" width="96.0" height="239.7" fill="#5b8ff9" stroke="#6b5b4d" stroke-width="0.5"/>
+<text x="242.0" y="102.3" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">36.54</text>
+<text x="242.0" y="372.0" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">native_posix</text>
+<text x="242.0" y="390.0" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">init 37.8 / target 36.5</text>
+<rect x="518.0" y="165.4" width="96.0" height="182.6" fill="#61dDAa" stroke="#6b5b4d" stroke-width="0.5"/>
+<text x="566.0" y="159.4" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">27.84</text>
+<text x="566.0" y="372.0" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">shm_only</text>
+<text x="566.0" y="390.0" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">init 37.7 / target 27.8</text>
+<rect x="842.0" y="102.2" width="96.0" height="245.8" fill="#f6bd16" stroke="#6b5b4d" stroke-width="0.5"/>
+<text x="890.0" y="96.2" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">37.46</text>
+<text x="890.0" y="372.0" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">tachyon</text>
+<text x="890.0" y="390.0" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">init 38.6 / target 37.5</text>
+<text x="540.0" y="458.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">512MiB measured x3; source init excluded; source root=/var/tmp ext4; no /tmp-rooted paths; run=realworld-write-p95-512m-disk-source-20260424-2</text>
+</svg>

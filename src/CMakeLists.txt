@@ -56,9 +56,10 @@ target_compile_definitions(tachyon_shim PRIVATE TACHYON_BUILD_SHIM)
 add_executable(
     tachyon_worker
     worker/active_mpu_runtime.cpp
-    worker/background_flush_pool.cpp
+    worker/background_task_pool.cpp
     worker/cache_pressure_policy.cpp
     worker/closeout_dispatch.cpp
+    worker/closeout_policy.cpp
     worker/page_cache_state.cpp
     worker/page_stream.cpp
     worker/pressure_rescue.cpp
@@ -66,11 +67,16 @@ add_executable(
     worker/s3_worker.cpp
     worker/active_mpu_policy.cpp
     worker/immutable_extent_catalog.cpp
+    worker/local_durable_closeout_wait.cpp
+    worker/local_durable_stage.cpp
+    worker/local_durable_small_file.cpp
     worker/manifest_publication_runtime.cpp
     worker/manifest_journal.cpp
+    worker/manifest_range_materialization.cpp
     worker/mpu_finalize.cpp
     worker/mpu_part_upload.cpp
     worker/pressure_authority.cpp
+    worker/remote_closeout.cpp
     worker/s3_read_miss.cpp
     worker/shared_memory_owner.cpp
     worker/startup_recovery.cpp
@@ -93,7 +99,14 @@ target_include_directories(tachyon_worker PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # ==========================================
 # 4. 运维工具
 # ==========================================
-add_executable(tachyon_recover tools/tachyon_recover.cpp core/config.cpp)
+add_executable(
+    tachyon_recover
+    tools/tachyon_recover.cpp
+    worker/immutable_extent_catalog.cpp
+    worker/manifest_publication_runtime.cpp
+    worker/manifest_journal.cpp
+    core/config.cpp
+)
 
 target_link_libraries(tachyon_recover PRIVATE 
     tachyon_core 

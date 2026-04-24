@@ -21,7 +21,7 @@ struct FileMeta;
 struct MPURuntimeContext;
 class SharedMemoryManager;
 struct SuperBlock;
-struct PageFlushTask;
+struct WorkerTask;
 
 struct BenchQ3UploadCounters {
     uint64_t put_object_requests = 0;
@@ -153,7 +153,7 @@ using ResidentFinalizePartUploadFn = void (*)(
     SharedMemoryManager&,
     const SuperBlock*,
     const std::string&,
-    const PageFlushTask&);
+    const WorkerTask&);
 bool upload_missing_finalize_part_from_resident(Aws::S3::S3Client& s3_client,
                                                 SharedMemoryManager& shm,
                                                 const SuperBlock* sb,

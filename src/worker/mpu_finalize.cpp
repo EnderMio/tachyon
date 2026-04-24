@@ -153,7 +153,7 @@ bool finalize_active_mpu_upload(MPUFinalizeContext& ctx,
                     std::strerror(errno) + " (meta_offset=" + std::to_string(ctx.meta_offset) + ")";
                 return emit_classified_finalize_failure(failure_info, failure_info.detail);
             }
-            still_dirty = file_has_dirty_pages(ctx.shm, ctx.sb, ctx.meta);
+            still_dirty = file_has_remote_commit_tail_pages(ctx.shm, ctx.sb, ctx.meta);
         }
 
         if (still_dirty) {
@@ -412,23 +412,7 @@ bool finalize_active_mpu_upload(MPUFinalizeContext& ctx,
             }
         }
 
-        std::string manifest_publish_error;
-        const bool manifest_publish_ok =
-            maybe_publish_manifest_generation(
-                ctx.meta_offset,
-                ctx.meta,
-                ctx.reason_tag,
-                &manifest_publish_error);
         unregister_active_mpu_state(ctx.mpu_ctx, ctx.meta_offset);
-        if (!manifest_publish_ok) {
-            errno = EIO;
-            FinalizeFailureInfo failure_info;
-            failure_info.failure_class = FinalizeFailureClass::GENERAL;
-            failure_info.detail = "Manifest publish failed: " + manifest_publish_error;
-            return emit_classified_finalize_failure(
-                failure_info,
-                "Manifest publish failed for " + ctx.key_name_str + ": " + manifest_publish_error);
-        }
         const double logical_mib = static_cast<double>(ctx.meta->file_size) / (1024.0 * 1024.0);
         const double physical_mib = static_cast<double>(successful_upload_bytes) / (1024.0 * 1024.0);
         const double write_amplification =

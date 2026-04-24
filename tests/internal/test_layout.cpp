@@ -42,6 +42,11 @@ int main() {
         assert(sb->magic == TACHYON_MAGIC);
         std::cout << "  -> PASS: Magic Number is correct." << std::endl;
 
+        constexpr uint32_t kExpectedShmAbiVersion = 3;
+        std::cout << "[Check] ABI Version: " << sb->version << std::endl;
+        assert(sb->version == kExpectedShmAbiVersion);
+        std::cout << "  -> PASS: Shared-memory ABI version matches current layout." << std::endl;
+
         // 计算预期页面数量
         size_t unit_size = sizeof(Page) + config.page_size;
         size_t meta_region_size = config.max_files * sizeof(FileMeta);

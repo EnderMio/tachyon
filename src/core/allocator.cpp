@@ -68,7 +68,7 @@ void format_shared_memory(void* base_ptr) {
     sb->session_id.store(0, std::memory_order_relaxed); // 初始 Epoch 为 0
 
     sb->magic = TACHYON_MAGIC;
-    sb->version = 1;
+    sb->version = TACHYON_SHM_ABI_VERSION;
     sb->page_size = page_size;
     sb->pool_size = pool_size;
     sb->max_files = max_files;
@@ -123,6 +123,7 @@ void format_shared_memory(void* base_ptr) {
         metas[i].sync_ack_errno.store(0, std::memory_order_relaxed);
         metas[i].sync_requested_generation.store(0, std::memory_order_relaxed);
         metas[i].sync_acked_generation.store(0, std::memory_order_relaxed);
+        reset_file_remote_debt_state(&metas[i]);
         reset_file_crc32_metadata(&metas[i]);
         std::memset(metas[i].filename, 0, sizeof(metas[i].filename));
     }
@@ -150,6 +151,9 @@ void format_shared_memory(void* base_ptr) {
         pages[i].data_offset = offset_data_start + (i * page_size);
         pages[i].data_len = 0;
         pages[i].write_epoch.store(0, std::memory_order_relaxed);
+        pages[i].local_durable_epoch.store(0, std::memory_order_relaxed);
+        pages[i].local_durable_dirty_start.store(0, std::memory_order_relaxed);
+        pages[i].local_durable_dirty_end.store(0, std::memory_order_relaxed);
         pages[i].committed_epoch.store(0, std::memory_order_relaxed);
 
         // 初始化状态为 FREE
@@ -164,7 +168,7 @@ void format_shared_memory(void* base_ptr) {
         }
     }
 
-    std::cout << "[Tachyon] Layout Formatted (v2):" << std::endl;
+    std::cout << "[Tachyon] Layout Formatted (v" << TACHYON_SHM_ABI_VERSION << "):" << std::endl;
     std::cout << "  - Max Files : " << max_files << std::endl;
     std::cout << "  - Lock Cap  : " << lock_capacity << " entries" << std::endl;
     std::cout << "  - Index Cap : " << index_capacity << " slots" << std::endl;
@@ -192,6 +196,11 @@ PageAllocator::PageAllocator(void* base_ptr) : base_ptr_(base_ptr) {
             "[Tachyon] FATAL: SuperBlock magic mismatch! Expected " + 
             std::to_string(TACHYON_MAGIC) + ", Got " + std::to_string(sb_->magic)
         );
+    }
+    if (sb_->version != TACHYON_SHM_ABI_VERSION) {
+        throw std::runtime_error(
+            "[Tachyon] FATAL: SuperBlock version mismatch! Expected " +
+            std::to_string(TACHYON_SHM_ABI_VERSION) + ", Got " + std::to_string(sb_->version));
     }
 }
 
@@ -221,6 +230,9 @@ uint32_t PageAllocator::allocate_under_lock() {
     page->next_offset = TachyonConfig::NULL_OFFSET; // 断开连接
     page->data_len = 0;
     page->write_epoch.store(0, std::memory_order_relaxed);
+    page->local_durable_epoch.store(0, std::memory_order_relaxed);
+    page->local_durable_dirty_start.store(0, std::memory_order_relaxed);
+    page->local_durable_dirty_end.store(0, std::memory_order_relaxed);
     page->committed_epoch.store(0, std::memory_order_relaxed);
     page->pin_count.store(0, std::memory_order_relaxed);
     page->file_offset = 0;
@@ -280,6 +292,9 @@ void PageAllocator::deallocate_under_lock(uint32_t page_offset) {
     page->state.store(PageState::FREE, std::memory_order_relaxed);
     page->data_len = 0;
     page->write_epoch.store(0, std::memory_order_relaxed);
+    page->local_durable_epoch.store(0, std::memory_order_relaxed);
+    page->local_durable_dirty_start.store(0, std::memory_order_relaxed);
+    page->local_durable_dirty_end.store(0, std::memory_order_relaxed);
     page->committed_epoch.store(0, std::memory_order_relaxed);
     page->pin_count.store(0, std::memory_order_relaxed);
     page->file_offset = 0;

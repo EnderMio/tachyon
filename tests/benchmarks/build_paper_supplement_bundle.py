@@ -188,6 +188,34 @@ T4_KE6_PRODUCT_SCENARIOS: Sequence[str] = (
     "object_missing",
 )
 T4_KE6_PRODUCT_SCENARIO_SET = frozenset(T4_KE6_PRODUCT_SCENARIOS)
+SPLIT_COMPLETION_METRICS: Dict[str, str] = {
+    "foreground_completion_seconds": "foreground_completion_seconds",
+    "background_object_store_completion_seconds": "background_object_store_completion_seconds",
+    "background_completion_after_foreground_seconds": "background_completion_after_foreground_seconds",
+    "backend_drain_completion_seconds": "backend_drain_completion_seconds",
+    "backend_drain_after_foreground_seconds": "backend_drain_after_foreground_seconds",
+}
+T3_MAIN_RESULT_FIELDS: Tuple[str, ...] = (
+    "workload",
+    "backend",
+    "elapsed_seconds_mean",
+    "throughput_mib_per_s_mean",
+    "write_avg_latency_us_mean",
+    "read_avg_latency_us_mean",
+    "write_p95_us_mean",
+    "write_p99_us_mean",
+    "read_p95_us_mean",
+    "read_p99_us_mean",
+    "sync_wait_seconds_mean",
+    "foreground_completion_seconds_mean",
+    "background_object_store_completion_seconds_mean",
+    "background_completion_after_foreground_seconds_mean",
+    "backend_drain_completion_seconds_mean",
+    "backend_drain_after_foreground_seconds_mean",
+    "completion_contract_ok_count",
+    "completion_contract_checkpoint_only_count",
+    "completion_contract_insufficient_evidence_count",
+)
 T4_KE6_EXPECTED_RESULTS: Dict[str, str] = {
     "kill_write": "recover_success_and_restart_ready",
     "kill_barrier": "recover_success_and_restart_ready",
@@ -705,6 +733,7 @@ def collect_t2_rows() -> List[Tuple[str, str, str, str, str, str, str, str, str,
 
 def aggregate_metric_groups(rows: Sequence[Dict[str, str]], group_keys: Sequence[str], metrics: Dict[str, str]) -> List[Dict[str, Any]]:
     grouped: Dict[Tuple[str, ...], Dict[str, List[float]]] = {}
+    status_counts: Dict[Tuple[str, ...], Dict[str, int]] = {}
     for row in rows:
         if row.get("status") not in ("ok", "SUCCESS", "PASS", None, ""):
             continue
@@ -718,10 +747,15 @@ def aggregate_metric_groups(rows: Sequence[Dict[str, str]], group_keys: Sequence
                 bucket[metric_name].append(float(value))
             except ValueError:
                 continue
+        contract_status = str(row.get("completion_contract_status") or "").strip()
+        if contract_status:
+            counts = status_counts.setdefault(key, defaultdict(int))
+            counts[contract_status] += 1
     result: List[Dict[str, Any]] = []
     for key, metric_lists in sorted(grouped.items()):
         item: Dict[str, Any] = {group_keys[idx]: key[idx] for idx in range(len(group_keys))}
         item["metrics"] = {name: stats_summary(values) for name, values in metric_lists.items() if values}
+        item["completion_contract_status_counts"] = dict(status_counts.get(key, {}))
         result.append(item)
     return result
 
@@ -839,6 +873,14 @@ def build_t3_long_rows(thesis_dir: pathlib.Path, realworld_dir: pathlib.Path, w4
                 format_num(m.get("read_p95_us", {}).get("mean")),
                 format_num(m.get("read_p99_us", {}).get("mean")),
                 format_num(m.get("sync_wait_seconds", {}).get("mean"), 6),
+                format_num(m.get("foreground_completion_seconds", {}).get("mean"), 6),
+                format_num(m.get("background_object_store_completion_seconds", {}).get("mean"), 6),
+                format_num(m.get("background_completion_after_foreground_seconds", {}).get("mean"), 6),
+                format_num(m.get("backend_drain_completion_seconds", {}).get("mean"), 6),
+                format_num(m.get("backend_drain_after_foreground_seconds", {}).get("mean"), 6),
+                str(int(group.get("completion_contract_status_counts", {}).get("ok", 0))),
+                str(int(group.get("completion_contract_status_counts", {}).get("checkpoint_only", 0))),
+                str(int(group.get("completion_contract_status_counts", {}).get("insufficient_evidence", 0))),
             )
         )
     return rows
@@ -865,6 +907,7 @@ def collect_t3_group_entries(thesis_dir: pathlib.Path,
                     "read_p95_us": "read_p95_us",
                     "read_p99_us": "read_p99_us",
                     "sync_wait_seconds": "sync_wait_seconds",
+                    **SPLIT_COMPLETION_METRICS,
                 },
             ),
         ),
@@ -884,6 +927,7 @@ def collect_t3_group_entries(thesis_dir: pathlib.Path,
                     "read_p95_us": "read_p95_latency_us",
                     "read_p99_us": "read_p99_latency_us",
                     "sync_wait_seconds": "sync_wait_seconds",
+                    **SPLIT_COMPLETION_METRICS,
                 },
             ),
         ),
@@ -903,6 +947,7 @@ def collect_t3_group_entries(thesis_dir: pathlib.Path,
                     "read_p95_us": "read_p95_us",
                     "read_p99_us": "read_p99_us",
                     "sync_wait_seconds": "sync_wait_seconds",
+                    **SPLIT_COMPLETION_METRICS,
                 },
             ),
         ),
@@ -1083,7 +1128,7 @@ def build_t5_rows() -> List[Tuple[str, ...]]:
             if baseline_entry is None:
                 continue
             baseline_metrics = baseline_entry["metrics"]
-            for lane in ("frontend_managed_off", "sync_persist", "upload_done_ack"):
+            for lane in tuple(T5_LANE_METADATA.keys()):
                 variant_entry = lane_entries.get(lane)
                 if variant_entry is None:
                     continue
@@ -3391,7 +3436,9 @@ def choose_primary_tracked_path(pool_rows: Sequence[Dict[str, str]]) -> str:
         if row.get("sync_request_seq") not in ("", None):
             scores[tracked_path] += 8.0
         scores[tracked_path] += (optional_float(row.get("resident_pages")) or 0.0) / 16.0
-        scores[tracked_path] += (optional_float(row.get("file_dirty_pages")) or 0.0) / 16.0
+        scores[tracked_path] += (
+            optional_float(row.get("file_pending_remote_commit_pages")) or 0.0
+        ) / 16.0
     if not scores:
         return ""
     return max(scores.items(), key=lambda item: item[1])[0]
@@ -6292,11 +6339,13 @@ def collect_f5_backend_fluctuation_sample_rows(fluctuation_dir: pathlib.Path) ->
             queue_depth_samples = optional_float(row.get("mpu_queue_depth_samples"))
             barrier_seconds = optional_float(row.get("barrier_seconds"))
             throughput = optional_float(row.get("throughput_mib_per_s"))
-            file_dirty_pages = optional_float(row.get("file_dirty_pages"))
+            file_pending_remote_commit_pages = optional_float(
+                row.get("file_pending_remote_commit_pages")
+            )
             pool_total_pages = optional_float(row.get("pool_total_pages"))
             dirty_ratio = None
-            if file_dirty_pages is not None and pool_total_pages not in (None, 0.0):
-                dirty_ratio = file_dirty_pages / pool_total_pages
+            if file_pending_remote_commit_pages is not None and pool_total_pages not in (None, 0.0):
+                dirty_ratio = file_pending_remote_commit_pages / pool_total_pages
             queue_depth_mean = None
             if queue_depth_sum is not None and queue_depth_samples not in (None, 0.0):
                 queue_depth_mean = queue_depth_sum / queue_depth_samples
@@ -6312,7 +6361,7 @@ def collect_f5_backend_fluctuation_sample_rows(fluctuation_dir: pathlib.Path) ->
                     "queue_depth_mean": queue_depth_mean,
                     "sync_wait_seconds": barrier_seconds,
                     "throughput_mib_per_s": throughput,
-                    "dirty_pages": file_dirty_pages,
+                    "dirty_pages": file_pending_remote_commit_pages,
                     "pool_total_pages": pool_total_pages,
                     "dirty_ratio": dirty_ratio,
                     "point_label": f"{group['label']}-s{row.get('sample_index')}",
@@ -7184,7 +7233,7 @@ def main() -> int:
     t3_rows = build_t3_long_rows(thesis_dir, realworld_dir, w4_dir)
     write_csv(
         output_dir / "tables/T3_main_results.csv",
-        ("workload", "backend", "elapsed_seconds_mean", "throughput_mib_per_s_mean", "write_avg_latency_us_mean", "read_avg_latency_us_mean", "write_p95_us_mean", "write_p99_us_mean", "read_p95_us_mean", "read_p99_us_mean", "sync_wait_seconds_mean"),
+        T3_MAIN_RESULT_FIELDS,
         t3_rows,
     )
     write_csv(

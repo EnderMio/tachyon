@@ -132,6 +132,17 @@ tachyon_add_standalone_test(test_alloc internal/test_alloc.cpp)
 tachyon_add_standalone_test(test_config_s3_endpoint_guard internal/test_config_s3_endpoint_guard.cpp)
 tachyon_add_standalone_test(test_config_experimental_lanes internal/test_config_experimental_lanes.cpp)
 
+add_executable(test_background_task_pool
+    internal/test_background_task_pool.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
+)
+target_link_libraries(test_background_task_pool PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_background_task_pool PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_background_task_pool COMMAND test_background_task_pool)
+
 # 并发压力测试
 tachyon_add_standalone_test(test_concurrency internal/test_concurrency.cpp)
 
@@ -239,6 +250,7 @@ add_test(NAME test_immutable_extent_staging COMMAND test_immutable_extent_stagin
 add_executable(test_manifest_publish
     internal/test_manifest_publish.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
 )
 target_link_libraries(test_manifest_publish PRIVATE
@@ -248,10 +260,25 @@ target_link_libraries(test_manifest_publish PRIVATE
 target_include_directories(test_manifest_publish PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_manifest_publish COMMAND test_manifest_publish)
 
+add_executable(test_remote_closeout_state
+    internal/test_remote_closeout_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+)
+target_link_libraries(test_remote_closeout_state PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_remote_closeout_state PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_remote_closeout_state COMMAND test_remote_closeout_state)
+
 add_executable(test_overlay_read_visibility
     internal/test_overlay_read_visibility.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_range_materialization.cpp
 )
 target_link_libraries(test_overlay_read_visibility PRIVATE
     tachyon_core
@@ -259,6 +286,165 @@ target_link_libraries(test_overlay_read_visibility PRIVATE
 )
 target_include_directories(test_overlay_read_visibility PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_overlay_read_visibility COMMAND test_overlay_read_visibility)
+
+add_executable(test_local_durable_state
+    internal/test_local_durable_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/local_durable_stage.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/local_durable_small_file.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+)
+target_link_libraries(test_local_durable_state PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_local_durable_state PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_local_durable_state COMMAND test_local_durable_state)
+
+add_executable(test_closeout_local_durable_wait
+    internal/test_closeout_local_durable_wait.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/local_durable_closeout_wait.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+)
+target_link_libraries(test_closeout_local_durable_wait PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_closeout_local_durable_wait PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_closeout_local_durable_wait COMMAND test_closeout_local_durable_wait)
+
+add_executable(test_closeout_policy
+    internal/test_closeout_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/closeout_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+)
+target_link_libraries(test_closeout_policy PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_closeout_policy PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_closeout_policy COMMAND test_closeout_policy)
+
+add_executable(test_closeout_dispatch_local_durable
+    internal/test_closeout_dispatch_local_durable.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/closeout_dispatch.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/closeout_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/local_durable_stage.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+)
+target_link_libraries(test_closeout_dispatch_local_durable PRIVATE
+    tachyon_core
+    aws-cpp-sdk-core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_closeout_dispatch_local_durable PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_closeout_dispatch_local_durable COMMAND test_closeout_dispatch_local_durable)
+
+add_executable(test_upload_pipeline_local_durable_schedule
+    internal/test_upload_pipeline_local_durable_schedule.cpp
+    internal/worker_test_support_globals.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/active_mpu_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/active_mpu_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/cache_pressure_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/local_durable_small_file.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/mpu_finalize.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/mpu_part_upload.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/page_stream.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/pressure_authority.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/upload_pipeline.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/upload_telemetry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/worker_file_locking.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
+)
+target_link_libraries(test_upload_pipeline_local_durable_schedule PRIVATE
+    tachyon_core
+    aws-cpp-sdk-core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_upload_pipeline_local_durable_schedule PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_upload_pipeline_local_durable_schedule COMMAND test_upload_pipeline_local_durable_schedule)
+
+add_executable(test_publish_intent_routing
+    internal/test_publish_intent_routing.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/upload_pipeline.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/active_mpu_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/active_mpu_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/cache_pressure_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/local_durable_small_file.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/mpu_finalize.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/mpu_part_upload.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/page_stream.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/pressure_authority.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/upload_telemetry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/worker_file_locking.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
+    internal/worker_test_support_globals.cpp
+)
+target_link_libraries(test_publish_intent_routing PRIVATE
+    tachyon_core
+    aws-cpp-sdk-core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_publish_intent_routing PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_publish_intent_routing COMMAND test_publish_intent_routing)
+
+add_executable(test_startup_recovery_local_durable
+    internal/test_startup_recovery_local_durable.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/local_durable_stage.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/startup_recovery.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+)
+target_link_libraries(test_startup_recovery_local_durable PRIVATE
+    tachyon_core
+    aws-cpp-sdk-core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_startup_recovery_local_durable PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_startup_recovery_local_durable COMMAND test_startup_recovery_local_durable)
+
+add_executable(test_recover_orphans_state
+    internal/test_recover_orphans_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+)
+target_link_libraries(test_recover_orphans_state PRIVATE
+    tachyon_core
+    aws-cpp-sdk-s3
+    aws-cpp-sdk-core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_recover_orphans_state PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_recover_orphans_state COMMAND test_recover_orphans_state)
 
 # Remote-base fetch failure classification regression
 tachyon_add_standalone_test(test_remote_base_fetch_guard internal/test_remote_base_fetch_guard.cpp)
