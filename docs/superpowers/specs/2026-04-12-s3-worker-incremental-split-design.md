@@ -273,7 +273,7 @@
 - `worker_eviction_trigger_free_ratio`
 - `worker_eviction_target_free_ratio`
 - `worker_eviction_batch_pages`
-- `worker_emergency_flush_max_files_per_pass`
+- `worker_emergency_local_durable_stage_max_files_per_pass`
 - `worker_eviction_tick_interval`
 - `worker_emergency_finalize_min_interval`
 - `AdaptiveEvictionEmergencyState`

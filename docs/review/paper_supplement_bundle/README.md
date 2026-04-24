@@ -12,6 +12,7 @@
 - T3 同时保留长表和宽表。宽表中的 `avg/p95/p99 latency` 取同一 backend 下读写两侧均值中的较大值，读写拆分列也一并保留。
 - T5 已完成最小真实版：三条 lane 均为真实 run，当前表基于 thesis sequential + FITS pipeline_transform 两个最小 workload。
 - 运行过程图已接入结构化 runtime telemetry 子流水线；本次额外生成 13 张 runtime figure。
+- F4 refactored 写 p95 图使用 `realworld-write-p95-512m-disk-source-20260424-2`，source FITS 固定在 `/var/tmp` ext4 且只作为初始化阶段记录；主图/主 CSV 的 `write_p95_us` 使用 transform/target 写，历史 F4 对照只作为 mixed-methodology 参考，不作为同口径提升率。
 - F5 当前覆盖 working-set 规模、LT2 阶段长度、sync-frequency、backend fluctuation 四条真实轴。
 - 收益边界相关主张已有四条单轴趋势和 X8 联合 sweep 共同支撑。
 - 当前已经覆盖补图清单中的全部图项。
@@ -31,6 +32,7 @@
 - `docs/review/paper_supplement_bundle/figures/f4_thesis_elapsed.svg`
 - `docs/review/paper_supplement_bundle/figures/f4_realworld_throughput.svg`
 - `docs/review/paper_supplement_bundle/figures/f4_realworld_write_p95.svg`
+- `docs/review/paper_supplement_bundle/figures/f4_realworld_write_p95_refactored.svg`
 - `docs/review/paper_supplement_bundle/figures/f4_realworld_sync_wait.svg`
 - `docs/review/paper_supplement_bundle/figures/f5_workingset_throughput.svg`
 - `docs/review/paper_supplement_bundle/figures/f5_workingset_read_p99.svg`
@@ -63,4 +65,3 @@
 - `docs/review/paper_supplement_bundle/figures/x10_abnormal_sample_snapshots.svg`
 - `docs/review/paper_supplement_bundle/figures/f26_applicability_map.svg`
 - `docs/review/paper_supplement_bundle/figures/x5_ke6_fault_heatmap.svg`
-

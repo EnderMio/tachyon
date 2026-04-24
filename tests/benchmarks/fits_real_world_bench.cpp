@@ -21,7 +21,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr long kDefaultImageWidth = 16384;
 constexpr long kDefaultImageHeight = 8192;
-constexpr const char* kDefaultNativeSource = "/tmp/fits_real_world_native_512mb.fits";
+constexpr const char* kDefaultNativeSource = "/var/tmp/fits_real_world_native_512mb.fits";
 constexpr const char* kDefaultTachyonSource = "/tachyon/fits_real_world_tachyon_512mb.fits";
 
 struct SingleCaseOptions {

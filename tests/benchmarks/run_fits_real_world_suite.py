@@ -23,6 +23,8 @@ from runtime_telemetry import (
     WorkerTelemetryCapture,
     build_application_timeseries_from_events,
     build_runtime_telemetry_paths,
+    derive_runtime_completion_contract,
+    wait_for_background_object_store_completion,
     should_capture_runtime_telemetry,
     telemetry_manifest_entry,
     write_runtime_telemetry_manifest,
@@ -32,7 +34,6 @@ from run_thesis_final_suite import (
     DEFAULT_REPEAT,
     DEFAULT_WARMUP_RUNS,
     ProtocolSample,
-    SUPPORTED_TACHYON_EXPERIMENT_LANES,
     apply_protocol_sample,
     build_artifacts,
     build_aggregate_summary_payload,
@@ -42,7 +43,6 @@ from run_thesis_final_suite import (
     parse_optional_float,
     parse_optional_int,
     parse_result_line,
-    parse_tachyon_experiment_lane,
     parse_strace_summary,
     resolve_path,
     shell_join,
@@ -61,8 +61,9 @@ MIB_BYTES = 1024 * 1024
 DEFAULT_IMAGE_WIDTH = 16384
 DEFAULT_IMAGE_HEIGHT = 8192
 DEFAULT_FLUSH_INTERVAL_ROWS = 0
+DEFAULT_LOCAL_DISK_ROOT = pathlib.Path("/var/tmp")
 WORKER_ARTIFACT_FIELD_NAMES = (
-    "flush_trigger_reason",
+    "background_trigger_reason",
     "object_putobject_calls",
     "object_multipart_create_calls",
     "object_upload_part_calls",
@@ -76,7 +77,7 @@ WORKER_ARTIFACT_FIELD_NAMES = (
     "pool_total_pages",
     "pool_used_pages",
     "pool_free_pages",
-    "file_dirty_pages",
+    "file_pending_remote_commit_pages",
     "file_pinned_pages",
     "mpu_queue_pending",
     "mpu_queue_inflight",
@@ -160,7 +161,6 @@ class CaseIsolation:
 class ResultRow:
     timestamp_utc: str
     backend: str
-    tachyon_experiment_lane: str
     workload: str
     mode: str
     baseline_source_path: str
@@ -245,7 +245,7 @@ class ResultRow:
     object_verify_mode: Optional[str] = None
     object_verify_error: Optional[str] = None
     barrier_semantics_ok: Optional[int] = None
-    flush_trigger_reason: Optional[str] = None
+    background_trigger_reason: Optional[str] = None
     object_putobject_calls: Optional[int] = None
     object_multipart_create_calls: Optional[int] = None
     object_upload_part_calls: Optional[int] = None
@@ -259,7 +259,7 @@ class ResultRow:
     pool_total_pages: Optional[int] = None
     pool_used_pages: Optional[int] = None
     pool_free_pages: Optional[int] = None
-    file_dirty_pages: Optional[int] = None
+    file_pending_remote_commit_pages: Optional[int] = None
     file_pinned_pages: Optional[int] = None
     mpu_queue_pending: Optional[int] = None
     mpu_queue_inflight: Optional[int] = None
@@ -285,6 +285,14 @@ class ResultRow:
     event_close_total: Optional[int] = None
     worker_network_request_calls: Optional[int] = None
     worker_network_upload_bytes: Optional[int] = None
+    foreground_completion_seconds: Optional[float] = None
+    foreground_completion_event: Optional[str] = None
+    background_object_store_completion_seconds: Optional[float] = None
+    background_object_store_completion_source: Optional[str] = None
+    background_completion_after_foreground_seconds: Optional[float] = None
+    backend_drain_completion_seconds: Optional[float] = None
+    backend_drain_after_foreground_seconds: Optional[float] = None
+    completion_contract_status: Optional[str] = None
     sample_kind: str = "measured"
     sample_index: Optional[int] = None
     sample_sequence: Optional[int] = None
@@ -335,7 +343,7 @@ def parse_workloads(raw: str) -> List[str]:
 
 def default_target_root(backend: str) -> pathlib.Path:
     if backend == "native_posix":
-        return pathlib.Path("/tmp")
+        return DEFAULT_LOCAL_DISK_ROOT
     if backend in ("shm_only", "tachyon"):
         return pathlib.Path("/tachyon")
     raise ValueError(f"Unsupported backend: {backend}")
@@ -346,9 +354,11 @@ def case_paths(
     workload: str,
     run_id: str,
     target_root: Optional[str] = None,
+    baseline_source_root: Optional[str] = None,
 ) -> CasePaths:
     isolation_token = sanitize_isolation_token(f"{run_id}_{workload}_{backend}")
-    baseline_source_path = f"/tmp/fits_real_world_{isolation_token}_baseline.fits"
+    source_root = pathlib.Path(baseline_source_root) if baseline_source_root else DEFAULT_LOCAL_DISK_ROOT
+    baseline_source_path = str(source_root / f"fits_real_world_{isolation_token}_baseline.fits")
     root = pathlib.Path(target_root) if target_root else default_target_root(backend)
     target_name = f"fits_real_world_{sanitize_isolation_token(run_id)}_{workload}_{backend}.fits"
     target_source_path = str(root / target_name)
@@ -374,7 +384,6 @@ def build_case_isolation(
     run_id: str,
     backend: str,
     workload: str,
-    tachyon_experiment_lane: str = "baseline",
 ) -> Optional[CaseIsolation]:
     if backend not in ("shm_only", "tachyon"):
         return None
@@ -384,19 +393,6 @@ def build_case_isolation(
         env.pop("TACHYON_PERSISTENCE_MODE", None)
     shm_name = build_case_shm_name(run_id, backend, workload)
     env["TACHYON_SHM_NAME"] = shm_name
-    if backend == "tachyon":
-        if tachyon_experiment_lane == "sync_persist":
-            env["TACHYON_EXPERIMENT_WRITEBACK_MODE"] = "sync_persist"
-        elif tachyon_experiment_lane == "upload_done_ack":
-            env["TACHYON_EXPERIMENT_CONFIRMATION_MODE"] = "upload_done_ack"
-        elif tachyon_experiment_lane == "frontend_managed_off":
-            env["TACHYON_EXPERIMENT_FRONTEND_MANAGED"] = "off"
-            env["TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT"] = str(
-                pathlib.Path("/tmp")
-                / "tachyon_frontend_stage"
-                / sanitize_isolation_token(run_id)
-                / sanitize_isolation_token(case_label(backend, workload))
-            )
     return CaseIsolation(
         shm_name=shm_name,
         shm_object_path=f"/dev/shm/{shm_name.lstrip('/')}",
@@ -414,10 +410,6 @@ def cleanup_case_isolation(repo_root: pathlib.Path, isolation: Optional[CaseIsol
         stderr=subprocess.DEVNULL,
         check=False,
     )
-    stage_root = isolation.env.get("TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT", "").strip()
-    if stage_root:
-        shutil.rmtree(stage_root, ignore_errors=True)
-
 
 def start_isolated_worker(
     repo_root: pathlib.Path,
@@ -434,18 +426,15 @@ def planned_cases(
     workloads: Sequence[str],
     run_id: str,
     target_root: Optional[str],
-    tachyon_experiment_lane: str = "baseline",
+    baseline_source_root: Optional[str],
 ) -> List[Dict[str, str]]:
     cases: List[Dict[str, str]] = []
     for workload in workloads:
         for backend in backends:
-            paths = case_paths(backend, workload, run_id, target_root)
+            paths = case_paths(backend, workload, run_id, target_root, baseline_source_root)
             cases.append(
                 {
                     "backend": backend,
-                    "tachyon_experiment_lane": (
-                        tachyon_experiment_lane if backend == "tachyon" else "baseline"
-                    ),
                     "workload": workload,
                     "label": case_label(backend, workload),
                     "baseline_source_path": paths.baseline_source_path,
@@ -462,11 +451,8 @@ def case_log_stem(
     backend: str,
     workload: str,
     sample: Optional[ProtocolSample] = None,
-    tachyon_experiment_lane: str = "baseline",
 ) -> str:
     stem = f"{backend}_{workload}"
-    if backend == "tachyon" and tachyon_experiment_lane != "baseline":
-        stem = f"{stem}__{tachyon_experiment_lane}"
     if sample is None:
         return stem
     return f"{stem}__{sample.label}"
@@ -704,7 +690,7 @@ def default_worker_artifact_metrics(backend: str) -> Dict[str, Optional[Any]]:
     if backend == "native_posix":
         return {field: None for field in WORKER_ARTIFACT_FIELD_NAMES}
     return {
-        "flush_trigger_reason": None,
+        "background_trigger_reason": None,
         "object_putobject_calls": 0,
         "object_multipart_create_calls": 0,
         "object_upload_part_calls": 0,
@@ -718,7 +704,7 @@ def default_worker_artifact_metrics(backend: str) -> Dict[str, Optional[Any]]:
         "pool_total_pages": 0,
         "pool_used_pages": 0,
         "pool_free_pages": 0,
-        "file_dirty_pages": 0,
+        "file_pending_remote_commit_pages": 0,
         "file_pinned_pages": 0,
         "mpu_queue_pending": 0,
         "mpu_queue_inflight": 0,
@@ -763,7 +749,7 @@ def verify_tachyon_object_barrier(repo_root: pathlib.Path, target_path: str) -> 
         return metrics
 
     env = os.environ.copy()
-    probe_path = pathlib.Path("/tmp") / f"tachyon_object_probe_{os.getpid()}_{time.time_ns()}.bin"
+    probe_path = DEFAULT_LOCAL_DISK_ROOT / f"tachyon_object_probe_{os.getpid()}_{time.time_ns()}.bin"
     env["TACHYON_VERIFY_OBJECT_KEY"] = target_path.lstrip("/")
     env["TACHYON_VERIFY_TMP"] = str(probe_path)
     env["TACHYON_VERIFY_RANGE_LAST"] = "4095"
@@ -905,15 +891,22 @@ def parse_worker_artifact_metrics(
             reason = parsed.get("reason_tag")
             if reason and reason not in reasons:
                 reasons.append(reason)
-            metrics["object_putobject_calls"] = int(metrics["object_putobject_calls"] or 0) + int(parsed.get("put_object_requests", "0"))
-            metrics["object_multipart_create_calls"] = int(metrics["object_multipart_create_calls"] or 0) + int(parsed.get("create_multipart_upload_requests", "0"))
-            metrics["object_upload_part_calls"] = int(metrics["object_upload_part_calls"] or 0) + int(parsed.get("upload_part_requests", "0"))
-            metrics["object_complete_multipart_calls"] = int(metrics["object_complete_multipart_calls"] or 0) + int(parsed.get("complete_multipart_upload_requests", "0"))
-            metrics["object_abort_multipart_calls"] = int(metrics["object_abort_multipart_calls"] or 0) + int(parsed.get("abort_multipart_upload_requests", "0"))
-            metrics["logical_dirty_bytes"] = int(metrics["logical_dirty_bytes"] or 0) + int(parsed.get("logical_dirty_bytes", "0"))
-            metrics["upload_bytes"] = int(metrics["upload_bytes"] or 0) + int(parsed.get("upload_bytes", "0"))
-            metrics["worker_retry_events"] = int(metrics["worker_retry_events"] or 0) + int(parsed.get("retries_triggered", "0"))
-            metrics["worker_retry_max"] = max(int(metrics["worker_retry_max"] or 0), int(parsed.get("retry_max", "0")))
+            for metric_key, parsed_key in (
+                ("object_putobject_calls", "put_object_requests"),
+                ("object_multipart_create_calls", "create_multipart_upload_requests"),
+                ("object_upload_part_calls", "upload_part_requests"),
+                ("object_complete_multipart_calls", "complete_multipart_upload_requests"),
+                ("object_abort_multipart_calls", "abort_multipart_upload_requests"),
+                ("logical_dirty_bytes", "logical_dirty_bytes"),
+                ("upload_bytes", "upload_bytes"),
+                ("worker_retry_events", "retries_triggered"),
+            ):
+                parsed_value = maybe_int(parsed.get(parsed_key))
+                if parsed_value is not None:
+                    metrics[metric_key] = int(metrics[metric_key] or 0) + parsed_value
+            retry_max = maybe_int(parsed.get("retry_max"))
+            if retry_max is not None:
+                metrics["worker_retry_max"] = max(int(metrics["worker_retry_max"] or 0), retry_max)
             for field in (
                 "pool_total_pages",
                 "pool_used_pages",
@@ -927,7 +920,7 @@ def parse_worker_artifact_metrics(
                 if parsed_value is not None:
                     metrics[field] = parsed_value
             for field in (
-                "file_dirty_pages",
+                "file_pending_remote_commit_pages",
                 "file_pinned_pages",
                 "mpu_queue_pending_peak",
                 "mpu_queue_inflight_peak",
@@ -956,7 +949,7 @@ def parse_worker_artifact_metrics(
 
         logical_dirty_bytes = int(metrics["logical_dirty_bytes"] or 0)
         upload_bytes = int(metrics["upload_bytes"] or 0)
-        metrics["flush_trigger_reason"] = ",".join(reasons) if reasons else None
+        metrics["background_trigger_reason"] = ",".join(reasons) if reasons else None
         metrics["write_amplification"] = 0.0 if logical_dirty_bytes <= 0 else upload_bytes / logical_dirty_bytes
         return metrics
 
@@ -977,8 +970,8 @@ def parse_worker_artifact_metrics(
         reason_match = WORKER_UPLOAD_REASON_RE.search(line)
         if reason_match is not None:
             last_reason = reason_match.group("reason")
-        elif "[SPEAR][Evict] Emergency flush" in line:
-            last_reason = "EMERGENCY_FLUSH"
+        elif "[SPEAR][Evict] Emergency local-durable stage" in line:
+            last_reason = "EMERGENCY_LOCAL_DURABLE_STAGE"
 
         retry_match = WORKER_RETRY_OBS_RE.search(line)
         if retry_match is not None:
@@ -1035,7 +1028,7 @@ def parse_worker_artifact_metrics(
             continue
 
     if last_reason is not None:
-        metrics["flush_trigger_reason"] = last_reason
+        metrics["background_trigger_reason"] = last_reason
 
     if putobject_calls > 0:
         metrics["object_putobject_calls"] = putobject_calls
@@ -1066,7 +1059,6 @@ def result_columns() -> List[str]:
     return [
         "timestamp_utc",
         "backend",
-        "tachyon_experiment_lane",
         "workload",
         "mode",
         "baseline_source_path",
@@ -1146,6 +1138,14 @@ def result_columns() -> List[str]:
         "strace_network_calls",
         "worker_network_request_calls",
         "worker_network_upload_bytes",
+        "foreground_completion_seconds",
+        "foreground_completion_event",
+        "background_object_store_completion_seconds",
+        "background_object_store_completion_source",
+        "background_completion_after_foreground_seconds",
+        "backend_drain_completion_seconds",
+        "backend_drain_after_foreground_seconds",
+        "completion_contract_status",
         *WORKER_ARTIFACT_FIELD_NAMES,
         "status",
         "error",
@@ -1160,7 +1160,6 @@ def row_to_csv(row: ResultRow) -> List[Any]:
     return [
         row.timestamp_utc,
         row.backend,
-        row.tachyon_experiment_lane,
         row.workload,
         row.mode,
         row.baseline_source_path,
@@ -1245,7 +1244,27 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.strace_network_calls is None else str(row.strace_network_calls),
         "" if row.worker_network_request_calls is None else str(row.worker_network_request_calls),
         "" if row.worker_network_upload_bytes is None else str(row.worker_network_upload_bytes),
-        "" if row.flush_trigger_reason is None else row.flush_trigger_reason,
+        ""
+        if row.foreground_completion_seconds is None
+        else f"{row.foreground_completion_seconds:.6f}",
+        "" if row.foreground_completion_event is None else row.foreground_completion_event,
+        ""
+        if row.background_object_store_completion_seconds is None
+        else f"{row.background_object_store_completion_seconds:.6f}",
+        ""
+        if row.background_object_store_completion_source is None
+        else row.background_object_store_completion_source,
+        ""
+        if row.background_completion_after_foreground_seconds is None
+        else f"{row.background_completion_after_foreground_seconds:.6f}",
+        ""
+        if row.backend_drain_completion_seconds is None
+        else f"{row.backend_drain_completion_seconds:.6f}",
+        ""
+        if row.backend_drain_after_foreground_seconds is None
+        else f"{row.backend_drain_after_foreground_seconds:.6f}",
+        "" if row.completion_contract_status is None else row.completion_contract_status,
+        "" if row.background_trigger_reason is None else row.background_trigger_reason,
         "" if row.object_putobject_calls is None else str(row.object_putobject_calls),
         ""
         if row.object_multipart_create_calls is None
@@ -1265,7 +1284,7 @@ def row_to_csv(row: ResultRow) -> List[Any]:
         "" if row.pool_total_pages is None else str(row.pool_total_pages),
         "" if row.pool_used_pages is None else str(row.pool_used_pages),
         "" if row.pool_free_pages is None else str(row.pool_free_pages),
-        "" if row.file_dirty_pages is None else str(row.file_dirty_pages),
+        "" if row.file_pending_remote_commit_pages is None else str(row.file_pending_remote_commit_pages),
         "" if row.file_pinned_pages is None else str(row.file_pinned_pages),
         "" if row.mpu_queue_pending is None else str(row.mpu_queue_pending),
         "" if row.mpu_queue_inflight is None else str(row.mpu_queue_inflight),
@@ -1430,7 +1449,6 @@ def actual_command(
 def failed_row(
     timestamp: str,
     backend: str,
-    tachyon_experiment_lane: str,
     workload: str,
     paths: CasePaths,
     error: str,
@@ -1444,7 +1462,6 @@ def failed_row(
     return ResultRow(
         timestamp_utc=timestamp,
         backend=backend,
-        tachyon_experiment_lane=tachyon_experiment_lane,
         workload=workload,
         mode=workload,
         baseline_source_path=paths.baseline_source_path,
@@ -1520,7 +1537,6 @@ def failed_row(
 def result_row_from_parsed(
     timestamp: str,
     backend: str,
-    tachyon_experiment_lane: str,
     workload: str,
     paths: CasePaths,
     parsed: Dict[str, str],
@@ -1568,29 +1584,15 @@ def result_row_from_parsed(
     verify_read_p95_us = first_present_float(parsed, "verify_read_p95_us")
     verify_read_p99_us = first_present_float(parsed, "verify_read_p99_us")
 
-    write_latency_candidates = [
-        value for value in (source_write_avg_us, transform_write_avg_us) if value is not None
-    ]
     read_latency_candidates = [
         value for value in (source_read_avg_us, verify_read_avg_us) if value is not None
     ]
-    write_avg_latency_us = (
-        (sum(write_latency_candidates) / len(write_latency_candidates))
-        if write_latency_candidates
-        else None
-    )
-    write_p50_latency_us = max(
-        [value for value in (source_write_p50_us, transform_write_p50_us) if value is not None],
-        default=None,
-    )
-    write_p95_latency_us = max(
-        [value for value in (source_write_p95_us, transform_write_p95_us) if value is not None],
-        default=None,
-    )
-    write_p99_latency_us = max(
-        [value for value in (source_write_p99_us, transform_write_p99_us) if value is not None],
-        default=None,
-    )
+    # The source FITS write prepares the input image for the pipeline.  The
+    # primary write latency column measures the target/output write path.
+    write_avg_latency_us = transform_write_avg_us if transform_write_avg_us is not None else source_write_avg_us
+    write_p50_latency_us = transform_write_p50_us if transform_write_p50_us is not None else source_write_p50_us
+    write_p95_latency_us = transform_write_p95_us if transform_write_p95_us is not None else source_write_p95_us
+    write_p99_latency_us = transform_write_p99_us if transform_write_p99_us is not None else source_write_p99_us
     read_avg_latency_us = (
         (sum(read_latency_candidates) / len(read_latency_candidates))
         if read_latency_candidates
@@ -1617,7 +1619,6 @@ def result_row_from_parsed(
     return ResultRow(
         timestamp_utc=timestamp,
         backend=backend,
-        tachyon_experiment_lane=tachyon_experiment_lane,
         workload=workload,
         mode=first_present_str(parsed, "mode", "workload") or workload,
         baseline_source_path=paths.baseline_source_path,
@@ -1712,7 +1713,6 @@ def write_manifest(
     rows: List[ResultRow],
     backends: Sequence[str],
     workloads: Sequence[str],
-    tachyon_experiment_lane: str,
 ) -> None:
     write_json(
         path,
@@ -1738,6 +1738,7 @@ def write_manifest(
             "capture_strace_detail": args.capture_strace_detail,
             "cleanup_targets": args.cleanup_targets,
             "target_root": args.target_root,
+            "baseline_source_root": args.baseline_source_root,
             "dry_run": args.dry_run,
             "warmup_runs": args.warmup_runs,
             "repeat": args.repeat,
@@ -1746,14 +1747,13 @@ def write_manifest(
             "flush_interval_rows": args.flush_interval_rows,
             "backends": list(backends),
             "workloads": list(workloads),
-            "tachyon_experiment_lane": tachyon_experiment_lane,
             "result_columns": result_columns(),
             "planned_cases": planned_cases(
                 backends,
                 workloads,
                 artifacts.run_id,
                 args.target_root,
-                tachyon_experiment_lane,
+                args.baseline_source_root,
             ),
             "planned_samples_per_case": args.warmup_runs + args.repeat,
             "planned_sample_count": len(
@@ -1762,7 +1762,7 @@ def write_manifest(
                     workloads,
                     artifacts.run_id,
                     args.target_root,
-                    tachyon_experiment_lane,
+                    args.baseline_source_root,
                 )
             )
             * (args.warmup_runs + args.repeat),
@@ -1807,7 +1807,6 @@ def run_single(
     output_dir: pathlib.Path,
     run_id: str,
     backend: str,
-    tachyon_experiment_lane: str,
     workload: str,
     width: int,
     height: int,
@@ -1816,11 +1815,12 @@ def run_single(
     capture_strace_detail: bool,
     logs_dir: pathlib.Path,
     target_root: Optional[str],
+    baseline_source_root: Optional[str],
     cleanup_targets: bool = False,
     sample: Optional[ProtocolSample] = None,
 ) -> ResultRow:
     timestamp = utc_iso()
-    paths = case_paths(backend, workload, run_id, target_root)
+    paths = case_paths(backend, workload, run_id, target_root, baseline_source_root)
     ensure_local_parent_dir(paths.baseline_source_path)
     ensure_local_parent_dir(paths.target_source_path)
     ensure_local_parent_dir(paths.target_transformed_path)
@@ -1831,13 +1831,12 @@ def run_single(
     worker_proc: Optional[subprocess.Popen] = None
     app_rusage: Optional[Dict[str, Any]] = None
     worker_rusage: Optional[Dict[str, Any]] = None
-    isolation = build_case_isolation(run_id, backend, workload, tachyon_experiment_lane)
+    isolation = build_case_isolation(run_id, backend, workload)
     extra_env = None if isolation is None else isolation.env
     log_stem = case_log_stem(
         backend,
         workload,
         sample,
-        tachyon_experiment_lane=tachyon_experiment_lane,
     )
     worker_log = logs_dir / f"{log_stem}.worker.log"
     stdout_log = logs_dir / f"{log_stem}.stdout.log"
@@ -1856,6 +1855,7 @@ def run_single(
     elapsed_wall_seconds: Optional[float] = None
     proc: Optional[subprocess.CompletedProcess] = None
     parsed: Optional[Dict[str, str]] = None
+    background_wait_result: Optional[Dict[str, Any]] = None
     result_parser = "none"
     row: Optional[ResultRow] = None
 
@@ -1870,7 +1870,6 @@ def run_single(
                 row = failed_row(
                     timestamp,
                     backend,
-                    tachyon_experiment_lane,
                     workload,
                     paths,
                     f"worker exited early with code {worker_proc.returncode}",
@@ -1937,7 +1936,6 @@ def run_single(
                 row = failed_row(
                     timestamp,
                     backend,
-                    tachyon_experiment_lane,
                     workload,
                     paths,
                     f"exit_code={proc.returncode}; stdout={proc.stdout[-400:]}; stderr={proc.stderr[-400:]}",
@@ -1952,7 +1950,6 @@ def run_single(
                 row = failed_row(
                     timestamp,
                     backend,
-                    tachyon_experiment_lane,
                     workload,
                     paths,
                     f"missing RESULT line; stdout={proc.stdout[-400:]}",
@@ -1966,7 +1963,6 @@ def run_single(
                 row = result_row_from_parsed(
                     timestamp=timestamp,
                     backend=backend,
-                    tachyon_experiment_lane=tachyon_experiment_lane,
                     workload=workload,
                     paths=paths,
                     parsed=parsed,
@@ -1978,6 +1974,18 @@ def run_single(
                 )
                 if row.elapsed_seconds is None:
                     row.elapsed_seconds = elapsed_wall_seconds
+                if row.status == "ok" and backend == "tachyon" and worker_proc is not None:
+                    try:
+                        background_wait_result = wait_for_background_object_store_completion(
+                            repo_root,
+                            env=extra_env,
+                            tracked_path=paths.transformed_path,
+                        )
+                    except Exception as exc:  # pylint: disable=broad-except
+                        background_wait_result = {
+                            "status": f"error:{exc}",
+                            "tracked_path": paths.transformed_path,
+                        }
                 if row.status == "ok" and backend == "tachyon":
                     barrier_metrics = verify_tachyon_object_barrier(repo_root, paths.transformed_path)
                     apply_barrier_object_metrics(row, barrier_metrics)
@@ -1992,7 +2000,6 @@ def run_single(
             row = failed_row(
                 timestamp,
                 backend,
-                tachyon_experiment_lane,
                 workload,
                 paths,
                 str(exc),
@@ -2011,7 +2018,6 @@ def run_single(
             row = failed_row(
                 timestamp,
                 backend,
-                tachyon_experiment_lane,
                 workload,
                 paths,
                 "case completed without producing a row",
@@ -2050,7 +2056,6 @@ def run_single(
                 {
                     "run_id": run_id,
                     "backend": backend,
-                    "tachyon_experiment_lane": tachyon_experiment_lane,
                     "workload": workload,
                     "command": actual_cmd,
                     "returncode": None if proc is None else proc.returncode,
@@ -2070,6 +2075,7 @@ def run_single(
                     "shm_object_path": None if isolation is None else isolation.shm_object_path,
                     "result_parser": result_parser,
                     "parsed_result": parsed,
+                    "background_wait_result": background_wait_result,
                     "elapsed_seconds": row.elapsed_seconds,
                     "status": row.status,
                     "error": row.error,
@@ -2092,6 +2098,10 @@ def run_single(
         except Exception as exc:  # pylint: disable=broad-except
             write_case_log(stderr_log, f"failed to write metrics.json: {exc}\n")
         if telemetry_paths is not None:
+            completion_contract = derive_runtime_completion_contract(
+                telemetry_paths.application_events_jsonl,
+                telemetry_paths.mechanism_timeseries_csv,
+            )
             write_runtime_telemetry_metadata(
                 telemetry_paths.summary_json,
                 {
@@ -2108,8 +2118,33 @@ def run_single(
                     "worker_capture": None if worker_capture is None else worker_capture.summary(),
                     "recover_stats_sampler": None if recover_sampler is None else recover_sampler.summary(),
                     "application_events_jsonl": str(telemetry_paths.application_events_jsonl),
+                    "completion_contract": completion_contract,
                 },
             )
+            try:
+                metrics_payload = json.loads(metrics_log.read_text(encoding="utf-8"))
+                metrics_payload["runtime_completion_contract"] = completion_contract
+                write_json(metrics_log, metrics_payload)
+            except Exception as exc:  # pylint: disable=broad-except
+                write_case_log(stderr_log, f"failed to merge runtime completion contract into metrics.json: {exc}\n")
+            row.foreground_completion_seconds = completion_contract.get("foreground_completion_seconds")
+            row.foreground_completion_event = completion_contract.get("foreground_completion_event")
+            row.background_object_store_completion_seconds = completion_contract.get(
+                "background_object_store_completion_seconds"
+            )
+            row.background_object_store_completion_source = completion_contract.get(
+                "background_object_store_completion_source"
+            )
+            row.background_completion_after_foreground_seconds = completion_contract.get(
+                "background_completion_after_foreground_seconds"
+            )
+            row.backend_drain_completion_seconds = completion_contract.get(
+                "backend_drain_completion_seconds"
+            )
+            row.backend_drain_after_foreground_seconds = completion_contract.get(
+                "backend_drain_after_foreground_seconds"
+            )
+            row.completion_contract_status = completion_contract.get("completion_contract_status")
         if cleanup_targets:
             cleanup_case_targets(paths)
     return row
@@ -2123,16 +2158,15 @@ def build_dry_run_rows(
     flush_interval_rows: int,
     run_id: str,
     target_root: Optional[str],
-    tachyon_experiment_lane: str,
+    baseline_source_root: Optional[str],
     protocol_samples: Sequence[ProtocolSample],
 ) -> List[ResultRow]:
     rows: List[ResultRow] = []
-    for case in planned_cases(backends, workloads, run_id, target_root, tachyon_experiment_lane):
+    for case in planned_cases(backends, workloads, run_id, target_root, baseline_source_root):
         for sample in protocol_samples:
             row = ResultRow(
                 timestamp_utc=utc_iso(),
                 backend=case["backend"],
-                tachyon_experiment_lane=case["tachyon_experiment_lane"],
                 workload=case["workload"],
                 mode=case["workload"],
                 baseline_source_path=case["baseline_source_path"],
@@ -2228,15 +2262,6 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated workload list to run. Initial runner only supports pipeline_transform.",
     )
     parser.add_argument(
-        "--tachyon-experiment-lane",
-        type=parse_tachyon_experiment_lane,
-        default="baseline",
-        help=(
-            "Experimental-only Tachyon lane. One of: "
-            f"{', '.join(SUPPORTED_TACHYON_EXPERIMENT_LANES)}."
-        ),
-    )
-    parser.add_argument(
         "--warmup-runs",
         type=int,
         default=DEFAULT_WARMUP_RUNS,
@@ -2299,6 +2324,13 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--baseline-source-root",
+        help=(
+            "Optional local disk root for the generated input/source FITS file. "
+            "When omitted, the suite uses /var/tmp rather than tmpfs-backed /tmp."
+        ),
+    )
+    parser.add_argument(
         "--cleanup-targets",
         action="store_true",
         help=(
@@ -2330,6 +2362,8 @@ def main() -> int:
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     if args.target_root:
         args.target_root = str(resolve_path(repo_root, args.target_root))
+    if args.baseline_source_root:
+        args.baseline_source_root = str(resolve_path(repo_root, args.baseline_source_root))
     if args.capture_strace_summary and args.capture_strace_detail:
         print("Error: --capture-strace-summary and --capture-strace-detail are mutually exclusive", file=sys.stderr)
         return 1
@@ -2366,7 +2400,7 @@ def main() -> int:
                 args.flush_interval_rows,
                 artifacts.run_id,
                 args.target_root,
-                args.tachyon_experiment_lane,
+                args.baseline_source_root,
                 protocol_samples,
             )
             plan_log = artifacts.logs_dir / "dry_run_plan.log"
@@ -2376,9 +2410,9 @@ def main() -> int:
                 f"bench_bin={bench_bin}",
                 f"warmup_runs={args.warmup_runs}",
                 f"repeat={args.repeat}",
-                f"tachyon_experiment_lane={args.tachyon_experiment_lane}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
                 f"cleanup_targets={int(args.cleanup_targets)}",
+                f"baseline_source_root={args.baseline_source_root or DEFAULT_LOCAL_DISK_ROOT}",
                 f"width={args.width}",
                 f"height={args.height}",
                 f"flush_interval_rows={args.flush_interval_rows}",
@@ -2388,20 +2422,18 @@ def main() -> int:
                 selected_workloads,
                 artifacts.run_id,
                 args.target_root,
-                args.tachyon_experiment_lane,
+                args.baseline_source_root,
             ):
                 for sample in protocol_samples:
                     isolation = build_case_isolation(
                         artifacts.run_id,
                         case["backend"],
                         case["workload"],
-                        case["tachyon_experiment_lane"],
                     )
                     log_stem = case_log_stem(
                         case["backend"],
                         case["workload"],
                         sample,
-                        tachyon_experiment_lane=case["tachyon_experiment_lane"],
                     )
                     command = bench_command(
                         repo_root,
@@ -2430,7 +2462,7 @@ def main() -> int:
                         ]
                     plan_lines.append(
                         "planned_case "
-                        f"backend={case['backend']} tachyon_experiment_lane={case['tachyon_experiment_lane']} workload={case['workload']} "
+                        f"backend={case['backend']} workload={case['workload']} "
                         f"label={case['label']} sample_kind={sample.sample_kind} sample_index={sample.sample_index} "
                         f"sample_sequence={sample.sample_sequence} temperature_label={sample.temperature_label} "
                         f"baseline_source_path={case['baseline_source_path']} "
@@ -2457,7 +2489,6 @@ def main() -> int:
                     failed_row(
                         timestamp=utc_iso(),
                         backend="<setup>",
-                        tachyon_experiment_lane=args.tachyon_experiment_lane,
                         workload="<setup>",
                         paths=setup_paths,
                         error=f"benchmark binary not found: {bench_bin}",
@@ -2471,10 +2502,9 @@ def main() -> int:
             else:
                 for workload in selected_workloads:
                     for backend in selected_backends:
-                        effective_lane = args.tachyon_experiment_lane if backend == "tachyon" else "baseline"
                         for sample in protocol_samples:
                             print(
-                                f"[run] backend={backend} lane={effective_lane} "
+                                f"[run] backend={backend} "
                                 f"workload={workload} sample={sample.label}"
                             )
                             row = run_single(
@@ -2483,7 +2513,6 @@ def main() -> int:
                                 output_dir=artifacts.output_dir,
                                 run_id=artifacts.run_id,
                                 backend=backend,
-                                tachyon_experiment_lane=effective_lane,
                                 workload=workload,
                                 width=args.width,
                                 height=args.height,
@@ -2492,6 +2521,7 @@ def main() -> int:
                                 capture_strace_detail=args.capture_strace_detail,
                                 logs_dir=artifacts.logs_dir,
                                 target_root=args.target_root,
+                                baseline_source_root=args.baseline_source_root,
                                 cleanup_targets=args.cleanup_targets,
                                 sample=sample,
                             )
@@ -2502,7 +2532,6 @@ def main() -> int:
                                     backend,
                                     workload,
                                     sample,
-                                    tachyon_experiment_lane=effective_lane,
                                 )
                                 runtime_paths = build_runtime_telemetry_paths(artifacts.output_dir, stem)
                                 runtime_telemetry_entries.append(
@@ -2524,12 +2553,12 @@ def main() -> int:
                                 if row.elapsed_seconds is not None:
                                     elapsed_text = f"{row.elapsed_seconds:.3f}s"
                                 print(
-                                    f"[ok] backend={backend} lane={effective_lane} workload={workload} sample={sample.label} "
+                                    f"[ok] backend={backend} workload={workload} sample={sample.label} "
                                     f"throughput={throughput_text} elapsed={elapsed_text}"
                                 )
                             else:
                                 print(
-                                    f"[failed] backend={backend} lane={effective_lane} workload={workload} sample={sample.label} error={row.error}",
+                                    f"[failed] backend={backend} workload={workload} sample={sample.label} error={row.error}",
                                     file=sys.stderr,
                                 )
                 failed_rows = [row for row in rows if row.status != "ok"]
@@ -2548,7 +2577,6 @@ def main() -> int:
             rows=rows,
             group_fields=(
                 "backend",
-                "tachyon_experiment_lane",
                 "workload",
                 "mode",
                 "width",
@@ -2572,6 +2600,11 @@ def main() -> int:
                 "read_p95_latency_us",
                 "read_p99_latency_us",
                 "sync_wait_seconds",
+                "foreground_completion_seconds",
+                "background_object_store_completion_seconds",
+                "background_completion_after_foreground_seconds",
+                "backend_drain_completion_seconds",
+                "backend_drain_after_foreground_seconds",
             ),
         )
         write_json(artifacts.aggregate_summary_path, aggregate_summary)
@@ -2588,7 +2621,6 @@ def main() -> int:
             rows,
             selected_backends,
             selected_workloads,
-            args.tachyon_experiment_lane,
         )
         write_runtime_telemetry_manifest(artifacts.runtime_telemetry_manifest_path, runtime_telemetry_entries)
         write_decision(
@@ -2609,7 +2641,7 @@ def main() -> int:
     print(f"Decision written to: {artifacts.decision_path}")
     for line in format_aggregate_summary_lines(
         aggregate_summary,
-        label_fields=("backend", "tachyon_experiment_lane", "workload"),
+        label_fields=("backend", "workload"),
         preferred_metrics=("elapsed_seconds", "throughput_mib_per_s"),
     ):
         print(line)
