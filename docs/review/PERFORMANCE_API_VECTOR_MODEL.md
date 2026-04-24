@@ -349,7 +349,19 @@ A(W\mid g)\ \text{(应用/库层本身成本随机变量)},\quad
 e_b(W\mid g)\ \text{(调度、cache、系统噪声等剩余误差随机变量)}.
 $$
 
-## 7. W2 代入
+## 7. k-vector 微基准测量
+
+具体测量流程见 `docs/review/API_K_VECTOR_MICROBENCH.md`。该 harness 使用 C++ fd-path 微基准控制 API 调用次数向量 $M$，再由 Python runner 对 `native_posix` 与 `shm_only` 分别拟合 $k_N$ 与 $k_T$：
+
+$$
+\min_{k_b\ge 0}\lVert M_b k_b-L_b\rVert_2^2,\qquad b\in\{N,S\}.
+$$
+
+这里 `shm_only` 只用于估计 Tachyon 前台路径成本 $k_T$，不触发 full Tachyon 的 local durable 和 remote closeout 工作。因此该微基准不估计 $R_T(W\mid g)$；$R_T(W\mid g)$ 仍通过 full Tachyon 与 `shm_only` 的宏观消融差值解释。
+
+第一版微基准只覆盖无缓冲 fd-path POSIX API，故意排除 `fopen/fopen64` 和 stdio buffering。正式测量必须记录 `bytes_per_op`、`alignment_bytes`、CPU governor、backend、case 集合与 solver 类型；若 `fit_summary.json` 中出现 `governor_warning`，该 run 只能作为 smoke 或工程排错证据，不应直接写入论文主结果。
+
+## 8. W2 代入
 
 证据来源：
 
@@ -397,7 +409,7 @@ $$
 
 clean Tachyon detail 只在 strace 口径下观测到 33 个文件相关 syscall；应用的高频 POSIX 调用被 shim 消化在用户态路径中。因此 W2 在 $W_{\mathrm{W2}}\mid \mathrm{write}$ 口径下的 $(k_N-k_T)^{T}M(W_{\mathrm{W2}}\mid \mathrm{write})$ 很大，显著大于 $R_T(W_{\mathrm{W2}}\mid \mathrm{write})$。
 
-## 8. F4 代入
+## 9. F4 代入
 
 证据来源：
 
@@ -425,7 +437,7 @@ $$
 
 这不否定热路径 syscall/API 压缩；它说明 F4 的 p95 结果由前台收益与可靠性残余成本共同决定。
 
-## 9. 论文表述建议
+## 10. 论文表述建议
 
 推荐主文表述：
 
@@ -451,7 +463,7 @@ $$
 
 Tachyon 的收益不是由系统调用数量单独决定，而是由 $S_g$ 选择后的目标事件口径下，API 路径替换收益与可靠性残余成本的差决定。W2 的 write 事件中 native API/kernel 路径强度高，所以收益显著；F4 的 write 事件中前台收益较小，且 full Tachyon 的可靠性残余成本接近或超过前台收益，因此 write p95 没有明显改善。若目标指标换成 read、fsync、close 或阶段级事件，只需要重新定义 $S_g$ 与 $\omega_i$，主公式不变。
 
-## 10. 使用边界
+## 11. 使用边界
 
 1. 不应把 `strace -c total` 直接当成 $M_b(W\mid g)$，因为它可能包含 `clock_nanosleep`、`sched_yield`、runner shell、telemetry 等非热路径噪声。本文的 $M_b(W\mid g)$ 必须按第 2 节定义；若报告汇总均值 $\mathbb{E}[M_b(W\mid g)]$，则只能在目标测量窗口 $\Omega_b(W)$ 内按被统计目标事件样本数 $N_b(W\mid g)$ 归一化。
 2. W2 的 clean detail 口径应解释为“已初始化后应用热路径”，不包含 `source tachyon.env` 和 `run_shim.sh` 初始化。
