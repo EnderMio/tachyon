@@ -486,6 +486,7 @@ tachyon_add_standalone_binary(demo_write_simple integration/demo_write_simple.cp
 tachyon_add_standalone_binary(demo_crash integration/demo_crash.cpp)
 tachyon_add_standalone_binary(demo_zombie integration/test_zombie.cpp)
 tachyon_add_standalone_binary(demo_huge_file benchmarks/demo_huge_file.cpp)
+tachyon_add_standalone_binary(api_k_vector_microbench benchmarks/api_k_vector_microbench.cpp)
 add_executable(thesis_io_workload benchmarks/thesis_io_workload.cpp)
 target_link_libraries(thesis_io_workload PRIVATE
     tachyon_core
