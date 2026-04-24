@@ -90,6 +90,67 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
         self.assertEqual(summary["governors"], {"performance": 1, "powersave": 1})
         self.assertEqual(summary["governor_warning"], "non_performance_governor:powersave")
 
+    def test_default_run_paths_use_repo_runs_and_var_tmp_data_root(self) -> None:
+        paths = kbench.build_run_paths(
+            repo_root=pathlib.Path("/repo"),
+            output_root=pathlib.Path("tests/benchmarks/runs"),
+            data_root=pathlib.Path("/var/tmp/tachyon-api-k-vector"),
+            run_id="api-k-vector-test",
+        )
+
+        self.assertEqual(paths.output_dir, pathlib.Path("/repo/tests/benchmarks/runs/api-k-vector-test"))
+        self.assertEqual(paths.raw_samples_csv, paths.output_dir / "raw_samples.csv")
+        self.assertEqual(paths.k_vector_csv, paths.output_dir / "k_vector.csv")
+        self.assertEqual(paths.fit_summary_json, paths.output_dir / "fit_summary.json")
+        self.assertEqual(paths.data_root, pathlib.Path("/var/tmp/tachyon-api-k-vector/api-k-vector-test"))
+        self.assertFalse(str(paths.data_root).startswith("/tmp/"))
+
+    def test_build_command_wraps_shm_only_with_run_shim(self) -> None:
+        command = kbench.build_command(
+            repo_root=pathlib.Path("/repo"),
+            bench_bin=pathlib.Path("/repo/build/tests/api_k_vector_microbench"),
+            backend="shm_only",
+            case_name="write",
+            data_path=pathlib.Path("/tachyon/k-vector-write.dat"),
+            json_out=pathlib.Path("/repo/out/write.json"),
+            iterations=8,
+            bytes_per_op=4096,
+            alignment=4096,
+        )
+
+        self.assertEqual(command[0], "/repo/run_shim.sh")
+        self.assertEqual(command[1], "/repo/build/tests/api_k_vector_microbench")
+        self.assertIn("--case", command)
+        self.assertIn("write", command)
+        self.assertIn("/tachyon/k-vector-write.dat", command)
+
+    def test_build_command_keeps_native_unwrapped(self) -> None:
+        command = kbench.build_command(
+            repo_root=pathlib.Path("/repo"),
+            bench_bin=pathlib.Path("/repo/build/tests/api_k_vector_microbench"),
+            backend="native_posix",
+            case_name="write",
+            data_path=pathlib.Path("/var/tmp/k-vector-write.dat"),
+            json_out=pathlib.Path("/repo/out/write.json"),
+            iterations=8,
+            bytes_per_op=4096,
+            alignment=4096,
+        )
+
+        self.assertEqual(command[0], "/repo/build/tests/api_k_vector_microbench")
+        self.assertNotIn("/repo/run_shim.sh", command)
+
+    def test_backend_env_sets_shm_only_mode_and_unique_name(self) -> None:
+        env = kbench.backend_env("shm_only", "run-a", "case-b", base_env={"PATH": "/bin"})
+
+        self.assertEqual(env["PATH"], "/bin")
+        self.assertEqual(env["TACHYON_PERSISTENCE_MODE"], "shm_only")
+        self.assertEqual(env["TACHYON_SHM_NAME"], "tachyon_api_k_vector_run_a_case_b")
+
+    def test_backend_env_rejects_unknown_backend(self) -> None:
+        with self.assertRaises(ValueError):
+            kbench.backend_env("tachyon", "run-a", "case-b", base_env={})
+
 
 if __name__ == "__main__":
     unittest.main()

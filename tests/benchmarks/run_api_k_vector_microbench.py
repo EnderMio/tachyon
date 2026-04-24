@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
 import csv
+import datetime as dt
 import json
 import math
+import os
 import pathlib
+import shlex
+import shutil
+import signal
+import subprocess
+import time
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 
 API_NAMES: Sequence[str] = (
@@ -28,6 +36,33 @@ API_NAMES: Sequence[str] = (
     "stat",
 )
 
+DEFAULT_BACKENDS: Sequence[str] = ("native_posix", "shm_only")
+DEFAULT_CASES: Sequence[str] = (
+    "write",
+    "read",
+    "lseek",
+    "lseek64",
+    "fstat",
+    "fstat64",
+    "fsync",
+    "fdatasync",
+    "open_only",
+    "open64_only",
+    "close_only",
+    "stat",
+    "access",
+    "unlink",
+    "unlinkat",
+    "remove",
+    "mixed_w2_like",
+)
+DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
+DEFAULT_DATA_ROOT = pathlib.Path("/var/tmp/tachyon-api-k-vector")
+DEFAULT_ITERATIONS = 10000
+DEFAULT_QUICK_ITERATIONS = 16
+DEFAULT_BYTES_PER_OP = 4096
+DEFAULT_ALIGNMENT = 4096
+
 
 @dataclass(frozen=True)
 class FitResult:
@@ -36,6 +71,17 @@ class FitResult:
     residual_sum_squares: float
     solver: str
     rank: int
+
+
+@dataclass(frozen=True)
+class RunPaths:
+    output_dir: pathlib.Path
+    raw_samples_csv: pathlib.Path
+    k_vector_csv: pathlib.Path
+    fit_summary_json: pathlib.Path
+    logs_dir: pathlib.Path
+    raw_json_dir: pathlib.Path
+    data_root: pathlib.Path
 
 
 def diff_cost_us(total_us: float, baseline_us: float, iterations: int) -> float:
@@ -137,6 +183,154 @@ def fit_k_vector(rows: Sequence[Mapping[str, Any]], api_names: Sequence[str] = A
     )
 
 
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def default_run_id() -> str:
+    return utc_now().strftime("api-k-vector-%Y%m%dT%H%M%SZ")
+
+
+def resolve_path(repo_root: pathlib.Path, raw: pathlib.Path) -> pathlib.Path:
+    expanded = raw.expanduser()
+    if expanded.is_absolute():
+        return expanded
+    return (repo_root / expanded).resolve()
+
+
+def sanitize_token(value: str) -> str:
+    cleaned = []
+    for ch in value:
+        if ch.isalnum():
+            cleaned.append(ch)
+        else:
+            cleaned.append("_")
+    token = "".join(cleaned).strip("_")
+    while "__" in token:
+        token = token.replace("__", "_")
+    return token or "default"
+
+
+def build_run_paths(
+    repo_root: pathlib.Path,
+    output_root: pathlib.Path,
+    data_root: pathlib.Path,
+    run_id: str,
+) -> RunPaths:
+    output_base = resolve_path(repo_root, output_root)
+    output_dir = output_base / run_id
+    return RunPaths(
+        output_dir=output_dir,
+        raw_samples_csv=output_dir / "raw_samples.csv",
+        k_vector_csv=output_dir / "k_vector.csv",
+        fit_summary_json=output_dir / "fit_summary.json",
+        logs_dir=output_dir / "logs",
+        raw_json_dir=output_dir / "raw_json",
+        data_root=data_root.expanduser() / run_id,
+    )
+
+
+def parse_csv_list(raw: str, supported: Sequence[str], label: str) -> List[str]:
+    supported_set = set(supported)
+    result: List[str] = []
+    seen = set()
+    for token in raw.split(","):
+        value = token.strip()
+        if not value:
+            continue
+        if value not in supported_set:
+            raise argparse.ArgumentTypeError(
+                f"Unsupported {label} '{value}'. Expected one of: {', '.join(supported)}"
+            )
+        if value not in seen:
+            seen.add(value)
+            result.append(value)
+    if not result:
+        raise argparse.ArgumentTypeError(f"At least one {label} must be selected")
+    return result
+
+
+def parse_backends(raw: str) -> List[str]:
+    return parse_csv_list(raw, DEFAULT_BACKENDS, "backend")
+
+
+def parse_cases(raw: str) -> List[str]:
+    return parse_csv_list(raw, DEFAULT_CASES, "case")
+
+
+def backend_env(
+    backend: str,
+    run_id: str,
+    case_name: str,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    if backend not in DEFAULT_BACKENDS:
+        raise ValueError(f"unsupported backend: {backend}")
+    env = dict(os.environ if base_env is None else base_env)
+    if backend == "shm_only":
+        env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
+        env["TACHYON_SHM_NAME"] = f"tachyon_api_k_vector_{sanitize_token(run_id)}_{sanitize_token(case_name)}"
+    return env
+
+
+def shm_object_path(env: Mapping[str, str]) -> Optional[pathlib.Path]:
+    name = env.get("TACHYON_SHM_NAME")
+    if not name:
+        return None
+    return pathlib.Path("/dev/shm") / name.lstrip("/")
+
+
+def cleanup_shm(env: Mapping[str, str]) -> None:
+    path = shm_object_path(env)
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def build_command(
+    repo_root: pathlib.Path,
+    bench_bin: pathlib.Path,
+    backend: str,
+    case_name: str,
+    data_path: pathlib.Path,
+    json_out: pathlib.Path,
+    iterations: int,
+    bytes_per_op: int,
+    alignment: int,
+) -> List[str]:
+    command = [
+        str(bench_bin),
+        "--case",
+        case_name,
+        "--path",
+        str(data_path),
+        "--iterations",
+        str(iterations),
+        "--bytes-per-op",
+        str(bytes_per_op),
+        "--alignment",
+        str(alignment),
+        "--json-out",
+        str(json_out),
+    ]
+    if backend == "native_posix":
+        return command
+    if backend == "shm_only":
+        return [str(repo_root / "run_shim.sh"), *command]
+    raise ValueError(f"unsupported backend: {backend}")
+
+
+def data_path_for_case(paths: RunPaths, backend: str, case_name: str) -> pathlib.Path:
+    if backend == "shm_only":
+        return pathlib.Path("/tachyon") / f"api_k_vector_{sanitize_token(case_name)}.dat"
+    return paths.data_root / backend / f"api_k_vector_{sanitize_token(case_name)}.dat"
+
+
 def normalize_raw_record(backend: str, raw: Mapping[str, Any]) -> Dict[str, Any]:
     iterations = int(raw["iterations"])
     baseline_us = float(raw["baseline_us"])
@@ -228,5 +422,223 @@ def finite_or_zero(value: float) -> float:
     return value if math.isfinite(value) else 0.0
 
 
+def load_json(path: pathlib.Path) -> Dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def start_worker(repo_root: pathlib.Path, env: Mapping[str, str], log_path: pathlib.Path) -> subprocess.Popen[str]:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_fp = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [str(repo_root / "run_worker.sh")],
+        cwd=str(repo_root),
+        env=dict(env),
+        stdout=log_fp,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    setattr(proc, "_tachyon_log_fp", log_fp)
+    time.sleep(1.0)
+    return proc
+
+
+def close_worker_log(proc: subprocess.Popen[str]) -> None:
+    log_fp = getattr(proc, "_tachyon_log_fp", None)
+    if log_fp is not None:
+        log_fp.close()
+
+
+def stop_worker(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+    close_worker_log(proc)
+
+
+def run_case(
+    repo_root: pathlib.Path,
+    bench_bin: pathlib.Path,
+    paths: RunPaths,
+    run_id: str,
+    backend: str,
+    case_name: str,
+    iterations: int,
+    bytes_per_op: int,
+    alignment: int,
+) -> Dict[str, Any]:
+    case_token = f"{backend}_{case_name}"
+    env = backend_env(backend, run_id, case_name)
+    json_out = paths.raw_json_dir / f"{case_token}.json"
+    data_path = data_path_for_case(paths, backend, case_name)
+    data_path.parent.mkdir(parents=True, exist_ok=True)
+    json_out.parent.mkdir(parents=True, exist_ok=True)
+    paths.logs_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_shm(env)
+
+    worker_proc: Optional[subprocess.Popen[str]] = None
+    if backend == "shm_only":
+        worker_proc = start_worker(repo_root, env, paths.logs_dir / f"{case_token}.worker.log")
+        if worker_proc.poll() is not None:
+            close_worker_log(worker_proc)
+            raise RuntimeError(f"worker exited early for {case_token}: {worker_proc.returncode}")
+
+    command = build_command(
+        repo_root=repo_root,
+        bench_bin=bench_bin,
+        backend=backend,
+        case_name=case_name,
+        data_path=data_path,
+        json_out=json_out,
+        iterations=iterations,
+        bytes_per_op=bytes_per_op,
+        alignment=alignment,
+    )
+    command_log = paths.logs_dir / f"{case_token}.command.txt"
+    stdout_log = paths.logs_dir / f"{case_token}.stdout.log"
+    stderr_log = paths.logs_dir / f"{case_token}.stderr.log"
+    command_log.write_text(shlex.join(command) + "\n", encoding="utf-8")
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=str(repo_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        stdout_log.write_text(proc.stdout, encoding="utf-8")
+        stderr_log.write_text(proc.stderr, encoding="utf-8")
+        if proc.returncode != 0:
+            raise RuntimeError(f"{case_token} failed with rc={proc.returncode}; see {stderr_log}")
+        return normalize_raw_record(backend, load_json(json_out))
+    finally:
+        if worker_proc is not None:
+            stop_worker(worker_proc)
+        cleanup_shm(env)
+
+
+def group_rows_by_backend(rows: Sequence[Mapping[str, Any]]) -> Dict[str, List[Mapping[str, Any]]]:
+    grouped: Dict[str, List[Mapping[str, Any]]] = {}
+    for row in rows:
+        backend = str(row.get("backend", ""))
+        grouped.setdefault(backend, []).append(row)
+    return grouped
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Measure and fit fd-path POSIX API k-vector coefficients for native_posix and Tachyon shm_only."
+    )
+    parser.add_argument("--bench-bin", default="build/tests/api_k_vector_microbench")
+    parser.add_argument("--backends", type=parse_backends, default=list(DEFAULT_BACKENDS))
+    parser.add_argument("--cases", type=parse_cases, default=list(DEFAULT_CASES))
+    parser.add_argument("--iterations", type=int, default=DEFAULT_ITERATIONS)
+    parser.add_argument("--quick", action="store_true", help="Use a tiny iteration count for smoke validation.")
+    parser.add_argument("--bytes-per-op", type=int, default=DEFAULT_BYTES_PER_OP)
+    parser.add_argument("--alignment", type=int, default=DEFAULT_ALIGNMENT)
+    parser.add_argument("--data-root", type=pathlib.Path, default=DEFAULT_DATA_ROOT)
+    parser.add_argument("--output-root", type=pathlib.Path, default=DEFAULT_OUTPUT_ROOT)
+    parser.add_argument("--output-dir", type=pathlib.Path)
+    parser.add_argument("--run-id", default="")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    run_id = args.run_id or default_run_id()
+    iterations = DEFAULT_QUICK_ITERATIONS if args.quick else args.iterations
+    if iterations <= 0:
+        raise ValueError("iterations must be positive")
+    if args.bytes_per_op <= 0 or args.alignment <= 0:
+        raise ValueError("bytes-per-op and alignment must be positive")
+
+    paths = build_run_paths(
+        repo_root=repo_root,
+        output_root=args.output_root,
+        data_root=args.data_root,
+        run_id=run_id,
+    )
+    if args.output_dir is not None:
+        output_dir = resolve_path(repo_root, args.output_dir)
+        paths = RunPaths(
+            output_dir=output_dir,
+            raw_samples_csv=output_dir / "raw_samples.csv",
+            k_vector_csv=output_dir / "k_vector.csv",
+            fit_summary_json=output_dir / "fit_summary.json",
+            logs_dir=output_dir / "logs",
+            raw_json_dir=output_dir / "raw_json",
+            data_root=paths.data_root,
+        )
+    bench_bin = resolve_path(repo_root, pathlib.Path(args.bench_bin))
+    if not bench_bin.exists():
+        raise FileNotFoundError(f"benchmark binary not found: {bench_bin}")
+    paths.output_dir.mkdir(parents=True, exist_ok=True)
+    paths.data_root.mkdir(parents=True, exist_ok=True)
+
+    governor_summary = read_cpu_governors()
+    rows: List[Dict[str, Any]] = []
+    for backend in args.backends:
+        for case_name in args.cases:
+            rows.append(
+                run_case(
+                    repo_root=repo_root,
+                    bench_bin=bench_bin,
+                    paths=paths,
+                    run_id=run_id,
+                    backend=backend,
+                    case_name=case_name,
+                    iterations=iterations,
+                    bytes_per_op=args.bytes_per_op,
+                    alignment=args.alignment,
+                )
+            )
+
+    grouped = group_rows_by_backend(rows)
+    fits = {backend: fit_k_vector(backend_rows, API_NAMES) for backend, backend_rows in grouped.items()}
+    write_raw_samples_csv(paths.raw_samples_csv, rows, API_NAMES)
+    write_k_vector_csv(paths.k_vector_csv, fits)
+    write_fit_summary_json(
+        paths.fit_summary_json,
+        {
+            "schema_version": 1,
+            "run_id": run_id,
+            "iterations": iterations,
+            "bytes_per_op": args.bytes_per_op,
+            "alignment_bytes": args.alignment,
+            "backends": list(args.backends),
+            "cases": list(args.cases),
+            "api_names": list(API_NAMES),
+            "paths": {
+                "output_dir": str(paths.output_dir),
+                "data_root": str(paths.data_root),
+                "raw_samples_csv": str(paths.raw_samples_csv),
+                "k_vector_csv": str(paths.k_vector_csv),
+            },
+            "cpu_governors": governor_summary,
+            "fits": {
+                backend: {
+                    "solver": result.solver,
+                    "rank": result.rank,
+                    "rows": len(grouped[backend]),
+                    "columns": len(result.api_names),
+                    "residual_sum_squares": result.residual_sum_squares,
+                    "coefficients_us": result.coefficients_us,
+                }
+                for backend, result in fits.items()
+            },
+        },
+    )
+    print(f"API k-vector artifacts written to {paths.output_dir}")
+    if governor_summary.get("governor_warning"):
+        print(f"WARNING: {governor_summary['governor_warning']}")
+    return 0
+
+
 if __name__ == "__main__":
-    raise SystemExit("runner CLI is implemented in the orchestration task")
+    raise SystemExit(main())

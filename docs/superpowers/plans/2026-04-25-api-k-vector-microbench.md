@@ -85,7 +85,7 @@ Create `tests/benchmarks/api_k_vector_microbench.cpp` that:
 - writes data under the supplied path
 - uses `/var/tmp` only through runner defaults, not hardcoded hidden temp files
 - emits JSON with `case`, `iterations`, `bytes_per_op`, `alignment_bytes`, `baseline_us`, `measured_us`, and `api_counts`
-- supports `noop`, `write`, `read`, `lseek`, `fstat`, `fsync`, `fdatasync`, `open_close`, `stat_access`, `unlink_remove`, and `mixed_w2_like`
+- supports `noop`, `write`, `read`, `lseek`, `lseek64`, `fstat`, `fstat64`, `fsync`, `fdatasync`, `open_only`, `open64_only`, `close_only`, `stat`, `access`, `unlink`, `unlinkat`, `remove`, and `mixed_w2_like`
 
 - [ ] **Step 3: Register CMake target**
 

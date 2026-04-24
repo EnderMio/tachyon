@@ -344,8 +344,43 @@ void prepare_file(const std::string& path, uint64_t blocks, size_t bytes_per_op,
     }
 }
 
-std::string suffixed_path(const std::string& path, std::string_view suffix, uint64_t index) {
-    return path + "." + std::string(suffix) + "." + std::to_string(index);
+std::vector<int> prepare_open_fds(const std::string& path, uint64_t count) {
+    std::vector<int> fds;
+    fds.reserve(static_cast<size_t>(count));
+    for (uint64_t index = 0; index < count; ++index) {
+        const std::string fd_path = path + ".close." + std::to_string(index);
+        ::unlink(fd_path.c_str());
+        const int fd = ::open(fd_path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            for (int opened_fd : fds) {
+                ::close(opened_fd);
+            }
+            throw std::runtime_error(errno_message("setup close_only open failed"));
+        }
+        fds.push_back(fd);
+    }
+    return fds;
+}
+
+std::vector<std::string> prepare_existing_paths(
+    const std::string& path,
+    std::string_view suffix,
+    uint64_t count) {
+    std::vector<std::string> paths;
+    paths.reserve(static_cast<size_t>(count));
+    for (uint64_t index = 0; index < count; ++index) {
+        const std::string item_path = path + "." + std::string(suffix) + "." + std::to_string(index);
+        ::unlink(item_path.c_str());
+        const int fd = ::open(item_path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            throw std::runtime_error(errno_message("setup path open failed"));
+        }
+        if (::close(fd) != 0) {
+            throw std::runtime_error(errno_message("setup path close failed"));
+        }
+        paths.push_back(item_path);
+    }
+    return paths;
 }
 
 double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* counts) {
@@ -474,7 +509,7 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         compiler_barrier();
         return elapsed_us(start, end);
-    } else if (options.case_name == "open_close") {
+    } else if (options.case_name == "open_only") {
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
             const int fd = counted_open(options.path, O_CREAT | O_RDWR | O_CLOEXEC, 0644, counts);
@@ -483,7 +518,7 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         const auto end = Clock::now();
         compiler_barrier();
         return elapsed_us(start, end);
-    } else if (options.case_name == "open64_close") {
+    } else if (options.case_name == "open64_only") {
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
             const int fd = counted_open64(options.path, O_CREAT | O_RDWR | O_CLOEXEC, 0644, counts);
@@ -492,32 +527,55 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         const auto end = Clock::now();
         compiler_barrier();
         return elapsed_us(start, end);
-    } else if (options.case_name == "stat_access") {
+    } else if (options.case_name == "close_only") {
+        std::vector<int> fds = prepare_open_fds(options.path, options.iterations);
+        const auto start = Clock::now();
+        for (int fd : fds) {
+            counted_close(fd, counts);
+        }
+        const auto end = Clock::now();
+        compiler_barrier();
+        return elapsed_us(start, end);
+    } else if (options.case_name == "stat") {
         prepare_file(options.path, 1, options.bytes_per_op, buffer.data());
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
             counted_stat(options.path, counts);
+        }
+        const auto end = Clock::now();
+        compiler_barrier();
+        return elapsed_us(start, end);
+    } else if (options.case_name == "access") {
+        prepare_file(options.path, 1, options.bytes_per_op, buffer.data());
+        const auto start = Clock::now();
+        for (uint64_t index = 0; index < options.iterations; ++index) {
             counted_access(options.path, counts);
         }
         const auto end = Clock::now();
         compiler_barrier();
         return elapsed_us(start, end);
-    } else if (options.case_name == "unlink_remove") {
+    } else if (options.case_name == "unlink") {
+        const std::vector<std::string> paths = prepare_existing_paths(options.path, "unlink", options.iterations);
         const auto start = Clock::now();
-        for (uint64_t index = 0; index < options.iterations; ++index) {
-            const std::string unlink_path = suffixed_path(options.path, "unlink", index);
-            const int unlink_fd = counted_open(unlink_path, O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644, counts);
-            counted_close(unlink_fd, counts);
+        for (const std::string& unlink_path : paths) {
             counted_unlink(unlink_path, counts);
-
-            const std::string unlinkat_path = suffixed_path(options.path, "unlinkat", index);
-            const int unlinkat_fd = counted_open(unlinkat_path, O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644, counts);
-            counted_close(unlinkat_fd, counts);
+        }
+        const auto end = Clock::now();
+        compiler_barrier();
+        return elapsed_us(start, end);
+    } else if (options.case_name == "unlinkat") {
+        const std::vector<std::string> paths = prepare_existing_paths(options.path, "unlinkat", options.iterations);
+        const auto start = Clock::now();
+        for (const std::string& unlinkat_path : paths) {
             counted_unlinkat(unlinkat_path, counts);
-
-            const std::string remove_path = suffixed_path(options.path, "remove", index);
-            const int remove_fd = counted_open(remove_path, O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644, counts);
-            counted_close(remove_fd, counts);
+        }
+        const auto end = Clock::now();
+        compiler_barrier();
+        return elapsed_us(start, end);
+    } else if (options.case_name == "remove") {
+        const std::vector<std::string> paths = prepare_existing_paths(options.path, "remove", options.iterations);
+        const auto start = Clock::now();
+        for (const std::string& remove_path : paths) {
             counted_remove(remove_path, counts);
         }
         const auto end = Clock::now();
