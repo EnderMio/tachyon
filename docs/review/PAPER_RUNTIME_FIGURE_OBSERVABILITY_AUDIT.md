@@ -142,7 +142,7 @@
 
 - 结论：已可直接画，且已纳入主包。
 - 当前资产：`data/F14_runtime_overview.csv`、`figures/f14_runtime_overview.svg`
-- 证据说明：当前导出已经同时包含应用推进、延迟、页池状态、同步/后台机制四个 panel，以及 marker 级阶段标记。
+- 证据说明：当前导出已经改为统一时间基准，零点为写阶段开始。图内包含阶段条带、应用推进、写尾延迟、读尾延迟、同步等待、页池状态、确认收敛、后台队列七个观测块。页池与后台队列按离散采样点展示，不再用连续折线暗示未观测到的中间过程。
 
 ### F15 前端资源演化图组
 
@@ -160,19 +160,19 @@
 
 - 结论：已可直接画，且已纳入主包。
 - 当前资产：`data/F17_sync_sequence_timeseries.csv`、`figures/f17_sync_sequence.svg`
-- 证据说明：`sync_request_seq` / `sync_ack_seq` / `sync_gap` 已经在 runtime telemetry 单次 run 中连续导出。
+- 证据说明：`sync_request_seq` / `sync_ack_seq` / `sync_gap` 现已统一到与 F14 相同的单调时钟基准，零点为写阶段开始，不再沿用页池采样器自己的相对时间。
 
 ### F18 页面版本推进图组
 
 - 结论：已可直接画，且已纳入主包。
 - 当前资产：`data/F18_epoch_progress_timeseries.csv`、`figures/f18_epoch_progress.svg`
-- 证据说明：`max_write_epoch` / `max_committed_epoch` / `commit_lag` 已经在同一 run 内连续导出。
+- 证据说明：`max_write_epoch` / `max_committed_epoch` / `commit_lag` 现已统一到与 F14 相同的单调时钟基准，零点为写阶段开始，不再沿用页池采样器自己的相对时间。
 
 ### F19 同步边界收敛图组
 
 - 结论：已可直接画，且已纳入主包。
 - 当前资产：`data/F19_barrier_window_timeseries.csv`、`figures/f19_barrier_window.svg`
-- 证据说明：当前已经能截出一次 barrier 的局部时间窗，并把 `sync_gap`、`dirty_pages/free_pages`、`mpu_queue_pending/inflight` 放到同一时间轴上。
+- 证据说明：当前截取 barrier 局部时间窗时，已经改为直接使用应用事件的单调时钟来计算 `barrier start/end`，并把页池与后台样本统一投影到同一写阶段起点时间基准上，不再混用不同来源各自的相对时间轴。
 
 ### F20 故障注入演化图组
 

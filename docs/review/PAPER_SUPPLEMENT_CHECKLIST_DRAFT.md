@@ -36,7 +36,7 @@
 | T2 | 已完成 | 已有主表，字段齐。 |
 | T3 | 已完成 | thesis、real-world、W4 三组真实 run 已整理成长表与宽表。 |
 | T4 | 已完成 | recovery phase 表和 KE6 产品主线矩阵都已有真实实测产物，当前 7 个 scenario 全绿。 |
-| T5 | 已完成（最小真实版） | 三条论文口径消融均已做成真实 lane，并已有 thesis sequential + real-world pipeline_transform 两组实测表。 |
+| T5 | 已完成（扩展版） | 三条论文口径消融均已做成真实 lane；当前已覆盖 thesis sequential/random64k/mixed/w3_cfitsio_trace、real-world pipeline_transform，以及 cfitsio create/update。 |
 | T6 | 已完成 | 已形成对照表；“收益边界”现在由 working-set、LT2 阶段长度、sync-frequency、backend fluctuation 四条真实轴共同支撑。 |
 | F1 | 已完成 | 已导出独立图源。 |
 | F2 | 已完成 | 已导出独立图源。 |
@@ -195,7 +195,7 @@ KE6 产品主线矩阵实测来源:
 
 ## 5. T5 消融实验结果表
 
-已完成最小真实版。
+已完成真实扩展版。
 
 主表位置:
 
@@ -212,25 +212,36 @@ KE6 产品主线矩阵实测来源:
 
 这三条都不是拿 `native_posix` 或 `shm_only` 冒充出来的假 lane，而是当前 Tachyon 代码路径里的真实运行时变体。
 
-当前表基于两组最小真实 workload:
+当前已稳定落盘并可直接进入主包的 workload 组包括:
 
-- thesis:
+- thesis 最小组:
   [paper_t5_thesis_baseline_20260416/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t5_thesis_baseline_20260416/decision.out)
+- thesis 扩展组:
+  [paper_t5_thesis_extended_baseline_20260420/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t5_thesis_extended_baseline_20260420/decision.out)
 - real-world:
   [paper_t5_realworld_baseline_20260416/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t5_realworld_baseline_20260416/decision.out)
+- cfitsio:
+  [paper_t5_cfitsio_baseline_20260420/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t5_cfitsio_baseline_20260420/decision.out)
 
-对应的 6 行结果覆盖了:
+当前已经可以稳定覆盖:
 
 - 3 条消融项
-- 2 个真实 workload
+- 7 个真实 workload
+- `cfitsio:create`
+- `cfitsio:update`
+- `thesis:sequential`
+- `thesis:random64k`
+- `thesis:mixed`
+- `thesis:w3_cfitsio_trace`
+- `realworld:pipeline_transform`
 - `elapsed / throughput / avg latency / p95 / p99 / sync_wait` 六类 delta
 - `benefit_breakdown / lane_definition / validity_note / source_run` 四类解释字段
 
 需要明确的边界:
 
-- 这是“最小真实版” T5，不是大规模主结果矩阵。
-- 当前只覆盖 `thesis:sequential` 和 `realworld:pipeline_transform`。
-- 如果论文后续要求更强统计显著性或更多 workload，应该扩展这张表，而不是回退到“未完成”。
+- 当前已经不是只有两个 workload 的“最小真实版”，而是 thesis 扩展组和 cfitsio 组都已经并入。
+- cfitsio 组采用的是与 thesis/real-world 不同的最小可比口径：`image=16MiB, block=1MiB, update_count=256`。这样做是因为默认大 case 在 `sync_persist` 下会被放大到不适合补件的分钟级重负载。
+- 如果后续需要更强统计显著性，应该增加 repeat 或补专门统计 run，而不是回退到“未完成”。
 
 ## 6. T6 主张—证据对照表
 
@@ -260,7 +271,7 @@ KE6 产品主线矩阵实测来源:
 
 已完成。图源位置:
 
-- [f1_system_architecture.md](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f1_system_architecture.md)
+- [f1_system_architecture.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f1_system_architecture.svg)
 
 它已覆盖:
 
@@ -273,7 +284,7 @@ KE6 产品主线矩阵实测来源:
 
 已完成。图源位置:
 
-- [f2_write_path_sequence.md](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f2_write_path_sequence.md)
+- [f2_write_path_sequence.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f2_write_path_sequence.svg)
 
 它已覆盖:
 
@@ -287,7 +298,7 @@ KE6 产品主线矩阵实测来源:
 
 已完成。图源位置:
 
-- [f3_recovery_flow.md](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f3_recovery_flow.md)
+- [f3_recovery_flow.svg](/home/ender/Workspace/Tachyon/docs/review/paper_supplement_bundle/figures/f3_recovery_flow.svg)
 
 它已覆盖:
 
