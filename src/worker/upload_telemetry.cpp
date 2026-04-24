@@ -52,7 +52,7 @@ void emit_bench_q3_v1(std::ostream& os,
        << " pool_total_pages=" << mechanism.pool_total_pages
        << " pool_used_pages=" << mechanism.pool_used_pages
        << " pool_free_pages=" << mechanism.pool_free_pages
-       << " file_dirty_pages=" << mechanism.file_dirty_pages
+       << " file_pending_remote_commit_pages=" << mechanism.file_pending_remote_commit_pages
        << " file_pinned_pages=" << mechanism.file_pinned_pages
        << " mpu_queue_pending=" << mechanism.mpu_queue_pending
        << " mpu_queue_inflight=" << mechanism.mpu_queue_inflight
@@ -64,6 +64,20 @@ void emit_bench_q3_v1(std::ostream& os,
        << " mpu_queue_depth_ge_2_samples=" << mechanism.mpu_queue_depth_ge_2_samples
        << " mpu_queue_depth_ge_4_samples=" << mechanism.mpu_queue_depth_ge_4_samples
        << " mpu_queue_depth_peak=" << mechanism.mpu_queue_depth_peak
+       << " remote_closeout_queue_observed=" << (mechanism.remote_closeout_queue_observed ? 1 : 0)
+       << " remote_closeout_queue_pending=" << mechanism.remote_closeout_queue_pending
+       << " remote_closeout_queue_inflight=" << mechanism.remote_closeout_queue_inflight
+       << " remote_closeout_queue_pending_peak=" << mechanism.remote_closeout_queue_pending_peak
+       << " remote_closeout_queue_inflight_peak=" << mechanism.remote_closeout_queue_inflight_peak
+       << " remote_closeout_queue_depth_samples=" << mechanism.remote_closeout_queue_depth_samples
+       << " remote_closeout_queue_depth_sum=" << mechanism.remote_closeout_queue_depth_sum
+       << " remote_closeout_queue_depth_nonzero_samples="
+       << mechanism.remote_closeout_queue_depth_nonzero_samples
+       << " remote_closeout_queue_depth_ge_2_samples="
+       << mechanism.remote_closeout_queue_depth_ge_2_samples
+       << " remote_closeout_queue_depth_ge_4_samples="
+       << mechanism.remote_closeout_queue_depth_ge_4_samples
+       << " remote_closeout_queue_depth_peak=" << mechanism.remote_closeout_queue_depth_peak
        << " backpressure_gate_state="
        << (mechanism.backpressure_gate_state ? mechanism.backpressure_gate_state : "DISABLED")
        << " backpressure_high_pages=" << mechanism.backpressure_high_pages
@@ -79,7 +93,7 @@ void emit_bench_q3_v1(std::ostream& os,
        << " range_get_bytes=" << mechanism.range_get_bytes
        << " event_fsync_total=" << mechanism.event_fsync_total
        << " event_close_total=" << mechanism.event_close_total
-       << " emergency_flush_total=" << mechanism.emergency_flush_total
+       << " emergency_local_durable_stage_total=" << mechanism.emergency_local_durable_stage_total
        << " emergency_finalize_total=" << mechanism.emergency_finalize_total
        << " emergency_no_progress_total=" << mechanism.emergency_no_progress_total
        << " emergency_abort_total=" << mechanism.emergency_abort_total

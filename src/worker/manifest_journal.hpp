@@ -26,6 +26,8 @@ struct ManifestStagedExtentRecord {
     uint64_t logical_length{0};
     uint64_t storage_offset{0};
     uint64_t storage_length{0};
+    uint64_t durable_payload_offset{0};
+    uint64_t durable_payload_length{0};
 };
 
 struct ManifestPublishedGenerationRecord {
@@ -79,6 +81,7 @@ struct ManifestVisibleHead {
 enum class ManifestReadSource : uint8_t {
     EXTENT = 0,
     PERSISTED_BASE = 1,
+    ZERO_FILL = 2,
 };
 
 struct ManifestReadSegment {
@@ -105,12 +108,18 @@ class ManifestPublicationState {
 public:
     ManifestPublicationState(std::filesystem::path journal_path, ImmutableExtentCatalog* catalog);
 
-    void seed_visible_head(const ManifestJournalRecoveryState& recovery_state);
-    void seed_visible_head(const ManifestRecoveredFileState& recovery_state);
+    bool seed_visible_head(const ManifestJournalRecoveryState& recovery_state,
+                           std::string* error = nullptr);
+    bool seed_visible_head(const ManifestRecoveredFileState& recovery_state,
+                           std::string* error = nullptr);
     void set_budget_validator(ManifestBudgetValidator validator);
     void set_journal_appender(ManifestJournalAppender appender);
 
     const ManifestVisibleHead& visible_head() const;
+    bool copy_visible_generation(uint64_t generation,
+                                 ManifestVisibleHead* out_visible_head,
+                                 std::string* error) const;
+    size_t retained_visible_generation_count() const;
 
     bool pin_visible_generation(uint64_t* out_pin_token,
                                 ManifestReaderPinAccounting* out_accounting);
@@ -132,10 +141,12 @@ private:
 
     uint64_t visible_head_extent_bytes() const;
     ManifestReaderPinAccounting build_reader_pin_accounting_unlocked() const;
+    void prune_unpinned_visible_generations_locked(uint64_t current_generation);
 
     std::filesystem::path journal_path_;
     ImmutableExtentCatalog* catalog_{nullptr};
     ManifestVisibleHead visible_head_{};
+    std::unordered_map<uint64_t, ManifestVisibleHead> visible_generations_;
     ManifestBudgetValidator budget_validator_{};
     ManifestJournalAppender journal_appender_{};
 

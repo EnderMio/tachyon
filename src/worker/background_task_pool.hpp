@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,7 +16,7 @@
 
 struct MPUState;
 
-struct BackgroundFlushPoolStats {
+struct BackgroundTaskPoolStats {
     uint64_t pending = 0;
     uint64_t inflight = 0;
     uint64_t pending_peak = 0;
@@ -33,25 +34,29 @@ struct DirtyPageCommitInfo {
     uint32_t write_epoch = 0;
 };
 
-enum class FlushTaskKind : uint8_t {
+enum class WorkerTaskKind : uint8_t {
     DEFAULT = 0,
-    MPU_UPLOAD_PART = 1
+    MPU_UPLOAD_PART = 1,
+    LOCAL_DURABLE_STAGE = 2,
+    REMOTE_CLOSEOUT = 3,
 };
 
-enum class FlushTaskSubmitResult : uint8_t {
+enum class WorkerTaskSubmitResult : uint8_t {
     ACCEPTED = 0,
     DUPLICATE = 1,
     STOPPING = 2,
     INVALID = 3,
 };
 
-const char* flush_task_submit_result_to_cstr(FlushTaskSubmitResult result);
+const char* worker_task_submit_result_to_cstr(WorkerTaskSubmitResult result);
 
-struct PageFlushTask {
-    FlushTaskKind kind = FlushTaskKind::DEFAULT;
+struct WorkerTask {
+    WorkerTaskKind kind = WorkerTaskKind::DEFAULT;
     uint32_t page_offset = TachyonConfig::NULL_OFFSET;
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    uint64_t generation = 0;
     bool is_speculative = false;
+    bool coalesce_before_run = false;
     std::shared_ptr<MPUState> mpu_state;
     uint32_t part_number = 0;
     uint64_t part_offset = 0;
@@ -59,18 +64,18 @@ struct PageFlushTask {
     std::vector<DirtyPageCommitInfo> dirty_pages_for_commit;
 };
 
-class BackgroundFlushPool {
+class BackgroundTaskPool {
 public:
-    using FlushTaskHandler = std::function<void(const PageFlushTask&)>;
+    using TaskHandler = std::function<void(const WorkerTask&)>;
 
-    BackgroundFlushPool(size_t thread_count, FlushTaskHandler handler);
-    ~BackgroundFlushPool();
+    BackgroundTaskPool(size_t thread_count, TaskHandler handler);
+    ~BackgroundTaskPool();
 
-    BackgroundFlushPool(const BackgroundFlushPool&) = delete;
-    BackgroundFlushPool& operator=(const BackgroundFlushPool&) = delete;
+    BackgroundTaskPool(const BackgroundTaskPool&) = delete;
+    BackgroundTaskPool& operator=(const BackgroundTaskPool&) = delete;
 
-    FlushTaskSubmitResult submit(const PageFlushTask& task);
-    BackgroundFlushPoolStats stats();
+    WorkerTaskSubmitResult submit(const WorkerTask& task);
+    BackgroundTaskPoolStats stats();
     void wait_for_file(uint32_t meta_offset);
     bool has_pending_or_inflight(uint32_t meta_offset);
     bool has_pending_or_inflight();
@@ -82,12 +87,12 @@ private:
     void record_queue_depth_sample_unlocked();
     void worker_loop();
 
-    FlushTaskHandler handler_;
+    TaskHandler handler_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::condition_variable idle_cv_;
-    std::queue<PageFlushTask> queue_;
-    std::unordered_set<uint64_t> dedupe_keys_;
+    std::queue<WorkerTask> queue_;
+    std::unordered_set<std::string> dedupe_keys_;
     std::unordered_map<uint32_t, size_t> pending_by_meta_;
     std::unordered_map<uint32_t, size_t> inflight_by_meta_;
     std::vector<std::thread> workers_;

@@ -12,17 +12,9 @@
 #include <memory>
 #include <signal.h>
 #include <sstream>
-#include <streambuf>
 #include <string>
 #include <thread>
 #include <vector>
-
-// AWS SDK Headers
-#include <aws/core/Aws.h>
-#include <aws/core/auth/AWSCredentialsProvider.h>
-#include <aws/core/http/HttpTypes.h>
-#include <aws/s3/S3Client.h>
-#include <aws/s3/model/PutObjectRequest.h>
 
 #include "core/allocator.hpp"
 #include "core/backpressure.hpp"
@@ -33,6 +25,9 @@
 #include "core/per_file_rwlock.hpp"
 #include "core/ring_buffer.hpp"
 #include "core/shm_manager.hpp"
+#include "worker/immutable_extent_catalog.hpp"
+#include "worker/manifest_journal.hpp"
+#include "worker/manifest_publication_runtime.hpp"
 
 // Security boundary: owner tag domains lock ownership semantics; runtime override is forbidden.
 constexpr uint64_t kRecoverPerFileOwnerTag = 0x5245434F56455200ULL; // "RECOVER"
@@ -393,79 +388,6 @@ void emit_obs_v1(std::ostream& os,
        << std::endl;
 }
 
-class AwsSdkGuard {
-public:
-    AwsSdkGuard() {
-        Aws::InitAPI(options_);
-    }
-
-    ~AwsSdkGuard() {
-        Aws::ShutdownAPI(options_);
-    }
-
-private:
-    Aws::SDKOptions options_;
-};
-
-class TachyonPageStreambuf : public std::streambuf {
-public:
-    TachyonPageStreambuf(SharedMemoryManager& shm, uint32_t first_page_offset, size_t total_size)
-        : shm_(shm), current_page_offset_(first_page_offset), bytes_remaining_(total_size) {
-        load_current_page();
-    }
-
-private:
-    int_type underflow() override {
-        if (bytes_remaining_ == 0) {
-            return traits_type::eof();
-        }
-
-        if (current_page_ptr_) {
-            current_page_offset_ = current_page_ptr_->next_offset;
-        }
-
-        if (current_page_offset_ == TachyonConfig::NULL_OFFSET) {
-            return traits_type::eof();
-        }
-
-        load_current_page();
-
-        if (this->gptr() == this->egptr()) {
-            return traits_type::eof();
-        }
-
-        return traits_type::to_int_type(*this->gptr());
-    }
-
-    void load_current_page() {
-        if (current_page_offset_ == TachyonConfig::NULL_OFFSET || bytes_remaining_ == 0) {
-            setg(nullptr, nullptr, nullptr);
-            return;
-        }
-
-        current_page_ptr_ = reinterpret_cast<Page*>(shm_.get_ptr(current_page_offset_));
-        char* data_start = static_cast<char*>(shm_.get_ptr(current_page_ptr_->data_offset));
-
-        const size_t bytes_in_page = std::min(static_cast<size_t>(current_page_ptr_->data_len), bytes_remaining_);
-        setg(data_start, data_start, data_start + bytes_in_page);
-        bytes_remaining_ -= bytes_in_page;
-    }
-
-    SharedMemoryManager& shm_;
-    uint32_t current_page_offset_;
-    Page* current_page_ptr_ = nullptr;
-    size_t bytes_remaining_;
-};
-
-class TachyonStream : public Aws::IOStream {
-public:
-    TachyonStream(SharedMemoryManager& shm, uint32_t first_page_offset, size_t total_size)
-        : Aws::IOStream(&buffer_), buffer_(shm, first_page_offset, total_size) {}
-
-private:
-    TachyonPageStreambuf buffer_;
-};
-
 uint64_t recover_lock_owner_session_id(const SuperBlock* sb) {
     if (!sb) {
         return kRecoverPerFileOwnerTag;
@@ -546,19 +468,6 @@ bool verify_per_file_lock_order(const char* stage, uint32_t meta_offset) {
     errno = EDEADLK;
     std::cerr << "[Recover][" << (stage ? stage : "UNKNOWN")
               << "] Lock order violation: attempted to wait per-file lock while allocator_lock held"
-              << " (meta_offset=" << meta_offset << ")." << std::endl;
-    return false;
-}
-
-bool verify_network_call_outside_allocator_lock(const char* stage, const char* op_name, uint32_t meta_offset) {
-    if (g_recover_allocator_lock_depth == 0) {
-        return true;
-    }
-
-    errno = EDEADLK;
-    std::cerr << "[Recover][" << (stage ? stage : "UNKNOWN")
-              << "] allocator_lock is unexpectedly held before network call "
-              << (op_name ? op_name : "UNKNOWN")
               << " (meta_offset=" << meta_offset << ")." << std::endl;
     return false;
 }
@@ -675,30 +584,34 @@ bool acquire_per_file_write_guard_with_obs(PerFileRWLockTable* lock_table,
     return acquired;
 }
 
-inline bool page_has_unflushed_writes(const Page* page) {
+inline bool recover_page_has_non_local_durable_writes(const Page* page) {
     const uint32_t write_epoch = page->write_epoch.load(std::memory_order_acquire);
-    const uint32_t committed_epoch = page->committed_epoch.load(std::memory_order_acquire);
-    return write_epoch != committed_epoch;
+    const uint32_t local_durable_epoch =
+        page->local_durable_epoch.load(std::memory_order_acquire);
+    return write_epoch != local_durable_epoch;
 }
 
-bool file_has_unflushed_writes(SharedMemoryManager& shm, const SuperBlock* sb, const FileMeta* meta) {
+bool file_has_non_local_durable_pages(SharedMemoryManager& shm,
+                                      const SuperBlock* sb,
+                                      const FileMeta* meta) {
     uint32_t current = meta->first_page_offset;
     size_t hop_count = 0;
 
     while (current != TachyonConfig::NULL_OFFSET) {
         if (++hop_count > sb->total_pages + 1) {
-            std::cerr << "[Recover] CRITICAL: Page chain loop detected while scanning dirty pages." << std::endl;
+            std::cerr << "[Recover] CRITICAL: Page chain loop detected while scanning non-local-durable pages."
+                      << std::endl;
             std::abort();
         }
 
         if (!is_valid_page_offset(sb, current)) {
-            std::cerr << "[Recover] CRITICAL: Invalid page offset while scanning dirty pages: "
+            std::cerr << "[Recover] CRITICAL: Invalid page offset while scanning non-local-durable pages: "
                       << current << std::endl;
             std::abort();
         }
 
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
-        if (page_has_unflushed_writes(page)) {
+        if (recover_page_has_non_local_durable_writes(page)) {
             return true;
         }
 
@@ -735,7 +648,7 @@ bool file_has_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, const
     return false;
 }
 
-void mark_file_pages_clean(SharedMemoryManager& shm, const SuperBlock* sb, const FileMeta* meta) {
+void mark_file_pages_locally_durable(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
     uint32_t current = meta->first_page_offset;
     size_t hop_count = 0;
 
@@ -753,7 +666,9 @@ void mark_file_pages_clean(SharedMemoryManager& shm, const SuperBlock* sb, const
 
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
         const uint32_t write_epoch = page->write_epoch.load(std::memory_order_acquire);
-        page->committed_epoch.store(write_epoch, std::memory_order_release);
+        page->local_durable_epoch.store(write_epoch, std::memory_order_release);
+        page->local_durable_dirty_start.store(0, std::memory_order_release);
+        page->local_durable_dirty_end.store(0, std::memory_order_release);
         current = page->next_offset;
     }
 }
@@ -765,7 +680,7 @@ bool try_reclaim_clean_file_cache(SharedMemoryManager& shm,
     if (!allocator || !meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
         return false;
     }
-    if (file_has_unflushed_writes(shm, sb, meta) || file_has_pinned_pages(shm, sb, meta)) {
+    if (file_has_non_local_durable_pages(shm, sb, meta) || file_has_pinned_pages(shm, sb, meta)) {
         return false;
     }
 
@@ -784,7 +699,7 @@ uint32_t count_dirty_orphan_files(SharedMemoryManager& shm, SuperBlock* sb, File
             continue;
         }
 
-        if (file_has_unflushed_writes(shm, sb, meta)) {
+        if (file_has_non_local_durable_pages(shm, sb, meta)) {
             ++count;
         }
     }
@@ -816,6 +731,9 @@ struct FileRuntimeStats {
     int32_t sync_ack_errno = 0;
     uint64_t sync_requested_generation = 0;
     uint64_t sync_acked_generation = 0;
+    uint64_t local_visible_generation = 0;
+    uint64_t remote_committed_generation = 0;
+    uint64_t remote_closeout_reserved_generation = 0;
     uint32_t file_crc32 = 0;
     uint64_t file_crc32_file_size = 0;
     uint32_t file_crc32_state = 0;
@@ -844,7 +762,7 @@ PoolGlobalStats collect_pool_global_stats(SharedMemoryManager& shm, SuperBlock* 
     for (uint32_t page_idx = 0; page_idx < sb->total_pages; ++page_idx) {
         const uint32_t page_offset = page_area_start + page_idx * sizeof(Page);
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
-        if (page_has_unflushed_writes(page)) {
+        if (recover_page_has_non_local_durable_writes(page)) {
             ++stats.dirty_pages;
         }
         if (page->pin_count.load(std::memory_order_acquire) != 0) {
@@ -879,6 +797,12 @@ FileRuntimeStats collect_file_runtime_stats(SharedMemoryManager& shm,
         meta->sync_requested_generation.load(std::memory_order_acquire);
     stats.sync_acked_generation =
         meta->sync_acked_generation.load(std::memory_order_acquire);
+    stats.local_visible_generation =
+        meta->local_visible_generation.load(std::memory_order_acquire);
+    stats.remote_committed_generation =
+        meta->remote_committed_generation.load(std::memory_order_acquire);
+    stats.remote_closeout_reserved_generation =
+        meta->remote_closeout_reserved_generation.load(std::memory_order_acquire);
     stats.file_crc32 = meta->file_crc32.load(std::memory_order_acquire);
     stats.file_crc32_file_size =
         meta->file_crc32_file_size.load(std::memory_order_acquire);
@@ -899,11 +823,11 @@ FileRuntimeStats collect_file_runtime_stats(SharedMemoryManager& shm,
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
         ++stats.resident_pages;
         const uint32_t write_epoch = page->write_epoch.load(std::memory_order_acquire);
-        const uint32_t committed_epoch =
-            page->committed_epoch.load(std::memory_order_acquire);
         stats.max_write_epoch = std::max(stats.max_write_epoch, write_epoch);
-        stats.max_committed_epoch = std::max(stats.max_committed_epoch, committed_epoch);
-        if (write_epoch != committed_epoch) {
+        stats.max_committed_epoch = std::max(
+            stats.max_committed_epoch,
+            page->committed_epoch.load(std::memory_order_acquire));
+        if (recover_page_has_non_local_durable_writes(page)) {
             ++stats.dirty_pages;
         }
         if (page->pin_count.load(std::memory_order_acquire) != 0) {
@@ -965,10 +889,12 @@ std::string escape_json_string(const std::string& input) {
 
 void print_help(const char* prog) {
     std::cout << "Usage: " << prog
-              << " [list|recover <file_id>|recover-orphans|stats [--json]]" << std::endl;
+              << " [list|recover <file_id>|drain <file_id>|fence <file_id>"
+              << "|commit_complete <file_id> [generation]|recover-orphans|stats [--json]]"
+              << std::endl;
 }
 
-void list_files(SuperBlock* sb, FileMeta* metas) {
+void list_files(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
     std::cout << "\n[Tachyon Recovery] Active Files in SHM:\n";
     std::cout << std::string(80, '-') << std::endl;
     std::cout << std::left << std::setw(8) << "ID"
@@ -980,16 +906,25 @@ void list_files(SuperBlock* sb, FileMeta* metas) {
     int count = 0;
     for (uint32_t i = 0; i < sb->max_files; ++i) {
         if (metas[i].file_size > 0 || metas[i].first_page_offset != TachyonConfig::NULL_OFFSET) {
+            FileMeta& meta = metas[i];
+            const uint64_t local_visible_generation =
+                meta.local_visible_generation.load(std::memory_order_acquire);
+            const uint64_t remote_committed_generation =
+                meta.remote_committed_generation.load(std::memory_order_acquire);
+
             std::string status;
-            if (metas[i].first_page_offset == TachyonConfig::NULL_OFFSET) {
-                status = "Synced (S3)";
+            if (meta.first_page_offset != TachyonConfig::NULL_OFFSET &&
+                file_has_non_local_durable_pages(shm, sb, &meta)) {
+                status = "Foreground Pending Local Durable";
+            } else if (local_visible_generation > remote_committed_generation) {
+                status = "Local Durable, Background Pending";
             } else {
-                status = "Dirty (RAM)";
+                status = "Foreground Complete, Background Complete";
             }
 
             std::cout << std::left << std::setw(8) << i
-                      << std::setw(50) << metas[i].filename
-                      << std::setw(15) << metas[i].file_size
+                      << std::setw(50) << meta.filename
+                      << std::setw(15) << meta.file_size
                       << status << std::endl;
             count++;
         }
@@ -1008,14 +943,29 @@ bool trigger_recovery(SuperBlock* sb, FileMeta* metas, uint32_t target_id) {
     }
 
     FileMeta& target = metas[target_id];
-    if (target.first_page_offset == TachyonConfig::NULL_OFFSET) {
+    const uint64_t local_visible_generation =
+        target.local_visible_generation.load(std::memory_order_acquire);
+    const uint64_t remote_committed_generation =
+        target.remote_committed_generation.load(std::memory_order_acquire);
+    const bool has_background_object_store_gap =
+        local_visible_generation > remote_committed_generation;
+
+    if (target.first_page_offset == TachyonConfig::NULL_OFFSET &&
+        !has_background_object_store_gap) {
         std::cout << "[Recover] Skip: File " << target.filename
-                  << " is already synced to S3 (No data in RAM)." << std::endl;
+                  << " has no resident pages and no pending background object-store completion."
+                  << std::endl;
         return true;
     }
 
-    std::cout << "[Recover] Scheduling upload for: " << target.filename
-              << " (ID: " << target_id << ")..." << std::endl;
+    std::cout << "[Recover] Scheduling background object-store completion for: "
+              << target.filename
+              << " (ID: " << target_id
+              << ", resident_pages="
+              << (target.first_page_offset == TachyonConfig::NULL_OFFSET ? 0 : 1)
+              << ", local_visible_generation=" << local_visible_generation
+              << ", remote_committed_generation=" << remote_committed_generation
+              << ")..." << std::endl;
 
     const size_t meta_offset = sb->meta_area_offset + (target_id * sizeof(FileMeta));
     int retries = 0;
@@ -1029,6 +979,170 @@ bool trigger_recovery(SuperBlock* sb, FileMeta* metas, uint32_t target_id) {
 
     std::cout << "[Recover] Signal sent. Check Worker logs." << std::endl;
     return true;
+}
+
+bool drain_background_object_store_completion(SuperBlock* sb,
+                                              FileMeta* metas,
+                                              uint32_t target_id,
+                                              uint64_t timeout_ms) {
+    if (target_id >= sb->max_files || !metas[target_id].is_valid) {
+        std::cerr << "Error: Invalid or empty File ID " << target_id << std::endl;
+        return false;
+    }
+
+    FileMeta& target = metas[target_id];
+    const uint64_t target_generation =
+        target.local_visible_generation.load(std::memory_order_acquire);
+    const uint64_t initial_remote_generation =
+        target.remote_committed_generation.load(std::memory_order_acquire);
+
+    if (target_generation == 0 || initial_remote_generation >= target_generation) {
+        std::cout << "[Recover][drain] Already complete for " << target.filename
+                  << " (target_generation=" << target_generation
+                  << ", remote_committed_generation=" << initial_remote_generation
+                  << ")" << std::endl;
+        return true;
+    }
+
+    if (!trigger_recovery(sb, metas, target_id)) {
+        return false;
+    }
+
+    const auto begin = std::chrono::steady_clock::now();
+    while (true) {
+        const uint64_t remote_generation =
+            target.remote_committed_generation.load(std::memory_order_acquire);
+        if (remote_generation >= target_generation) {
+            std::cout << "[Recover][drain] Completed for " << target.filename
+                      << " (target_generation=" << target_generation
+                      << ", remote_committed_generation=" << remote_generation
+                      << ", wait_ms="
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - begin)
+                             .count()
+                      << ")" << std::endl;
+            return true;
+        }
+
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - begin)
+                .count();
+        if (elapsed >= static_cast<long long>(timeout_ms)) {
+            std::cerr << "[Recover][drain] Timed out waiting for background object-store completion"
+                      << " file=" << target.filename
+                      << " target_generation=" << target_generation
+                      << " remote_committed_generation=" << remote_generation
+                      << " timeout_ms=" << timeout_ms
+                      << std::endl;
+            return false;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+bool print_foreground_completion_fence(FileMeta* metas,
+                                       uint32_t max_files,
+                                       uint32_t target_id) {
+    if (!metas || target_id >= max_files || !metas[target_id].is_valid) {
+        std::cerr << "Error: Invalid or empty File ID " << target_id << std::endl;
+        return false;
+    }
+
+    FileMeta& target = metas[target_id];
+    const uint64_t sync_requested_generation =
+        target.sync_requested_generation.load(std::memory_order_acquire);
+    const uint64_t sync_acked_generation =
+        target.sync_acked_generation.load(std::memory_order_acquire);
+    const uint64_t target_generation =
+        target.local_visible_generation.load(std::memory_order_acquire);
+    const uint64_t remote_committed_generation =
+        target.remote_committed_generation.load(std::memory_order_acquire);
+
+    std::cout << "[Recover][fence] file=" << target.filename
+              << " target_generation=" << target_generation
+              << " sync_requested_generation=" << sync_requested_generation
+              << " sync_acked_generation=" << sync_acked_generation
+              << " remote_committed_generation=" << remote_committed_generation
+              << std::endl;
+    return true;
+}
+
+bool wait_background_object_store_completion_to_generation(SuperBlock* sb,
+                                                           FileMeta* metas,
+                                                           uint32_t target_id,
+                                                           uint64_t target_generation,
+                                                           uint64_t timeout_ms) {
+    if (target_id >= sb->max_files || !metas[target_id].is_valid) {
+        std::cerr << "Error: Invalid or empty File ID " << target_id << std::endl;
+        return false;
+    }
+
+    FileMeta& target = metas[target_id];
+    const uint64_t local_visible_generation =
+        target.local_visible_generation.load(std::memory_order_acquire);
+    if (target_generation == 0) {
+        std::cerr << "[Recover][commit_complete] target generation must be non-zero"
+                  << " file=" << target.filename
+                  << std::endl;
+        return false;
+    }
+    if (target_generation > local_visible_generation) {
+        std::cerr << "[Recover][commit_complete] target generation exceeds current foreground tip"
+                  << " file=" << target.filename
+                  << " target_generation=" << target_generation
+                  << " local_visible_generation=" << local_visible_generation
+                  << std::endl;
+        return false;
+    }
+
+    const uint64_t initial_remote_generation =
+        target.remote_committed_generation.load(std::memory_order_acquire);
+    if (initial_remote_generation >= target_generation) {
+        std::cout << "[Recover][commit_complete] Already complete for " << target.filename
+                  << " (target_generation=" << target_generation
+                  << ", remote_committed_generation=" << initial_remote_generation
+                  << ")" << std::endl;
+        return true;
+    }
+
+    if (!trigger_recovery(sb, metas, target_id)) {
+        return false;
+    }
+
+    const auto begin = std::chrono::steady_clock::now();
+    while (true) {
+        const uint64_t remote_generation =
+            target.remote_committed_generation.load(std::memory_order_acquire);
+        if (remote_generation >= target_generation) {
+            std::cout << "[Recover][commit_complete] Completed for " << target.filename
+                      << " (target_generation=" << target_generation
+                      << ", remote_committed_generation=" << remote_generation
+                      << ", wait_ms="
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - begin)
+                             .count()
+                      << ")" << std::endl;
+            return true;
+        }
+
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - begin)
+                .count();
+        if (elapsed >= static_cast<long long>(timeout_ms)) {
+            std::cerr << "[Recover][commit_complete] Timed out waiting for background object-store completion"
+                      << " file=" << target.filename
+                      << " target_generation=" << target_generation
+                      << " remote_committed_generation=" << remote_generation
+                      << " timeout_ms=" << timeout_ms
+                      << std::endl;
+            return false;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 }
 
 void show_stats(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) {
@@ -1233,6 +1347,12 @@ void show_stats_json(SharedMemoryManager& shm, SuperBlock* sb, FileMeta* metas) 
                   << ",\n"
                   << "      \"sync_acked_generation\": " << file.sync_acked_generation
                   << ",\n"
+                  << "      \"local_visible_generation\": " << file.local_visible_generation
+                  << ",\n"
+                  << "      \"remote_committed_generation\": "
+                  << file.remote_committed_generation << ",\n"
+                  << "      \"remote_closeout_reserved_generation\": "
+                  << file.remote_closeout_reserved_generation << ",\n"
                   << "      \"file_crc32\": " << file.file_crc32 << ",\n"
                   << "      \"file_crc32_file_size\": " << file.file_crc32_file_size << ",\n"
                   << "      \"file_crc32_state\": " << file.file_crc32_state << ",\n"
@@ -1279,23 +1399,252 @@ bool recover_orphans_owner_gate(const SuperBlock* sb) {
     return false;
 }
 
-Aws::S3::S3Client make_s3_client_from_config(const TachyonConfig& config) {
-    Aws::S3::S3ClientConfiguration client_config;
-    client_config.endpointOverride = config.s3_endpoint.c_str();
-    client_config.region = config.s3_region.c_str();
-    if (config.s3_force_http_scheme) {
-        client_config.scheme = Aws::Http::Scheme::HTTP;
+struct RecoverManifestRuntime {
+    explicit RecoverManifestRuntime(const std::string& shm_name)
+        : journal_path(tachyon::worker::manifest_journal::default_manifest_journal_path(shm_name)),
+          catalog(journal_path) {
+        registry.journal_path = journal_path;
+        registry.catalog = &catalog;
+        previous_catalog = g_immutable_extent_catalog.exchange(&catalog, std::memory_order_acq_rel);
+        previous_registry =
+            g_manifest_publication_registry.exchange(&registry, std::memory_order_acq_rel);
     }
-    client_config.useVirtualAddressing = config.s3_use_virtual_addressing;
 
-    return Aws::S3::S3Client(
-        Aws::Auth::AWSCredentials(
-            config.s3_access_key.c_str(),
-            config.s3_secret_key.c_str()
-        ),
-        nullptr,
-        client_config
-    );
+    ~RecoverManifestRuntime() {
+        g_manifest_publication_registry.store(previous_registry, std::memory_order_release);
+        g_immutable_extent_catalog.store(previous_catalog, std::memory_order_release);
+    }
+
+    std::filesystem::path journal_path;
+    tachyon::worker::ImmutableExtentCatalog catalog;
+    ManifestPublicationRegistry registry{};
+    tachyon::worker::ImmutableExtentCatalog* previous_catalog{nullptr};
+    ManifestPublicationRegistry* previous_registry{nullptr};
+};
+
+bool initialize_recover_manifest_runtime(RecoverManifestRuntime& runtime,
+                                         std::string* error) {
+    tachyon::worker::manifest_journal::ManifestJournalRecoveryState recovery_state;
+    const auto load_result = tachyon::worker::manifest_journal::load_manifest_recovery_state(
+        runtime.journal_path,
+        &recovery_state);
+    if (load_result.status != tachyon::worker::manifest_journal::ManifestJournalLoadStatus::OK) {
+        if (error) {
+            *error = "manifest journal load failed path=" + runtime.journal_path.string() +
+                     " status=" + std::to_string(static_cast<uint32_t>(load_result.status)) +
+                     " detail=" + load_result.message;
+        }
+        return false;
+    }
+
+    runtime.registry.bootstrap_recovery_states_by_meta_offset =
+        std::move(recovery_state.visible_heads_by_meta_offset);
+    if (error) {
+        error->clear();
+    }
+    return true;
+}
+
+struct RecoverDirtyPageCommitInfo {
+    uint32_t page_offset{TachyonConfig::NULL_OFFSET};
+    uint32_t write_epoch{0};
+};
+
+struct RecoverResidentPageSpan {
+    uint32_t page_offset{TachyonConfig::NULL_OFFSET};
+    uint64_t file_offset{0};
+    uint32_t page_dirty_start{0};
+    uint32_t data_len{0};
+    uint32_t write_epoch{0};
+    const char* data{nullptr};
+};
+
+bool collect_recover_non_local_durable_spans(SharedMemoryManager& shm,
+                                             const SuperBlock* sb,
+                                             FileMeta* meta,
+                                             std::vector<RecoverResidentPageSpan>* out_spans,
+                                             std::string* error) {
+    if (!sb || !meta || !out_spans) {
+        if (error) {
+            *error = "invalid arguments for recover local durable span collection";
+        }
+        return false;
+    }
+
+    out_spans->clear();
+    if (meta->first_page_offset == TachyonConfig::NULL_OFFSET || meta->file_size == 0) {
+        return true;
+    }
+
+    const uint64_t page_size = static_cast<uint64_t>(sb->page_size);
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > static_cast<size_t>(sb->total_pages) + 1) {
+            if (error) {
+                *error = "page chain loop detected while collecting recover local durable spans";
+            }
+            return false;
+        }
+        if (!is_valid_page_offset(sb, current)) {
+            if (error) {
+                *error = "invalid page offset while collecting recover local durable spans";
+            }
+            return false;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        current = page->next_offset;
+
+        if (page->state.load(std::memory_order_acquire) != PageState::READY) {
+            continue;
+        }
+        if (!recover_page_has_non_local_durable_writes(page)) {
+            continue;
+        }
+        if (page->file_offset >= meta->file_size) {
+            continue;
+        }
+
+        const uint32_t data_len = page->data_len;
+        uint32_t dirty_start = page->local_durable_dirty_start.load(std::memory_order_acquire);
+        uint32_t dirty_end = page->local_durable_dirty_end.load(std::memory_order_acquire);
+        if (dirty_start >= dirty_end) {
+            dirty_start = 0;
+            dirty_end = data_len;
+        }
+        dirty_end = std::min<uint32_t>(dirty_end, data_len);
+        if (dirty_start >= dirty_end) {
+            continue;
+        }
+
+        const uint64_t dirty_file_offset = page->file_offset + dirty_start;
+        const uint64_t visible_end =
+            std::min<uint64_t>(meta->file_size, page->file_offset + page_size);
+        if (dirty_file_offset >= visible_end) {
+            continue;
+        }
+        if (visible_end <= page->file_offset) {
+            continue;
+        }
+
+        const uint64_t visible_len64 =
+            std::min<uint64_t>(dirty_end - dirty_start, visible_end - dirty_file_offset);
+        if (visible_len64 == 0 || visible_len64 > static_cast<uint64_t>(UINT32_MAX)) {
+            continue;
+        }
+
+        out_spans->push_back(RecoverResidentPageSpan{
+            .page_offset = static_cast<uint32_t>(shm.get_offset(page)),
+            .file_offset = dirty_file_offset,
+            .page_dirty_start = dirty_start,
+            .data_len = static_cast<uint32_t>(visible_len64),
+            .write_epoch = page->write_epoch.load(std::memory_order_acquire),
+            .data = static_cast<const char*>(shm.get_ptr(page->data_offset)),
+        });
+    }
+
+    std::sort(
+        out_spans->begin(),
+        out_spans->end(),
+        [](const RecoverResidentPageSpan& lhs, const RecoverResidentPageSpan& rhs) {
+            return lhs.file_offset < rhs.file_offset;
+        });
+    return true;
+}
+
+void mark_recover_pages_locally_durable(SharedMemoryManager& shm,
+                                        const SuperBlock* sb,
+                                        const std::vector<RecoverDirtyPageCommitInfo>& dirty_pages) {
+    for (const RecoverDirtyPageCommitInfo& info : dirty_pages) {
+        if (!is_valid_page_offset(sb, info.page_offset)) {
+            std::cerr << "[Recover] CRITICAL: Invalid page offset while marking recover local durable pages: "
+                      << info.page_offset << std::endl;
+            std::abort();
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(info.page_offset));
+        uint32_t observed = page->write_epoch.load(std::memory_order_acquire);
+        if (observed != info.write_epoch) {
+            continue;
+        }
+
+        uint32_t local_durable = page->local_durable_epoch.load(std::memory_order_acquire);
+        while (local_durable < info.write_epoch) {
+            if (page->local_durable_epoch.compare_exchange_weak(
+                    local_durable,
+                    info.write_epoch,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                page->local_durable_dirty_start.store(0, std::memory_order_release);
+                page->local_durable_dirty_end.store(0, std::memory_order_release);
+                break;
+            }
+        }
+    }
+}
+
+bool stage_orphan_file_to_local_durable(SharedMemoryManager& shm,
+                                        const SuperBlock* sb,
+                                        uint32_t meta_offset,
+                                        FileMeta* meta,
+                                        std::string* error) {
+    auto* extent_catalog = g_immutable_extent_catalog.load(std::memory_order_acquire);
+    if (!extent_catalog) {
+        if (error) {
+            *error = "immutable extent catalog unavailable for recover-orphans";
+        }
+        return false;
+    }
+
+    std::vector<RecoverResidentPageSpan> spans;
+    if (!collect_recover_non_local_durable_spans(shm, sb, meta, &spans, error)) {
+        return false;
+    }
+    if (spans.empty()) {
+        if (error) {
+            error->clear();
+        }
+        return true;
+    }
+
+    std::vector<RecoverDirtyPageCommitInfo> dirty_pages;
+    dirty_pages.reserve(spans.size());
+    for (const RecoverResidentPageSpan& span : spans) {
+        uint64_t extent_id = 0;
+        if (!extent_catalog->stage_extent(
+                meta_offset,
+                span.file_offset,
+                span.file_offset,
+                span.data + span.page_dirty_start,
+                span.data_len,
+                &extent_id,
+                error)) {
+            return false;
+        }
+        dirty_pages.push_back(RecoverDirtyPageCommitInfo{
+            .page_offset = span.page_offset,
+            .write_epoch = span.write_epoch,
+        });
+    }
+
+    std::string publish_error;
+    if (!maybe_publish_manifest_generation(
+            meta_offset,
+            meta,
+            "RECOVER_ORPHANS_LOCAL_DURABLE",
+            &publish_error)) {
+        if (error) {
+            *error = publish_error;
+        }
+        return false;
+    }
+
+    mark_recover_pages_locally_durable(shm, sb, dirty_pages);
+    if (error) {
+        error->clear();
+    }
+    return true;
 }
 
 bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
@@ -1352,14 +1701,12 @@ bool verify_file_crc32_before_upload(SharedMemoryManager& shm,
     return true;
 }
 
-bool upload_orphan_file(Aws::S3::S3Client& s3_client,
-                        SharedMemoryManager& shm,
-                        const SuperBlock* sb,
-                        const std::string& bucket,
-                        PageAllocator* allocator,
-                        PerFileRWLockTable* lock_table,
-                        uint32_t meta_offset,
-                        FileMeta* meta) {
+bool recover_orphan_file_to_local_durable(SharedMemoryManager& shm,
+                                          const SuperBlock* sb,
+                                          PageAllocator* allocator,
+                                          PerFileRWLockTable* lock_table,
+                                          uint32_t meta_offset,
+                                          FileMeta* meta) {
     if (!allocator || !lock_table || !meta) {
         errno = EIO;
         return false;
@@ -1387,71 +1734,14 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
         meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
         return true;
     }
-    const bool file_dirty = file_has_unflushed_writes(shm, sb, meta);
-    if (!file_dirty) {
+    const bool file_needs_local_durable = file_has_non_local_durable_pages(shm, sb, meta);
+    if (!file_needs_local_durable) {
         return true;
     }
     if (!verify_file_crc32_before_upload(shm, sb, meta, "RECOVER_ORPHAN_PRECHECK")) {
         return false;
     }
-
-    const uint64_t file_size = meta->file_size;
-    const uint32_t first_page_offset = meta->first_page_offset;
     precheck_guard.release();
-
-    if (file_size > static_cast<uint64_t>(std::numeric_limits<long long>::max())) {
-        errno = EOVERFLOW;
-        std::cerr << "[Recover] File too large for PutObject content-length: " << filename << std::endl;
-        return false;
-    }
-
-    const char* key_name = (filename.c_str()[0] == '/') ? filename.c_str() + 1 : filename.c_str();
-    Aws::S3::Model::PutObjectRequest request;
-    request.SetBucket(bucket.c_str());
-    request.SetKey(key_name);
-    request.SetContentLength(static_cast<long long>(file_size));
-
-    auto stream_ptr = Aws::MakeShared<TachyonStream>(
-        "RecoverOrphanInputStream",
-        shm,
-        first_page_offset,
-        static_cast<size_t>(file_size)
-    );
-    request.SetBody(stream_ptr);
-
-    if (!verify_network_call_outside_allocator_lock("RECOVER_ORPHAN_UPLOAD", "PutObject", meta_offset)) {
-        std::cerr << "[Recover] PutObject blocked by lock-order check for " << filename << std::endl;
-        return false;
-    }
-
-    const auto upload_begin = lock_obs_enabled() ? std::chrono::steady_clock::now()
-                                                 : std::chrono::steady_clock::time_point{};
-    const auto outcome = s3_client.PutObject(request);
-    if (lock_obs_enabled()) {
-        const PerFileLockObsSnapshot snapshot = snapshot_per_file_lock_obs(sb, meta_offset);
-        emit_obs_v1(outcome.IsSuccess() ? std::cout : std::cerr,
-                    "[Recover]",
-                    "recover",
-                    filename,
-                    "recover_orphans_upload",
-                    "put_object",
-                    meta_offset,
-                    snapshot.owner_session,
-                    snapshot.lock_epoch,
-                    elapsed_wait_ms(upload_begin),
-                    0,
-                    0,
-                    0,
-                    outcome.IsSuccess() ? "ok" : "fail",
-                    outcome.IsSuccess() ? 0 : EIO);
-    }
-    if (!outcome.IsSuccess()) {
-        errno = EIO;
-        const auto& error = outcome.GetError();
-        std::cerr << "[Recover] PutObject failed for " << filename << ": "
-                  << error.GetExceptionName() << " - " << error.GetMessage() << std::endl;
-        return false;
-    }
 
     PerFileWriteGuard commit_guard;
     int commit_lock_errno = 0;
@@ -1501,18 +1791,35 @@ bool upload_orphan_file(Aws::S3::S3Client& s3_client,
         return false;
     }
 
-    mark_file_pages_clean(shm, sb, meta);
+    std::string stage_error;
+    if (!stage_orphan_file_to_local_durable(shm, sb, meta_offset, meta, &stage_error)) {
+        errno = EIO;
+        std::cerr << "[Recover] Failed to stage orphan file into local durable storage: "
+                  << filename << " detail=" << stage_error << std::endl;
+        return false;
+    }
+    if (file_has_non_local_durable_pages(shm, sb, meta)) {
+        errno = EIO;
+        std::cerr << "[Recover] Local durable stage completed but file still has non-local-durable pages: "
+                  << filename << std::endl;
+        return false;
+    }
+
     (void)try_reclaim_clean_file_cache(shm, sb, allocator, meta);
-    std::cout << "[Recover] Recovered orphan file: " << filename
-              << " (" << file_size << " bytes)" << std::endl;
+    std::cout << "[Recover] Recovered orphan file into local durable storage: " << filename
+              << " (" << meta->file_size << " bytes)"
+              << " local_visible_generation="
+              << meta->local_visible_generation.load(std::memory_order_acquire)
+              << " remote_committed_generation="
+              << meta->remote_committed_generation.load(std::memory_order_acquire)
+              << std::endl;
     return true;
 }
 
-bool recover_orphans(Aws::S3::S3Client& s3_client,
-                     SharedMemoryManager& shm,
+bool recover_orphans(SharedMemoryManager& shm,
                      SuperBlock* sb,
                      FileMeta* metas,
-                     const std::string& bucket) {
+                     const std::string& shm_name) {
     if (!recover_orphans_owner_gate(sb)) {
         return false;
     }
@@ -1522,6 +1829,14 @@ bool recover_orphans(Aws::S3::S3Client& s3_client,
     uint32_t failed = 0;
     PageAllocator allocator(shm.get_base());
     PerFileRWLockTable lock_table(shm.get_base());
+    RecoverManifestRuntime manifest_runtime(shm_name);
+    std::string manifest_error;
+    if (!initialize_recover_manifest_runtime(manifest_runtime, &manifest_error)) {
+        errno = EIO;
+        std::cerr << "[Recover] Failed to initialize local durable runtime for recover-orphans: "
+                  << manifest_error << std::endl;
+        return false;
+    }
 
     for (uint32_t i = 0; i < sb->max_files; ++i) {
         FileMeta* meta = &metas[i];
@@ -1549,11 +1864,9 @@ bool recover_orphans(Aws::S3::S3Client& s3_client,
             continue;
         }
 
-        if (upload_orphan_file(
-                s3_client,
+        if (recover_orphan_file_to_local_durable(
                 shm,
                 sb,
-                bucket,
                 &allocator,
                 &lock_table,
                 meta_offset,
@@ -1577,7 +1890,9 @@ int main(int argc, char** argv) {
     }
 
     const std::string cmd = argv[1];
-    if (cmd != "list" && cmd != "recover" && cmd != "recover-orphans" && cmd != "stats") {
+    if (cmd != "list" && cmd != "recover" && cmd != "drain" &&
+        cmd != "fence" && cmd != "commit_complete" &&
+        cmd != "recover-orphans" && cmd != "stats") {
         print_help(argv[0]);
         return 1;
     }
@@ -1654,23 +1969,54 @@ int main(int argc, char** argv) {
             std::cerr << "Error: Invalid Shared Memory Magic! (Is it formatted?)" << std::endl;
             return 1;
         }
+        if (sb->version != TACHYON_SHM_ABI_VERSION) {
+            std::cerr << "Error: Shared Memory ABI version mismatch! expected="
+                      << TACHYON_SHM_ABI_VERSION
+                      << " actual=" << sb->version << std::endl;
+            return 1;
+        }
 
         FileMeta* metas = reinterpret_cast<FileMeta*>(
             static_cast<char*>(shm.get_base()) + sb->meta_area_offset
         );
 
         if (cmd == "list") {
-            list_files(sb, metas);
+            list_files(shm, sb, metas);
             return 0;
         }
 
-        if (cmd == "recover") {
+        if (cmd == "recover" || cmd == "drain" || cmd == "fence" || cmd == "commit_complete") {
             if (argc < 3) {
-                std::cerr << "Usage: recover <file_id>" << std::endl;
+                if (cmd == "commit_complete") {
+                    std::cerr << "Usage: commit_complete <file_id> [generation]" << std::endl;
+                } else {
+                    std::cerr << "Usage: " << cmd << " <file_id>" << std::endl;
+                }
                 return 1;
             }
             const uint32_t id = static_cast<uint32_t>(std::stoul(argv[2]));
-            return trigger_recovery(sb, metas, id) ? 0 : 1;
+            if (cmd == "recover") {
+                return trigger_recovery(sb, metas, id) ? 0 : 1;
+            }
+            if (cmd == "drain") {
+                return drain_background_object_store_completion(sb, metas, id, 30000) ? 0 : 1;
+            }
+            if (cmd == "fence") {
+                return print_foreground_completion_fence(metas, sb->max_files, id) ? 0 : 1;
+            }
+            uint64_t target_generation =
+                metas[id].local_visible_generation.load(std::memory_order_acquire);
+            if (argc >= 4) {
+                target_generation = std::stoull(argv[3]);
+            }
+            return wait_background_object_store_completion_to_generation(
+                       sb,
+                       metas,
+                       id,
+                       target_generation,
+                       30000)
+                       ? 0
+                       : 1;
         }
 
         if (cmd == "stats") {
@@ -1683,9 +2029,7 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "recover-orphans") {
-            AwsSdkGuard aws_sdk_guard;
-            Aws::S3::S3Client s3_client = make_s3_client_from_config(config);
-            return recover_orphans(s3_client, shm, sb, metas, config.s3_bucket) ? 0 : 1;
+            return recover_orphans(shm, sb, metas, config.shm_name) ? 0 : 1;
         }
 
         print_help(argv[0]);

@@ -6,6 +6,7 @@
 
 #include <unistd.h>
 
+#include "worker/manifest_range_materialization.hpp"
 #include "worker/manifest_journal.hpp"
 
 namespace {
@@ -22,9 +23,14 @@ std::filesystem::path make_unique_catalog_journal_path(const char* case_name) {
                    std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
 }
 
+std::filesystem::path payload_store_path_for_journal(const std::filesystem::path& journal_path) {
+    return std::filesystem::path(journal_path.string() + ".payload");
+}
+
 void cleanup_file(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
+    std::filesystem::remove(payload_store_path_for_journal(path), ec);
 }
 
 bool stage_literal(ImmutableExtentCatalog& catalog,
@@ -57,6 +63,11 @@ bool append_materialized_segment(const ManifestReadSegment& segment,
             return false;
         }
         out->append(base_blob.data() + offset, length);
+        return true;
+    }
+
+    if (segment.source == ManifestReadSource::ZERO_FILL) {
+        out->append(static_cast<size_t>(segment.logical_length), '\0');
         return true;
     }
 
@@ -321,12 +332,82 @@ bool case_append_visibility_reads_existing_then_appended_extent() {
            read_segments[1].logical_length == 2;
 }
 
-bool case_sparse_gap_requires_explicit_base_visibility() {
-    const auto journal_path = make_unique_catalog_journal_path("sparse_gap");
+bool case_upload_materialization_uses_visible_generation_not_unpublished_stage() {
+    const auto journal_path = make_unique_catalog_journal_path("upload_visible_freeze");
     cleanup_file(journal_path);
 
     ImmutableExtentCatalog catalog(journal_path);
     ManifestPublicationState publication(journal_path, &catalog);
+
+    uint64_t visible_extent = 0;
+    if (!stage_literal(catalog, 68, 0, "AAAA", &visible_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string error;
+    if (!publication.publish(
+            68,
+            ManifestGenerationId{1, 0},
+            4,
+            ManifestStageBudgetReservation{4, 4, 1, 1, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    uint64_t unpublished_extent = 0;
+    if (!stage_literal(catalog, 68, 0, "BBBB", &unpublished_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::vector<ManifestReadSegment> read_segments;
+    if (!resolve_read_segments_for_visible_manifest(
+            publication.visible_head(),
+            0,
+            4,
+            &read_segments,
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::vector<char> materialized;
+    const bool ok = tachyon::worker::materialize_visible_manifest_segments(
+        read_segments,
+        0,
+        4,
+        nullptr,
+        &materialized,
+        &error);
+
+    cleanup_file(journal_path);
+    return ok &&
+           error.empty() &&
+           visible_extent != 0 &&
+           unpublished_extent != 0 &&
+           visible_extent != unpublished_extent &&
+           std::string(materialized.begin(), materialized.end()) == "AAAA";
+}
+
+bool case_sparse_gap_with_persisted_base_uses_base_visibility() {
+    const auto journal_path = make_unique_catalog_journal_path("sparse_gap_base");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+
+    std::string error;
+    if (!publication.publish(
+            65,
+            ManifestGenerationId{1, 0},
+            6,
+            ManifestStageBudgetReservation{0, 0, 0, 0, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
 
     uint64_t left_extent = 0;
     if (!stage_literal(catalog, 65, 0, "ab", &left_extent)) {
@@ -340,9 +421,64 @@ bool case_sparse_gap_requires_explicit_base_visibility() {
         return false;
     }
 
-    std::string error;
     if (!publication.publish(
             65,
+            ManifestGenerationId{2, 1},
+            6,
+            ManifestStageBudgetReservation{4, 4, 2, 2, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::vector<ManifestReadSegment> read_segments;
+    if (!resolve_read_segments_for_visible_manifest(
+            publication.visible_head(),
+            0,
+            6,
+            &read_segments,
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string materialized;
+    if (!materialize_read_result(read_segments, "ABCDEF", 0, 6, &materialized)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    cleanup_file(journal_path);
+    return publication.visible_head().persisted_base_visible &&
+           read_segments.size() == 3 &&
+           read_segments[0].source == ManifestReadSource::EXTENT &&
+           read_segments[0].extent.extent_id == left_extent &&
+           read_segments[1].source == ManifestReadSource::PERSISTED_BASE &&
+           read_segments[1].logical_offset == 2 &&
+           read_segments[1].logical_length == 2 &&
+           read_segments[2].source == ManifestReadSource::EXTENT &&
+           read_segments[2].extent.extent_id == right_extent &&
+           materialized == "abCDXY";
+}
+
+bool case_sparse_new_file_gaps_materialize_as_zero_fill() {
+    const auto journal_path = make_unique_catalog_journal_path("sparse_zero_fill");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+
+    uint64_t left_extent = 0;
+    uint64_t right_extent = 0;
+    if (!stage_literal(catalog, 69, 0, "ab", &left_extent) ||
+        !stage_literal(catalog, 69, 4, "XY", &right_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string error;
+    if (!publication.publish(
+            69,
             ManifestGenerationId{1, 0},
             6,
             ManifestStageBudgetReservation{4, 4, 2, 2, 0, 0},
@@ -352,17 +488,170 @@ bool case_sparse_gap_requires_explicit_base_visibility() {
     }
 
     std::vector<ManifestReadSegment> read_segments;
-    const bool ok = resolve_read_segments_for_visible_manifest(
-        publication.visible_head(),
-        0,
-        6,
-        &read_segments,
-        &error);
+    if (!resolve_read_segments_for_visible_manifest(
+            publication.visible_head(),
+            0,
+            6,
+            &read_segments,
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::vector<char> materialized;
+    if (!tachyon::worker::materialize_visible_manifest_segments(
+            read_segments,
+            0,
+            6,
+            nullptr,
+            &materialized,
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const std::string expected("ab\0\0XY", 6);
+    cleanup_file(journal_path);
+    return read_segments.size() == 3 &&
+           read_segments[0].source == ManifestReadSource::EXTENT &&
+           read_segments[0].extent.extent_id == left_extent &&
+           read_segments[0].logical_offset == 0 &&
+           read_segments[0].logical_length == 2 &&
+           read_segments[1].source == ManifestReadSource::ZERO_FILL &&
+           read_segments[1].logical_offset == 2 &&
+           read_segments[1].logical_length == 2 &&
+           read_segments[2].source == ManifestReadSource::EXTENT &&
+           read_segments[2].extent.extent_id == right_extent &&
+           read_segments[2].logical_offset == 4 &&
+           read_segments[2].logical_length == 2 &&
+           std::string(materialized.begin(), materialized.end()) == expected;
+}
+
+bool case_restart_bootstrap_rehydrates_visible_overlay_payloads() {
+    const auto journal_path = make_unique_catalog_journal_path("restart_bootstrap");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+
+    uint64_t extent_id = 0;
+    if (!stage_literal(catalog, 66, 0, "WXYZ", &extent_id)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string error;
+    if (!publication.publish(
+            66,
+            ManifestGenerationId{1, 0},
+            4,
+            ManifestStageBudgetReservation{4, 4, 1, 1, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestJournalRecoveryState recovered{};
+    const ManifestJournalLoadResult load_result = load_manifest_recovery_state(journal_path, &recovered);
+    if (load_result.status != ManifestJournalLoadStatus::OK) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const auto recovered_head_it = recovered.visible_heads_by_meta_offset.find(66);
+    if (recovered_head_it == recovered.visible_heads_by_meta_offset.end()) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ImmutableExtentCatalog recovered_catalog(journal_path);
+    ManifestPublicationState recovered_publication(journal_path, &recovered_catalog);
+    if (!recovered_publication.seed_visible_head(recovered_head_it->second, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::vector<ManifestReadSegment> read_segments;
+    if (!resolve_read_segments_for_visible_manifest(
+            recovered_publication.visible_head(),
+            0,
+            4,
+            &read_segments,
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string materialized;
+    if (!materialize_read_result(read_segments, "", 0, 4, &materialized)) {
+        cleanup_file(journal_path);
+        return false;
+    }
 
     cleanup_file(journal_path);
-    return !ok &&
-           !publication.visible_head().persisted_base_visible &&
-           error.find("uncovered range") != std::string::npos;
+    return read_segments.size() == 1 &&
+           read_segments[0].source == ManifestReadSource::EXTENT &&
+           read_segments[0].extent.extent_id == extent_id &&
+           read_segments[0].logical_offset == 0 &&
+           read_segments[0].logical_length == 4 &&
+           materialized == "WXYZ";
+}
+
+bool case_restart_bootstrap_fails_when_visible_overlay_payload_is_missing() {
+    const auto journal_path = make_unique_catalog_journal_path("restart_missing_payload");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+
+    uint64_t extent_id = 0;
+    if (!stage_literal(catalog, 67, 0, "MISS", &extent_id)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string error;
+    if (!publication.publish(
+            67,
+            ManifestGenerationId{1, 0},
+            4,
+            ManifestStageBudgetReservation{4, 4, 1, 1, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestJournalRecoveryState recovered{};
+    const ManifestJournalLoadResult load_result = load_manifest_recovery_state(journal_path, &recovered);
+    if (load_result.status != ManifestJournalLoadStatus::OK) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const auto recovered_head_it = recovered.visible_heads_by_meta_offset.find(67);
+    if (recovered_head_it == recovered.visible_heads_by_meta_offset.end()) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(payload_store_path_for_journal(journal_path), ec);
+    if (ec) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ImmutableExtentCatalog recovered_catalog(journal_path);
+    ManifestPublicationState recovered_publication(journal_path, &recovered_catalog);
+    const bool seed_ok =
+        recovered_publication.seed_visible_head(recovered_head_it->second, &error);
+
+    cleanup_file(journal_path);
+    return !seed_ok &&
+           error.find("hydrate") != std::string::npos &&
+           !recovered_publication.visible_head().has_visible_generation &&
+           recovered_publication.visible_head().visible_extents.empty() &&
+           extent_id != 0;
 }
 
 bool case_reader_pin_accounting_tracks_manifest_generation_lifecycle() {
@@ -464,8 +753,27 @@ int main() {
         std::cerr << "[FAIL] Append visibility should preserve older bytes and expose the appended extent." << std::endl;
         return 1;
     }
-    if (!case_sparse_gap_requires_explicit_base_visibility()) {
-        std::cerr << "[FAIL] Sparse gaps should require explicit persisted base visibility." << std::endl;
+    if (!case_upload_materialization_uses_visible_generation_not_unpublished_stage()) {
+        std::cerr << "[FAIL] Upload materialization should use the published visible generation, not later unpublished bytes."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_sparse_gap_with_persisted_base_uses_base_visibility()) {
+        std::cerr << "[FAIL] Sparse gaps should read persisted base when base visibility is explicit." << std::endl;
+        return 1;
+    }
+    if (!case_sparse_new_file_gaps_materialize_as_zero_fill()) {
+        std::cerr << "[FAIL] Sparse new-file gaps should materialize as zero-fill segments." << std::endl;
+        return 1;
+    }
+    if (!case_restart_bootstrap_rehydrates_visible_overlay_payloads()) {
+        std::cerr << "[FAIL] Restart bootstrap should rehydrate visible overlay payloads from durable local storage."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_restart_bootstrap_fails_when_visible_overlay_payload_is_missing()) {
+        std::cerr << "[FAIL] Restart bootstrap should fail when visible overlay payload is missing."
+                  << std::endl;
         return 1;
     }
     if (!case_reader_pin_accounting_tracks_manifest_generation_lifecycle()) {

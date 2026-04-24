@@ -122,6 +122,8 @@ bool verify_clean_restart_chooses_last_durable_generation() {
     staged_a.logical_length = 4096;
     staged_a.storage_offset = 0;
     staged_a.storage_length = 4096;
+    staged_a.durable_payload_offset = 0;
+    staged_a.durable_payload_length = 4096;
     if (!append_manifest_staged_extent(journal_path, staged_a, &error)) {
         cleanup_file(journal_path);
         return false;
@@ -142,6 +144,8 @@ bool verify_clean_restart_chooses_last_durable_generation() {
     staged_b.logical_length = 4096;
     staged_b.storage_offset = 4096;
     staged_b.storage_length = 4096;
+    staged_b.durable_payload_offset = 4096;
+    staged_b.durable_payload_length = 4096;
     if (!append_manifest_staged_extent(journal_path, staged_b, &error)) {
         cleanup_file(journal_path);
         return false;
@@ -186,6 +190,8 @@ bool verify_torn_tail_keeps_previous_head_visible() {
     staged.logical_length = 4096;
     staged.storage_offset = 0;
     staged.storage_length = 4096;
+    staged.durable_payload_offset = 0;
+    staged.durable_payload_length = 4096;
     if (!append_manifest_staged_extent(journal_path, staged, &error)) {
         cleanup_file(journal_path);
         return false;
@@ -239,6 +245,8 @@ bool verify_abandoned_staged_extent_is_not_visible() {
     abandoned.logical_length = 4096;
     abandoned.storage_offset = 16384;
     abandoned.storage_length = 4096;
+    abandoned.durable_payload_offset = 16384;
+    abandoned.durable_payload_length = 4096;
     if (!append_manifest_staged_extent(journal_path, abandoned, &error)) {
         cleanup_file(journal_path);
         return false;
@@ -250,6 +258,8 @@ bool verify_abandoned_staged_extent_is_not_visible() {
     published.logical_length = 4096;
     published.storage_offset = 0;
     published.storage_length = 4096;
+    published.durable_payload_offset = 0;
+    published.durable_payload_length = 4096;
     if (!append_manifest_staged_extent(journal_path, published, &error)) {
         cleanup_file(journal_path);
         return false;
@@ -297,6 +307,8 @@ bool verify_multifile_restart_recovers_independent_heads() {
     file_a_stage.logical_length = 4096;
     file_a_stage.storage_offset = 0;
     file_a_stage.storage_length = 4096;
+    file_a_stage.durable_payload_offset = 0;
+    file_a_stage.durable_payload_length = 4096;
     if (!append_manifest_staged_extent(journal_path, file_a_stage, &error)) {
         cleanup_file(journal_path);
         return false;
@@ -319,6 +331,8 @@ bool verify_multifile_restart_recovers_independent_heads() {
     file_b_stage.logical_length = 2048;
     file_b_stage.storage_offset = 8192;
     file_b_stage.storage_length = 2048;
+    file_b_stage.durable_payload_offset = 8192;
+    file_b_stage.durable_payload_length = 2048;
     if (!append_manifest_staged_extent(journal_path, file_b_stage, &error)) {
         cleanup_file(journal_path);
         return false;

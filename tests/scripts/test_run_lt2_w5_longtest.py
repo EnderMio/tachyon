@@ -53,6 +53,20 @@ class LT2OutputContractTest(unittest.TestCase):
                 'run_id': 'lt2-output-contract-test',
                 'final_status': 'SUCCESS',
                 'decision': 'PASS',
+                'foreground_completion_time_sec_max': 4.0,
+                'background_object_store_completion_time_sec_max': 6.0,
+                'background_object_store_completion_after_foreground_time_sec_max': 2.0,
+                'foreground_completion_source_summary': 'bench_samples.log:elapsed_seconds',
+                'background_object_store_completion_source_summary': 'mechanism_timeseries.csv:complete_multipart_upload',
+                'background_completion_contract_status_summary': 'ok',
+                'backend_drain_activity_observed_all': 1,
+                'backend_drain_last_queue_pending_max': 0,
+                'backend_drain_last_queue_inflight_max': 0,
+                'background_object_store_completion_observed_all': 1,
+                'background_completion_checkpoint_all_reached': 1,
+                'backend_drain_completed_all': 1,
+                'backend_drain_completion_time_sec_max': 8.0,
+                'backend_drain_after_foreground_time_sec_max': 4.0,
                 'backend_kind': 'localstack_s3',
                 'backend_profile_version': 'localstack_s3_v1',
                 'backend_cleanup_mode': 'generic_s3',
@@ -127,9 +141,27 @@ class LT2OutputContractTest(unittest.TestCase):
         self.assertEqual(status_env['LT2_BACKEND_GUARD_STATUS'], 'ok')
         self.assertEqual(status_env['LT2_BACKEND_PRE_CLEANUP_STATUS'], 'ok')
         self.assertEqual(status_env['LT2_RUNTIME_GUARD_STATUS'], 'armed')
+        self.assertEqual(status_env['LT2_FOREGROUND_COMPLETION_TIME_SEC_MAX'], '4.0')
+        self.assertEqual(status_env['LT2_BACKGROUND_OBJECT_STORE_COMPLETION_TIME_SEC_MAX'], '6.0')
+        self.assertEqual(status_env['LT2_BACKGROUND_OBJECT_STORE_COMPLETION_AFTER_FOREGROUND_TIME_SEC_MAX'], '2.0')
+        self.assertEqual(status_env['LT2_FOREGROUND_COMPLETION_SOURCE_SUMMARY'], 'bench_samples.log:elapsed_seconds')
+        self.assertEqual(
+            status_env['LT2_BACKGROUND_OBJECT_STORE_COMPLETION_SOURCE_SUMMARY'],
+            'mechanism_timeseries.csv:complete_multipart_upload',
+        )
+        self.assertEqual(status_env['LT2_BACKGROUND_COMPLETION_CONTRACT_STATUS_SUMMARY'], 'ok')
+        self.assertEqual(status_env['LT2_BACKEND_DRAIN_ACTIVITY_OBSERVED_ALL'], '1')
+        self.assertEqual(status_env['LT2_BACKEND_DRAIN_LAST_QUEUE_PENDING_MAX'], '0')
+        self.assertEqual(status_env['LT2_BACKEND_DRAIN_LAST_QUEUE_INFLIGHT_MAX'], '0')
+        self.assertEqual(status_env['LT2_BACKGROUND_OBJECT_STORE_COMPLETION_OBSERVED_ALL'], '1')
+        self.assertEqual(status_env['LT2_BACKGROUND_COMPLETION_CHECKPOINT_ALL_REACHED'], '1')
+        self.assertEqual(status_env['LT2_BACKEND_DRAIN_COMPLETED_ALL'], '1')
+        self.assertEqual(status_env['LT2_BACKEND_DRAIN_COMPLETION_TIME_SEC_MAX'], '8.0')
+        self.assertEqual(status_env['LT2_BACKEND_DRAIN_AFTER_FOREGROUND_TIME_SEC_MAX'], '4.0')
         self.assertEqual(decision_env['LT2_BACKEND_KIND'], 'localstack_s3')
         self.assertEqual(decision_env['LT2_BACKEND_GUARD_STATUS'], 'ok')
         self.assertEqual(decision_env['LT2_RUNTIME_GUARD_STATUS'], 'armed')
+        self.assertEqual(decision_env['LT2_BACKGROUND_COMPLETION_CONTRACT_STATUS_SUMMARY'], 'ok')
         self.assertNotIn('LT2_BACKEND_GUARD_STATUS_LEGACY', status_env)
 
 
@@ -273,6 +305,195 @@ class LT2PressureLivenessTest(unittest.TestCase):
             observed = run_lt2_w5_longtest.scan_pressure_authority_terminal_open_after_sample(run_dir)
 
         self.assertEqual(observed, 0)
+
+
+class LT2CompletionContractTest(unittest.TestCase):
+    def test_derive_profile_completion_metrics_uses_observed_bench_and_mechanism_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            run_dir = pathlib.Path(tmp_dir)
+            bench_samples_log = run_dir / 'bench_samples.log'
+            bench_samples_log.write_text(
+                '\n'.join([
+                    'bench_v1 source=single_session_bench elapsed_seconds=4.200 read_mbps=10.0 write_mbps=5.0',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+            mechanism_csv = run_dir / 'mechanism_timeseries.csv'
+            mechanism_csv.write_text(
+                '\n'.join([
+                    'sample_epoch,put_object_requests,complete_multipart_upload_requests,mpu_queue_pending,mpu_queue_inflight,upload_part_requests',
+                    '1000.000,0,0,8,2,1',
+                    '1002.000,0,0,2,1,2',
+                    '1004.500,0,1,2,1,2',
+                    '1006.000,0,1,0,0,2',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+
+            metrics = run_lt2_w5_longtest.derive_profile_completion_metrics(
+                run_dir=run_dir,
+                matrix_row={'target_sec': '4', 'bench_duration_sec': '4'},
+                decision_env={
+                    'H6B2_TARGET_SEC': '999',
+                    'H6B2_WINDOW_DURATION_SEC': '999',
+                    'H6B2_WINDOW_OK': '0',
+                    'H6B2_BENCH_SAMPLES_FILE': str(bench_samples_log),
+                    'H6B2_MECHANISM_TIMESERIES_FILE': str(mechanism_csv),
+                },
+            )
+
+        self.assertAlmostEqual(metrics['foreground_completion_time_sec'], 4.2)
+        self.assertEqual(metrics['foreground_completion_source'], 'bench_samples.log:elapsed_seconds')
+        self.assertEqual(metrics['background_object_store_completion_time_sec'], 4.5)
+        self.assertEqual(
+            metrics['background_object_store_completion_source'],
+            'mechanism_timeseries.csv:complete_multipart_upload',
+        )
+        self.assertAlmostEqual(metrics['background_object_store_completion_after_foreground_time_sec'], 0.3)
+        self.assertEqual(metrics['background_object_store_completion_observed'], 1)
+        self.assertEqual(metrics['backend_drain_completed'], 1)
+        self.assertEqual(metrics['backend_drain_completion_time_sec'], 6.0)
+        self.assertAlmostEqual(metrics['backend_drain_after_foreground_time_sec'], 1.8)
+        self.assertEqual(metrics['background_completion_contract_status'], 'ok')
+
+    def test_derive_profile_completion_metrics_waits_for_remote_closeout_queue_drain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            run_dir = pathlib.Path(tmp_dir)
+            bench_samples_log = run_dir / 'bench_samples.log'
+            bench_samples_log.write_text(
+                '\n'.join([
+                    'bench_v1 source=single_session_bench elapsed_seconds=4.200 read_mbps=10.0 write_mbps=5.0',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+            mechanism_csv = run_dir / 'mechanism_timeseries.csv'
+            mechanism_csv.write_text(
+                '\n'.join([
+                    'sample_epoch,put_object_requests,complete_multipart_upload_requests,mpu_queue_pending,mpu_queue_inflight,remote_closeout_queue_observed,remote_closeout_queue_pending,remote_closeout_queue_inflight,upload_part_requests',
+                    '1000.000,0,0,0,0,1,1,0,0',
+                    '1004.500,1,0,0,0,1,0,1,0',
+                    '1006.000,1,0,0,0,1,0,1,0',
+                    '1007.200,1,0,0,0,1,0,0,0',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+
+            metrics = run_lt2_w5_longtest.derive_profile_completion_metrics(
+                run_dir=run_dir,
+                matrix_row={},
+                decision_env={
+                    'H6B2_BENCH_SAMPLES_FILE': str(bench_samples_log),
+                    'H6B2_MECHANISM_TIMESERIES_FILE': str(mechanism_csv),
+                },
+            )
+
+        self.assertEqual(metrics['background_object_store_completion_time_sec'], 4.5)
+        self.assertEqual(metrics['backend_drain_completed'], 1)
+        self.assertAlmostEqual(metrics['backend_drain_completion_time_sec'], 7.2)
+        self.assertAlmostEqual(metrics['backend_drain_after_foreground_time_sec'], 3.0)
+        self.assertEqual(metrics['background_completion_contract_status'], 'ok')
+
+    def test_derive_profile_completion_metrics_falls_back_to_single_session_bench_log_elapsed_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            run_dir = pathlib.Path(tmp_dir)
+            bench_log = run_dir / 'single_session_bench.log'
+            bench_log.write_text(
+                '\n'.join([
+                    'RESULT throughput_mib_per_s=42.0 elapsed_seconds=7.500 transfer_bytes=1024 logical_write_bytes=1024',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+            mechanism_csv = run_dir / 'mechanism_timeseries.csv'
+            mechanism_csv.write_text(
+                '\n'.join([
+                    'sample_epoch,put_object_requests,complete_multipart_upload_requests,mpu_queue_pending,mpu_queue_inflight,upload_part_requests',
+                    '2000.000,0,0,1,1,1',
+                    '2008.000,1,0,0,0,1',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+
+            metrics = run_lt2_w5_longtest.derive_profile_completion_metrics(
+                run_dir=run_dir,
+                matrix_row={},
+                decision_env={
+                    'H6B2_MECHANISM_TIMESERIES_FILE': str(mechanism_csv),
+                },
+            )
+
+        self.assertEqual(metrics['foreground_completion_time_sec'], 7.5)
+        self.assertEqual(metrics['foreground_completion_source'], 'single_session_bench.log:elapsed_seconds')
+        self.assertEqual(metrics['background_object_store_completion_time_sec'], 8.0)
+        self.assertEqual(metrics['background_object_store_completion_observed'], 1)
+        self.assertAlmostEqual(metrics['background_object_store_completion_after_foreground_time_sec'], 0.5)
+
+    def test_derive_profile_completion_metrics_keeps_background_fields_absent_without_checkpoint_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            run_dir = pathlib.Path(tmp_dir)
+            bench_samples_log = run_dir / 'bench_samples.log'
+            bench_samples_log.write_text(
+                '\n'.join([
+                    'bench_v1 source=single_session_bench elapsed_seconds=4.200 read_mbps=10.0 write_mbps=5.0',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+            mechanism_csv = run_dir / 'mechanism_timeseries.csv'
+            mechanism_csv.write_text(
+                '\n'.join([
+                    'sample_epoch,put_object_requests,complete_multipart_upload_requests,mpu_queue_pending,mpu_queue_inflight,upload_part_requests',
+                    '1000.000,0,0,3,1,1',
+                    '1006.000,0,0,0,0,1',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+
+            metrics = run_lt2_w5_longtest.derive_profile_completion_metrics(
+                run_dir=run_dir,
+                matrix_row={},
+                decision_env={
+                    'H6B2_BENCH_SAMPLES_FILE': str(bench_samples_log),
+                    'H6B2_MECHANISM_TIMESERIES_FILE': str(mechanism_csv),
+                },
+            )
+
+        self.assertEqual(metrics['foreground_completion_time_sec'], 4.2)
+        self.assertIsNone(metrics['background_object_store_completion_time_sec'])
+        self.assertEqual(metrics['background_object_store_completion_source'], '')
+        self.assertIsNone(metrics['background_object_store_completion_after_foreground_time_sec'])
+        self.assertEqual(metrics['background_object_store_completion_observed'], 0)
+        self.assertEqual(metrics['backend_drain_completed'], 1)
+        self.assertEqual(metrics['backend_drain_completion_time_sec'], 6.0)
+        self.assertAlmostEqual(metrics['backend_drain_after_foreground_time_sec'], 1.8)
+        self.assertEqual(metrics['background_completion_contract_status'], 'insufficient_evidence')
+
+    def test_derive_profile_completion_metrics_ignores_proxy_values_without_observed_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            run_dir = pathlib.Path(tmp_dir)
+
+            metrics = run_lt2_w5_longtest.derive_profile_completion_metrics(
+                run_dir=run_dir,
+                matrix_row={'target_sec': '4', 'bench_duration_sec': '4'},
+                decision_env={
+                    'H6B2_TARGET_SEC': '4',
+                    'H6B2_BENCH_DURATION_SEC': '4',
+                    'H6B2_WINDOW_DURATION_SEC': '6',
+                    'H6B2_WINDOW_OK': '1',
+                },
+            )
+
+        self.assertIsNone(metrics['foreground_completion_time_sec'])
+        self.assertIsNone(metrics['background_object_store_completion_time_sec'])
+        self.assertEqual(metrics['background_object_store_completion_observed'], 0)
+        self.assertEqual(metrics['backend_drain_completed'], 0)
+        self.assertEqual(metrics['background_completion_contract_status'], 'insufficient_evidence')
 
 
 class LT2ProfileAggregationContractTest(unittest.TestCase):

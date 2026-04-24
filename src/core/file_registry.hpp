@@ -66,6 +66,7 @@ public:
         slot->sync_ack_errno.store(0, std::memory_order_relaxed);
         slot->sync_requested_generation.store(0, std::memory_order_relaxed);
         slot->sync_acked_generation.store(0, std::memory_order_relaxed);
+        reset_file_remote_debt_state(slot);
         reset_file_crc32_metadata(slot);
         
         // 安全拷贝文件名
@@ -103,6 +104,7 @@ public:
         meta->sync_ack_errno.store(0, std::memory_order_relaxed);
         meta->sync_requested_generation.store(0, std::memory_order_relaxed);
         meta->sync_acked_generation.store(0, std::memory_order_relaxed);
+        reset_file_remote_debt_state(meta);
         reset_file_crc32_metadata(meta);
         std::memset(meta->filename, 0, sizeof(meta->filename));
 

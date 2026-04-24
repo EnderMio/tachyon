@@ -257,14 +257,13 @@ WorkerRuntimeTuning make_default_worker_runtime_tuning() {
     return WorkerRuntimeTuning{
         {kDefaultUploadRetryCount, WorkerEnvSource::DEFAULT},
         {kDefaultUploadRetryBaseDelayMs, WorkerEnvSource::DEFAULT},
-        {kDefaultBackgroundFlushMinThreads, WorkerEnvSource::DEFAULT},
-        {kDefaultBackgroundFlushMaxThreads, WorkerEnvSource::DEFAULT},
-        {kDefaultBackgroundFlushDebounceMs, WorkerEnvSource::DEFAULT},
+        {kDefaultBackgroundTaskMinThreads, WorkerEnvSource::DEFAULT},
+        {kDefaultBackgroundTaskMaxThreads, WorkerEnvSource::DEFAULT},
         {
             derive_default_upload_parallelism(
                 static_cast<size_t>(std::thread::hardware_concurrency()),
-                kDefaultBackgroundFlushMinThreads,
-                kDefaultBackgroundFlushMaxThreads
+                kDefaultBackgroundTaskMinThreads,
+                kDefaultBackgroundTaskMaxThreads
             ),
             WorkerEnvSource::DERIVED
         },
@@ -272,7 +271,8 @@ WorkerRuntimeTuning make_default_worker_runtime_tuning() {
             derive_default_mpu_part_size_bytes(TachyonConfig::DEFAULT_PAGE_SIZE),
             WorkerEnvSource::DERIVED
         },
-        {kDefaultS3ClientMaxConnections, WorkerEnvSource::DEFAULT}
+        {kDefaultS3ClientMaxConnections, WorkerEnvSource::DEFAULT},
+        {kDefaultLocalDurablePublishIntentCoalesceMs, WorkerEnvSource::DEFAULT}
     };
 }
 
@@ -285,7 +285,7 @@ WorkerCachePolicyReservedTuning make_default_worker_cache_policy_reserved_tuning
         {kEvictionTargetFreeRatio * 100.0, WorkerEnvSource::DEFAULT},
         {kEvictionBatchPages, WorkerEnvSource::DEFAULT},
         {kEvictionTickMs, WorkerEnvSource::DEFAULT},
-        {kEmergencyFlushMaxFilesPerPass, WorkerEnvSource::DEFAULT},
+        {kEmergencyLocalDurableStageMaxFilesPerPass, WorkerEnvSource::DEFAULT},
         {kEmergencyFinalizeMinIntervalMs, WorkerEnvSource::DEFAULT},
         {kEmergencyNoProgressAbortStreak, WorkerEnvSource::DEFAULT},
         {kEmergencyFinalizeStormAbortStreak, WorkerEnvSource::DEFAULT}
@@ -307,21 +307,15 @@ WorkerRuntimeTuning resolve_worker_runtime_tuning(size_t page_size, size_t hardw
         1,
         std::numeric_limits<int>::max()
     );
-    tuning.background_flush_min_threads = resolve_worker_integral_env<size_t>(
-        "TACHYON_BACKGROUND_FLUSH_MIN_THREADS",
-        kDefaultBackgroundFlushMinThreads,
+    tuning.background_task_min_threads = resolve_worker_integral_env<size_t>(
+        "TACHYON_BACKGROUND_TASK_MIN_THREADS",
+        kDefaultBackgroundTaskMinThreads,
         1,
         std::numeric_limits<int>::max()
     );
-    tuning.background_flush_max_threads = resolve_worker_integral_env<size_t>(
-        "TACHYON_BACKGROUND_FLUSH_MAX_THREADS",
-        kDefaultBackgroundFlushMaxThreads,
-        1,
-        std::numeric_limits<int>::max()
-    );
-    tuning.background_flush_debounce_ms = resolve_worker_integral_env<int>(
-        "TACHYON_BACKGROUND_FLUSH_DEBOUNCE_MS",
-        kDefaultBackgroundFlushDebounceMs,
+    tuning.background_task_max_threads = resolve_worker_integral_env<size_t>(
+        "TACHYON_BACKGROUND_TASK_MAX_THREADS",
+        kDefaultBackgroundTaskMaxThreads,
         1,
         std::numeric_limits<int>::max()
     );
@@ -331,28 +325,34 @@ WorkerRuntimeTuning resolve_worker_runtime_tuning(size_t page_size, size_t hardw
         1,
         std::numeric_limits<int>::max()
     );
+    tuning.local_durable_publish_intent_coalesce_ms = resolve_worker_integral_env<int>(
+        "TACHYON_LOCAL_DURABLE_PUBLISH_INTENT_COALESCE_MS",
+        kDefaultLocalDurablePublishIntentCoalesceMs,
+        0,
+        std::numeric_limits<int>::max()
+    );
 
-    if (tuning.background_flush_max_threads.value < tuning.background_flush_min_threads.value) {
+    if (tuning.background_task_max_threads.value < tuning.background_task_min_threads.value) {
         std::ostringstream reason;
-        reason << "must be >= TACHYON_BACKGROUND_FLUSH_MIN_THREADS("
-               << tuning.background_flush_min_threads.value
+        reason << "must be >= TACHYON_BACKGROUND_TASK_MIN_THREADS("
+               << tuning.background_task_min_threads.value
                << ")";
         log_worker_env_warning(
-            "TACHYON_BACKGROUND_FLUSH_MAX_THREADS",
-            trim_copy(std::getenv("TACHYON_BACKGROUND_FLUSH_MAX_THREADS")),
+            "TACHYON_BACKGROUND_TASK_MAX_THREADS",
+            trim_copy(std::getenv("TACHYON_BACKGROUND_TASK_MAX_THREADS")),
             reason.str()
         );
-        tuning.background_flush_min_threads =
-            WorkerRuntimeSetting<size_t>{kDefaultBackgroundFlushMinThreads, WorkerEnvSource::DEFAULT};
-        tuning.background_flush_max_threads =
-            WorkerRuntimeSetting<size_t>{kDefaultBackgroundFlushMaxThreads, WorkerEnvSource::DEFAULT};
+        tuning.background_task_min_threads =
+            WorkerRuntimeSetting<size_t>{kDefaultBackgroundTaskMinThreads, WorkerEnvSource::DEFAULT};
+        tuning.background_task_max_threads =
+            WorkerRuntimeSetting<size_t>{kDefaultBackgroundTaskMaxThreads, WorkerEnvSource::DEFAULT};
     }
 
     const WorkerRuntimeSetting<size_t> derived_upload_parallelism{
         derive_default_upload_parallelism(
             hardware_threads,
-            tuning.background_flush_min_threads.value,
-            tuning.background_flush_max_threads.value
+            tuning.background_task_min_threads.value,
+            tuning.background_task_max_threads.value
         ),
         WorkerEnvSource::DERIVED
     };
@@ -422,9 +422,9 @@ WorkerCachePolicyReservedTuning resolve_worker_cache_policy_reserved_tuning() {
         1,
         std::numeric_limits<int>::max()
     );
-    tuning.emergency_flush_max_files_per_pass = resolve_worker_integral_env<uint32_t>(
-        "TACHYON_EMERGENCY_FLUSH_MAX_FILES_PER_PASS",
-        kEmergencyFlushMaxFilesPerPass,
+    tuning.emergency_local_durable_stage_max_files_per_pass = resolve_worker_integral_env<uint32_t>(
+        "TACHYON_EMERGENCY_LOCAL_DURABLE_STAGE_MAX_FILES_PER_PASS",
+        kEmergencyLocalDurableStageMaxFilesPerPass,
         1,
         static_cast<int64_t>(std::numeric_limits<uint32_t>::max())
     );
@@ -455,16 +455,15 @@ void print_worker_runtime_tuning(const WorkerRuntimeTuning& tuning,
                                  size_t hardware_threads) {
     print_worker_runtime_setting("TACHYON_UPLOAD_RETRY_COUNT", tuning.upload_retry_count);
     print_worker_runtime_setting("TACHYON_UPLOAD_RETRY_BASE_DELAY_MS", tuning.upload_retry_base_delay_ms);
-    print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_MIN_THREADS", tuning.background_flush_min_threads);
-    print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_MAX_THREADS", tuning.background_flush_max_threads);
-    print_worker_runtime_setting("TACHYON_BACKGROUND_FLUSH_DEBOUNCE_MS", tuning.background_flush_debounce_ms);
+    print_worker_runtime_setting("TACHYON_BACKGROUND_TASK_MIN_THREADS", tuning.background_task_min_threads);
+    print_worker_runtime_setting("TACHYON_BACKGROUND_TASK_MAX_THREADS", tuning.background_task_max_threads);
     std::cout << "[Worker][Config] component=worker"
               << " key=TACHYON_UPLOAD_PARALLELISM"
               << " value=" << tuning.upload_parallelism.value
               << " source=" << worker_env_source_to_cstr(tuning.upload_parallelism.source)
               << " hardware_threads=" << hardware_threads
-              << " background_flush_min_threads=" << tuning.background_flush_min_threads.value
-              << " background_flush_max_threads=" << tuning.background_flush_max_threads.value
+              << " background_task_min_threads=" << tuning.background_task_min_threads.value
+              << " background_task_max_threads=" << tuning.background_task_max_threads.value
               << std::endl;
     std::cout << "[Worker][Config] component=worker"
               << " key=TACHYON_S3_MULTIPART_PART_SIZE_BYTES"
@@ -475,6 +474,9 @@ void print_worker_runtime_tuning(const WorkerRuntimeTuning& tuning,
               << " s3_preferred_part_size=" << kS3MultipartPreferredPartSize
               << std::endl;
     print_worker_runtime_setting("TACHYON_S3_MAX_CONNECTIONS", tuning.s3_max_connections);
+    print_worker_runtime_setting(
+        "TACHYON_LOCAL_DURABLE_PUBLISH_INTENT_COALESCE_MS",
+        tuning.local_durable_publish_intent_coalesce_ms);
 }
 
 void print_worker_cache_policy_reserved_tuning(const WorkerCachePolicyReservedTuning& tuning) {
@@ -500,8 +502,8 @@ void print_worker_cache_policy_reserved_tuning(const WorkerCachePolicyReservedTu
         "TACHYON_EVICTION_TICK_MS",
         tuning.eviction_tick_ms);
     print_worker_cache_policy_reserved_setting(
-        "TACHYON_EMERGENCY_FLUSH_MAX_FILES_PER_PASS",
-        tuning.emergency_flush_max_files_per_pass);
+        "TACHYON_EMERGENCY_LOCAL_DURABLE_STAGE_MAX_FILES_PER_PASS",
+        tuning.emergency_local_durable_stage_max_files_per_pass);
     print_worker_cache_policy_reserved_setting(
         "TACHYON_EMERGENCY_FINALIZE_MIN_INTERVAL_MS",
         tuning.emergency_finalize_min_interval_ms);

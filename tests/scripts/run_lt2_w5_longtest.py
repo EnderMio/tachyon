@@ -76,8 +76,8 @@ DEFAULT_LT2_CAPACITY_MAX_STAGED_PARTS = 4
 DEFAULT_LT2_CAPACITY_BACKEND_ALLOCATION_QUANTUM_BYTES = 1 * 1024 ** 3
 DEFAULT_LT2_RUNTIME_GUARD_POLL_INTERVAL_SEC = 1.0
 DEFAULT_LT2_RUNTIME_GUARD_CONSECUTIVE_BREACH_SAMPLES = 2
-DEFAULT_LT2_BACKGROUND_FLUSH_MIN_THREADS = 10
-DEFAULT_LT2_BACKGROUND_FLUSH_MAX_THREADS = 16
+DEFAULT_LT2_BACKGROUND_TASK_MIN_THREADS = 10
+DEFAULT_LT2_BACKGROUND_TASK_MAX_THREADS = 16
 LT2_S3_MULTIPART_MIN_PART_SIZE_BYTES = 5 * 1024 ** 2
 LT2_S3_MULTIPART_PREFERRED_PART_SIZE_BYTES = 8 * 1024 ** 2
 DEFAULT_LOCALSTACK_ENDPOINT = 'http://127.0.0.1:4566'
@@ -420,9 +420,275 @@ def summarize_external_samples(system_csv: pathlib.Path, run_dir_name: str) -> D
     }
 
 
+def parse_kv_tokens_from_line(line: str) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    for token in line.strip().split():
+        if '=' not in token:
+            continue
+        key, value = token.split('=', 1)
+        parsed[key.strip()] = value.strip().rstrip(',')
+    return parsed
+
+
+def derive_foreground_completion_from_observed_artifacts(
+    *,
+    run_dir: pathlib.Path,
+    decision_env: Dict[str, str],
+) -> tuple[Optional[float], str]:
+    bench_candidates: List[pathlib.Path] = []
+    decision_bench_samples = decision_env.get('H6B2_BENCH_SAMPLES_FILE')
+    if decision_bench_samples:
+        bench_candidates.append(pathlib.Path(decision_bench_samples))
+    bench_candidates.append(run_dir / 'bench_samples.log')
+
+    seen_paths: set[str] = set()
+    for bench_path in bench_candidates:
+        key = str(bench_path)
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        try:
+            lines = bench_path.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            continue
+        for raw in reversed(lines):
+            line = raw.strip()
+            if not line or not line.startswith('bench_v1 '):
+                continue
+            elapsed_sec = parse_optional_float(parse_kv_tokens_from_line(line).get('elapsed_seconds'))
+            if elapsed_sec is not None:
+                return elapsed_sec, 'bench_samples.log:elapsed_seconds'
+
+    bench_log = run_dir / 'single_session_bench.log'
+    try:
+        bench_log_lines = bench_log.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        bench_log_lines = []
+    for raw in reversed(bench_log_lines):
+        line = raw.strip()
+        if not line.startswith('RESULT '):
+            continue
+        elapsed_sec = parse_optional_float(parse_kv_tokens_from_line(line[len('RESULT '):]).get('elapsed_seconds'))
+        if elapsed_sec is not None:
+            return elapsed_sec, 'single_session_bench.log:elapsed_seconds'
+    return None, ''
+
+
+def load_mechanism_completion_rows(mechanism_csv: pathlib.Path) -> List[Dict[str, Any]]:
+    raw_rows = load_csv_rows(mechanism_csv)
+    parsed_rows: List[Dict[str, Any]] = []
+    first_epoch: Optional[float] = None
+    for row in raw_rows:
+        rel_sec = parse_optional_float(row.get('ts_since_start_sec'))
+        sample_epoch = parse_optional_float(row.get('sample_epoch'))
+        if rel_sec is None:
+            if sample_epoch is None:
+                continue
+            if first_epoch is None:
+                first_epoch = sample_epoch
+            rel_sec = max(0.0, sample_epoch - first_epoch)
+        parsed_rows.append({
+            'rel_sec': rel_sec,
+            'put_object_requests': parse_optional_int(row.get('put_object_requests')),
+            'complete_multipart_upload_requests': parse_optional_int(row.get('complete_multipart_upload_requests')),
+            'upload_part_requests': parse_optional_int(row.get('upload_part_requests')),
+            'mpu_queue_pending': parse_optional_int(row.get('mpu_queue_pending')),
+            'mpu_queue_inflight': parse_optional_int(row.get('mpu_queue_inflight')),
+            'remote_closeout_queue_observed': parse_optional_int(row.get('remote_closeout_queue_observed')),
+            'remote_closeout_queue_pending': parse_optional_int(row.get('remote_closeout_queue_pending')),
+            'remote_closeout_queue_inflight': parse_optional_int(row.get('remote_closeout_queue_inflight')),
+        })
+    return parsed_rows
+
+
+def parse_mechanism_object_store_completion(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    max_put_object_requests = max((int(row.get('put_object_requests') or 0) for row in rows), default=0)
+    max_complete_multipart_upload_requests = max(
+        (int(row.get('complete_multipart_upload_requests') or 0) for row in rows),
+        default=0,
+    )
+    completion_row: Optional[Dict[str, Any]] = None
+    completion_source = ''
+    if max_complete_multipart_upload_requests > 0:
+        for row in rows:
+            if int(row.get('complete_multipart_upload_requests') or 0) >= max_complete_multipart_upload_requests:
+                completion_row = row
+                completion_source = 'mechanism_timeseries.csv:complete_multipart_upload'
+                break
+    elif max_put_object_requests > 0:
+        for row in rows:
+            if int(row.get('put_object_requests') or 0) >= max_put_object_requests:
+                completion_row = row
+                completion_source = 'mechanism_timeseries.csv:put_object'
+                break
+    completion_sec = None if completion_row is None else parse_optional_float(completion_row.get('rel_sec'))
+    return {
+        'background_object_store_completion_time_sec': completion_sec,
+        'background_object_store_completion_source': completion_source,
+        'background_object_store_completion_observed': int(completion_sec is not None),
+        'background_completion_checkpoint_reached': int(completion_sec is not None),
+    }
+
+
+def parse_mechanism_drain_completion(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    foreground_completion_sec: Optional[float],
+) -> Dict[str, Any]:
+    max_upload_part_requests = 0
+    max_queue_pending = 0
+    max_queue_inflight = 0
+    max_remote_queue_pending = 0
+    max_remote_queue_inflight = 0
+    last_queue_pending: Optional[int] = None
+    last_queue_inflight: Optional[int] = None
+    first_zero_after_foreground_sec: Optional[float] = None
+    first_zero_any_sec: Optional[float] = None
+    remote_queue_required = False
+    for row in rows:
+        rel_sec = parse_optional_float(row.get('rel_sec'))
+        queue_pending = parse_optional_int(row.get('mpu_queue_pending'))
+        queue_inflight = parse_optional_int(row.get('mpu_queue_inflight'))
+        remote_queue_observed = parse_optional_int(row.get('remote_closeout_queue_observed')) == 1
+        remote_queue_pending = parse_optional_int(row.get('remote_closeout_queue_pending'))
+        remote_queue_inflight = parse_optional_int(row.get('remote_closeout_queue_inflight'))
+        upload_part_requests = parse_optional_int(row.get('upload_part_requests'))
+        if rel_sec is None:
+            continue
+        if queue_pending is not None:
+            max_queue_pending = max(max_queue_pending, queue_pending)
+            last_queue_pending = queue_pending
+        if queue_inflight is not None:
+            max_queue_inflight = max(max_queue_inflight, queue_inflight)
+            last_queue_inflight = queue_inflight
+        if remote_queue_pending is not None:
+            max_remote_queue_pending = max(max_remote_queue_pending, remote_queue_pending)
+        if remote_queue_inflight is not None:
+            max_remote_queue_inflight = max(max_remote_queue_inflight, remote_queue_inflight)
+        if upload_part_requests is not None:
+            max_upload_part_requests = max(max_upload_part_requests, upload_part_requests)
+        if queue_pending is None or queue_inflight is None:
+            continue
+        if remote_queue_observed:
+            remote_queue_required = True
+        elif remote_queue_required:
+            continue
+        remote_queue_pending_value = remote_queue_pending if remote_queue_observed and remote_queue_pending is not None else 0
+        remote_queue_inflight_value = remote_queue_inflight if remote_queue_observed and remote_queue_inflight is not None else 0
+        if (
+            queue_pending == 0
+            and queue_inflight == 0
+            and remote_queue_pending_value == 0
+            and remote_queue_inflight_value == 0
+        ):
+            if first_zero_any_sec is None:
+                first_zero_any_sec = rel_sec
+            if foreground_completion_sec is not None and rel_sec >= foreground_completion_sec and first_zero_after_foreground_sec is None:
+                first_zero_after_foreground_sec = rel_sec
+
+    drain_completion_sec = first_zero_after_foreground_sec
+    if foreground_completion_sec is None:
+        drain_completion_sec = first_zero_any_sec
+
+    return {
+        'backend_drain_activity_observed': int(
+            max_upload_part_requests > 0
+            or max_queue_pending > 0
+            or max_queue_inflight > 0
+            or max_remote_queue_pending > 0
+            or max_remote_queue_inflight > 0
+        ),
+        'backend_drain_completed': int(drain_completion_sec is not None),
+        'backend_drain_completion_time_sec': drain_completion_sec,
+        'backend_drain_last_queue_pending': last_queue_pending,
+        'backend_drain_last_queue_inflight': last_queue_inflight,
+    }
+
+
+def derive_profile_completion_metrics(
+    *,
+    run_dir: pathlib.Path,
+    matrix_row: Dict[str, Any],
+    decision_env: Dict[str, str],
+) -> Dict[str, Any]:
+    del matrix_row
+    foreground_completion_sec, foreground_source = derive_foreground_completion_from_observed_artifacts(
+        run_dir=run_dir,
+        decision_env=decision_env,
+    )
+
+    mechanism_path = pathlib.Path(decision_env.get('H6B2_MECHANISM_TIMESERIES_FILE') or run_dir / 'mechanism_timeseries.csv')
+    mechanism_rows = load_mechanism_completion_rows(mechanism_path)
+    object_store_completion = parse_mechanism_object_store_completion(mechanism_rows)
+    drain_metrics = parse_mechanism_drain_completion(
+        mechanism_rows,
+        foreground_completion_sec=foreground_completion_sec,
+    )
+    background_completion_sec = parse_optional_float(
+        object_store_completion.get('background_object_store_completion_time_sec')
+    )
+    background_source = str(object_store_completion.get('background_object_store_completion_source') or '')
+
+    background_completion_after_foreground_sec: Optional[float] = None
+    if foreground_completion_sec is not None and background_completion_sec is not None:
+        background_completion_after_foreground_sec = max(0.0, background_completion_sec - foreground_completion_sec)
+
+    backend_drain_after_foreground_sec: Optional[float] = None
+    if foreground_completion_sec is not None and drain_metrics.get('backend_drain_completion_time_sec') is not None:
+        backend_drain_after_foreground_sec = max(
+            0.0,
+            float(drain_metrics['backend_drain_completion_time_sec']) - foreground_completion_sec,
+        )
+
+    checkpoint_value = int(object_store_completion.get('background_completion_checkpoint_reached') or 0)
+    drain_value = int(drain_metrics.get('backend_drain_completed') or 0)
+    if checkpoint_value == 1 and drain_value == 1:
+        contract_status = 'ok'
+    elif checkpoint_value == 1:
+        contract_status = 'checkpoint_only'
+    else:
+        contract_status = 'insufficient_evidence'
+
+    return {
+        'foreground_completion_time_sec': foreground_completion_sec,
+        'foreground_completion_source': foreground_source,
+        'background_object_store_completion_time_sec': background_completion_sec,
+        'background_object_store_completion_source': background_source,
+        'background_object_store_completion_after_foreground_time_sec': background_completion_after_foreground_sec,
+        'background_object_store_completion_observed': int(
+            object_store_completion.get('background_object_store_completion_observed') or 0
+        ),
+        'background_completion_checkpoint_reached': checkpoint_value,
+        'backend_drain_completed': drain_value,
+        'backend_drain_completion_time_sec': drain_metrics.get('backend_drain_completion_time_sec'),
+        'backend_drain_after_foreground_time_sec': backend_drain_after_foreground_sec,
+        'backend_drain_activity_observed': drain_metrics.get('backend_drain_activity_observed'),
+        'backend_drain_last_queue_pending': drain_metrics.get('backend_drain_last_queue_pending'),
+        'backend_drain_last_queue_inflight': drain_metrics.get('backend_drain_last_queue_inflight'),
+        'background_completion_contract_status': contract_status,
+    }
+
+
 def derive_shm_janitor_age_sec(profile_target_sec: int, mixed_read_pcts: str, profile_scope: str) -> int:
     estimated_total_sec = max(1, profile_target_sec) * estimate_profile_count(mixed_read_pcts, profile_scope)
     return max(12 * 60 * 60, estimated_total_sec + 60 * 60)
+
+
+def max_present_float(values: Sequence[Optional[float]]) -> Optional[float]:
+    present = [float(value) for value in values if value is not None]
+    if not present:
+        return None
+    return max(present)
+
+
+def summarize_unique_nonempty(values: Sequence[Any]) -> str:
+    seen: List[str] = []
+    for value in values:
+        text = str(value or '').strip()
+        if not text or text in seen:
+            continue
+        seen.append(text)
+    return ';'.join(seen)
 
 
 def resolve_effective_backend_budget_bytes(env: Dict[str, str], pool_size_bytes: int) -> tuple[Optional[int], str]:
@@ -1404,6 +1670,11 @@ def main() -> int:
                 'pool_min_free_pages', 'pool_max_dirty_pages', 'pool_max_pinned_pages',
                 'oldest_dirty_age_proxy_sec_max', 'oldest_dirty_age_proxy_sec_last', 'dirty_active_span_count', 'final_quiesced',
                 'worker_rss_kib_max', 'worker_rss_kib_last', 'worker_fd_count_max', 'worker_fd_count_last',
+                'foreground_completion_time_sec', 'background_object_store_completion_time_sec',
+                'background_object_store_completion_after_foreground_time_sec',
+                'background_object_store_completion_observed', 'background_completion_checkpoint_reached',
+                'backend_drain_completed', 'backend_drain_completion_time_sec', 'backend_drain_after_foreground_time_sec',
+                'background_completion_contract_status',
             ])
             for row in profile_rows_input:
                 run_dir = pathlib.Path(row['run_dir'])
@@ -1411,6 +1682,11 @@ def main() -> int:
                 authority_counts = scan_pressure_authority_event_counts(run_dir)
                 derived = derive_oldest_dirty_age(run_dir / 'pool_timeseries.csv', run_dir / 'derived_stability_timeseries.csv')
                 external = summarize_external_samples(matrix_root / 'system_timeseries.csv', run_dir.name)
+                completion = derive_profile_completion_metrics(
+                    run_dir=run_dir,
+                    matrix_row=row,
+                    decision_env=profile_decision_env,
+                )
                 summary_row = {
                     'profile': row.get('profile', run_dir.name),
                     'ws_scope': row.get('ws_scope', ''),
@@ -1455,6 +1731,7 @@ def main() -> int:
                     'pool_max_pinned_pages': parse_optional_int(row.get('pool_max_pinned_pages')),
                     **derived,
                     **external,
+                    **completion,
                 }
                 profile_rows.append(summary_row)
                 writer.writerow([
@@ -1475,6 +1752,15 @@ def main() -> int:
                     maybe_int_text(summary_row['pool_min_free_pages']), maybe_int_text(summary_row['pool_max_dirty_pages']), maybe_int_text(summary_row['pool_max_pinned_pages']),
                     maybe_float_text(summary_row['oldest_dirty_age_proxy_sec_max'], 3), maybe_float_text(summary_row['oldest_dirty_age_proxy_sec_last'], 3), maybe_int_text(summary_row['dirty_active_span_count']), maybe_int_text(summary_row['final_quiesced']),
                     maybe_int_text(summary_row['worker_rss_kib_max']), maybe_int_text(summary_row['worker_rss_kib_last']), maybe_int_text(summary_row['worker_fd_count_max']), maybe_int_text(summary_row['worker_fd_count_last']),
+                    maybe_float_text(summary_row['foreground_completion_time_sec'], 3),
+                    maybe_float_text(summary_row['background_object_store_completion_time_sec'], 3),
+                    maybe_float_text(summary_row['background_object_store_completion_after_foreground_time_sec'], 3),
+                    maybe_int_text(summary_row['background_object_store_completion_observed']),
+                    maybe_int_text(summary_row['background_completion_checkpoint_reached']),
+                    maybe_int_text(summary_row['backend_drain_completed']),
+                    maybe_float_text(summary_row['backend_drain_completion_time_sec'], 3),
+                    maybe_float_text(summary_row['backend_drain_after_foreground_time_sec'], 3),
+                    summary_row['background_completion_contract_status'],
                 ])
 
         all_profile_rc_zero = all(rc_is_zero(row) for row in profile_rows)
@@ -1498,6 +1784,48 @@ def main() -> int:
             'all_profile_rc_zero': int(all_profile_rc_zero),
             'all_profile_recommendations_ready': int(all_profile_recommendations_ready),
             'all_correctness_clean': int(all_correctness_clean),
+            'foreground_completion_time_sec_max': max_present_float(
+                [row.get('foreground_completion_time_sec') for row in profile_rows]
+            ),
+            'foreground_completion_source_summary': summarize_unique_nonempty(
+                [row.get('foreground_completion_source') for row in profile_rows]
+            ),
+            'background_object_store_completion_time_sec_max': max_present_float(
+                [row.get('background_object_store_completion_time_sec') for row in profile_rows]
+            ),
+            'background_object_store_completion_source_summary': summarize_unique_nonempty(
+                [row.get('background_object_store_completion_source') for row in profile_rows]
+            ),
+            'background_object_store_completion_after_foreground_time_sec_max': max_present_float(
+                [row.get('background_object_store_completion_after_foreground_time_sec') for row in profile_rows]
+            ),
+            'background_object_store_completion_observed_all': int(
+                profile_rows and all(int(row.get('background_object_store_completion_observed') or 0) == 1 for row in profile_rows)
+            ),
+            'background_completion_checkpoint_all_reached': int(
+                profile_rows and all(int(row.get('background_completion_checkpoint_reached') or 0) == 1 for row in profile_rows)
+            ),
+            'background_completion_contract_status_summary': summarize_unique_nonempty(
+                [row.get('background_completion_contract_status') for row in profile_rows]
+            ),
+            'backend_drain_completed_all': int(
+                profile_rows and all(int(row.get('backend_drain_completed') or 0) == 1 for row in profile_rows)
+            ),
+            'backend_drain_activity_observed_all': int(
+                profile_rows and all(int(row.get('backend_drain_activity_observed') or 0) == 1 for row in profile_rows)
+            ),
+            'backend_drain_completion_time_sec_max': max_present_float(
+                [row.get('backend_drain_completion_time_sec') for row in profile_rows]
+            ),
+            'backend_drain_after_foreground_time_sec_max': max_present_float(
+                [row.get('backend_drain_after_foreground_time_sec') for row in profile_rows]
+            ),
+            'backend_drain_last_queue_pending_max': max(
+                (row.get('backend_drain_last_queue_pending') or 0) for row in profile_rows
+            ) if profile_rows else None,
+            'backend_drain_last_queue_inflight_max': max(
+                (row.get('backend_drain_last_queue_inflight') or 0) for row in profile_rows
+            ) if profile_rows else None,
             'max_read_miss_total': max((row.get('read_miss_max') or 0) for row in profile_rows) if profile_rows else None,
             'max_range_get_requests': max((row.get('range_get_requests_max') or 0) for row in profile_rows) if profile_rows else None,
             'max_queue_depth_peak': max((row.get('queue_depth_peak_max') or 0) for row in profile_rows) if profile_rows else None,
@@ -1667,6 +1995,16 @@ def main() -> int:
         'matrix_rc': payload.get('matrix_rc'),
         'profile_count': payload.get('profile_count'),
         'successful_profiles': payload.get('successful_profiles'),
+        'foreground_completion_time_sec_max': payload.get('foreground_completion_time_sec_max'),
+        'background_object_store_completion_time_sec_max': payload.get('background_object_store_completion_time_sec_max'),
+        'background_object_store_completion_after_foreground_time_sec_max': payload.get(
+            'background_object_store_completion_after_foreground_time_sec_max'
+        ),
+        'background_object_store_completion_observed_all': payload.get('background_object_store_completion_observed_all'),
+        'background_completion_checkpoint_all_reached': payload.get('background_completion_checkpoint_all_reached'),
+        'backend_drain_completed_all': payload.get('backend_drain_completed_all'),
+        'backend_drain_completion_time_sec_max': payload.get('backend_drain_completion_time_sec_max'),
+        'backend_drain_after_foreground_time_sec_max': payload.get('backend_drain_after_foreground_time_sec_max'),
         'manifest_truth_status': payload.get('manifest_truth_status'),
         'manifest_truth_summary': payload.get('manifest_truth_summary'),
         'capacity_plan_report': payload.get('capacity_plan_report'),

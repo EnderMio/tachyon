@@ -236,6 +236,91 @@ FileMeta* meta_from_offset(SharedMemoryManager& shm, const SuperBlock* sb, uint3
     return reinterpret_cast<FileMeta*>(shm.get_ptr(meta_offset));
 }
 
+void mark_pages_locally_durable(SharedMemoryManager& shm,
+                                const SuperBlock* sb,
+                                const std::vector<DirtyPageCommitInfo>& dirty_pages) {
+    if (dirty_pages.empty()) {
+        return;
+    }
+
+    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
+    WorkerAllocatorLockGuard guard(sb_mut->allocator_lock);
+    for (const DirtyPageCommitInfo& info : dirty_pages) {
+        const uint32_t page_offset = info.page_offset;
+        if (!is_valid_page_offset(sb, page_offset)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset while marking local durable pages: "
+                      << page_offset << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            continue;
+        }
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
+        uint32_t expected = info.write_epoch;
+        if (!page->write_epoch.compare_exchange_strong(
+                expected,
+                expected,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            continue;
+        }
+
+        uint32_t local_durable = page->local_durable_epoch.load(std::memory_order_acquire);
+        while (local_durable < info.write_epoch) {
+            if (page->local_durable_epoch.compare_exchange_weak(
+                    local_durable,
+                    info.write_epoch,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                page->local_durable_dirty_start.store(0, std::memory_order_release);
+                page->local_durable_dirty_end.store(0, std::memory_order_release);
+                break;
+            }
+        }
+    }
+}
+
+void mark_pages_remote_committed_to_local_durable_epoch(
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    const std::vector<DirtyPageCommitInfo>& dirty_pages) {
+    if (dirty_pages.empty()) {
+        return;
+    }
+
+    SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
+    WorkerAllocatorLockGuard guard(sb_mut->allocator_lock);
+    for (const DirtyPageCommitInfo& info : dirty_pages) {
+        const uint32_t page_offset = info.page_offset;
+        if (!is_valid_page_offset(sb, page_offset)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset while marking remote committed pages: "
+                      << page_offset << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            continue;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
+        const uint32_t local_durable_epoch =
+            page->local_durable_epoch.load(std::memory_order_acquire);
+        if (local_durable_epoch < info.write_epoch) {
+            continue;
+        }
+
+        uint32_t committed = page->committed_epoch.load(std::memory_order_acquire);
+        while (committed < info.write_epoch) {
+            if (page->committed_epoch.compare_exchange_weak(
+                    committed,
+                    info.write_epoch,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                break;
+            }
+        }
+    }
+}
+
 bool resolve_meta_offset(SharedMemoryManager& shm,
                          const SuperBlock* sb,
                          FileMeta* meta,
@@ -307,42 +392,44 @@ uint32_t count_file_resident_pages(SharedMemoryManager& shm, const SuperBlock* s
     return resident_pages;
 }
 
-uint32_t count_file_dirty_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
+uint32_t count_file_pending_remote_commit_pages(SharedMemoryManager& shm,
+                                                const SuperBlock* sb,
+                                                FileMeta* meta) {
     if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
         return 0;
     }
 
     uint32_t current = meta->first_page_offset;
     size_t hop_count = 0;
-    uint32_t dirty_pages = 0;
+    uint32_t pending_remote_commit_pages = 0;
 
     while (current != TachyonConfig::NULL_OFFSET) {
         if (++hop_count > sb->total_pages + 1) {
-            std::cerr << "[Worker] CRITICAL: Page chain loop detected during dirty-page count."
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during pending-remote-commit page count."
                       << std::endl;
 #ifndef NDEBUG
             std::abort();
 #endif
-            return dirty_pages;
+            return pending_remote_commit_pages;
         }
 
         if (!is_valid_page_offset(sb, current)) {
-            std::cerr << "[Worker] CRITICAL: Invalid page offset during dirty-page count: "
+            std::cerr << "[Worker] CRITICAL: Invalid page offset during pending-remote-commit page count: "
                       << current << std::endl;
 #ifndef NDEBUG
             std::abort();
 #endif
-            return dirty_pages;
+            return pending_remote_commit_pages;
         }
 
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
-        if (page_has_unflushed_writes(page)) {
-            dirty_pages++;
+        if (page_has_pending_remote_commit_writes(page)) {
+            pending_remote_commit_pages++;
         }
         current = page->next_offset;
     }
 
-    return dirty_pages;
+    return pending_remote_commit_pages;
 }
 
 uint32_t count_file_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {

@@ -18,11 +18,9 @@ void set_or_unset_env(const char* name, const char* value) {
     }
 }
 
-int run_reload_child(const char* frontend_managed,
-                     const char* writeback_mode,
+int run_reload_child(const char* writeback_mode,
                      const char* confirmation_mode,
-                     const char* stage_root,
-                     bool expect_override_values) {
+                     bool expect_success) {
     const pid_t pid = fork();
     if (pid < 0) {
         return -1;
@@ -33,31 +31,12 @@ int run_reload_child(const char* frontend_managed,
         unsetenv("S3_ACCESS_KEY");
         unsetenv("S3_SECRET_KEY");
 
-        set_or_unset_env("TACHYON_EXPERIMENT_FRONTEND_MANAGED", frontend_managed);
         set_or_unset_env("TACHYON_EXPERIMENT_WRITEBACK_MODE", writeback_mode);
         set_or_unset_env("TACHYON_EXPERIMENT_CONFIRMATION_MODE", confirmation_mode);
-        set_or_unset_env("TACHYON_EXPERIMENT_FRONTEND_STAGE_ROOT", stage_root);
 
         TachyonConfig::Reload();
-        const auto& config = TachyonConfig::Get();
-
-        if (!expect_override_values) {
-            const bool default_ok =
-                config.experiment.frontend_managed == ExperimentalFrontendManagedMode::ON &&
-                config.experiment.writeback_mode == ExperimentalWritebackMode::ASYNC &&
-                config.experiment.confirmation_mode ==
-                    ExperimentalConfirmationMode::STRICT_PUBLISH_ACK &&
-                config.experiment.frontend_stage_root.empty();
-            _exit(default_ok ? 0 : 11);
-        }
-
-        const bool override_ok =
-            config.experiment.frontend_managed == ExperimentalFrontendManagedMode::OFF &&
-            config.experiment.writeback_mode == ExperimentalWritebackMode::SYNC_PERSIST &&
-            config.experiment.confirmation_mode ==
-                ExperimentalConfirmationMode::UPLOAD_DONE_ACK &&
-            config.experiment.frontend_stage_root == "/tmp/tachyon-experiment-stage";
-        _exit(override_ok ? 0 : 12);
+        (void)TachyonConfig::Get();
+        _exit(expect_success ? 0 : 13);
     }
 
     int status = 0;
@@ -70,25 +49,44 @@ int run_reload_child(const char* frontend_managed,
 }  // namespace
 
 int main() {
-    const int default_status = run_reload_child(nullptr, nullptr, nullptr, nullptr, false);
-    assert(default_status >= 0);
-    assert(WIFEXITED(default_status));
-    assert(WEXITSTATUS(default_status) == 0);
+    const int default_status = run_reload_child(nullptr, nullptr, true);
+    if (!(default_status >= 0 && WIFEXITED(default_status) && WEXITSTATUS(default_status) == 0)) {
+        std::cerr << "[FAIL] default config reload should succeed without deprecated experiment envs."
+                  << std::endl;
+        return 1;
+    }
 
-    const int override_status = run_reload_child(
-        "off",
-        "sync_persist",
-        "upload_done_ack",
-        "/tmp/tachyon-experiment-stage",
-        true);
-    assert(override_status >= 0);
-    assert(WIFEXITED(override_status));
-    assert(WEXITSTATUS(override_status) == 0);
+    const int deprecated_writeback_status = run_reload_child("sync_persist", nullptr, false);
+    if (!(deprecated_writeback_status >= 0 &&
+          WIFSIGNALED(deprecated_writeback_status) &&
+          WTERMSIG(deprecated_writeback_status) == SIGABRT)) {
+        std::cerr << "[FAIL] deprecated writeback experiment env must be rejected." << std::endl;
+        return 1;
+    }
 
-    const int invalid_status = run_reload_child("bad_mode", nullptr, nullptr, nullptr, false);
-    assert(invalid_status >= 0);
-    assert(WIFSIGNALED(invalid_status));
-    assert(WTERMSIG(invalid_status) == SIGABRT);
+    const int deprecated_confirmation_status = run_reload_child(nullptr, "upload_done_ack", false);
+    if (!(deprecated_confirmation_status >= 0 &&
+          WIFSIGNALED(deprecated_confirmation_status) &&
+          WTERMSIG(deprecated_confirmation_status) == SIGABRT)) {
+        std::cerr << "[FAIL] deprecated confirmation experiment env must be rejected." << std::endl;
+        return 1;
+    }
+
+    const int deprecated_both_status = run_reload_child("sync_persist", "upload_done_ack", false);
+    if (!(deprecated_both_status >= 0 &&
+          WIFSIGNALED(deprecated_both_status) &&
+          WTERMSIG(deprecated_both_status) == SIGABRT)) {
+        std::cerr << "[FAIL] deprecated experiment env combination must be rejected." << std::endl;
+        return 1;
+    }
+
+    const int invalid_status = run_reload_child("bad_mode", nullptr, false);
+    if (!(invalid_status >= 0 &&
+          WIFSIGNALED(invalid_status) &&
+          WTERMSIG(invalid_status) == SIGABRT)) {
+        std::cerr << "[FAIL] invalid experiment env must still be rejected." << std::endl;
+        return 1;
+    }
 
     std::cout << ">>> CONFIG EXPERIMENTAL LANE TESTS PASSED <<<" << std::endl;
     return 0;

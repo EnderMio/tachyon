@@ -5,9 +5,8 @@
 
 inline constexpr int kDefaultUploadRetryCount = 3;
 inline constexpr int kDefaultUploadRetryBaseDelayMs = 200;
-inline constexpr size_t kDefaultBackgroundFlushMinThreads = 10;
-inline constexpr size_t kDefaultBackgroundFlushMaxThreads = 16;
-inline constexpr int kDefaultBackgroundFlushDebounceMs = 200;
+inline constexpr size_t kDefaultBackgroundTaskMinThreads = 10;
+inline constexpr size_t kDefaultBackgroundTaskMaxThreads = 16;
 inline constexpr unsigned kDefaultS3ClientMaxConnections = 64;
 inline constexpr uint32_t kSpearMinConfidence = 2;
 inline constexpr uint32_t kSpearPrefetchPages = 4;
@@ -16,10 +15,11 @@ inline constexpr double kEvictionTriggerFreeRatio = 0.15;
 inline constexpr double kEvictionTargetFreeRatio = 0.35;
 inline constexpr uint32_t kEvictionBatchPages = 128;
 inline constexpr int kEvictionTickMs = 100;
-inline constexpr uint32_t kEmergencyFlushMaxFilesPerPass = 2;
+inline constexpr uint32_t kEmergencyLocalDurableStageMaxFilesPerPass = 2;
 inline constexpr int kEmergencyFinalizeMinIntervalMs = 1000;
 inline constexpr uint32_t kEmergencyNoProgressAbortStreak = 20;
 inline constexpr uint32_t kEmergencyFinalizeStormAbortStreak = 6;
+inline constexpr int kDefaultLocalDurablePublishIntentCoalesceMs = 5;
 inline constexpr uint64_t kS3MultipartMinPartSize = 5ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
 
@@ -40,12 +40,12 @@ struct WorkerRuntimeSetting {
 struct WorkerRuntimeTuning {
     WorkerRuntimeSetting<int> upload_retry_count;
     WorkerRuntimeSetting<int> upload_retry_base_delay_ms;
-    WorkerRuntimeSetting<size_t> background_flush_min_threads;
-    WorkerRuntimeSetting<size_t> background_flush_max_threads;
-    WorkerRuntimeSetting<int> background_flush_debounce_ms;
+    WorkerRuntimeSetting<size_t> background_task_min_threads;
+    WorkerRuntimeSetting<size_t> background_task_max_threads;
     WorkerRuntimeSetting<size_t> upload_parallelism;
     WorkerRuntimeSetting<uint64_t> s3_multipart_part_size_bytes;
     WorkerRuntimeSetting<unsigned> s3_max_connections;
+    WorkerRuntimeSetting<int> local_durable_publish_intent_coalesce_ms;
 };
 
 struct WorkerCachePolicyReservedTuning {
@@ -56,7 +56,7 @@ struct WorkerCachePolicyReservedTuning {
     WorkerRuntimeSetting<double> eviction_target_free_ratio_pct;
     WorkerRuntimeSetting<uint32_t> eviction_batch_pages;
     WorkerRuntimeSetting<int> eviction_tick_ms;
-    WorkerRuntimeSetting<uint32_t> emergency_flush_max_files_per_pass;
+    WorkerRuntimeSetting<uint32_t> emergency_local_durable_stage_max_files_per_pass;
     WorkerRuntimeSetting<int> emergency_finalize_min_interval_ms;
     WorkerRuntimeSetting<uint32_t> emergency_no_progress_abort_streak;
     WorkerRuntimeSetting<uint32_t> emergency_finalize_storm_abort_streak;

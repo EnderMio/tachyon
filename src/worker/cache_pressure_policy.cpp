@@ -36,10 +36,10 @@ uint32_t worker_eviction_batch_pages() {
     return std::max<uint32_t>(1, g_worker_cache_policy_reserved_tuning.eviction_batch_pages.value);
 }
 
-uint32_t worker_emergency_flush_max_files_per_pass() {
+uint32_t worker_emergency_local_durable_stage_max_files_per_pass() {
     return std::max<uint32_t>(
         1,
-        g_worker_cache_policy_reserved_tuning.emergency_flush_max_files_per_pass.value);
+        g_worker_cache_policy_reserved_tuning.emergency_local_durable_stage_max_files_per_pass.value);
 }
 
 std::chrono::milliseconds worker_eviction_tick_interval() {
@@ -138,6 +138,9 @@ uint32_t ensure_page_for_index(SharedMemoryManager& shm,
     new_page->next_offset = current;
     new_page->data_len = 0;
     new_page->write_epoch.store(0, std::memory_order_relaxed);
+    new_page->local_durable_epoch.store(0, std::memory_order_relaxed);
+    new_page->local_durable_dirty_start.store(0, std::memory_order_relaxed);
+    new_page->local_durable_dirty_end.store(0, std::memory_order_relaxed);
     new_page->committed_epoch.store(0, std::memory_order_relaxed);
     new_page->pin_count.store(0, std::memory_order_relaxed);
     new_page->file_offset = target_offset;
@@ -159,7 +162,7 @@ uint32_t ensure_page_for_index(SharedMemoryManager& shm,
 
 void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
                                 PageAllocator& allocator,
-                                BackgroundFlushPool* prefetch_pool,
+                                BackgroundTaskPool* prefetch_pool,
                                 FileMeta* meta,
                                 uint32_t meta_offset,
                                 uint32_t current_page_idx,
@@ -257,15 +260,15 @@ void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
             continue;
         }
 
-        PageFlushTask prefetch_task;
+        WorkerTask prefetch_task;
         prefetch_task.page_offset = predicted_page_offset;
         prefetch_task.meta_offset = meta_offset;
         prefetch_task.is_speculative = true;
-        const FlushTaskSubmitResult submit_result = prefetch_pool->submit(prefetch_task);
+        const WorkerTaskSubmitResult submit_result = prefetch_pool->submit(prefetch_task);
         if (should_trace_lt2_read_miss(meta)) {
-            const BackgroundFlushPoolStats prefetch_stats = prefetch_pool->stats();
+            const BackgroundTaskPoolStats prefetch_stats = prefetch_pool->stats();
             std::ostringstream trace_extra;
-            trace_extra << " submit_result=" << flush_task_submit_result_to_cstr(submit_result)
+            trace_extra << " submit_result=" << worker_task_submit_result_to_cstr(submit_result)
                         << " queue_pending=" << prefetch_stats.pending
                         << " queue_inflight=" << prefetch_stats.inflight
                         << " queue_pending_peak=" << prefetch_stats.pending_peak
@@ -281,7 +284,7 @@ void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
                 true,
                 trace_extra.str());
         }
-        if (submit_result != FlushTaskSubmitResult::ACCEPTED) {
+        if (submit_result != WorkerTaskSubmitResult::ACCEPTED) {
             PageState rollback_expected = PageState::FETCHING;
             if (predicted_page->state.compare_exchange_strong(
                     rollback_expected,
@@ -300,7 +303,7 @@ void maybe_issue_spear_prefetch(SharedMemoryManager& shm,
                 predicted_page_offset,
                 true,
                 std::string(" reason=submit_") +
-                    sanitize_obs_value(flush_task_submit_result_to_cstr(submit_result)));
+                    sanitize_obs_value(worker_task_submit_result_to_cstr(submit_result)));
             continue;
         }
         issued++;

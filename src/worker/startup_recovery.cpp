@@ -3,26 +3,86 @@
 #include <cerrno>
 #include <iostream>
 
-#include <aws/s3/S3Client.h>
-
 #include "core/allocator.hpp"
 #include "core/config.hpp"
 #include "core/layout.hpp"
 #include "core/shm_manager.hpp"
+#include "worker/local_durable_stage.hpp"
+#include "worker/manifest_publication_runtime.hpp"
 #include "worker/page_cache_state.hpp"
+#include "worker/remote_closeout.hpp"
 #include "worker/shared_memory_owner.hpp"
 
+namespace {
+
+bool file_has_unfinished_object_store_completion(FileMeta* meta) {
+    if (!meta || !meta->is_valid) {
+        return false;
+    }
+    const auto checkpoint = capture_foreground_visible_generation_checkpoint(meta);
+    return checkpoint.generation != 0 &&
+           !has_remote_object_store_completion_reached_checkpoint(meta, checkpoint);
+}
+
+bool enqueue_startup_remote_closeout_if_needed(SharedMemoryManager& shm,
+                                               const SuperBlock* sb,
+                                               BackgroundTaskPool* remote_closeout_pool,
+                                               FileMeta* meta,
+                                               const char* reason_tag,
+                                               std::string* error) {
+    if (error) {
+        error->clear();
+    }
+    if (!file_has_unfinished_object_store_completion(meta)) {
+        return true;
+    }
+    if (!remote_closeout_pool) {
+        if (error) {
+            *error = "remote closeout pool unavailable";
+        }
+        return false;
+    }
+
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(shm, sb, meta, &meta_offset)) {
+        if (error) {
+            *error = "failed to resolve meta offset";
+        }
+        return false;
+    }
+
+    const auto checkpoint = capture_foreground_visible_generation_checkpoint(meta);
+    if (!enqueue_remote_closeout_best_effort(
+            *remote_closeout_pool,
+            meta_offset,
+            meta,
+            reason_tag) &&
+        !has_remote_object_store_completion_reached_checkpoint(meta, checkpoint)) {
+        if (error) {
+            *error = "failed to queue unfinished object-store completion";
+        }
+        return false;
+    }
+
+    std::cout << "[Worker] Crash recovery requeued unfinished object-store completion"
+              << " file=" << meta->filename
+              << " meta_offset=" << meta_offset
+              << " target_generation=" << checkpoint.generation
+              << " remote_committed_generation="
+              << meta->remote_committed_generation.load(std::memory_order_acquire)
+              << std::endl;
+    return true;
+}
+
+}  // namespace
+
 StartupDirtyOrphanRecoveryStats recover_dirty_orphan_files_on_startup(
-    Aws::S3::S3Client& s3_client,
     SharedMemoryManager& shm,
     const SuperBlock* sb,
     PageAllocator& allocator,
-    const std::string& bucket_name,
-    BackgroundFlushPool* mpu_part_pool,
-    MPURuntimeContext& mpu_ctx,
-    WorkerStartupUploadFileFn upload_file_fn) {
+    BackgroundTaskPool* remote_closeout_pool) {
     StartupDirtyOrphanRecoveryStats stats;
-    if (!sb || !mpu_part_pool || !upload_file_fn) {
+    if (!sb) {
         return stats;
     }
 
@@ -33,35 +93,43 @@ StartupDirtyOrphanRecoveryStats recover_dirty_orphan_files_on_startup(
             meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
             continue;
         }
-        if (!file_has_dirty_pages(shm, sb, meta)) {
+        if (!file_has_non_local_durable_pages(shm, sb, meta)) {
             continue;
         }
 
         stats.dirty_orphan_files++;
-        std::cout << "[Worker] Crash recovery syncing dirty orphan file: "
+        std::cout << "[Worker] Crash recovery staging non-local-durable orphan file: "
                   << meta->filename << std::endl;
-        if (!upload_file_fn(
-                s3_client,
+
+        uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+        if (!resolve_meta_offset(shm, sb, meta, &meta_offset)) {
+            stats.failed_files++;
+            std::cerr << "[Worker] Crash recovery failed to resolve meta offset for non-local-durable orphan file: "
+                      << meta->filename << std::endl;
+            continue;
+        }
+
+        tachyon::worker::LocalDurableStageResult stage_result{};
+        std::string stage_error;
+        if (!tachyon::worker::stage_file_pages_locally_durable(
                 shm,
                 sb,
-                bucket_name,
                 meta,
-                mpu_part_pool,
-                mpu_ctx,
-                "CRASH_RECOVERY_ORPHAN",
-                true,
-                nullptr,
-                nullptr)) {
+                meta_offset,
+                &stage_result,
+                &stage_error)) {
             stats.failed_files++;
-            std::cerr << "[Worker] Crash recovery failed for dirty orphan file: "
-                      << meta->filename << " errno=" << ((errno != 0) ? errno : EIO)
+            std::cerr << "[Worker] Crash recovery failed for non-local-durable orphan file: "
+                      << meta->filename
+                      << " detail=" << stage_error
                       << std::endl;
             continue;
         }
 
-        if (file_has_dirty_pages(shm, sb, meta)) {
+        if (file_has_non_local_durable_pages(shm, sb, meta)) {
             stats.failed_files++;
-            std::cerr << "[Worker] Crash recovery upload completed but file is still dirty: "
+            std::cerr << "[Worker] Crash recovery local durable stage completed but file still has"
+                      << " non-local-durable pages: "
                       << meta->filename << std::endl;
             continue;
         }
@@ -74,11 +142,37 @@ StartupDirtyOrphanRecoveryStats recover_dirty_orphan_files_on_startup(
 
     for (uint32_t i = 0; i < sb->max_files; ++i) {
         FileMeta* meta = &metas[i];
+        if (!meta->is_valid) {
+            continue;
+        }
+
+        std::string enqueue_error;
+        if (!enqueue_startup_remote_closeout_if_needed(
+                shm,
+                sb,
+                remote_closeout_pool,
+                meta,
+                "STARTUP_REMOTE_CLOSEOUT",
+                &enqueue_error)) {
+            stats.failed_files++;
+            std::cerr << "[Worker] Crash recovery could not queue background object-store completion"
+                      << " file=" << meta->filename
+                      << " detail=" << enqueue_error
+                      << " local_visible_generation="
+                      << meta->local_visible_generation.load(std::memory_order_acquire)
+                      << " remote_committed_generation="
+                      << meta->remote_committed_generation.load(std::memory_order_acquire)
+                      << std::endl;
+        }
+    }
+
+    for (uint32_t i = 0; i < sb->max_files; ++i) {
+        FileMeta* meta = &metas[i];
         if (!meta->is_valid || meta->file_size == 0 ||
             meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
             continue;
         }
-        if (file_has_dirty_pages(shm, sb, meta)) {
+        if (file_has_non_local_durable_pages(shm, sb, meta)) {
             stats.residual_dirty_orphan_files++;
         }
     }
@@ -102,7 +196,7 @@ StartupCleanCacheRecoveryStats recover_clean_file_cache_on_startup(
             meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
             continue;
         }
-        if (file_has_dirty_pages(shm, sb, meta)) {
+        if (file_has_non_local_durable_pages(shm, sb, meta)) {
             continue;
         }
 
@@ -116,7 +210,7 @@ StartupCleanCacheRecoveryStats recover_clean_file_cache_on_startup(
             stats.blocked_clean_pinned_files++;
             stats.blocked_clean_pinned_pages += pinned_pages;
             stats.blocked_clean_pinned_resident_pages += resident_pages;
-            std::cerr << "[Worker] Crash recovery detected clean-but-pinned cache residue"
+            std::cerr << "[Worker] Crash recovery detected local-durable cache residue blocked by pins"
                       << " file=" << meta->filename
                       << " resident_pages=" << resident_pages
                       << " pinned_pages=" << pinned_pages

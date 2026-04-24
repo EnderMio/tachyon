@@ -21,12 +21,13 @@
 #include "core/layout.hpp"
 #include "core/shm_manager.hpp"
 #include "worker/active_mpu_runtime.hpp"
-#include "worker/background_flush_pool.hpp"
+#include "worker/background_task_pool.hpp"
 #include "worker/cache_pressure_policy.hpp"
 #include "worker/page_cache_state.hpp"
 #include "worker/pressure_authority.hpp"
 #include "worker/shared_memory_owner.hpp"
 #include "worker/timing_utils.hpp"
+#include "worker/upload_pipeline.hpp"
 #include "worker/worker_runtime_tuning.hpp"
 
 extern std::atomic<bool> g_running;
@@ -75,15 +76,53 @@ struct AdaptiveEvictionEmergencyState {
     std::unordered_map<uint32_t, FinalizeMetaState> finalize_meta_state;
 };
 
-struct EmergencyNoopFlushCandidateSnapshot {
+struct EmergencyNoopLocalDurableStageCandidateSnapshot {
     bool detected = false;
     bool has_active_mpu_state = false;
     bool has_inflight_parts = false;
     bool has_materializable_missing_parts_work = false;
     uint32_t pending_parts = 0;
     uint32_t pinned_pages = 0;
-    uint32_t dirty_pages = 0;
+    uint32_t non_local_durable_pages = 0;
 };
+
+uint32_t count_file_non_local_durable_pages(SharedMemoryManager& shm,
+                                            const SuperBlock* sb,
+                                            FileMeta* meta) {
+    if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return 0;
+    }
+
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    uint32_t count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected during non-local-durable page count."
+                      << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return count;
+        }
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Worker] CRITICAL: Invalid page offset during non-local-durable page count: "
+                      << current << std::endl;
+#ifndef NDEBUG
+            std::abort();
+#endif
+            return count;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        if (page_has_non_local_durable_writes(page)) {
+            count++;
+        }
+        current = page->next_offset;
+    }
+
+    return count;
+}
 
 bool page_range_overlaps_uploaded_part(uint64_t file_offset,
                                        uint64_t data_len,
@@ -172,7 +211,7 @@ bool active_mpu_needs_pressure_finalize(const ActiveMPUPressureSnapshot& snapsho
 
 void snapshot_adaptive_eviction_state(AdaptiveEvictionEmergencyState& emergency_state,
                                       uint32_t free_pages,
-                                      const BackgroundFlushPoolStats& pool_stats) {
+                                      const BackgroundTaskPoolStats& pool_stats) {
     emergency_state.last_free_pages = free_pages;
     emergency_state.last_pending = pool_stats.pending;
     emergency_state.last_inflight = pool_stats.inflight;
@@ -180,7 +219,7 @@ void snapshot_adaptive_eviction_state(AdaptiveEvictionEmergencyState& emergency_
 
 void reset_adaptive_eviction_episode(AdaptiveEvictionEmergencyState& emergency_state,
                                      uint32_t free_pages,
-                                     const BackgroundFlushPoolStats& pool_stats) {
+                                     const BackgroundTaskPoolStats& pool_stats) {
     emergency_state.no_progress_streak = 0;
     emergency_state.finalize_storm_streak = 0;
     emergency_state.last_finalize_attempt = std::chrono::steady_clock::time_point::min();
@@ -230,15 +269,14 @@ void request_worker_forced_abort(SuperBlock* sb,
 uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
                                      SuperBlock* sb,
                                      PageAllocator& allocator,
-                                     BackgroundFlushPool* flush_pool,
-                                     BackgroundFlushPool* prefetch_pool,
-                                     BackgroundFlushPool* mpu_part_pool,
+                                     BackgroundTaskPool* prefetch_pool,
+                                     BackgroundTaskPool* remote_mpu_upload_pool,
                                      MPURuntimeContext& mpu_ctx,
                                      uint32_t target_reclaim_pages,
                                      size_t page_size,
                                      bool allow_hot_pages = false) {
     (void)prefetch_pool;
-    (void)mpu_part_pool;
+    (void)remote_mpu_upload_pool;
     if (target_reclaim_pages == 0) {
         return 0;
     }
@@ -254,9 +292,6 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
         }
 
         const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
-        if (flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) {
-            continue;
-        }
         const auto active_state = find_active_mpu_state(mpu_ctx, meta_offset);
         const ActiveMPUReclaimSnapshot reclaim_snapshot =
             snapshot_active_mpu_reclaim_state(active_state);
@@ -294,7 +329,7 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
                 page_is_reclaimable_allocated_placeholder(page);
             const bool can_evict_ready_page =
                 (state == PageState::READY) &&
-                !page_has_unflushed_writes(page) &&
+                !page_has_non_local_durable_writes(page) &&
                 (pin_count == 0) &&
                 (allow_hot_pages || is_low_value_page_for_eviction(meta, page_idx)) &&
                 page_is_runtime_evictable_with_active_mpu(page, reclaim_snapshot);
@@ -331,9 +366,8 @@ uint32_t evict_low_value_clean_pages(SharedMemoryManager& shm,
 uint32_t evict_pressure_clean_pages_any_value(SharedMemoryManager& shm,
                                               SuperBlock* sb,
                                               PageAllocator& allocator,
-                                              BackgroundFlushPool* flush_pool,
-                                              BackgroundFlushPool* prefetch_pool,
-                                              BackgroundFlushPool* mpu_part_pool,
+                                              BackgroundTaskPool* prefetch_pool,
+                                              BackgroundTaskPool* remote_mpu_upload_pool,
                                               MPURuntimeContext& mpu_ctx,
                                               uint32_t target_reclaim_pages,
                                               size_t page_size) {
@@ -341,21 +375,21 @@ uint32_t evict_pressure_clean_pages_any_value(SharedMemoryManager& shm,
         shm,
         sb,
         allocator,
-        flush_pool,
         prefetch_pool,
-        mpu_part_pool,
+        remote_mpu_upload_pool,
         mpu_ctx,
         target_reclaim_pages,
         page_size,
         true);
 }
 
-std::vector<uint32_t> clear_dirty_bits_for_emergency_flush(SharedMemoryManager& shm,
-                                                           const SuperBlock* sb,
-                                                           FileMeta* meta) {
-    std::vector<uint32_t> dirty_pages;
+std::vector<uint32_t> collect_non_local_durable_pages_for_emergency_local_durable_stage(
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    FileMeta* meta) {
+    std::vector<uint32_t> non_local_durable_pages;
     if (!meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
-        return dirty_pages;
+        return non_local_durable_pages;
     }
 
     SuperBlock* sb_mut = static_cast<SuperBlock*>(shm.get_base());
@@ -365,147 +399,149 @@ std::vector<uint32_t> clear_dirty_bits_for_emergency_flush(SharedMemoryManager& 
     size_t hop_count = 0;
     while (current != TachyonConfig::NULL_OFFSET) {
         if (++hop_count > sb->total_pages + 1) {
-            std::cerr << "[Worker] CRITICAL: Page chain loop detected while preparing emergency flush."
+            std::cerr << "[Worker] CRITICAL: Page chain loop detected while preparing emergency local-durable stage."
                       << std::endl;
 #ifndef NDEBUG
             std::abort();
 #endif
-            dirty_pages.clear();
-            return dirty_pages;
+            non_local_durable_pages.clear();
+            return non_local_durable_pages;
         }
         if (!is_valid_page_offset(sb, current)) {
-            std::cerr << "[Worker] CRITICAL: Invalid page offset while preparing emergency flush: "
+            std::cerr << "[Worker] CRITICAL: Invalid page offset while preparing emergency local-durable stage: "
                       << current << std::endl;
 #ifndef NDEBUG
             std::abort();
 #endif
-            dirty_pages.clear();
-            return dirty_pages;
+            non_local_durable_pages.clear();
+            return non_local_durable_pages;
         }
 
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
-        if (page_has_unflushed_writes(page)) {
-            dirty_pages.push_back(current);
+        if (page_has_non_local_durable_writes(page)) {
+            non_local_durable_pages.push_back(current);
         }
         current = page->next_offset;
     }
 
-    return dirty_pages;
+    return non_local_durable_pages;
 }
 
-void restore_dirty_bits_after_failed_flush(SharedMemoryManager& shm,
-                                           const SuperBlock* sb,
-                                           FileMeta* meta,
-                                           const std::vector<uint32_t>& dirty_pages) {
+void restore_non_local_durable_pages_after_failed_local_durable_stage(
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    FileMeta* meta,
+    const std::vector<uint32_t>& non_local_durable_pages) {
     (void)shm;
     (void)sb;
     (void)meta;
-    (void)dirty_pages;
+    (void)non_local_durable_pages;
 }
 
-uint32_t emergency_flush_dirty_files(Aws::S3::S3Client& s3_client,
-                                     SharedMemoryManager& shm,
-                                     const SuperBlock* sb,
-                                     const std::string& bucket_name,
-                                     BackgroundFlushPool* flush_pool,
-                                     BackgroundFlushPool* read_miss_pool,
-                                     BackgroundFlushPool* prefetch_pool,
-                                     BackgroundFlushPool* mpu_part_pool,
-                                     MPURuntimeContext& mpu_ctx,
-                                     WorkerUploadFileToS3Fn upload_file_fn,
-                                     bool* out_noop_flush_detected = nullptr,
-                                     EmergencyNoopFlushCandidateSnapshot* out_noop_flush_candidate = nullptr) {
-    if (!upload_file_fn) {
-        return 0;
+uint32_t emergency_stage_local_durable_files(Aws::S3::S3Client& s3_client,
+                                             SharedMemoryManager& shm,
+                                             const SuperBlock* sb,
+                                             const std::string& bucket_name,
+                                             BackgroundTaskPool* read_miss_pool,
+                                             BackgroundTaskPool* prefetch_pool,
+                                             BackgroundTaskPool* local_durable_pool,
+                                             MPURuntimeContext& mpu_ctx,
+                                             bool* out_noop_stage_detected = nullptr,
+                                             EmergencyNoopLocalDurableStageCandidateSnapshot* out_noop_stage_candidate = nullptr) {
+    (void)s3_client;
+    (void)bucket_name;
+    if (out_noop_stage_detected) {
+        *out_noop_stage_detected = false;
     }
-    if (out_noop_flush_detected) {
-        *out_noop_flush_detected = false;
-    }
-    if (out_noop_flush_candidate) {
-        *out_noop_flush_candidate = EmergencyNoopFlushCandidateSnapshot{};
+    if (out_noop_stage_candidate) {
+        *out_noop_stage_candidate = EmergencyNoopLocalDurableStageCandidateSnapshot{};
     }
     auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
-    uint32_t flushed_files = 0;
-    const uint32_t max_files_per_pass = worker_emergency_flush_max_files_per_pass();
+    uint32_t staged_files = 0;
+    const uint32_t max_files_per_pass = worker_emergency_local_durable_stage_max_files_per_pass();
 
-    for (uint32_t i = 0; i < sb->max_files && flushed_files < max_files_per_pass; ++i) {
+    for (uint32_t i = 0; i < sb->max_files && staged_files < max_files_per_pass; ++i) {
         FileMeta* meta = &metas[i];
         if (!meta->is_valid || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
             continue;
         }
 
-        if (!file_has_dirty_pages(shm, sb, meta)) {
+        if (!file_has_non_local_durable_pages(shm, sb, meta)) {
             continue;
         }
 
         const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
-        if ((flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) ||
-            (read_miss_pool && read_miss_pool->has_pending_or_inflight(meta_offset)) ||
+        if ((read_miss_pool && read_miss_pool->has_pending_or_inflight(meta_offset)) ||
             (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset)) ||
-            (mpu_part_pool && mpu_part_pool->has_pending_or_inflight(meta_offset))) {
+            (local_durable_pool && local_durable_pool->has_pending_or_inflight(meta_offset))) {
             continue;
         }
 
-        std::vector<uint32_t> flushed_dirty_pages =
-            clear_dirty_bits_for_emergency_flush(shm, sb, meta);
-        if (flushed_dirty_pages.empty()) {
+        std::vector<uint32_t> staged_non_local_durable_pages =
+            collect_non_local_durable_pages_for_emergency_local_durable_stage(shm, sb, meta);
+        if (staged_non_local_durable_pages.empty()) {
             continue;
         }
 
-        std::cout << "[SPEAR][Evict] Emergency flush for dirty file: "
+        std::cout << "[SPEAR][Evict] Emergency local-durable stage for dirty file: "
                   << meta->filename << std::endl;
-        bool scheduled_dirty_work = false;
-        const bool success = upload_file_fn(
-            s3_client,
+        bool scheduled_local_durable_work = false;
+        const bool success = schedule_file_local_durable_work(
             shm,
             sb,
-            bucket_name,
             meta,
-            mpu_part_pool,
-            mpu_ctx,
-            "EMERGENCY_FLUSH",
-            false,
-            nullptr,
-            &scheduled_dirty_work);
+            local_durable_pool,
+            "EMERGENCY_LOCAL_DURABLE_STAGE",
+            &scheduled_local_durable_work,
+            false);
         if (!success) {
-            std::cerr << "[SPEAR][Evict] Emergency flush failed for " << meta->filename << std::endl;
-            restore_dirty_bits_after_failed_flush(shm, sb, meta, flushed_dirty_pages);
+            std::cerr << "[SPEAR][Evict] Emergency local-durable stage failed for " << meta->filename << std::endl;
+            restore_non_local_durable_pages_after_failed_local_durable_stage(
+                shm,
+                sb,
+                meta,
+                staged_non_local_durable_pages);
             continue;
         }
-        if (!scheduled_dirty_work) {
-            if (out_noop_flush_detected) {
-                *out_noop_flush_detected = true;
+        if (!scheduled_local_durable_work) {
+            if (out_noop_stage_detected) {
+                *out_noop_stage_detected = true;
             }
-            if (out_noop_flush_candidate && !out_noop_flush_candidate->detected) {
+            if (out_noop_stage_candidate && !out_noop_stage_candidate->detected) {
                 const std::shared_ptr<MPUState> active_state = find_active_mpu_state(mpu_ctx, meta_offset);
                 const ActiveMPUPressureSnapshot pressure_snapshot =
                     snapshot_active_mpu_pressure_state(active_state);
-                out_noop_flush_candidate->detected = true;
-                out_noop_flush_candidate->has_active_mpu_state = pressure_snapshot.has_state;
-                out_noop_flush_candidate->has_inflight_parts = pressure_snapshot.has_inflight_parts;
-                out_noop_flush_candidate->has_materializable_missing_parts_work =
+                out_noop_stage_candidate->detected = true;
+                out_noop_stage_candidate->has_active_mpu_state = pressure_snapshot.has_state;
+                out_noop_stage_candidate->has_inflight_parts = pressure_snapshot.has_inflight_parts;
+                out_noop_stage_candidate->has_materializable_missing_parts_work =
                     active_mpu_has_materializable_missing_finalize_parts_work(meta, active_state);
-                out_noop_flush_candidate->pending_parts = pressure_snapshot.pending_parts;
-                out_noop_flush_candidate->pinned_pages = count_file_pinned_pages(shm, sb, meta);
-                out_noop_flush_candidate->dirty_pages = count_file_dirty_pages(shm, sb, meta);
+                out_noop_stage_candidate->pending_parts = pressure_snapshot.pending_parts;
+                out_noop_stage_candidate->pinned_pages = count_file_pinned_pages(shm, sb, meta);
+                out_noop_stage_candidate->non_local_durable_pages =
+                    count_file_non_local_durable_pages(shm, sb, meta);
             }
-            std::cout << "[SPEAR][Evict] Emergency flush skipped: no dirty MPU part was schedulable"
+            std::cout << "[SPEAR][Evict] Emergency local-durable stage skipped: no local-durable work was schedulable"
                       << " file=" << meta->filename
                       << std::endl;
-            restore_dirty_bits_after_failed_flush(shm, sb, meta, flushed_dirty_pages);
+            restore_non_local_durable_pages_after_failed_local_durable_stage(
+                shm,
+                sb,
+                meta,
+                staged_non_local_durable_pages);
             continue;
         }
 
-        const uint64_t emergency_flush_total =
-            g_bench_q3_emergency_flush_total.fetch_add(1, std::memory_order_acq_rel) + 1;
-        flushed_files++;
-        std::cout << "[SPEAR][Evict] Emergency flush completed"
+        const uint64_t emergency_local_durable_stage_total =
+            g_bench_q3_emergency_local_durable_stage_total.fetch_add(1, std::memory_order_acq_rel) + 1;
+        staged_files++;
+        std::cout << "[SPEAR][Evict] Emergency local-durable stage completed"
                   << " file=" << meta->filename
-                  << " emergency_flush_total=" << emergency_flush_total
+                  << " emergency_local_durable_stage_total=" << emergency_local_durable_stage_total
                   << std::endl;
     }
 
-    return flushed_files;
+    return staged_files;
 }
 
 uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
@@ -513,17 +549,16 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
                                              SuperBlock* sb,
                                              PageAllocator& allocator,
                                              const std::string& bucket_name,
-                                             BackgroundFlushPool* flush_pool,
-                                             BackgroundFlushPool* read_miss_pool,
-                                             BackgroundFlushPool* prefetch_pool,
-                                             BackgroundFlushPool* mpu_part_pool,
+                                             BackgroundTaskPool* read_miss_pool,
+                                             BackgroundTaskPool* prefetch_pool,
+                                             BackgroundTaskPool* remote_mpu_upload_pool,
                                              MPURuntimeContext& mpu_ctx,
                                              uint32_t target_free_pages,
                                              AdaptiveEvictionEmergencyState* emergency_state,
                                              bool allow_dispatch_contended_finalize,
                                              bool allow_pending_mpu_work,
-                                             WorkerUploadFileToS3Fn upload_file_fn) {
-    if (!sb || !mpu_part_pool || !upload_file_fn || target_free_pages == 0) {
+                                             WorkerFinalizeUploadFn finalize_upload_fn) {
+    if (!sb || !remote_mpu_upload_pool || !finalize_upload_fn || target_free_pages == 0) {
         return 0;
     }
 
@@ -556,7 +591,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         const auto active_state = find_active_mpu_state(mpu_ctx, meta_offset);
         const ActiveMPUPressureSnapshot pressure_snapshot =
             snapshot_active_mpu_pressure_state(active_state);
-        const bool meta_has_dirty_pages = file_has_dirty_pages(shm, sb, meta);
+        const bool meta_has_dirty_pages = file_has_remote_commit_tail_pages(shm, sb, meta);
         const bool meta_has_missing_finalize_parts_work =
             active_mpu_has_materializable_missing_finalize_parts_work(meta, active_state);
         const bool needs_pressure_finalize = active_mpu_needs_pressure_finalize(pressure_snapshot);
@@ -566,16 +601,17 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
             continue;
         }
 
-        if ((flush_pool && flush_pool->has_pending_or_inflight(meta_offset)) ||
-            (read_miss_pool && read_miss_pool->has_pending_or_inflight(meta_offset)) ||
+        if ((read_miss_pool && read_miss_pool->has_pending_or_inflight(meta_offset)) ||
             (prefetch_pool && prefetch_pool->has_pending_or_inflight(meta_offset)) ||
             ((!allow_pending_mpu_work) &&
-             mpu_part_pool && mpu_part_pool->has_pending_or_inflight(meta_offset))) {
+             remote_mpu_upload_pool &&
+             remote_mpu_upload_pool->has_pending_or_inflight(meta_offset))) {
             continue;
         }
 
         const bool meta_has_pending_mpu_work =
-            mpu_part_pool && mpu_part_pool->has_pending_or_inflight(meta_offset);
+            remote_mpu_upload_pool &&
+            remote_mpu_upload_pool->has_pending_or_inflight(meta_offset);
         const uint32_t pinned_pages = count_file_pinned_pages(shm, sb, meta);
         const bool allow_pinned_pressure_finalize = tachyon::worker::active_mpu_can_force_finalize_under_pressure({
             .gate_throttled = true,
@@ -604,7 +640,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         AdaptiveEvictionEmergencyState::FinalizeMetaState* per_meta_state = nullptr;
         const auto candidate_now = std::chrono::steady_clock::now();
         const uint64_t logical_dirty_before =
-            compute_file_logical_dirty_bytes(shm, sb, meta, page_size);
+            compute_file_remote_debt_bytes(shm, sb, meta, page_size);
         if (emergency_state) {
             per_meta_state = &emergency_state->finalize_meta_state[meta_offset];
             const bool dirty_not_advanced_since_last =
@@ -643,16 +679,15 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
             g_bench_q3_emergency_finalize_total.fetch_add(1, std::memory_order_acq_rel) + 1;
 
         FinalizeFailureInfo finalize_failure_info;
-        const bool success = upload_file_fn(
+        const bool success = finalize_upload_fn(
             s3_client,
             shm,
             sb,
             bucket_name,
             meta,
-            mpu_part_pool,
+            remote_mpu_upload_pool,
             mpu_ctx,
             "EMERGENCY_FINALIZE",
-            true,
             &finalize_failure_info,
             nullptr);
         if (!success) {
@@ -709,7 +744,7 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
         }
 
         const uint64_t logical_dirty_after =
-            compute_file_logical_dirty_bytes(shm, sb, meta, page_size);
+            compute_file_remote_debt_bytes(shm, sb, meta, page_size);
         if (per_meta_state) {
             const bool dirty_advanced_since_last =
                 (per_meta_state->last_logical_dirty_bytes == std::numeric_limits<uint64_t>::max()) ||
@@ -755,9 +790,8 @@ uint32_t emergency_finalize_active_mpu_files(Aws::S3::S3Client& s3_client,
                 shm,
                 sb,
                 allocator,
-                flush_pool,
                 prefetch_pool,
-                mpu_part_pool,
+                remote_mpu_upload_pool,
                 mpu_ctx,
                 reclaim_after_finalize,
                 TachyonConfig::Get().page_size,
@@ -836,7 +870,7 @@ uint32_t reclaim_low_value_uploaded_clean_pages_under_pressure(
                 page_is_reclaimable_allocated_placeholder(page);
             const bool can_reclaim_ready_page =
                 (page_state == PageState::READY) &&
-                !page_has_unflushed_writes(page) &&
+                !page_has_non_local_durable_writes(page) &&
                 (pin_count == 0) &&
                 is_low_value_page_for_eviction(meta, page_idx) &&
                 page_is_runtime_evictable_with_active_mpu(page, reclaim_snapshot);
@@ -888,21 +922,21 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                                  SuperBlock* sb,
                                  PageAllocator& allocator,
                                  const std::string& bucket_name,
-                                 BackgroundFlushPool* flush_pool,
-                                 BackgroundFlushPool* read_miss_pool,
-                                 BackgroundFlushPool* prefetch_pool,
-                                 BackgroundFlushPool* mpu_part_pool,
+                                 BackgroundTaskPool* read_miss_pool,
+                                 BackgroundTaskPool* prefetch_pool,
+                                 BackgroundTaskPool* local_durable_pool,
+                                 BackgroundTaskPool* remote_mpu_upload_pool,
                                  MPURuntimeContext& mpu_ctx,
-                                 WorkerUploadFileToS3Fn upload_file_fn) {
+                                 WorkerFinalizeUploadFn finalize_upload_fn) {
     static AdaptiveEvictionEmergencyState emergency_state;
     const uint32_t total_pages = allocator.get_total_count();
-    if (total_pages == 0 || !upload_file_fn) {
+    if (total_pages == 0 || !finalize_upload_fn) {
         return;
     }
 
     const uint32_t free_pages = allocator.get_free_count();
-    const BackgroundFlushPoolStats pool_stats =
-        mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{};
+    const BackgroundTaskPoolStats pool_stats =
+        remote_mpu_upload_pool ? remote_mpu_upload_pool->stats() : BackgroundTaskPoolStats{};
     const BackpressureSnapshot backpressure_snapshot = read_backpressure_snapshot(sb);
     const bool gate_throttled =
         backpressure_snapshot.gate_state == BackpressureGateState::THROTTLED;
@@ -951,16 +985,15 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         !gate_throttled &&
         (free_ratio <= worker_eviction_trigger_free_ratio());
     if (allow_runtime_clean_reclaim) {
-        reclaimed_clean = evict_low_value_clean_pages(
-            shm,
-            sb,
-            allocator,
-            flush_pool,
-            prefetch_pool,
-            mpu_part_pool,
-            mpu_ctx,
-            need_reclaim,
-            TachyonConfig::Get().page_size);
+            reclaimed_clean = evict_low_value_clean_pages(
+                shm,
+                sb,
+                allocator,
+                prefetch_pool,
+                remote_mpu_upload_pool,
+                mpu_ctx,
+                need_reclaim,
+                TachyonConfig::Get().page_size);
 
         if (reclaimed_clean > 0) {
             std::cout << "[SPEAR][Evict] Reclaimed " << reclaimed_clean
@@ -974,12 +1007,12 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                   << " target_free_pages=" << target_free_pages
                   << std::endl;
     } else if (within_pressure_window && !foreground_quiet) {
-        std::cout << "[SPEAR][Evict] Pre-throttle pressure window; foreground recently busy so prefer flush over finalize"
+        std::cout << "[SPEAR][Evict] Pre-throttle pressure window; foreground recently busy so prefer local-durable stage over finalize"
                   << " free_pages=" << free_pages
                   << " target_free_pages=" << target_free_pages
                   << std::endl;
     } else if (within_pressure_window) {
-        std::cout << "[SPEAR][Evict] Pre-throttle pressure window; favoring flush/finalize over clean reclaim"
+        std::cout << "[SPEAR][Evict] Pre-throttle pressure window; favoring local-durable stage/finalize over clean reclaim"
                   << " free_pages=" << free_pages
                   << " target_free_pages=" << target_free_pages
                   << std::endl;
@@ -1011,9 +1044,8 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
             shm,
             sb,
             allocator,
-            flush_pool,
             prefetch_pool,
-            mpu_part_pool,
+            remote_mpu_upload_pool,
             mpu_ctx,
             pressure_clean_need_reclaim,
             TachyonConfig::Get().page_size);
@@ -1076,25 +1108,23 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         }
     }
 
-    bool noop_flush_detected = false;
-    EmergencyNoopFlushCandidateSnapshot noop_flush_candidate;
-    uint32_t flushed_files = 0;
+    bool noop_stage_detected = false;
+    EmergencyNoopLocalDurableStageCandidateSnapshot noop_stage_candidate;
+    uint32_t staged_files = 0;
     if (!prethrottle_finalize_only) {
-        flushed_files = emergency_flush_dirty_files(
+        staged_files = emergency_stage_local_durable_files(
             s3_client,
             shm,
             sb,
             bucket_name,
-            flush_pool,
             read_miss_pool,
             prefetch_pool,
-            mpu_part_pool,
+            local_durable_pool,
             mpu_ctx,
-            upload_file_fn,
-            &noop_flush_detected,
-            &noop_flush_candidate);
+            &noop_stage_detected,
+            &noop_stage_candidate);
     } else {
-        std::cout << "[SPEAR][Evict] Pre-throttle pressure window; skipping emergency flush and waiting for a cheaper finalize candidate"
+        std::cout << "[SPEAR][Evict] Pre-throttle pressure window; skipping emergency local-durable stage and waiting for a cheaper finalize candidate"
                   << " free_pages=" << allocator.get_free_count()
                   << " target_free_pages=" << target_free_pages
                   << " foreground_quiet=" << (foreground_quiet ? 1 : 0)
@@ -1109,16 +1139,15 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
             sb,
             allocator,
             bucket_name,
-            flush_pool,
             read_miss_pool,
             prefetch_pool,
-            mpu_part_pool,
+            remote_mpu_upload_pool,
             mpu_ctx,
             target_free_pages,
             &emergency_state,
             allow_pressure_finalize_scan,
             allow_pressure_finalize_scan,
-            upload_file_fn);
+            finalize_upload_fn);
         if (allocator.get_free_count() >= target_free_pages) {
             reset_adaptive_eviction_episode(
                 emergency_state,
@@ -1128,25 +1157,25 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         }
     }
 
-    if (flushed_files == 0 && finalized_files == 0) {
-        if (noop_flush_detected) {
+    if (staged_files == 0 && finalized_files == 0) {
+        if (noop_stage_detected) {
             PressureAuthoritySnapshot authority_snapshot = read_pressure_authority_snapshot(sb);
             const bool terminal_explicit_fail_already_published =
                 authority_snapshot.phase == PressureAuthorityPhase::TERMINAL &&
                 authority_snapshot.terminal_outcome == PressureAuthorityTerminalOutcome::EXPLICIT_FAIL;
             if (!terminal_explicit_fail_already_published) {
                 if (authority_snapshot.phase != PressureAuthorityPhase::THROTTLED) {
-                    maybe_begin_pressure_authority_throttled_episode(sb, "adaptive_noop_flush");
+                    maybe_begin_pressure_authority_throttled_episode(sb, "adaptive_noop_local_durable_stage");
                     authority_snapshot = read_pressure_authority_snapshot(sb);
                 }
 
                 if (authority_snapshot.phase == PressureAuthorityPhase::THROTTLED) {
-                    const uint32_t candidate_pending_parts = noop_flush_candidate.pending_parts;
+                    const uint32_t candidate_pending_parts = noop_stage_candidate.pending_parts;
                     const bool candidate_has_tail_or_missing_work =
-                        noop_flush_candidate.dirty_pages > 0 ||
-                        noop_flush_candidate.has_materializable_missing_parts_work;
+                        noop_stage_candidate.non_local_durable_pages > 0 ||
+                        noop_stage_candidate.has_materializable_missing_parts_work;
                     const bool candidate_has_pending_work =
-                        (candidate_pending_parts > 0) || noop_flush_candidate.has_inflight_parts;
+                        (candidate_pending_parts > 0) || noop_stage_candidate.has_inflight_parts;
                     const uint64_t rescue_now_ns = pressure_authority_now_ns();
                     const tachyon::worker::PressureRescuePolicyDecision rescue_decision =
                         tachyon::worker::active_mpu_choose_pressure_rescue_outcome({
@@ -1163,9 +1192,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                                 .allow_pending_mpu_work = true,
                                 .has_pending_mpu_part_work = candidate_has_pending_work,
                                 .has_dirty_tail_or_missing_parts_work = candidate_has_tail_or_missing_work,
-                                .has_inflight_parts = noop_flush_candidate.has_inflight_parts,
+                                .has_inflight_parts = noop_stage_candidate.has_inflight_parts,
                                 .pending_parts = candidate_pending_parts,
-                                .pinned_pages = noop_flush_candidate.pinned_pages,
+                                .pinned_pages = noop_stage_candidate.pinned_pages,
                                 .reclaimability = tachyon::worker::ActiveMpuPressureReclaimability{
                                     .has_reclaimability_metadata = true,
                                     .reader_visible_extents = 0,
@@ -1177,16 +1206,17 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                             },
                         });
 
-                    std::cout << "[SPEAR][Evict] No-op flush rescue decision"
+                    std::cout << "[SPEAR][Evict] No-op local-durable-stage rescue decision"
                               << " free_pages=" << allocator.get_free_count()
                               << " target_free_pages=" << target_free_pages
-                              << " candidate_dirty_pages=" << noop_flush_candidate.dirty_pages
-                              << " candidate_pinned_pages=" << noop_flush_candidate.pinned_pages
+                              << " candidate_non_local_durable_pages="
+                              << noop_stage_candidate.non_local_durable_pages
+                              << " candidate_pinned_pages=" << noop_stage_candidate.pinned_pages
                               << " candidate_pending_parts=" << candidate_pending_parts
                               << " candidate_inflight_parts="
-                              << (noop_flush_candidate.has_inflight_parts ? 1 : 0)
+                              << (noop_stage_candidate.has_inflight_parts ? 1 : 0)
                               << " candidate_missing_parts_work="
-                              << (noop_flush_candidate.has_materializable_missing_parts_work ? 1 : 0)
+                              << (noop_stage_candidate.has_materializable_missing_parts_work ? 1 : 0)
                               << " rescue_outcome="
                               << tachyon::worker::pressure_rescue_outcome_to_cstr(
                                      rescue_decision.outcome)
@@ -1219,7 +1249,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                                 snapshot_adaptive_eviction_state(
                                     emergency_state,
                                     allocator.get_free_count(),
-                                    mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{});
+                                    remote_mpu_upload_pool
+                                        ? remote_mpu_upload_pool->stats()
+                                        : BackgroundTaskPoolStats{});
                                 return;
                             }
                         }
@@ -1231,16 +1263,15 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                             sb,
                             allocator,
                             bucket_name,
-                            flush_pool,
                             read_miss_pool,
                             prefetch_pool,
-                            mpu_part_pool,
+                            remote_mpu_upload_pool,
                             mpu_ctx,
                             target_free_pages,
                             &emergency_state,
                             true,
                             true,
-                            upload_file_fn);
+                            finalize_upload_fn);
                         if (rescue_finalized_files > 0) {
                             std::cout << "[SPEAR][Evict] No-op rescue finalized active MPU files="
                                       << rescue_finalized_files
@@ -1253,7 +1284,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                             snapshot_adaptive_eviction_state(
                                 emergency_state,
                                 allocator.get_free_count(),
-                                mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{});
+                                remote_mpu_upload_pool
+                                    ? remote_mpu_upload_pool->stats()
+                                    : BackgroundTaskPoolStats{});
                             return;
                         }
                     } else if (rescue_decision.outcome ==
@@ -1263,7 +1296,7 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                             rescue_decision,
                             allocator.get_free_count(),
                             target_free_pages,
-                            "adaptive_noop_flush");
+                            "adaptive_noop_local_durable_stage");
                     }
                 }
             }
@@ -1271,12 +1304,14 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
             snapshot_adaptive_eviction_state(
                 emergency_state,
                 allocator.get_free_count(),
-                mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{});
+                remote_mpu_upload_pool
+                    ? remote_mpu_upload_pool->stats()
+                    : BackgroundTaskPoolStats{});
             return;
         }
 
         if (gate_throttled) {
-            const bool dirty_tail_work_present = any_file_has_dirty_pages(shm, sb);
+            const bool dirty_tail_work_present = any_file_has_remote_commit_debt_pages(shm, sb);
             const bool missing_parts_work_present =
                 any_file_has_materializable_missing_finalize_parts_work(shm, sb, mpu_ctx);
             const PressureAuthoritySnapshot authority_snapshot =
@@ -1354,7 +1389,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                         snapshot_adaptive_eviction_state(
                             emergency_state,
                             allocator.get_free_count(),
-                            mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{});
+                            remote_mpu_upload_pool
+                                ? remote_mpu_upload_pool->stats()
+                                : BackgroundTaskPoolStats{});
                         return;
                     }
                 }
@@ -1366,16 +1403,15 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                     sb,
                     allocator,
                     bucket_name,
-                    flush_pool,
                     read_miss_pool,
                     prefetch_pool,
-                    mpu_part_pool,
+                    remote_mpu_upload_pool,
                     mpu_ctx,
                     target_free_pages,
                     &emergency_state,
                     true,
                     true,
-                    upload_file_fn);
+                    finalize_upload_fn);
                 if (rescue_finalized_files > 0) {
                     std::cout << "[SPEAR][Evict] Throttled rescue finalized active MPU files="
                               << rescue_finalized_files
@@ -1388,7 +1424,9 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
                     snapshot_adaptive_eviction_state(
                         emergency_state,
                         allocator.get_free_count(),
-                        mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{});
+                        remote_mpu_upload_pool
+                            ? remote_mpu_upload_pool->stats()
+                            : BackgroundTaskPoolStats{});
                     return;
                 }
             } else if (rescue_decision.outcome ==
@@ -1418,9 +1456,8 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
             shm,
             sb,
             allocator,
-            flush_pool,
             prefetch_pool,
-            mpu_part_pool,
+            remote_mpu_upload_pool,
             mpu_ctx,
             need_reclaim,
             TachyonConfig::Get().page_size,
@@ -1432,49 +1469,54 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
             maybe_notify_backpressure_gate_open(sb, &mpu_ctx, "adaptive_emergency_clean");
             return;
         }
-        std::cout << "[SPEAR][Evict] Low-memory pressure persists; no dirty file could be flushed now."
+        std::cout << "[SPEAR][Evict] Low-memory pressure persists; no file could be advanced to local durable now."
                   << std::endl;
         snapshot_adaptive_eviction_state(emergency_state, allocator.get_free_count(), pool_stats);
         return;
     }
 
-    const uint32_t free_after_flush = allocator.get_free_count();
-    uint32_t reclaim_after_flush =
-        (free_after_flush < target_free_pages) ? (target_free_pages - free_after_flush) : 0;
-    if (reclaim_after_flush == 0) {
+    const uint32_t free_after_local_durable_stage = allocator.get_free_count();
+    uint32_t reclaim_after_local_durable_stage =
+        (free_after_local_durable_stage < target_free_pages)
+            ? (target_free_pages - free_after_local_durable_stage)
+            : 0;
+    if (reclaim_after_local_durable_stage == 0) {
         reset_adaptive_eviction_episode(
             emergency_state,
             allocator.get_free_count(),
             pool_stats);
         return;
     }
-    reclaim_after_flush = std::min<uint32_t>(reclaim_after_flush, worker_eviction_batch_pages());
+    reclaim_after_local_durable_stage =
+        std::min<uint32_t>(reclaim_after_local_durable_stage, worker_eviction_batch_pages());
 
-    const uint32_t reclaimed_after_flush = evict_low_value_clean_pages(
+    const uint32_t reclaimed_after_local_durable_stage = evict_low_value_clean_pages(
         shm,
         sb,
         allocator,
-        flush_pool,
         prefetch_pool,
-        mpu_part_pool,
+        remote_mpu_upload_pool,
         mpu_ctx,
-        reclaim_after_flush,
+        reclaim_after_local_durable_stage,
         TachyonConfig::Get().page_size);
 
-    if (reclaimed_after_flush > 0) {
-        std::cout << "[SPEAR][Evict] Reclaimed " << reclaimed_after_flush
-                  << " pages after emergency flush. Free pool: " << allocator.get_free_count()
+    if (reclaimed_after_local_durable_stage > 0) {
+        std::cout << "[SPEAR][Evict] Reclaimed " << reclaimed_after_local_durable_stage
+                  << " pages after emergency local-durable stage. Free pool: " << allocator.get_free_count()
                   << "/" << total_pages << std::endl;
-        maybe_notify_backpressure_gate_open(sb, &mpu_ctx, "adaptive_after_flush");
+        maybe_notify_backpressure_gate_open(
+            sb,
+            &mpu_ctx,
+            "adaptive_after_local_durable_stage");
     }
 
-    const BackgroundFlushPoolStats pool_stats_after =
-        mpu_part_pool ? mpu_part_pool->stats() : BackgroundFlushPoolStats{};
+    const BackgroundTaskPoolStats pool_stats_after =
+        remote_mpu_upload_pool ? remote_mpu_upload_pool->stats() : BackgroundTaskPoolStats{};
     const uint32_t free_after = allocator.get_free_count();
     const bool still_critical = free_after < target_free_pages;
     const bool maintenance_attempted =
         (reclaimed_clean > 0) || (reclaimed_uploaded_clean > 0) ||
-        (flushed_files > 0) || (finalized_files > 0);
+        (staged_files > 0) || (finalized_files > 0);
     const bool made_progress =
         (free_after > free_pages) ||
         (pool_stats_after.pending < pool_stats.pending) ||

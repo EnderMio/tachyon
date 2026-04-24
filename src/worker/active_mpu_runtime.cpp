@@ -21,7 +21,7 @@
 #include "core/layout.hpp"
 #include "core/s3_multipart_limits.hpp"
 #include "core/shm_manager.hpp"
-#include "worker/background_flush_pool.hpp"
+#include "worker/background_task_pool.hpp"
 #include "worker/remote_base_fetch_guard.hpp"
 #include "worker/shared_memory_owner.hpp"
 #include "worker/worker_runtime_tuning.hpp"
@@ -634,8 +634,8 @@ bool upload_missing_finalize_part_from_resident(Aws::S3::S3Client& s3_client,
         return false;
     }
 
-    PageFlushTask task;
-    task.kind = FlushTaskKind::MPU_UPLOAD_PART;
+    WorkerTask task;
+    task.kind = WorkerTaskKind::MPU_UPLOAD_PART;
     task.page_offset = part_number;
     task.meta_offset = meta_offset;
     task.mpu_state = state;

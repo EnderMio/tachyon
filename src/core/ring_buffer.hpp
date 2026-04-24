@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdio>
 #include <atomic>
 #include <cstdint>
 #include <type_traits>

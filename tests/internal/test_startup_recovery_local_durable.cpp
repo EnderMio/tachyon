@@ -1,0 +1,281 @@
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <system_error>
+
+#include <unistd.h>
+
+#include "core/allocator.hpp"
+#include "core/config.hpp"
+#include "core/file_registry.hpp"
+#include "core/layout.hpp"
+#include "core/shm_manager.hpp"
+#include "worker/active_mpu_runtime.hpp"
+#include "worker/background_task_pool.hpp"
+#include "worker/immutable_extent_catalog.hpp"
+#include "worker/manifest_journal.hpp"
+#include "worker/manifest_publication_runtime.hpp"
+#include "worker/page_cache_state.hpp"
+#include "worker/remote_closeout.hpp"
+#include "worker/startup_recovery.hpp"
+
+namespace {
+
+using tachyon::worker::ImmutableExtentCatalog;
+
+std::atomic<int> g_enqueued_remote_closeouts{0};
+
+std::filesystem::path make_unique_catalog_journal_path(const char* case_name) {
+    const auto base = std::filesystem::temp_directory_path();
+    const auto pid = static_cast<unsigned long long>(::getpid());
+    const auto tick = static_cast<unsigned long long>(
+        std::filesystem::file_time_type::clock::now().time_since_epoch().count());
+    return base / (std::string("tachyon_startup_recovery_local_durable_") + case_name + "_" +
+                   std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
+}
+
+void cleanup_catalog_files(const std::filesystem::path& journal_path) {
+    std::error_code ec;
+    std::filesystem::remove(journal_path, ec);
+    std::filesystem::remove(std::filesystem::path(journal_path.string() + ".payload"), ec);
+}
+
+std::string unique_shm_name(const char* suffix) {
+    return std::string("/tachyon_test_startup_recovery_") + suffix + "_" +
+           std::to_string(static_cast<unsigned long long>(::getpid()));
+}
+
+struct ScopedShm {
+    explicit ScopedShm(std::string name) : name(std::move(name)) {
+        shm_unlink(this->name.c_str());
+    }
+
+    ~ScopedShm() {
+        shm_unlink(name.c_str());
+    }
+
+    std::string name;
+};
+
+struct Fixture {
+    ScopedShm scoped_shm;
+    SharedMemoryManager shm;
+    SuperBlock* sb = nullptr;
+    std::unique_ptr<PageAllocator> allocator;
+    std::unique_ptr<FileRegistry> registry;
+    std::filesystem::path journal_path;
+    std::unique_ptr<ImmutableExtentCatalog> catalog;
+    ManifestPublicationRegistry publication_registry;
+
+    explicit Fixture(const char* suffix)
+        : scoped_shm(unique_shm_name(suffix)),
+          shm(scoped_shm.name, 1U << 20) {
+        format_shared_memory(shm.get_base());
+        sb = static_cast<SuperBlock*>(shm.get_base());
+        allocator = std::make_unique<PageAllocator>(shm.get_base());
+        registry = std::make_unique<FileRegistry>(shm.get_base());
+        journal_path = make_unique_catalog_journal_path(suffix);
+        cleanup_catalog_files(journal_path);
+        catalog = std::make_unique<ImmutableExtentCatalog>(journal_path);
+        publication_registry.journal_path = journal_path;
+        publication_registry.catalog = catalog.get();
+        g_immutable_extent_catalog.store(catalog.get(), std::memory_order_release);
+        g_manifest_publication_registry.store(&publication_registry, std::memory_order_release);
+    }
+
+    ~Fixture() {
+        g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+        g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
+        cleanup_catalog_files(journal_path);
+    }
+};
+
+FileMeta* create_single_page_file(Fixture& fixture,
+                                  const char* path,
+                                  uint32_t write_epoch,
+                                  uint32_t local_durable_epoch,
+                                  uint32_t committed_epoch) {
+    FileMeta* meta = fixture.registry->create_or_get(path);
+    if (!meta) {
+        return nullptr;
+    }
+
+    const uint32_t page_offset = fixture.allocator->allocate();
+    Page* page = reinterpret_cast<Page*>(fixture.shm.get_ptr(page_offset));
+    page->state.store(PageState::READY, std::memory_order_release);
+    page->file_offset = 0;
+    page->data_len = 4096;
+    page->write_epoch.store(write_epoch, std::memory_order_release);
+    page->local_durable_epoch.store(local_durable_epoch, std::memory_order_release);
+    page->committed_epoch.store(committed_epoch, std::memory_order_release);
+    page->pin_count.store(0, std::memory_order_release);
+    page->next_offset = TachyonConfig::NULL_OFFSET;
+
+    meta->file_size = 4096;
+    meta->first_page_offset = page_offset;
+    meta->last_page_offset = page_offset;
+    return meta;
+}
+
+bool case_startup_recovery_stages_non_local_durable_orphan() {
+    Fixture fixture("non_local_durable_orphan");
+    FileMeta* meta = create_single_page_file(
+        fixture,
+        "/tachyon/recovery_non_local_durable_orphan.dat",
+        17,
+        0,
+        0);
+    if (!meta) {
+        return false;
+    }
+
+    Page* page = reinterpret_cast<Page*>(fixture.shm.get_ptr(meta->first_page_offset));
+    std::memcpy(fixture.shm.get_ptr(page->data_offset), "ORPH", 4);
+    page->data_len = 4;
+    meta->file_size = 4;
+
+    if (!file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta)) {
+        return false;
+    }
+
+    const uint32_t meta_offset = static_cast<uint32_t>(fixture.shm.get_offset(meta));
+    BackgroundTaskPool pool(1, [](const WorkerTask& task) {
+        if (task.kind == WorkerTaskKind::REMOTE_CLOSEOUT) {
+            g_enqueued_remote_closeouts.fetch_add(1, std::memory_order_acq_rel);
+        }
+    });
+    g_enqueued_remote_closeouts.store(0, std::memory_order_release);
+    const StartupDirtyOrphanRecoveryStats stats =
+        recover_dirty_orphan_files_on_startup(
+            fixture.shm,
+            fixture.sb,
+            *fixture.allocator,
+            &pool);
+    pool.wait_for_file(meta_offset);
+
+    return stats.dirty_orphan_files == 1 &&
+           stats.recovered_files == 1 &&
+           stats.failed_files == 0 &&
+           stats.residual_dirty_orphan_files == 0 &&
+           meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
+           meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) > 0 &&
+           g_enqueued_remote_closeouts.load(std::memory_order_acquire) == 1 &&
+           !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
+}
+
+bool case_startup_recovery_ignores_remote_only_tail() {
+    Fixture fixture("remote_tail_only");
+    FileMeta* meta = create_single_page_file(
+        fixture,
+        "/tachyon/recovery_remote_tail_only.dat",
+        11,
+        11,
+        0);
+    if (!meta) {
+        return false;
+    }
+
+    tachyon::worker::manifest_journal::ManifestRecoveredFileState recovered_state{};
+    recovered_state.has_visible_generation = true;
+    recovered_state.visible_generation = {1, 0};
+    recovered_state.visible_file_size = meta->file_size;
+    fixture.publication_registry.bootstrap_recovery_states_by_meta_offset.emplace(
+        static_cast<uint32_t>(fixture.shm.get_offset(meta)),
+        recovered_state);
+    hydrate_file_remote_completion_state_from_recovered_manifest(meta, recovered_state);
+
+    if (!file_has_remote_commit_tail_pages(fixture.shm, fixture.sb, meta) ||
+        file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta) ||
+        capture_foreground_visible_generation_checkpoint(meta).generation != 1) {
+        return false;
+    }
+
+    const uint32_t meta_offset = static_cast<uint32_t>(fixture.shm.get_offset(meta));
+    BackgroundTaskPool pool(1, [](const WorkerTask& task) {
+        if (task.kind == WorkerTaskKind::REMOTE_CLOSEOUT) {
+            g_enqueued_remote_closeouts.fetch_add(1, std::memory_order_acq_rel);
+        }
+    });
+    g_enqueued_remote_closeouts.store(0, std::memory_order_release);
+    const StartupDirtyOrphanRecoveryStats stats =
+        recover_dirty_orphan_files_on_startup(
+            fixture.shm,
+            fixture.sb,
+            *fixture.allocator,
+            &pool);
+    pool.wait_for_file(meta_offset);
+
+    return stats.dirty_orphan_files == 0 &&
+           stats.recovered_files == 0 &&
+           stats.failed_files == 0 &&
+           stats.residual_dirty_orphan_files == 0 &&
+           meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) > 0 &&
+           g_enqueued_remote_closeouts.load(std::memory_order_acquire) == 1 &&
+           file_has_remote_commit_tail_pages(fixture.shm, fixture.sb, meta) &&
+           !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
+}
+
+bool case_startup_clean_cache_reclaims_remote_only_tail() {
+    Fixture fixture("remote_tail_clean_cache");
+    FileMeta* meta = create_single_page_file(
+        fixture,
+        "/tachyon/recovery_remote_tail_clean_cache.dat",
+        13,
+        13,
+        0);
+    if (!meta) {
+        return false;
+    }
+
+    const uint32_t original_page_offset = meta->first_page_offset;
+    if (original_page_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+
+    const StartupCleanCacheRecoveryStats stats =
+        recover_clean_file_cache_on_startup(
+            fixture.shm,
+            fixture.sb,
+            *fixture.allocator);
+
+    return stats.reclaimable_clean_files == 1 &&
+           stats.reclaimed_files == 1 &&
+           stats.reclaimed_pages == 1 &&
+           meta->first_page_offset == TachyonConfig::NULL_OFFSET &&
+           meta->last_page_offset == TachyonConfig::NULL_OFFSET;
+}
+
+}  // namespace
+
+int main() {
+    setenv("TACHYON_PAGE_SIZE", "4096", 1);
+    setenv("TACHYON_POOL_SIZE", "1048576", 1);
+    setenv("TACHYON_MAX_FILES", "16", 1);
+    setenv("TACHYON_PERSISTENCE_MODE", "shm_only", 1);
+    TachyonConfig::Reload();
+
+    if (!case_startup_recovery_stages_non_local_durable_orphan()) {
+        std::cerr << "[FAIL] startup recovery should stage non-local-durable orphan files directly"
+                  << " into local durable state." << std::endl;
+        return 1;
+    }
+    if (!case_startup_recovery_ignores_remote_only_tail()) {
+        std::cerr << "[FAIL] startup recovery should requeue files that are already local durable"
+                  << " but still have unfinished object-store writes." << std::endl;
+        return 1;
+    }
+    if (!case_startup_clean_cache_reclaims_remote_only_tail()) {
+        std::cerr << "[FAIL] startup clean-cache recovery should reclaim resident pages that are"
+                  << " already local durable and only carry remote commit tail." << std::endl;
+        return 1;
+    }
+
+    std::cout << "[PASS] startup recovery restores both local-durable staging and unfinished"
+              << " object-store completion work."
+              << std::endl;
+    return 0;
+}

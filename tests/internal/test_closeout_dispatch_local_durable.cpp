@@ -1,0 +1,437 @@
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <system_error>
+#include <thread>
+
+#include <unistd.h>
+
+#include <aws/core/Aws.h>
+#include <aws/s3/S3Client.h>
+
+#include "core/allocator.hpp"
+#include "core/config.hpp"
+#include "core/file_registry.hpp"
+#include "core/layout.hpp"
+#include "core/per_file_rwlock.hpp"
+#include "core/shm_manager.hpp"
+#include "worker/active_mpu_runtime.hpp"
+#include "worker/background_task_pool.hpp"
+#include "worker/closeout_dispatch.hpp"
+#include "worker/immutable_extent_catalog.hpp"
+#include "worker/local_durable_stage.hpp"
+#include "worker/local_durable_closeout_wait.hpp"
+#include "worker/manifest_publication_runtime.hpp"
+#include "worker/manifest_journal.hpp"
+#include "worker/page_cache_state.hpp"
+#include "worker/remote_closeout.hpp"
+#include "worker/shared_memory_owner.hpp"
+#include "worker/worker_file_locking.hpp"
+
+namespace {
+
+using tachyon::worker::ImmutableExtentCatalog;
+
+std::atomic<int> g_upload_file_to_s3_calls{0};
+std::atomic<int> g_remote_closeout_enqueues{0};
+
+std::filesystem::path make_unique_catalog_journal_path(const char* case_name) {
+    const auto base = std::filesystem::temp_directory_path();
+    const auto pid = static_cast<unsigned long long>(::getpid());
+    const auto tick = static_cast<unsigned long long>(
+        std::filesystem::file_time_type::clock::now().time_since_epoch().count());
+    return base / (std::string("tachyon_closeout_dispatch_local_durable_") + case_name + "_" +
+                   std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
+}
+
+void cleanup_catalog_files(const std::filesystem::path& journal_path) {
+    std::error_code ec;
+    std::filesystem::remove(journal_path, ec);
+    std::filesystem::remove(std::filesystem::path(journal_path.string() + ".payload"), ec);
+}
+
+std::string unique_shm_name(const char* suffix) {
+    return std::string("/tachyon_test_closeout_dispatch_") + suffix + "_" +
+           std::to_string(static_cast<unsigned long long>(::getpid()));
+}
+
+struct ScopedShm {
+    explicit ScopedShm(std::string name) : name(std::move(name)) {
+        shm_unlink(this->name.c_str());
+    }
+
+    ~ScopedShm() {
+        shm_unlink(name.c_str());
+    }
+
+    std::string name;
+};
+
+struct Fixture {
+    ScopedShm scoped_shm;
+    SharedMemoryManager shm;
+    SuperBlock* sb = nullptr;
+    std::unique_ptr<PageAllocator> allocator;
+    std::unique_ptr<FileRegistry> registry;
+    std::unique_ptr<PerFileRWLockTable> lock_table;
+    BackgroundTaskPool read_miss_pool;
+    BackgroundTaskPool prefetch_pool;
+    BackgroundTaskPool local_durable_pool;
+    BackgroundTaskPool remote_closeout_pool;
+    MPURuntimeContext mpu_ctx;
+    std::filesystem::path journal_path;
+    std::unique_ptr<ImmutableExtentCatalog> catalog;
+    ManifestPublicationRegistry publication_registry;
+    Aws::SDKOptions aws_options;
+    std::unique_ptr<Aws::S3::S3Client> s3_client;
+
+    explicit Fixture(const char* suffix)
+        : scoped_shm(unique_shm_name(suffix)),
+          shm(scoped_shm.name, 1U << 20),
+          read_miss_pool(1, [](const WorkerTask&) {}),
+          prefetch_pool(1, [](const WorkerTask&) {}),
+          local_durable_pool(1, [](const WorkerTask&) {}),
+          remote_closeout_pool(1, [](const WorkerTask& task) {
+              if (task.kind == WorkerTaskKind::REMOTE_CLOSEOUT) {
+                  g_remote_closeout_enqueues.fetch_add(1, std::memory_order_acq_rel);
+              }
+          }) {
+        setenv("TACHYON_MAX_FILES", "4", 1);
+        setenv("TACHYON_PAGE_SIZE", "4096", 1);
+        setenv("TACHYON_POOL_SIZE", "262144", 1);
+        setenv("TACHYON_PERSISTENCE_MODE", "shm_only", 1);
+        TachyonConfig::Reload();
+
+        format_shared_memory(shm.get_base());
+        sb = static_cast<SuperBlock*>(shm.get_base());
+        sb->session_id.store(1, std::memory_order_release);
+        allocator = std::make_unique<PageAllocator>(shm.get_base());
+        registry = std::make_unique<FileRegistry>(shm.get_base());
+        lock_table = std::make_unique<PerFileRWLockTable>(shm.get_base());
+        lock_table->set_enabled(false);
+
+        journal_path = make_unique_catalog_journal_path(suffix);
+        cleanup_catalog_files(journal_path);
+        catalog = std::make_unique<ImmutableExtentCatalog>(journal_path);
+        publication_registry.journal_path = journal_path;
+        publication_registry.catalog = catalog.get();
+        g_immutable_extent_catalog.store(catalog.get(), std::memory_order_release);
+        g_manifest_publication_registry.store(&publication_registry, std::memory_order_release);
+
+        Aws::InitAPI(aws_options);
+        s3_client = std::make_unique<Aws::S3::S3Client>();
+    }
+
+    ~Fixture() {
+        g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+        g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
+        s3_client.reset();
+        Aws::ShutdownAPI(aws_options);
+        cleanup_catalog_files(journal_path);
+    }
+};
+
+FileMeta* create_single_page_file(Fixture& fixture,
+                                  const char* path,
+                                  const char* payload,
+                                  uint32_t* out_meta_offset) {
+    FileMeta* meta = fixture.registry->create_or_get(path);
+    if (!meta) {
+        return nullptr;
+    }
+
+    const size_t payload_len = std::strlen(payload);
+    const uint32_t page_offset = fixture.allocator->allocate();
+    if (page_offset == TachyonConfig::NULL_OFFSET) {
+        return nullptr;
+    }
+    Page* page = reinterpret_cast<Page*>(fixture.shm.get_ptr(page_offset));
+    page->state.store(PageState::READY, std::memory_order_release);
+    page->file_offset = 0;
+    page->data_len = static_cast<uint32_t>(payload_len);
+    page->write_epoch.store(3, std::memory_order_release);
+    page->local_durable_epoch.store(0, std::memory_order_release);
+    page->committed_epoch.store(0, std::memory_order_release);
+    page->pin_count.store(0, std::memory_order_release);
+    page->next_offset = TachyonConfig::NULL_OFFSET;
+    std::memcpy(fixture.shm.get_ptr(page->data_offset), payload, payload_len);
+
+    meta->file_size = payload_len;
+    meta->first_page_offset = page_offset;
+    meta->last_page_offset = page_offset;
+
+    if (out_meta_offset) {
+        *out_meta_offset = static_cast<uint32_t>(fixture.shm.get_offset(meta));
+    }
+    return meta;
+}
+
+WorkerCloseoutContext make_closeout_context(Fixture& fixture) {
+    return WorkerCloseoutContext{
+        *fixture.s3_client,
+        fixture.shm,
+        fixture.sb,
+        std::string("unused-bucket"),
+        *fixture.allocator,
+        fixture.read_miss_pool,
+        fixture.prefetch_pool,
+        fixture.local_durable_pool,
+        fixture.remote_closeout_pool,
+        *fixture.lock_table,
+        fixture.mpu_ctx,
+    };
+}
+
+bool case_fsync_does_not_route_through_upload_pipeline() {
+    Fixture fixture("fsync");
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    FileMeta* meta = create_single_page_file(fixture, "/tachyon/fsync_local_durable.dat", "LOCAL", &meta_offset);
+    if (!meta || meta_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+
+    WorkerCloseoutContext ctx = make_closeout_context(fixture);
+    g_upload_file_to_s3_calls.store(0, std::memory_order_release);
+    g_remote_closeout_enqueues.store(0, std::memory_order_release);
+    handle_fsync_event(ctx, meta_offset, 7);
+    fixture.remote_closeout_pool.wait_for_file(meta_offset);
+
+    return g_upload_file_to_s3_calls.load(std::memory_order_acquire) == 0 &&
+           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 1 &&
+           meta->sync_ack_seq.load(std::memory_order_acquire) == 7 &&
+           meta->sync_ack_errno.load(std::memory_order_acquire) == 0 &&
+           meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
+           !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
+}
+
+bool case_file_close_does_not_route_through_upload_pipeline() {
+    Fixture fixture("file_close");
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    FileMeta* meta =
+        create_single_page_file(fixture, "/tachyon/file_close_local_durable.dat", "CLOSE", &meta_offset);
+    if (!meta || meta_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+
+    WorkerCloseoutContext ctx = make_closeout_context(fixture);
+    g_upload_file_to_s3_calls.store(0, std::memory_order_release);
+    g_remote_closeout_enqueues.store(0, std::memory_order_release);
+    handle_file_close_event(ctx, meta_offset, 9);
+    fixture.remote_closeout_pool.wait_for_file(meta_offset);
+
+    return g_upload_file_to_s3_calls.load(std::memory_order_acquire) == 0 &&
+           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 1 &&
+           meta->sync_ack_seq.load(std::memory_order_acquire) == 9 &&
+           meta->sync_ack_errno.load(std::memory_order_acquire) == 0 &&
+           meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
+           !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
+}
+
+bool case_background_local_durable_stage_auto_enqueues_remote_closeout() {
+    Fixture fixture("background_local_durable_auto_remote");
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    FileMeta* meta =
+        create_single_page_file(fixture, "/tachyon/background_local_durable_auto_remote.dat", "AUTO", &meta_offset);
+    if (!meta || meta_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+
+    g_remote_closeout_enqueues.store(0, std::memory_order_release);
+    BackgroundTaskPool local_durable_pool(1, [&](const WorkerTask& task) {
+        if (task.kind != WorkerTaskKind::LOCAL_DURABLE_STAGE) {
+            return;
+        }
+        FileMeta* task_meta = meta_from_offset(fixture.shm, fixture.sb, task.meta_offset);
+        if (!task_meta || !task_meta->is_valid) {
+            return;
+        }
+
+        tachyon::worker::LocalDurableStageResult stage_result{};
+        std::string stage_error;
+        if (!tachyon::worker::stage_file_pages_locally_durable_and_enqueue_remote_closeout(
+                fixture.shm,
+                fixture.sb,
+                &fixture.remote_closeout_pool,
+                task_meta,
+                task.meta_offset,
+                "BACKGROUND",
+                &stage_result,
+                &stage_error)) {
+            return;
+        }
+    });
+
+    WorkerTask local_durable_task;
+    local_durable_task.kind = WorkerTaskKind::LOCAL_DURABLE_STAGE;
+    local_durable_task.page_offset = meta_offset;
+    local_durable_task.meta_offset = meta_offset;
+    const WorkerTaskSubmitResult submit_result = local_durable_pool.submit(local_durable_task);
+    local_durable_pool.wait_for_file(meta_offset);
+    fixture.remote_closeout_pool.wait_for_file(meta_offset);
+
+    return submit_result == WorkerTaskSubmitResult::ACCEPTED &&
+           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 1 &&
+           meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
+           meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) ==
+               meta->local_visible_generation.load(std::memory_order_acquire);
+}
+
+bool case_background_local_durable_stage_treats_reserved_remote_closeout_as_idempotent() {
+    Fixture fixture("background_local_durable_reserved_remote");
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    FileMeta* meta =
+        create_single_page_file(fixture, "/tachyon/background_local_durable_reserved_remote.dat", "RESV", &meta_offset);
+    if (!meta || meta_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+
+    tachyon::worker::LocalDurableStageResult first_result{};
+    std::string error;
+    if (!tachyon::worker::stage_file_pages_locally_durable_and_enqueue_remote_closeout(
+            fixture.shm,
+            fixture.sb,
+            &fixture.remote_closeout_pool,
+            meta,
+            meta_offset,
+            "BACKGROUND_FIRST",
+            &first_result,
+            &error)) {
+        return false;
+    }
+    const uint64_t reserved_generation =
+        meta->remote_closeout_reserved_generation.load(std::memory_order_acquire);
+    if (reserved_generation == 0) {
+        return false;
+    }
+
+    Page* page = reinterpret_cast<Page*>(fixture.shm.get_ptr(meta->first_page_offset));
+    if (!page) {
+        return false;
+    }
+    char* data = static_cast<char*>(fixture.shm.get_ptr(page->data_offset));
+    data[0] = 'N';
+    page->write_epoch.fetch_add(1, std::memory_order_acq_rel);
+    page->local_durable_dirty_start.store(0, std::memory_order_release);
+    page->local_durable_dirty_end.store(1, std::memory_order_release);
+
+    tachyon::worker::LocalDurableStageResult second_result{};
+    error.clear();
+    const bool ok = tachyon::worker::stage_file_pages_locally_durable_and_enqueue_remote_closeout(
+        fixture.shm,
+        fixture.sb,
+        &fixture.remote_closeout_pool,
+        meta,
+        meta_offset,
+        "BACKGROUND_SECOND",
+        &second_result,
+        &error);
+
+    return ok &&
+           error.empty() &&
+           second_result.published_manifest &&
+           meta->local_visible_generation.load(std::memory_order_acquire) > reserved_generation &&
+           meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) ==
+               reserved_generation &&
+           !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
+}
+
+}  // namespace
+
+bool upload_file_to_s3(Aws::S3::S3Client&,
+                       SharedMemoryManager&,
+                       const SuperBlock*,
+                       const std::string&,
+                       FileMeta*,
+                       BackgroundTaskPool*,
+                       MPURuntimeContext&,
+                       const char*,
+                       bool,
+                       FinalizeFailureInfo*,
+                       bool*,
+                       bool) {
+    g_upload_file_to_s3_calls.fetch_add(1, std::memory_order_acq_rel);
+    errno = EIO;
+    return false;
+}
+
+std::atomic<uint64_t> g_bench_q3_dispatcher_fsync_wait_pending_ms_max{0};
+std::atomic<uint64_t> g_bench_q3_dispatcher_fsync_total_ms_max{0};
+std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_wait_pending_ms_max{0};
+std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_total_ms_max{0};
+
+uint64_t wait_for_file_closeout_ready(BackgroundTaskPool&,
+                                      BackgroundTaskPool&,
+                                      BackgroundTaskPool&,
+                                      uint32_t) {
+    return 0;
+}
+
+bool cleanup_terminal_failed_active_mpu_state(MPURuntimeContext&, uint32_t, const char*) {
+    return false;
+}
+
+std::shared_ptr<MPUState> find_active_mpu_state(MPURuntimeContext&, uint32_t) {
+    return nullptr;
+}
+
+bool acquire_per_file_write_guard_with_obs_retry(PerFileRWLockTable* lock_table,
+                                                 const SuperBlock* sb,
+                                                 uint32_t meta_offset,
+                                                 const char* reason_tag,
+                                                 const char*,
+                                                 const char*,
+                                                 const std::string&,
+                                                 int,
+                                                 int,
+                                                 PerFileWriteGuard* out_guard) {
+    if (!lock_table || !sb || !out_guard) {
+        errno = EIO;
+        return false;
+    }
+    (void)reason_tag;
+    if (!is_valid_meta_offset(sb, meta_offset)) {
+        errno = EINVAL;
+        return false;
+    }
+    const bool acquired =
+        lock_table->try_acquire_write(
+            meta_offset,
+            worker_lock_owner_session_id(sb),
+            1,
+            1,
+            out_guard);
+    if (!acquired) {
+        errno = ETIMEDOUT;
+    }
+    return acquired;
+}
+
+int main() {
+    if (!case_fsync_does_not_route_through_upload_pipeline()) {
+        std::cerr << "[FAIL] fsync closeout still routes through upload pipeline." << std::endl;
+        return 1;
+    }
+    if (!case_file_close_does_not_route_through_upload_pipeline()) {
+        std::cerr << "[FAIL] file-close closeout still routes through upload pipeline." << std::endl;
+        return 1;
+    }
+    if (!case_background_local_durable_stage_auto_enqueues_remote_closeout()) {
+        std::cerr << "[FAIL] background local-durable stage should automatically enqueue remote closeout."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_background_local_durable_stage_treats_reserved_remote_closeout_as_idempotent()) {
+        std::cerr << "[FAIL] background local-durable stage should tolerate an already-reserved remote closeout."
+                  << std::endl;
+        return 1;
+    }
+
+    std::cout << "[PASS] closeout dispatch uses direct local durable stage." << std::endl;
+    return 0;
+}
