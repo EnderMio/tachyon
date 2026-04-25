@@ -18,8 +18,6 @@ void init_meta(FileMeta* meta) {
     meta->sync_request_seq.store(0, std::memory_order_relaxed);
     meta->sync_ack_seq.store(0, std::memory_order_relaxed);
     meta->sync_ack_errno.store(0, std::memory_order_relaxed);
-    meta->sync_requested_generation.store(0, std::memory_order_relaxed);
-    meta->sync_acked_generation.store(0, std::memory_order_relaxed);
 }
 
 bool queue_fsync_serialized(FileMeta* meta, uint32_t* out_req_seq) {
@@ -79,8 +77,6 @@ bool reproduce_restart_stall_and_recovery_unblock() {
     metas[0].sync_request_seq.store(7, std::memory_order_release);
     metas[0].sync_ack_seq.store(6, std::memory_order_release);
     metas[0].sync_ack_errno.store(0, std::memory_order_release);
-    metas[0].sync_requested_generation.store(55, std::memory_order_release);
-    metas[0].sync_acked_generation.store(55, std::memory_order_release);
 
     std::atomic<bool> queued{false};
     uint32_t new_req_seq = 0;
@@ -114,8 +110,6 @@ bool reproduce_restart_stall_and_recovery_unblock() {
            stats.stale_barriers_aborted == 1 &&
            recovered_ack == 7 &&
            recovered_errno == ECONNRESET &&
-           metas[0].sync_requested_generation.load(std::memory_order_acquire) == 55 &&
-           metas[0].sync_acked_generation.load(std::memory_order_acquire) == 55 &&
            queued_after_recovery &&
            new_req_seq == 8;
 }

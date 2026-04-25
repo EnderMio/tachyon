@@ -13,6 +13,7 @@
 #include "core/config.hpp"
 #include "core/file_registry.hpp"
 #include "core/layout.hpp"
+#include "core/local_wal.hpp"
 #include "core/shm_manager.hpp"
 #include "worker/active_mpu_runtime.hpp"
 #include "worker/background_task_pool.hpp"
@@ -38,10 +39,24 @@ std::filesystem::path make_unique_catalog_journal_path(const char* case_name) {
                    std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
 }
 
+std::filesystem::path make_unique_local_wal_path(const char* case_name) {
+    const auto pid = static_cast<unsigned long long>(::getpid());
+    const auto tick = static_cast<unsigned long long>(
+        std::filesystem::file_time_type::clock::now().time_since_epoch().count());
+    return std::filesystem::path("/var/tmp") /
+           (std::string("tachyon_startup_recovery_local_wal_") + case_name + "_" +
+            std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
+}
+
 void cleanup_catalog_files(const std::filesystem::path& journal_path) {
     std::error_code ec;
     std::filesystem::remove(journal_path, ec);
     std::filesystem::remove(std::filesystem::path(journal_path.string() + ".payload"), ec);
+}
+
+void cleanup_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 std::string unique_shm_name(const char* suffix) {
@@ -219,6 +234,66 @@ bool case_startup_recovery_ignores_remote_only_tail() {
            !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
 }
 
+bool case_startup_recovery_replays_local_wal_before_trusting_shm_residue() {
+    Fixture fixture("local_wal_replay");
+    FileMeta* meta = create_single_page_file(
+        fixture,
+        "/tachyon/recovery_local_wal_replay.dat",
+        9,
+        0,
+        0);
+    if (!meta) {
+        return false;
+    }
+
+    Page* page = reinterpret_cast<Page*>(fixture.shm.get_ptr(meta->first_page_offset));
+    std::memcpy(fixture.shm.get_ptr(page->data_offset), "WORLD", 5);
+    page->data_len = 5;
+    meta->file_size = 5;
+
+    const auto wal_path = make_unique_local_wal_path("local_wal_replay");
+    cleanup_file(wal_path);
+    tachyon::core::local_wal::AppendRequest request{};
+    request.file_id = meta->id;
+    request.tx_id = 1;
+    request.visible_file_size = 5;
+    request.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 0,
+        .write_epoch = 7,
+        .data = {'H', 'E', 'L', 'L', 'O'},
+    });
+    std::string wal_error;
+    if (!tachyon::core::local_wal::append_transaction(wal_path, request, &wal_error)) {
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    setenv("TACHYON_LOCAL_WAL_PATH", wal_path.c_str(), 1);
+    TachyonConfig::Reload();
+    BackgroundTaskPool pool(1, [](const WorkerTask& task) {
+        if (task.kind == WorkerTaskKind::REMOTE_CLOSEOUT) {
+            g_enqueued_remote_closeouts.fetch_add(1, std::memory_order_acq_rel);
+        }
+    });
+    g_enqueued_remote_closeouts.store(0, std::memory_order_release);
+    const StartupDirtyOrphanRecoveryStats stats =
+        recover_dirty_orphan_files_on_startup(
+            fixture.shm,
+            fixture.sb,
+            *fixture.allocator,
+            &pool);
+    unsetenv("TACHYON_LOCAL_WAL_PATH");
+    TachyonConfig::Reload();
+    cleanup_file(wal_path);
+
+    const char* page_data = static_cast<const char*>(fixture.shm.get_ptr(page->data_offset));
+    return stats.failed_files == 0 &&
+           std::string(page_data, page_data + 5) == "HELLO" &&
+           page->write_epoch.load(std::memory_order_acquire) == 7 &&
+           page->local_durable_epoch.load(std::memory_order_acquire) == 7 &&
+           g_enqueued_remote_closeouts.load(std::memory_order_acquire) == 0;
+}
+
 bool case_startup_clean_cache_reclaims_remote_only_tail() {
     Fixture fixture("remote_tail_clean_cache");
     FileMeta* meta = create_single_page_file(
@@ -266,6 +341,11 @@ int main() {
     if (!case_startup_recovery_ignores_remote_only_tail()) {
         std::cerr << "[FAIL] startup recovery should requeue files that are already local durable"
                   << " but still have unfinished object-store writes." << std::endl;
+        return 1;
+    }
+    if (!case_startup_recovery_replays_local_wal_before_trusting_shm_residue()) {
+        std::cerr << "[FAIL] startup recovery must replay committed local WAL before trusting newer SHM residue."
+                  << std::endl;
         return 1;
     }
     if (!case_startup_clean_cache_reclaims_remote_only_tail()) {

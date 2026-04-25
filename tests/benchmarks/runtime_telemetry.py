@@ -63,8 +63,8 @@ POOL_TIMESERIES_FIELDS = (
     "sync_request_seq",
     "sync_ack_seq",
     "sync_gap",
-    "sync_requested_generation",
-    "sync_acked_generation",
+    "local_visible_generation",
+    "remote_committed_generation",
     "generation_gap",
     "max_write_epoch",
     "max_committed_epoch",
@@ -587,8 +587,8 @@ class RecoverStatsSampler:
             item = tracked_by_name.get(tracked_path) or {}
             sync_request_seq = optional_int(item.get("sync_request_seq"))
             sync_ack_seq = optional_int(item.get("sync_ack_seq"))
-            sync_requested_generation = optional_int(item.get("sync_requested_generation"))
-            sync_acked_generation = optional_int(item.get("sync_acked_generation"))
+            local_visible_generation = optional_int(item.get("local_visible_generation"))
+            remote_committed_generation = optional_int(item.get("remote_committed_generation"))
             max_write_epoch = optional_int(item.get("max_write_epoch"))
             max_committed_epoch = optional_int(item.get("max_committed_epoch"))
             row: Dict[str, Any] = {
@@ -615,12 +615,12 @@ class RecoverStatsSampler:
                     if sync_request_seq is None or sync_ack_seq is None
                     else max(0, sync_request_seq - sync_ack_seq)
                 ),
-                "sync_requested_generation": sync_requested_generation,
-                "sync_acked_generation": sync_acked_generation,
+                "local_visible_generation": local_visible_generation,
+                "remote_committed_generation": remote_committed_generation,
                 "generation_gap": (
                     None
-                    if sync_requested_generation is None or sync_acked_generation is None
-                    else max(0, sync_requested_generation - sync_acked_generation)
+                    if local_visible_generation is None or remote_committed_generation is None
+                    else max(0, local_visible_generation - remote_committed_generation)
                 ),
                 "max_write_epoch": max_write_epoch,
                 "max_committed_epoch": max_committed_epoch,

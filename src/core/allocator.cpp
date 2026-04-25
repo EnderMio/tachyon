@@ -121,8 +121,6 @@ void format_shared_memory(void* base_ptr) {
         metas[i].sync_request_seq.store(0, std::memory_order_relaxed);
         metas[i].sync_ack_seq.store(0, std::memory_order_relaxed);
         metas[i].sync_ack_errno.store(0, std::memory_order_relaxed);
-        metas[i].sync_requested_generation.store(0, std::memory_order_relaxed);
-        metas[i].sync_acked_generation.store(0, std::memory_order_relaxed);
         reset_file_remote_debt_state(&metas[i]);
         reset_file_crc32_metadata(&metas[i]);
         std::memset(metas[i].filename, 0, sizeof(metas[i].filename));

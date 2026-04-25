@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import csv
 import pathlib
 import sys
 import tempfile
@@ -21,6 +22,68 @@ import render_f4_realworld_write_p95
 
 
 class RuntimeCompletionContractTest(unittest.TestCase):
+    def test_recover_stats_sampler_uses_remote_commit_gap_for_generation_gap(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            pool_csv_path = pathlib.Path(tmp_dir) / "pool.csv"
+            sampler = runtime_telemetry.RecoverStatsSampler(
+                repo_root=pathlib.Path("/repo"),
+                pool_csv_path=pool_csv_path,
+                env={},
+                tracked_paths=["/tachyon/test.dat"],
+                sample_interval_sec=60.0,
+            )
+            sampler.start()
+            sampler._append_rows(
+                {
+                    "session_id": 7,
+                    "system_state": {"name": "READY"},
+                    "pool": {
+                        "used_pages": 4,
+                        "free_pages": 12,
+                        "dirty_pages": 1,
+                        "pinned_pages": 0,
+                        "dirty_orphan_files": 0,
+                    },
+                    "backpressure": {
+                        "gate_state": "idle",
+                        "high_pages": 32,
+                        "low_pages": 16,
+                    },
+                    "pressure_authority": {
+                        "phase": "idle",
+                        "owner": "none",
+                    },
+                    "tracked_files": [
+                        {
+                            "filename": "/tachyon/test.dat",
+                            "sync_request_seq": 9,
+                            "sync_ack_seq": 9,
+                            "local_visible_generation": 17,
+                            "remote_committed_generation": 5,
+                            "max_write_epoch": 11,
+                            "max_committed_epoch": 4,
+                            "resident_pages": 1,
+                            "dirty_pages": 1,
+                            "pinned_pages": 0,
+                            "dirty_orphan": False,
+                        }
+                    ],
+                }
+            )
+            sampler.stop()
+
+            with pool_csv_path.open(newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["sync_gap"], "0")
+        self.assertNotIn("sync_requested_generation", row)
+        self.assertNotIn("sync_acked_generation", row)
+        self.assertEqual(row["local_visible_generation"], "17")
+        self.assertEqual(row["remote_committed_generation"], "5")
+        self.assertEqual(row["generation_gap"], "12")
+
     def test_case_isolation_uses_var_tmp_manifest_journal_by_default(self) -> None:
         with mock.patch.dict(run_fits_real_world_suite.os.environ, {}, clear=True):
             isolation = run_fits_real_world_suite.build_case_isolation(

@@ -22,7 +22,7 @@ int main() {
     static_assert(sizeof(PublishedExtentRecord) == 56);
     static_assert(sizeof(ManifestPublishIntent) == 48);
     static_assert(sizeof(ManifestPublishResult) == 48);
-    static_assert(sizeof(ManifestBarrierBookkeeping) == 32);
+    static_assert(sizeof(ManifestBarrierBookkeeping) == 16);
     static_assert(sizeof(ManifestReaderPinAccounting) == 32);
     static_assert(sizeof(ManifestStageBudgetReservation) == 32);
 
@@ -32,7 +32,7 @@ int main() {
     static_assert(offsetof(ManifestPublishIntent, cutover_mode) == 32);
     static_assert(offsetof(ManifestPublishResult, visible_bytes) == 24);
     static_assert(offsetof(ManifestPublishResult, outcome) == 32);
-    static_assert(offsetof(ManifestBarrierBookkeeping, requested_generation) == 16);
+    static_assert(offsetof(ManifestBarrierBookkeeping, reader_pins_observed) == 12);
     static_assert(offsetof(ManifestReaderPinAccounting, pinned_bytes) == 24);
     static_assert(offsetof(ManifestStageBudgetReservation, retired_extent_count) == 24);
 

@@ -26,7 +26,7 @@ enum class SharedMemoryState : uint32_t {
 
 // 写入背压门控状态 (F1: 仅元数据/观测，默认禁用)
 enum class BackpressureGateState : uint32_t {
-    DISABLED = 0,  // no-op compatibility mode
+    DISABLED = 0,  // backpressure gate disabled
     OPEN = 1,      // backpressure enabled, writes allowed
     THROTTLED = 2  // backpressure enabled, writes throttled
 };
@@ -118,8 +118,6 @@ struct alignas(8) ManifestBarrierBookkeeping {
     uint32_t ack_seq;
     int32_t ack_errno;
     uint32_t reader_pins_observed;
-    uint64_t requested_generation;
-    uint64_t acked_generation;
 };
 
 struct alignas(8) ManifestReaderPinAccounting {
@@ -143,7 +141,7 @@ static_assert(sizeof(ManifestGenerationId) == 16, "ManifestGenerationId must sta
 static_assert(sizeof(PublishedExtentRecord) == 56, "PublishedExtentRecord must stay 56 bytes");
 static_assert(sizeof(ManifestPublishIntent) == 48, "ManifestPublishIntent must stay 48 bytes");
 static_assert(sizeof(ManifestPublishResult) == 48, "ManifestPublishResult must stay 48 bytes");
-static_assert(sizeof(ManifestBarrierBookkeeping) == 32, "ManifestBarrierBookkeeping must stay 32 bytes");
+static_assert(sizeof(ManifestBarrierBookkeeping) == 16, "ManifestBarrierBookkeeping must stay 16 bytes");
 static_assert(sizeof(ManifestReaderPinAccounting) == 32, "ManifestReaderPinAccounting must stay 32 bytes");
 static_assert(sizeof(ManifestStageBudgetReservation) == 32, "ManifestStageBudgetReservation must stay 32 bytes");
 
@@ -181,8 +179,6 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) FileMeta {
     std::atomic<uint32_t> sync_request_seq;
     std::atomic<uint32_t> sync_ack_seq;
     std::atomic<int32_t> sync_ack_errno;
-    std::atomic<uint64_t> sync_requested_generation;
-    std::atomic<uint64_t> sync_acked_generation;
 
     // 文件级显式远端欠账状态
     // local_visible_generation: 最近一次已在本地 publish 并对读取可见的 generation

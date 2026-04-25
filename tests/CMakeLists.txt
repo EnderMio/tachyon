@@ -175,6 +175,20 @@ target_link_libraries(test_manifest_barrier_ack PRIVATE
 target_include_directories(test_manifest_barrier_ack PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_manifest_barrier_ack COMMAND test_manifest_barrier_ack)
 
+add_executable(test_local_wal_fsync
+    internal/test_local_wal_fsync.cpp
+)
+target_link_libraries(test_local_wal_fsync PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+    tachyon_shim
+)
+target_include_directories(test_local_wal_fsync PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_local_wal_fsync COMMAND test_local_wal_fsync)
+set_tests_properties(test_local_wal_fsync PROPERTIES
+    ENVIRONMENT "TACHYON_PERSISTENCE_MODE=full;S3_ENDPOINT=http://127.0.0.1:4566;S3_ACCESS_KEY=test;S3_SECRET_KEY=test"
+)
+
 add_executable(test_manifest_journal_recovery
     internal/test_manifest_journal_recovery.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
@@ -186,6 +200,26 @@ target_link_libraries(test_manifest_journal_recovery PRIVATE
 )
 target_include_directories(test_manifest_journal_recovery PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_manifest_journal_recovery COMMAND test_manifest_journal_recovery)
+
+add_executable(test_local_wal
+    internal/test_local_wal.cpp
+)
+target_link_libraries(test_local_wal PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_local_wal PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_local_wal COMMAND test_local_wal)
+
+add_executable(test_local_wal_recover
+    internal/test_local_wal_recover.cpp
+)
+target_link_libraries(test_local_wal_recover PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_local_wal_recover PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_local_wal_recover COMMAND test_local_wal_recover)
 
 add_executable(test_active_mpu_policy
     internal/test_active_mpu_policy.cpp

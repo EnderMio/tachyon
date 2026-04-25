@@ -21,14 +21,6 @@ void reset_file_remote_completion_state_to_visible_gap(FileMeta* meta) {
     meta->remote_closeout_reserved_generation.store(0, std::memory_order_release);
 }
 
-void publish_visible_generation_sync_ack(FileMeta* meta, uint64_t visible_generation) {
-    if (!meta || visible_generation == 0) {
-        return;
-    }
-    meta->sync_requested_generation.store(visible_generation, std::memory_order_release);
-    meta->sync_acked_generation.store(visible_generation, std::memory_order_release);
-}
-
 void release_remote_closeout_generation_retention(uint32_t meta_offset, uint64_t generation) {
     if (meta_offset == TachyonConfig::NULL_OFFSET || generation == 0) {
         return;
@@ -239,7 +231,6 @@ bool maybe_publish_manifest_generation_for_file_size(uint32_t meta_offset,
     }
 
     hydrate_file_local_visible_state_from_visible_head(meta, published_visible_head);
-    publish_visible_generation_sync_ack(meta, published_visible_head.generation.generation);
     std::cout << "[Worker] Manifest publish committed"
               << " reason=" << (reason_tag ? reason_tag : "UNKNOWN")
               << " file=" << meta->filename
