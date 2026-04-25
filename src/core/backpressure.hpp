@@ -303,7 +303,9 @@ inline bool wait_for_backpressure_wakeup(SuperBlock* sb,
     ts.tv_nsec = static_cast<long>(timeout_ns.count() % 1000000000LL);
 
     auto* futex_addr = reinterpret_cast<uint32_t*>(&sb->backpressure_wakeup_seq);
+    const int saved_errno = errno;
     (void)::syscall(SYS_futex, futex_addr, FUTEX_WAIT, observed_seq, &ts, nullptr, 0);
+    errno = saved_errno;
 #else
     std::this_thread::sleep_for(std::min(wait_timeout, std::chrono::milliseconds(1)));
 #endif

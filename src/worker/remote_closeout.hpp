@@ -75,7 +75,7 @@ inline bool enqueue_remote_closeout_best_effort(BackgroundTaskPool& remote_close
         reason_tag,
         meta->filename);
     if (!enqueued) {
-        (void)cancel_remote_closeout_generation_claim(meta, claim.generation);
+        (void)cancel_remote_closeout_generation_claim(meta_offset, meta, claim.generation);
     }
     return enqueued;
 }
@@ -90,7 +90,7 @@ inline bool complete_failed_remote_closeout_and_requeue_latest(
         return false;
     }
 
-    (void)complete_remote_closeout_generation(meta, claimed_generation, false);
+    (void)complete_remote_closeout_generation(meta_offset, meta, claimed_generation, false);
     const uint64_t local_visible_generation =
         meta->local_visible_generation.load(std::memory_order_acquire);
     const uint64_t reserved_after =

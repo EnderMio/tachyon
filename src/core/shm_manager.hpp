@@ -42,6 +42,14 @@ public:
 
         // 1. 打开共享内存对象
         fd_ = shm_open(name_.c_str(), open_flags, 0666);
+        if (fd_ == -1 && errno == EACCES && options.create_if_missing) {
+            // Linux fs.protected_regular can reject O_CREAT on an existing
+            // /dev/shm object when the opener UID differs from the owner
+            // (for example sudo perf profiling an unprivileged worker).
+            // Retry as attach-only; genuinely missing objects still fail.
+            const int attach_flags = open_flags & ~O_CREAT;
+            fd_ = shm_open(name_.c_str(), attach_flags, 0666);
+        }
         if (fd_ == -1) {
             throw std::runtime_error("shm_open failed: " + std::string(strerror(errno)));
         }

@@ -129,6 +129,22 @@ bool case_claimed_closeout_generation_is_stable_across_later_publish() {
     ok = ok && claim.visible_head.visible_extents.size() == 1;
     ok = ok && claim.visible_head.visible_extents[0].extent.generation.generation == 1;
     ok = ok && meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 1;
+
+    ManifestVisibleHead retained_claimed_generation{};
+    ok = ok && publication->copy_visible_generation(1, &retained_claimed_generation, &error);
+    ok = ok && retained_claimed_generation.has_visible_generation;
+    ok = ok && retained_claimed_generation.generation.generation == 1;
+    ok = ok && retained_claimed_generation.visible_extents.size() == 1;
+    ok = ok && retained_claimed_generation.visible_extents[0].extent.generation.generation == 1;
+
+    ok = ok && complete_remote_closeout_generation(71, &meta, 1, true);
+    ManifestVisibleHead released_claimed_generation{};
+    const bool released_generation_found =
+        publication->copy_visible_generation(1, &released_claimed_generation, &error);
+    ok = ok && !released_generation_found;
+    ok = ok && publication->retained_visible_generation_count() == 1;
+    ok = ok && meta.remote_committed_generation.load(std::memory_order_acquire) == 1;
+    ok = ok && meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0;
     return ok;
 }
 

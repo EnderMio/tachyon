@@ -1099,8 +1099,12 @@ ManifestReaderPinAccounting ManifestPublicationState::build_reader_pin_accountin
 void ManifestPublicationState::prune_unpinned_visible_generations_locked(uint64_t current_generation) {
     for (auto it = visible_generations_.begin(); it != visible_generations_.end();) {
         const bool is_current_visible = it->first == current_generation;
-        const bool has_pin = reader_pins_by_generation_.find(it->first) != reader_pins_by_generation_.end();
-        if (!is_current_visible && !has_pin) {
+        const bool has_reader_pin =
+            reader_pins_by_generation_.find(it->first) != reader_pins_by_generation_.end();
+        const bool has_remote_closeout_retain =
+            remote_closeout_retains_by_generation_.find(it->first) !=
+            remote_closeout_retains_by_generation_.end();
+        if (!is_current_visible && !has_reader_pin && !has_remote_closeout_retain) {
             it = visible_generations_.erase(it);
         } else {
             ++it;
@@ -1167,8 +1171,12 @@ void ManifestPublicationState::unpin_visible_generation(uint64_t pin_token,
 
         const bool has_visible_head_generation =
             visible_head_.has_visible_generation && visible_head_.generation.generation == generation;
+        const bool has_remote_closeout_retain =
+            remote_closeout_retains_by_generation_.find(generation) !=
+            remote_closeout_retains_by_generation_.end();
         if (!has_visible_head_generation &&
-            reader_pins_by_generation_.find(generation) == reader_pins_by_generation_.end()) {
+            reader_pins_by_generation_.find(generation) == reader_pins_by_generation_.end() &&
+            !has_remote_closeout_retain) {
             generation_stats_.erase(generation);
         }
         if (visible_head_.has_visible_generation) {
@@ -1178,6 +1186,59 @@ void ManifestPublicationState::unpin_visible_generation(uint64_t pin_token,
 
     if (out_accounting) {
         *out_accounting = build_reader_pin_accounting_unlocked();
+    }
+}
+
+bool ManifestPublicationState::retain_remote_closeout_generation(uint64_t generation,
+                                                                 std::string* error) {
+    std::lock_guard<std::mutex> guard(reader_pin_mutex_);
+
+    const auto visible_it = visible_generations_.find(generation);
+    if (visible_it == visible_generations_.end()) {
+        assign_error(error, "manifest visible generation snapshot not found for remote closeout retain");
+        return false;
+    }
+
+    uint32_t& retain_count = remote_closeout_retains_by_generation_[generation];
+    if (retain_count < std::numeric_limits<uint32_t>::max()) {
+        retain_count += 1;
+    }
+    generation_stats_[generation] = ManifestPinnedGenerationStats{
+        static_cast<uint32_t>(
+            std::min<size_t>(visible_it->second.visible_extents.size(),
+                             std::numeric_limits<uint32_t>::max())),
+        sum_visible_extent_bytes(visible_it->second.visible_extents),
+    };
+    if (error) {
+        error->clear();
+    }
+    return true;
+}
+
+void ManifestPublicationState::release_remote_closeout_generation(uint64_t generation) {
+    std::lock_guard<std::mutex> guard(reader_pin_mutex_);
+
+    const auto retain_it = remote_closeout_retains_by_generation_.find(generation);
+    if (retain_it != remote_closeout_retains_by_generation_.end()) {
+        if (retain_it->second <= 1) {
+            remote_closeout_retains_by_generation_.erase(retain_it);
+        } else {
+            retain_it->second -= 1;
+        }
+    }
+
+    const bool has_visible_head_generation =
+        visible_head_.has_visible_generation && visible_head_.generation.generation == generation;
+    const bool has_reader_pin =
+        reader_pins_by_generation_.find(generation) != reader_pins_by_generation_.end();
+    const bool has_remote_closeout_retain =
+        remote_closeout_retains_by_generation_.find(generation) !=
+        remote_closeout_retains_by_generation_.end();
+    if (!has_visible_head_generation && !has_reader_pin && !has_remote_closeout_retain) {
+        generation_stats_.erase(generation);
+    }
+    if (visible_head_.has_visible_generation) {
+        prune_unpinned_visible_generations_locked(visible_head_.generation.generation);
     }
 }
 
@@ -1292,8 +1353,12 @@ bool ManifestPublicationState::publish(uint32_t meta_offset,
 
         for (auto it = generation_stats_.begin(); it != generation_stats_.end();) {
             const bool is_current_visible = it->first == generation.generation;
-            const bool has_pin = reader_pins_by_generation_.find(it->first) != reader_pins_by_generation_.end();
-            if (!is_current_visible && !has_pin) {
+            const bool has_reader_pin =
+                reader_pins_by_generation_.find(it->first) != reader_pins_by_generation_.end();
+            const bool has_remote_closeout_retain =
+                remote_closeout_retains_by_generation_.find(it->first) !=
+                remote_closeout_retains_by_generation_.end();
+            if (!is_current_visible && !has_reader_pin && !has_remote_closeout_retain) {
                 it = generation_stats_.erase(it);
             } else {
                 ++it;

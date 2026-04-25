@@ -28,6 +28,10 @@ extern "C" void tachyon_test_merge_page_local_durable_dirty_range(Page* page,
                                                                   uint32_t start,
                                                                   uint32_t end);
 
+extern "C" bool tachyon_test_shim_close_should_wait_for_worker_ack();
+
+extern "C" bool tachyon_test_shim_sync_event_should_wait_for_worker_ack(ManifestEventType event_type);
+
 int wait_sync_outcome_with_timeout(const FileMeta* meta,
                                    uint32_t req_seq,
                                    ManifestBarrierBookkeeping* barrier,
@@ -190,6 +194,17 @@ bool case_write_path_preserves_dirty_range_starting_at_zero() {
     return first_range && appended_range;
 }
 
+bool case_close_accept_does_not_wait_for_worker_ack() {
+    return !tachyon_test_shim_close_should_wait_for_worker_ack();
+}
+
+bool case_fsync_barrier_still_waits_for_worker_ack() {
+    return tachyon_test_shim_sync_event_should_wait_for_worker_ack(
+               ManifestEventType::BARRIER_BOOKKEEPING) &&
+           !tachyon_test_shim_sync_event_should_wait_for_worker_ack(
+               ManifestEventType::PUBLISH_RESULT);
+}
+
 }
 
 int main() {
@@ -213,6 +228,14 @@ int main() {
     }
     if (!case_write_path_preserves_dirty_range_starting_at_zero()) {
         std::cerr << "[FAIL] shim writes must preserve a dirty byte range that starts at page offset zero." << std::endl;
+        return 1;
+    }
+    if (!case_close_accept_does_not_wait_for_worker_ack()) {
+        std::cerr << "[FAIL] close should return after local accept instead of waiting for worker ack." << std::endl;
+        return 1;
+    }
+    if (!case_fsync_barrier_still_waits_for_worker_ack()) {
+        std::cerr << "[FAIL] fsync/barrier should still wait for worker ack while close does not." << std::endl;
         return 1;
     }
 

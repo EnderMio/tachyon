@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <cstdint>
 #include <cerrno>
+#include <atomic>
 #include <algorithm>
 #include <limits>
 #include <memory>
@@ -59,6 +60,145 @@ extern "C++" const PerFileLockTuning::ResolvedPerFileLockTiming& shim_lock_timin
 extern "C++" void print_shim_lock_timing();
 std::mutex g_deleted_paths_mutex;
 std::unordered_set<std::string> g_deleted_paths;
+
+enum class PosixProbeApi : uint8_t {
+    Fopen = 0,
+    Fopen64,
+    Open,
+    Open64,
+    Read,
+    Write,
+    Lseek,
+    Lseek64,
+    Close,
+    Fsync,
+    Fdatasync,
+    Unlink,
+    Unlinkat,
+    Remove,
+    Access,
+    Fstat,
+    Fstat64,
+    Stat,
+    Count,
+};
+
+constexpr size_t kPosixProbeApiCount = static_cast<size_t>(PosixProbeApi::Count);
+constexpr const char* kPosixProbeApiNames[kPosixProbeApiCount] = {
+    "fopen",
+    "fopen64",
+    "open",
+    "open64",
+    "read",
+    "write",
+    "lseek",
+    "lseek64",
+    "close",
+    "fsync",
+    "fdatasync",
+    "unlink",
+    "unlinkat",
+    "remove",
+    "access",
+    "fstat",
+    "fstat64",
+    "stat",
+};
+
+struct PosixProbeCounters {
+    std::atomic<uint64_t> values[kPosixProbeApiCount]{};
+};
+
+PosixProbeCounters g_posix_probe_counters;
+
+bool posix_probe_env_enabled() {
+    const char* raw = std::getenv("TACHYON_POSIX_PROBE");
+    if (!raw || raw[0] == '\0') {
+        return false;
+    }
+    return std::strcmp(raw, "1") == 0 ||
+           std::strcmp(raw, "true") == 0 ||
+           std::strcmp(raw, "TRUE") == 0 ||
+           std::strcmp(raw, "yes") == 0 ||
+           std::strcmp(raw, "on") == 0;
+}
+
+void posix_probe_increment(PosixProbeApi api, uint64_t delta = 1) {
+    const size_t index = static_cast<size_t>(api);
+    if (index >= kPosixProbeApiCount || delta == 0) {
+        return;
+    }
+    g_posix_probe_counters.values[index].fetch_add(delta, std::memory_order_relaxed);
+}
+
+bool posix_probe_counting_enabled() {
+    static const bool enabled = posix_probe_env_enabled();
+    return enabled;
+}
+
+void posix_probe_record(PosixProbeApi api) {
+    if (posix_probe_counting_enabled()) {
+        posix_probe_increment(api);
+    }
+}
+
+bool posix_probe_format(char* buffer, size_t buffer_size) {
+    if (!buffer || buffer_size == 0) {
+        return false;
+    }
+
+    size_t used = 0;
+    int written = std::snprintf(buffer,
+                                buffer_size,
+                                "tachyon_posix_probe_v1 pid=%ld",
+                                static_cast<long>(::getpid()));
+    if (written < 0 || static_cast<size_t>(written) >= buffer_size) {
+        buffer[0] = '\0';
+        return false;
+    }
+    used = static_cast<size_t>(written);
+
+    for (size_t index = 0; index < kPosixProbeApiCount; ++index) {
+        const uint64_t value =
+            g_posix_probe_counters.values[index].load(std::memory_order_relaxed);
+        written = std::snprintf(buffer + used,
+                                buffer_size - used,
+                                " %s=%llu",
+                                kPosixProbeApiNames[index],
+                                static_cast<unsigned long long>(value));
+        if (written < 0 || static_cast<size_t>(written) >= buffer_size - used) {
+            buffer[0] = '\0';
+            return false;
+        }
+        used += static_cast<size_t>(written);
+    }
+    return true;
+}
+
+void posix_probe_print_if_enabled() {
+    if (!posix_probe_env_enabled()) {
+        return;
+    }
+
+    char buffer[2048] = {};
+    if (posix_probe_format(buffer, sizeof(buffer))) {
+        std::fprintf(stderr, "%s\n", buffer);
+    }
+}
+
+bool posix_probe_api_from_name(const char* api_name, PosixProbeApi* out_api) {
+    if (!api_name || !out_api) {
+        return false;
+    }
+    for (size_t index = 0; index < kPosixProbeApiCount; ++index) {
+        if (std::strcmp(api_name, kPosixProbeApiNames[index]) == 0) {
+            *out_api = static_cast<PosixProbeApi>(index);
+            return true;
+        }
+    }
+    return false;
+}
+
 struct ConsumedPressureOpenCursor {
     uint64_t session_id = 0;
     uint32_t transition_seq = 0;
@@ -171,6 +311,10 @@ bool shim_consume_sync_worker_outcome(const FileMeta* meta,
     return true;
 }
 
+bool shim_sync_event_should_wait_for_worker_ack(ManifestEventType event_type) {
+    return event_type == ManifestEventType::BARRIER_BOOKKEEPING;
+}
+
 bool shim_consume_pressure_authority_outcome(const SuperBlock* sb,
                                              PressureAuthoritySnapshot* out_snapshot,
                                              int* out_errno) {
@@ -266,6 +410,27 @@ extern "C" bool tachyon_test_consume_read_miss_worker_outcome(PageState state,
     return shim_consume_read_miss_worker_outcome(state, out_errno, out_ready);
 }
 
+extern "C" void tachyon_test_posix_probe_reset() {
+    for (size_t index = 0; index < kPosixProbeApiCount; ++index) {
+        g_posix_probe_counters.values[index].store(0, std::memory_order_relaxed);
+    }
+}
+
+extern "C" void tachyon_test_posix_probe_increment(const char* api_name, uint64_t delta) {
+    PosixProbeApi api = PosixProbeApi::Count;
+    if (posix_probe_api_from_name(api_name, &api)) {
+        posix_probe_increment(api, delta);
+    }
+}
+
+extern "C" bool tachyon_test_posix_probe_format(char* buffer, size_t buffer_size) {
+    return posix_probe_format(buffer, buffer_size);
+}
+
+__attribute__((destructor)) static void tachyon_posix_probe_destructor() {
+    posix_probe_print_if_enabled();
+}
+
 extern "C" bool tachyon_test_should_enqueue_publish_intent_after_write(PageState page_state,
                                                                         uint32_t write_epoch,
                                                                         uint32_t local_durable_epoch) {
@@ -292,6 +457,14 @@ extern "C" bool tachyon_test_consume_sync_worker_outcome(const FileMeta* meta,
         barrier,
         out_sync_errno,
         out_observed_ack_seq);
+}
+
+extern "C" bool tachyon_test_shim_close_should_wait_for_worker_ack() {
+    return shim_sync_event_should_wait_for_worker_ack(ManifestEventType::PUBLISH_RESULT);
+}
+
+extern "C" bool tachyon_test_shim_sync_event_should_wait_for_worker_ack(ManifestEventType event_type) {
+    return shim_sync_event_should_wait_for_worker_ack(event_type);
 }
 
 extern "C" bool tachyon_test_consume_pressure_authority_outcome(const SuperBlock* sb,
@@ -428,6 +601,44 @@ bool shim_close_trace_enabled() {
         return raw && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
     }();
     return enabled;
+}
+
+bool shim_io_trace_enabled() {
+    static const bool enabled = []() {
+        const char* raw = std::getenv("TACHYON_SHIM_IO_TRACE");
+        return raw && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+void trace_shim_io(const char* op,
+                   TachyonHandle* handle,
+                   size_t requested,
+                   ssize_t result,
+                   int whence,
+                   off64_t offset_value,
+                   int saved_errno) {
+    if (!shim_io_trace_enabled()) {
+        return;
+    }
+    const char* path =
+        (handle && handle->meta && handle->meta->filename[0] != '\0') ? handle->meta->filename : "<null>";
+    const uint64_t file_size =
+        (handle && handle->meta) ? handle->meta->file_size : 0;
+    const uint64_t cursor = handle ? handle->cursor : 0;
+    std::fprintf(stderr,
+                 "[Shim][IOTrace] op=%s pid=%lld requested=%zu result=%lld whence=%d offset=%lld "
+                 "cursor=%llu file_size=%llu errno=%d path=%s\n",
+                 op ? op : "<null>",
+                 static_cast<long long>(::getpid()),
+                 requested,
+                 static_cast<long long>(result),
+                 whence,
+                 static_cast<long long>(offset_value),
+                 static_cast<unsigned long long>(cursor),
+                 static_cast<unsigned long long>(file_size),
+                 saved_errno,
+                 path);
 }
 
 void trace_shim_close(const char* phase,
@@ -857,7 +1068,20 @@ bool buffer_is_all_zero(const char* buf, size_t len) {
 
 bool shim_missing_page_maps_to_implicit_zeros(const FileMeta* meta,
                                               uint64_t page_file_offset) {
-    return page_file_offset >= shim_last_committed_file_size(meta);
+    if (!meta) {
+        return true;
+    }
+    if (!is_unknown_remote_file_size(meta->file_size) &&
+        page_file_offset >= meta->file_size) {
+        return true;
+    }
+
+    const uint64_t committed_file_size = shim_last_committed_file_size(meta);
+    if (committed_file_size > 0) {
+        return page_file_offset >= committed_file_size;
+    }
+
+    return shim_has_no_committed_file_baseline(meta);
 }
 
 bool shim_can_skip_sparse_zero_write(const FileMeta* meta,
@@ -1491,10 +1715,34 @@ extern "C++" bool wait_for_backpressure_gate_open_impl(
     const auto configured_wait_timeout =
         std::chrono::milliseconds(std::max<uint64_t>(wait_timeout_ms, 1ULL));
     auto deadline = std::chrono::steady_clock::now() + configured_wait_timeout;
+    const auto wait_start = std::chrono::steady_clock::now();
+    bool waited = false;
+    uint64_t wakeup_count = 0;
+    uint64_t timeout_count = 0;
+    auto emit_wait_complete = [&](const char* outcome,
+                                  const BackpressureSnapshot& final_snapshot,
+                                  BackpressureGateState final_state) {
+        if (!waited) {
+            return;
+        }
+        const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - wait_start);
+        std::fprintf(stderr,
+                     "[Shim][Backpressure] event=wait_complete outcome=%s duration_ns=%llu wakeups=%llu timeouts=%llu "
+                     "final_gate_state=%s high_pages=%u low_pages=%u\n",
+                     outcome ? outcome : "unknown",
+                     static_cast<unsigned long long>(elapsed_ns.count()),
+                     static_cast<unsigned long long>(wakeup_count),
+                     static_cast<unsigned long long>(timeout_count),
+                     backpressure_gate_state_to_cstr(final_state),
+                     final_snapshot.high_watermark_pages,
+                     final_snapshot.low_watermark_pages);
+    };
 
     while (true) {
         const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
         if (snapshot.gate_state == BackpressureGateState::DISABLED) {
+            emit_wait_complete("disabled", snapshot, snapshot.gate_state);
             return true;
         }
 
@@ -1522,6 +1770,7 @@ extern "C++" bool wait_for_backpressure_gate_open_impl(
                     authority_snapshot.original_failure_class,
                     static_cast<unsigned long long>(
                         authority_snapshot.original_failure_signature));
+            emit_wait_complete("authority_fail", snapshot, snapshot.gate_state);
             return false;
         }
 
@@ -1572,6 +1821,7 @@ extern "C++" bool wait_for_backpressure_gate_open_impl(
                         snapshot.high_watermark_pages,
                         snapshot.low_watermark_pages,
                         backpressure_gate_state_to_cstr(observed_state));
+                emit_wait_complete("authority_open", snapshot, observed_state);
                 return true;
             }
 
@@ -1589,15 +1839,20 @@ extern "C++" bool wait_for_backpressure_gate_open_impl(
         }
 
         if (observed_state == BackpressureGateState::OPEN) {
+            emit_wait_complete("open", snapshot, observed_state);
             return true;
         }
 
+        waited = true;
+
         if (std::chrono::steady_clock::now() >= deadline) {
+            ++timeout_count;
             if (!handle_wait_budget_exhausted_without_terminal_outcome(used_pages,
                                                                        snapshot,
                                                                        &authority_state_snapshot,
                                                                        observed_state,
                                                                        wait_timeout_ms)) {
+                emit_wait_complete("timeout_fail", snapshot, observed_state);
                 return false;
             }
             deadline = std::chrono::steady_clock::now() + configured_wait_timeout;
@@ -1610,6 +1865,7 @@ extern "C++" bool wait_for_backpressure_gate_open_impl(
                      std::chrono::milliseconds(5));
         const uint32_t observed_wakeup_seq = read_backpressure_wakeup_seq(sb);
         if (wait_for_backpressure_wakeup(sb, observed_wakeup_seq, wait_budget)) {
+            ++wakeup_count;
             const uint32_t new_wakeup_seq = read_backpressure_wakeup_seq(sb);
             fprintf(stderr,
                     "[Shim][Backpressure] event=wakeup used_pages=%u high_pages=%u low_pages=%u wakeup_seq=%u gate_state=%s\n",
@@ -1702,6 +1958,11 @@ extern "C" bool tachyon_test_resolve_shim_backpressure_mode(uint32_t total_pages
     *out_high_pages = resolved.high_watermark_pages;
     *out_low_pages = resolved.low_watermark_pages;
     return true;
+}
+
+extern "C" bool tachyon_test_missing_page_maps_to_implicit_zeros(FileMeta* meta,
+                                                                  uint64_t page_file_offset) {
+    return shim_missing_page_maps_to_implicit_zeros(meta, page_file_offset);
 }
 } // namespace
 
@@ -2147,13 +2408,21 @@ bool trigger_read_miss_and_wait(TachyonHandle* handle,
 ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
     SHIM_EXCEPTION_GUARD_BEGIN
 
+    posix_probe_record(PosixProbeApi::Write);
     auto* handle = static_cast<TachyonHandle*>(cookie);
     auto& ctx = TachyonShimContext::Get();
-    const auto cookie_write_error_result = [](size_t bytes_written, int fallback_errno) -> ssize_t {
+    const auto cookie_write_error_result = [handle, size](size_t bytes_written, int fallback_errno) -> ssize_t {
         if (fallback_errno != 0 && errno == 0) {
             errno = fallback_errno;
         }
         // fopencookie() write hooks must not return a negative value.
+        trace_shim_io("write_error_return",
+                      handle,
+                      size,
+                      bytes_written > 0 ? static_cast<ssize_t>(bytes_written) : 0,
+                      -1,
+                      0,
+                      errno);
         return bytes_written > 0 ? static_cast<ssize_t>(bytes_written) : 0;
     };
 
@@ -2179,56 +2448,6 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
     }
 
     PerFileRWLockTable lock_table(ctx.shm->get_base());
-    if (handle_uses_frontend_stage(handle)) {
-        PerFileWriteGuard write_guard;
-        if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
-            return 0;
-        }
-
-        size_t bytes_written = 0;
-        while (bytes_written < size) {
-            const ssize_t rc = ::pwrite(
-                handle->stage_fd,
-                buf + bytes_written,
-                size - bytes_written,
-                static_cast<off_t>(handle->cursor + bytes_written));
-            if (rc < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return cookie_write_error_result(bytes_written, 0);
-            }
-            if (rc == 0) {
-                errno = EIO;
-                return cookie_write_error_result(bytes_written, EIO);
-            }
-            bytes_written += static_cast<size_t>(rc);
-        }
-
-        if (bytes_written > 0) {
-            invalidate_file_crc32_metadata(handle->meta);
-            handle->cursor += bytes_written;
-            if (handle->cursor > handle->meta->file_size) {
-                handle->meta->file_size = handle->cursor;
-            }
-        }
-
-        write_guard.release();
-        if (!experimental_sync_persist_enabled(TachyonConfig::Get()) && bytes_written > 0) {
-            if (!shim_push_ring_event_bounded(ctx,
-                                              ManifestEventType::PUBLISH_INTENT,
-                                              TachyonConfig::NULL_OFFSET,
-                                              meta_offset,
-                                              "publish_intent_retry")) {
-                return cookie_write_error_result(bytes_written, 0);
-            }
-        }
-        if (shim_sync_persist_written_bytes(handle, ctx, meta_offset, bytes_written) != 0) {
-            return cookie_write_error_result(bytes_written, 0);
-        }
-        return static_cast<ssize_t>(bytes_written);
-    }
-
     size_t bytes_written = 0;
     const char* src = buf;
     size_t remaining = size;
@@ -2420,10 +2639,13 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
         unpin_page_for_io(page);
     }
 
-    if (shim_sync_persist_written_bytes(handle, ctx, meta_offset, bytes_written) != 0) {
-        return cookie_write_error_result(bytes_written, 0);
-    }
-
+    trace_shim_io("write_return",
+                  handle,
+                  size,
+                  static_cast<ssize_t>(bytes_written),
+                  -1,
+                  0,
+                  errno);
     return bytes_written;
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
@@ -2432,6 +2654,7 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
 ssize_t shim_fread(void* cookie, char* buf, size_t size) {
     SHIM_EXCEPTION_GUARD_BEGIN
 
+    posix_probe_record(PosixProbeApi::Read);
     auto* handle = static_cast<TachyonHandle*>(cookie);
     auto& ctx = TachyonShimContext::Get();
     if (!ctx.ready) return -1;
@@ -2651,6 +2874,13 @@ ssize_t shim_fread(void* cookie, char* buf, size_t size) {
         unpin_page_for_io(page);
     }
 
+    trace_shim_io("read_return",
+                  handle,
+                  size,
+                  static_cast<ssize_t>(bytes_read),
+                  -1,
+                  0,
+                  errno);
     return bytes_read;
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
@@ -2681,9 +2911,15 @@ int shim_fseek(void* cookie, off64_t *offset, int whence) {
 
     handle->cursor = (size_t)target_pos;
     *offset = target_pos;
+    trace_shim_io("seek_return", handle, 0, 0, whence, target_pos, errno);
     return 0;
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
+}
+
+int shim_cookie_fseek(void* cookie, off64_t *offset, int whence) {
+    posix_probe_record(PosixProbeApi::Lseek);
+    return shim_fseek(cookie, offset, whence);
 }
 
 static int shim_queue_sync_request_locked(TachyonHandle* handle,
@@ -2709,6 +2945,25 @@ static int shim_queue_sync_request_locked(TachyonHandle* handle,
 
     *out_req_seq = req_seq;
     return 0;
+}
+
+static int shim_queue_sync_request_accept_only(TachyonHandle* handle,
+                                               TachyonShimContext& ctx,
+                                               ManifestEventType event_type,
+                                               uint32_t meta_offset,
+                                               uint32_t* out_req_seq) {
+    if (!out_req_seq) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    PerFileRWLockTable lock_table(ctx.shm->get_base());
+    PerFileWriteGuard write_guard;
+    if (!acquire_per_file_write_guard(&lock_table, handle, meta_offset, &write_guard)) {
+        return -1;
+    }
+
+    return shim_queue_sync_request_locked(handle, ctx, event_type, meta_offset, out_req_seq);
 }
 
 static bool shim_has_fsync_inflight(TachyonHandle* handle) {
@@ -2901,6 +3156,7 @@ int shim_fsync_handle(TachyonHandle* handle) {
 int shim_fclose(void* cookie) {
     SHIM_EXCEPTION_GUARD_BEGIN
 
+    posix_probe_record(PosixProbeApi::Close);
     auto* handle = static_cast<TachyonHandle*>(cookie);
     // 1. 获取上下文以访问 RingBuffer 和 SHM 管理器
     auto& ctx = TachyonShimContext::Get();
@@ -2923,7 +3179,7 @@ int shim_fclose(void* cookie) {
                     uint32_t req_seq = 0;
                     bool fsync_queued = false;
                     trace_shim_close("before_queue_file_close", handle, meta_offset, req_seq);
-                    if (shim_queue_sync_request_serialized(
+                    if (shim_queue_sync_request_accept_only(
                             handle,
                             ctx,
                             ManifestEventType::PUBLISH_RESULT,
@@ -2936,7 +3192,8 @@ int shim_fclose(void* cookie) {
                         trace_shim_close("after_queue_file_close", handle, meta_offset, req_seq);
                     }
 
-                    if (fsync_queued) {
+                    if (fsync_queued &&
+                        shim_sync_event_should_wait_for_worker_ack(ManifestEventType::PUBLISH_RESULT)) {
                         trace_shim_close("before_wait_file_close_ack", handle, meta_offset, req_seq);
                         sync_rc = shim_wait_fsync_ack(handle, ctx, req_seq);
                         trace_shim_close("after_wait_file_close_ack", handle, meta_offset, req_seq);
@@ -2957,9 +3214,58 @@ int shim_fclose(void* cookie) {
 static cookie_io_functions_t shim_funcs = {
     .read  = shim_fread,
     .write = shim_fwrite,
-    .seek  = shim_fseek,
+    .seek  = shim_cookie_fseek,
     .close = shim_fclose
 };
+
+FILE* open_tachyon_cookie_file(const char* path, const char* mode) {
+    if (!mode) {
+        errno = EINVAL;
+        return nullptr;
+    }
+
+    const bool create_or_write_mode = (std::strchr(mode, 'w') != nullptr) ||
+                                      (std::strchr(mode, 'a') != nullptr) ||
+                                      (std::strchr(mode, '+') != nullptr) ||
+                                      (std::strchr(mode, 'x') != nullptr);
+    TachyonHandle* handle = open_tachyon_handle(
+        path,
+        create_or_write_mode,
+        (std::strchr(mode, 'a') != nullptr),
+        (std::strchr(mode, 'w') != nullptr)
+    );
+    if (!handle) {
+        return nullptr;
+    }
+
+    FILE* fp = fopencookie(handle, mode, shim_funcs);
+    if (!fp) {
+        delete handle;
+        return nullptr;
+    }
+    return fp;
+}
+
+int open_tachyon_virtual_fd(const char* pathname, int flags) {
+    const int access_mode = flags & O_ACCMODE;
+    const bool write_access = (access_mode == O_WRONLY) || (access_mode == O_RDWR);
+    const bool create_or_write_mode = write_access ||
+                                      ((flags & O_CREAT) != 0) ||
+                                      ((flags & O_TRUNC) != 0) ||
+                                      ((flags & O_APPEND) != 0);
+
+    TachyonHandle* handle = open_tachyon_handle(
+        pathname,
+        create_or_write_mode,
+        ((flags & O_APPEND) != 0),
+        ((flags & O_TRUNC) != 0)
+    );
+    if (!handle) {
+        return -1;
+    }
+
+    return VirtualFDPool::Get().allocate(handle);
+}
 
 // ==========================================
 // 5. 拦截入口 fopen
@@ -2974,30 +3280,8 @@ FILE* fopen(const char* path, const char* mode) {
     // 异常防火墙 (fopen 不能直接用 SHIM_EXCEPTION_GUARD_END_RETURN 因为返回值类型不同)
     try {
         if (is_tachyon_intercept_path(path)) {
-            if (!mode) {
-                errno = EINVAL;
-                return nullptr;
-            }
-
-            const bool create_or_write_mode = (std::strchr(mode, 'w') != nullptr) ||
-                                              (std::strchr(mode, 'a') != nullptr) ||
-                                              (std::strchr(mode, '+') != nullptr) ||
-                                              (std::strchr(mode, 'x') != nullptr);
-            TachyonHandle* handle = open_tachyon_handle(
-                path,
-                create_or_write_mode,
-                (std::strchr(mode, 'a') != nullptr),
-                (std::strchr(mode, 'w') != nullptr)
-            );
-            if (!handle) return nullptr;
-
-            // 返回伪造的 FILE*
-            FILE* fp = fopencookie(handle, mode, shim_funcs);
-            if (!fp) {
-                delete handle;
-                return nullptr;
-            }
-            return fp;
+            posix_probe_record(PosixProbeApi::Fopen);
+            return open_tachyon_cookie_file(path, mode);
         }
     } catch (...) {
         errno = EIO;
@@ -3009,7 +3293,17 @@ FILE* fopen(const char* path, const char* mode) {
 
 FILE* fopen64(const char* pathname, const char* mode) {
     SHIM_EXCEPTION_GUARD_BEGIN
-    return fopen(pathname, mode);
+    using fopen64_t = FILE* (*)(const char*, const char*);
+    static fopen64_t real_fopen64 = reinterpret_cast<fopen64_t>(dlsym(RTLD_NEXT, "fopen64"));
+    if (!is_tachyon_intercept_path(pathname)) {
+        if (!real_fopen64) {
+            errno = EIO;
+            return nullptr;
+        }
+        return real_fopen64(pathname, mode);
+    }
+    posix_probe_record(PosixProbeApi::Fopen64);
+    return open_tachyon_cookie_file(pathname, mode);
     SHIM_EXCEPTION_GUARD_END_RETURN(nullptr)
 }
 
@@ -3037,22 +3331,8 @@ int open(const char* pathname, int flags, ...) {
                              : real_open(pathname, flags);
     }
 
-    const int access_mode = flags & O_ACCMODE;
-    const bool write_access = (access_mode == O_WRONLY) || (access_mode == O_RDWR);
-    const bool create_or_write_mode = write_access ||
-                                      ((flags & O_CREAT) != 0) ||
-                                      ((flags & O_TRUNC) != 0) ||
-                                      ((flags & O_APPEND) != 0);
-
-    TachyonHandle* handle = open_tachyon_handle(
-        pathname,
-        create_or_write_mode,
-        ((flags & O_APPEND) != 0),
-        ((flags & O_TRUNC) != 0)
-    );
-    if (!handle) return -1;
-
-    return VirtualFDPool::Get().allocate(handle);
+    posix_probe_record(PosixProbeApi::Open);
+    return open_tachyon_virtual_fd(pathname, flags);
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
@@ -3069,8 +3349,19 @@ int open64(const char* pathname, int flags, ...) {
         va_end(args);
     }
 
-    return need_mode_arg ? open(pathname, flags, create_mode)
-                         : open(pathname, flags);
+    using open64_t = int (*)(const char*, int, ...);
+    static open64_t real_open64 = reinterpret_cast<open64_t>(dlsym(RTLD_NEXT, "open64"));
+    if (!is_tachyon_intercept_path(pathname)) {
+        if (!real_open64) {
+            errno = EIO;
+            return -1;
+        }
+        return need_mode_arg ? real_open64(pathname, flags, create_mode)
+                             : real_open64(pathname, flags);
+    }
+
+    posix_probe_record(PosixProbeApi::Open64);
+    return open_tachyon_virtual_fd(pathname, flags);
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
@@ -3145,6 +3436,7 @@ off_t lseek(int fd, off_t offset, int whence) {
         return static_cast<off_t>(-1);
     }
 
+    posix_probe_record(PosixProbeApi::Lseek);
     off64_t off64 = static_cast<off64_t>(offset);
     if (shim_fseek(handle, &off64, whence) != 0) {
         return static_cast<off_t>(-1);
@@ -3175,6 +3467,7 @@ off64_t lseek64(int fd, off64_t offset, int whence) {
         return static_cast<off64_t>(-1);
     }
 
+    posix_probe_record(PosixProbeApi::Lseek64);
     off64_t off64 = offset;
     if (shim_fseek(handle, &off64, whence) != 0) {
         return static_cast<off64_t>(-1);
@@ -3229,6 +3522,7 @@ int fsync(int fd) {
         errno = EBADF;
         return -1;
     }
+    posix_probe_record(PosixProbeApi::Fsync);
     return shim_fsync_handle(handle);
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
@@ -3236,7 +3530,25 @@ int fsync(int fd) {
 
 int fdatasync(int fd) {
     SHIM_EXCEPTION_GUARD_BEGIN
-    return fsync(fd);
+
+    using fdatasync_t = int (*)(int);
+    static fdatasync_t real_fdatasync = reinterpret_cast<fdatasync_t>(dlsym(RTLD_NEXT, "fdatasync"));
+    if (!real_fdatasync) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (fd < kVirtualFdStart) {
+        return real_fdatasync(fd);
+    }
+
+    TachyonHandle* handle = VirtualFDPool::Get().get(fd);
+    if (!handle) {
+        errno = EBADF;
+        return -1;
+    }
+    posix_probe_record(PosixProbeApi::Fdatasync);
+    return shim_fsync_handle(handle);
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
@@ -3254,6 +3566,7 @@ int unlink(const char* pathname) {
         return real_unlink(pathname);
     }
 
+    posix_probe_record(PosixProbeApi::Unlink);
     return unlink_tachyon_path(pathname) ? 0 : -1;
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
@@ -3273,6 +3586,7 @@ int unlinkat(int dirfd, const char* pathname, int flags) {
         return real_unlinkat(dirfd, pathname, flags);
     }
 
+    posix_probe_record(PosixProbeApi::Unlinkat);
     return unlink_tachyon_path(pathname) ? 0 : -1;
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
@@ -3280,7 +3594,20 @@ int unlinkat(int dirfd, const char* pathname, int flags) {
 
 int remove(const char* pathname) {
     SHIM_EXCEPTION_GUARD_BEGIN
-    return unlink(pathname);
+
+    using remove_t = int (*)(const char*);
+    static remove_t real_remove = reinterpret_cast<remove_t>(dlsym(RTLD_NEXT, "remove"));
+    if (!real_remove) {
+        errno = EIO;
+        return -1;
+    }
+
+    if (!is_tachyon_intercept_path(pathname)) {
+        return real_remove(pathname);
+    }
+
+    posix_probe_record(PosixProbeApi::Remove);
+    return unlink_tachyon_path(pathname) ? 0 : -1;
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
 
@@ -3298,6 +3625,7 @@ int access(const char* pathname, int mode) {
         return real_access(pathname, mode);
     }
 
+    posix_probe_record(PosixProbeApi::Access);
     auto& ctx = TachyonShimContext::Get();
     if (!ctx.ready) {
         errno = ENOENT;
@@ -3332,6 +3660,15 @@ int fill_virtual_stat(FileMeta* meta, struct stat* statbuf) {
     statbuf->st_size = static_cast<off_t>(logical_file_size);
     statbuf->st_blksize = static_cast<blksize_t>(TachyonConfig::Get().page_size);
     statbuf->st_blocks = static_cast<blkcnt_t>((logical_file_size + 511) / 512);
+    if (shim_io_trace_enabled()) {
+        std::fprintf(stderr,
+                     "[Shim][IOTrace] op=stat_return pid=%lld requested=0 result=0 whence=-1 offset=0 "
+                     "cursor=0 file_size=%llu errno=%d path=%s\n",
+                     static_cast<long long>(::getpid()),
+                     static_cast<unsigned long long>(logical_file_size),
+                     errno,
+                     meta->filename);
+    }
     return 0;
 }
 
@@ -3355,6 +3692,7 @@ int fstat(int fd, struct stat* statbuf) {
         return -1;
     }
 
+    posix_probe_record(PosixProbeApi::Fstat);
     return fill_virtual_stat(meta, statbuf);
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
@@ -3381,6 +3719,7 @@ int fstat64(int fd, struct stat64* statbuf) {
         return -1;
     }
 
+    posix_probe_record(PosixProbeApi::Fstat64);
     struct stat local_stat {};
     if (fill_virtual_stat(meta, &local_stat) != 0) {
         return -1;
@@ -3411,6 +3750,7 @@ int stat(const char* pathname, struct stat* statbuf) {
         return real_stat(pathname, statbuf);
     }
 
+    posix_probe_record(PosixProbeApi::Stat);
     auto& ctx = TachyonShimContext::Get();
     if (!ctx.ready) {
         errno = ENOENT;

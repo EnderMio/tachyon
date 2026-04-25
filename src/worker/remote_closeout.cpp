@@ -200,7 +200,7 @@ void handle_remote_closeout_task(Aws::S3::S3Client& s3_client,
         if (reserved_generation == 0) {
             return;
         }
-        (void)complete_remote_closeout_generation(meta, claimed_generation, false);
+        (void)complete_remote_closeout_generation(meta_offset, meta, claimed_generation, false);
         return;
     }
 
@@ -328,7 +328,7 @@ void handle_remote_closeout_task(Aws::S3::S3Client& s3_client,
     }
 
     const bool completed = success
-        ? complete_remote_closeout_generation(meta, claimed_generation, true)
+        ? complete_remote_closeout_generation(meta_offset, meta, claimed_generation, true)
         : complete_failed_remote_closeout_and_requeue_latest(
               remote_closeout_pool,
               meta_offset,

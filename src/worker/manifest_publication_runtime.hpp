@@ -72,8 +72,15 @@ bool claim_remote_closeout_generation(uint32_t meta_offset,
                                       FileMeta* meta,
                                       RemoteCloseoutClaim* out_claim,
                                       std::string* error);
+bool cancel_remote_closeout_generation_claim(uint32_t meta_offset,
+                                             FileMeta* meta,
+                                             uint64_t claimed_generation);
 bool cancel_remote_closeout_generation_claim(FileMeta* meta,
                                              uint64_t claimed_generation);
+bool complete_remote_closeout_generation(uint32_t meta_offset,
+                                         FileMeta* meta,
+                                         uint64_t claimed_generation,
+                                         bool success);
 bool complete_remote_closeout_generation(FileMeta* meta,
                                          uint64_t claimed_generation,
                                          bool success);

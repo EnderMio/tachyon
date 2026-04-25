@@ -4,6 +4,7 @@
 #include <limits>
 #include <ostream>
 
+#include "core/config.hpp"
 #include "core/file_crc32.hpp"
 #include "core/layout.hpp"
 
@@ -26,6 +27,24 @@ void publish_visible_generation_sync_ack(FileMeta* meta, uint64_t visible_genera
     }
     meta->sync_requested_generation.store(visible_generation, std::memory_order_release);
     meta->sync_acked_generation.store(visible_generation, std::memory_order_release);
+}
+
+void release_remote_closeout_generation_retention(uint32_t meta_offset, uint64_t generation) {
+    if (meta_offset == TachyonConfig::NULL_OFFSET || generation == 0) {
+        return;
+    }
+
+    auto* publication_registry = g_manifest_publication_registry.load(std::memory_order_acquire);
+    if (!publication_registry) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> guard(publication_registry->mutex);
+    const auto state_it = publication_registry->states_by_meta_offset.find(meta_offset);
+    if (state_it == publication_registry->states_by_meta_offset.end() || !state_it->second) {
+        return;
+    }
+    state_it->second->release_remote_closeout_generation(generation);
 }
 
 }  // namespace
@@ -328,6 +347,9 @@ bool claim_remote_closeout_generation(uint32_t meta_offset,
     if (!publication_state->copy_visible_generation(claim.generation, &claim.visible_head, error)) {
         return false;
     }
+    if (!publication_state->retain_remote_closeout_generation(claim.generation, error)) {
+        return false;
+    }
 
     meta->remote_closeout_reserved_generation.store(claim.generation, std::memory_order_release);
     if (out_claim) {
@@ -339,7 +361,8 @@ bool claim_remote_closeout_generation(uint32_t meta_offset,
     return true;
 }
 
-bool cancel_remote_closeout_generation_claim(FileMeta* meta,
+bool cancel_remote_closeout_generation_claim(uint32_t meta_offset,
+                                             FileMeta* meta,
                                              uint64_t claimed_generation) {
     if (!meta || claimed_generation == 0) {
         return false;
@@ -355,10 +378,20 @@ bool cancel_remote_closeout_generation_claim(FileMeta* meta,
     }
 
     meta->remote_closeout_reserved_generation.store(0, std::memory_order_release);
+    release_remote_closeout_generation_retention(meta_offset, claimed_generation);
     return true;
 }
 
-bool complete_remote_closeout_generation(FileMeta* meta,
+bool cancel_remote_closeout_generation_claim(FileMeta* meta,
+                                             uint64_t claimed_generation) {
+    return cancel_remote_closeout_generation_claim(
+        TachyonConfig::NULL_OFFSET,
+        meta,
+        claimed_generation);
+}
+
+bool complete_remote_closeout_generation(uint32_t meta_offset,
+                                         FileMeta* meta,
                                          uint64_t claimed_generation,
                                          bool success) {
     if (!meta || claimed_generation == 0) {
@@ -381,5 +414,16 @@ bool complete_remote_closeout_generation(FileMeta* meta,
         meta->remote_committed_generation.store(claimed_generation, std::memory_order_release);
     }
     meta->remote_closeout_reserved_generation.store(0, std::memory_order_release);
+    release_remote_closeout_generation_retention(meta_offset, claimed_generation);
     return true;
+}
+
+bool complete_remote_closeout_generation(FileMeta* meta,
+                                         uint64_t claimed_generation,
+                                         bool success) {
+    return complete_remote_closeout_generation(
+        TachyonConfig::NULL_OFFSET,
+        meta,
+        claimed_generation,
+        success);
 }

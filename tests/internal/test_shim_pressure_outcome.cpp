@@ -39,6 +39,9 @@ extern "C" bool tachyon_test_resolve_shim_backpressure_mode(uint32_t total_pages
                                                              uint32_t* out_high_pages,
                                                              uint32_t* out_low_pages);
 
+extern "C" bool tachyon_test_missing_page_maps_to_implicit_zeros(FileMeta* meta,
+                                                                  uint64_t page_file_offset);
+
 namespace {
 
 bool case_fetching_state_stays_pending_without_terminal_signal() {
@@ -234,6 +237,34 @@ bool case_mode_off_keeps_critical_liveness_floor_enabled() {
     return resolved && enabled == 1 && high_pages == 66 && low_pages == 66;
 }
 
+bool case_backpressure_wakeup_timeout_preserves_errno() {
+    SuperBlock sb{};
+    sb.backpressure_wakeup_seq.store(0, std::memory_order_release);
+
+    errno = EBUSY;
+    const bool woke = wait_for_backpressure_wakeup(&sb, 0, std::chrono::milliseconds(1));
+    return !woke && errno == EBUSY;
+}
+
+bool case_reclaimed_durable_page_triggers_read_miss_instead_of_zero_fill() {
+    FileMeta brand_new_sparse_meta{};
+    brand_new_sparse_meta.file_size = 8192;
+    brand_new_sparse_meta.sync_acked_generation.store(0, std::memory_order_release);
+    brand_new_sparse_meta.local_visible_generation.store(0, std::memory_order_release);
+    brand_new_sparse_meta.file_crc32_file_size.store(0, std::memory_order_release);
+    if (!tachyon_test_missing_page_maps_to_implicit_zeros(&brand_new_sparse_meta, 0)) {
+        return false;
+    }
+
+    FileMeta meta{};
+    meta.file_size = 8192;
+    meta.sync_acked_generation.store(1, std::memory_order_release);
+    meta.local_visible_generation.store(1, std::memory_order_release);
+    meta.file_crc32_file_size.store(0, std::memory_order_release);
+
+    return !tachyon_test_missing_page_maps_to_implicit_zeros(&meta, 0);
+}
+
 }
 
 int main() {
@@ -264,6 +295,16 @@ int main() {
 
     if (!case_mode_off_keeps_critical_liveness_floor_enabled()) {
         std::cerr << "[FAIL] shim mode=off contract missing: critical liveness floor must remain enabled instead of mapping to DISABLED." << std::endl;
+        return 1;
+    }
+
+    if (!case_backpressure_wakeup_timeout_preserves_errno()) {
+        std::cerr << "[FAIL] shim backpressure wait leaked futex timeout errno into a successful foreground I/O path." << std::endl;
+        return 1;
+    }
+
+    if (!case_reclaimed_durable_page_triggers_read_miss_instead_of_zero_fill()) {
+        std::cerr << "[FAIL] shim treated a reclaimed local-durable page as implicit zeros instead of a read miss." << std::endl;
         return 1;
     }
 

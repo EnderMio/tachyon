@@ -125,6 +125,9 @@ public:
                                 ManifestReaderPinAccounting* out_accounting);
     void unpin_visible_generation(uint64_t pin_token,
                                   ManifestReaderPinAccounting* out_accounting);
+    bool retain_remote_closeout_generation(uint64_t generation,
+                                           std::string* error = nullptr);
+    void release_remote_closeout_generation(uint64_t generation);
     ManifestReaderPinAccounting reader_pin_accounting() const;
 
     bool publish(uint32_t meta_offset,
@@ -154,6 +157,7 @@ private:
     uint64_t next_reader_pin_token_{1};
     std::unordered_map<uint64_t, uint64_t> reader_pin_token_to_generation_;
     std::unordered_map<uint64_t, uint32_t> reader_pins_by_generation_;
+    std::unordered_map<uint64_t, uint32_t> remote_closeout_retains_by_generation_;
     std::unordered_map<uint64_t, ManifestPinnedGenerationStats> generation_stats_;
 };
 

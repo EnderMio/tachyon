@@ -235,6 +235,17 @@ target_link_libraries(test_shim_pressure_outcome PRIVATE
 target_include_directories(test_shim_pressure_outcome PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_shim_pressure_outcome COMMAND test_shim_pressure_outcome)
 
+add_executable(test_shim_posix_probe
+    internal/test_shim_posix_probe.cpp
+)
+target_link_libraries(test_shim_posix_probe PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+    tachyon_shim
+)
+target_include_directories(test_shim_posix_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_shim_posix_probe COMMAND test_shim_posix_probe)
+
 add_executable(test_immutable_extent_staging
     internal/test_immutable_extent_staging.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
