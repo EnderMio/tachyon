@@ -253,13 +253,21 @@ bool case_overwrite_shadowing_prefers_latest_generation_extent() {
         return false;
     }
 
+    const ManifestVisibleHead visible_head = publication.visible_head();
     cleanup_file(journal_path);
     return materialized == "aXYd" &&
-           !read_segments.empty() &&
+           visible_head.has_visible_generation &&
+           visible_head.visible_extents.size() == 2 &&
+           visible_head.retired_extent_ids.empty() &&
+           read_segments.size() == 3 &&
            read_segments[0].source == ManifestReadSource::EXTENT &&
            read_segments[0].extent.extent_id == old_extent &&
            read_segments[1].source == ManifestReadSource::EXTENT &&
-           read_segments[1].extent.extent_id == new_extent;
+           read_segments[1].extent.extent_id == new_extent &&
+           read_segments[1].logical_offset == 1 &&
+           read_segments[1].logical_length == 2 &&
+           read_segments[2].source == ManifestReadSource::EXTENT &&
+           read_segments[2].extent.extent_id == old_extent;
 }
 
 bool case_append_visibility_reads_existing_then_appended_extent() {

@@ -154,6 +154,7 @@ void format_shared_memory(void* base_ptr) {
         pages[i].local_durable_epoch.store(0, std::memory_order_relaxed);
         pages[i].local_durable_dirty_start.store(0, std::memory_order_relaxed);
         pages[i].local_durable_dirty_end.store(0, std::memory_order_relaxed);
+        tachyon_clear_local_durable_dirty_chunks(&pages[i], std::memory_order_relaxed);
         pages[i].committed_epoch.store(0, std::memory_order_relaxed);
 
         // 初始化状态为 FREE
@@ -233,6 +234,7 @@ uint32_t PageAllocator::allocate_under_lock() {
     page->local_durable_epoch.store(0, std::memory_order_relaxed);
     page->local_durable_dirty_start.store(0, std::memory_order_relaxed);
     page->local_durable_dirty_end.store(0, std::memory_order_relaxed);
+    tachyon_clear_local_durable_dirty_chunks(page, std::memory_order_relaxed);
     page->committed_epoch.store(0, std::memory_order_relaxed);
     page->pin_count.store(0, std::memory_order_relaxed);
     page->file_offset = 0;
@@ -295,6 +297,7 @@ void PageAllocator::deallocate_under_lock(uint32_t page_offset) {
     page->local_durable_epoch.store(0, std::memory_order_relaxed);
     page->local_durable_dirty_start.store(0, std::memory_order_relaxed);
     page->local_durable_dirty_end.store(0, std::memory_order_relaxed);
+    tachyon_clear_local_durable_dirty_chunks(page, std::memory_order_relaxed);
     page->committed_epoch.store(0, std::memory_order_relaxed);
     page->pin_count.store(0, std::memory_order_relaxed);
     page->file_offset = 0;

@@ -770,6 +770,17 @@ def shm_segment_path(shm_name: str) -> pathlib.Path:
     return pathlib.Path("/dev/shm") / normalize_shm_name(shm_name)
 
 
+def manifest_journal_path_for_shm_name(shm_name: str) -> pathlib.Path:
+    return pathlib.Path("/var/tmp") / f"tachyon_manifest_journal_{sanitize_scope_token(shm_name)}.bin"
+
+
+def cleanup_manifest_journal(repo_root: pathlib.Path, journal_path: Optional[str]) -> None:
+    if not journal_path:
+        return
+    path = pathlib.Path(journal_path)
+    run_cmd(["rm", "-f", str(path), f"{path}.payload"], cwd=repo_root)
+
+
 def cleanup_shm_segment(repo_root: pathlib.Path, shm_name: str) -> None:
     run_cmd(["rm", "-f", str(shm_segment_path(shm_name))], cwd=repo_root)
 
@@ -868,6 +879,8 @@ def cleanup_environment(
         resolved_shm_name = normalize_shm_name(os.environ.get("TACHYON_SHM_NAME", DEFAULT_TACHYON_SHM_NAME))
     stop_workers_by_shm_name(worker_name=worker_name, shm_name=resolved_shm_name)
     cleanup_shm_segment(repo_root, resolved_shm_name)
+    if env is not None:
+        cleanup_manifest_journal(repo_root, env.get("TACHYON_MANIFEST_JOURNAL_PATH"))
 
 
 def run_cmd(
@@ -2012,6 +2025,10 @@ def backend_env(
         if env is None:
             env = dict(os.environ if base_env is None else base_env)
         env["TACHYON_SHM_NAME"] = resolved_shm_name
+        env["TACHYON_MANIFEST_JOURNAL_PATH"] = env.get(
+            "TACHYON_MANIFEST_JOURNAL_PATH",
+            str(manifest_journal_path_for_shm_name(resolved_shm_name)),
+        )
     return env
 
 

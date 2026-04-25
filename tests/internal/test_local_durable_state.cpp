@@ -28,6 +28,10 @@
 
 namespace {
 
+extern "C" void tachyon_test_merge_page_local_durable_dirty_range(Page* page,
+                                                                  uint32_t start,
+                                                                  uint32_t end);
+
 std::filesystem::path make_unique_catalog_journal_path(const char* case_name) {
     const auto base = std::filesystem::temp_directory_path();
     const auto pid = static_cast<unsigned long long>(::getpid());
@@ -53,10 +57,14 @@ struct ShmFixture {
     SuperBlock* sb = nullptr;
     PageAllocator* allocator = nullptr;
 
-    explicit ShmFixture(const char* case_name) {
+    explicit ShmFixture(const char* case_name,
+                        size_t page_size = 4096,
+                        size_t pool_size = 262144) {
         setenv("TACHYON_MAX_FILES", "4", 1);
-        setenv("TACHYON_PAGE_SIZE", "4096", 1);
-        setenv("TACHYON_POOL_SIZE", "262144", 1);
+        const std::string page_size_value = std::to_string(page_size);
+        const std::string pool_size_value = std::to_string(pool_size);
+        setenv("TACHYON_PAGE_SIZE", page_size_value.c_str(), 1);
+        setenv("TACHYON_POOL_SIZE", pool_size_value.c_str(), 1);
         setenv("TACHYON_PERSISTENCE_MODE", "shm_only", 1);
         TachyonConfig::Reload();
 
@@ -404,6 +412,91 @@ bool case_file_local_durable_stage_persists_only_dirty_tail_after_append() {
         segments[0].logical_length == 4 &&
         segments[1].logical_offset == 4 &&
         segments[1].logical_length == 4 &&
+        !file_has_non_local_durable_pages(*fixture.shm, fixture.sb, meta) &&
+        page->local_durable_epoch.load(std::memory_order_acquire) == 2 &&
+        page->local_durable_dirty_start.load(std::memory_order_acquire) == 0 &&
+        page->local_durable_dirty_end.load(std::memory_order_acquire) == 0;
+
+    g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
+    g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+    cleanup_catalog_files(journal_path);
+    return ok;
+}
+
+bool case_file_local_durable_stage_uses_chunk_bitmap_for_sparse_dirty_writes() {
+    constexpr size_t kPageSize = 256 * 1024;
+    constexpr uint32_t kExpectedDirtyChunkBytes = 16 * 1024;
+    ShmFixture fixture("file_stage_sparse_dirty_chunks", kPageSize, 2 * 1024 * 1024);
+    FileMeta* meta = nullptr;
+    Page* page = allocate_ready_page(fixture, &meta, nullptr);
+    char* data = static_cast<char*>(fixture.shm->get_ptr(page->data_offset));
+    std::memset(data, 'A', kPageSize);
+    page->data_len = static_cast<uint32_t>(kPageSize);
+    page->write_epoch.store(1, std::memory_order_release);
+    page->local_durable_epoch.store(0, std::memory_order_release);
+    meta->file_size = kPageSize;
+
+    const auto journal_path = make_unique_catalog_journal_path("file_stage_sparse_dirty_chunks");
+    cleanup_catalog_files(journal_path);
+    tachyon::worker::ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationRegistry publication_registry;
+    publication_registry.journal_path = journal_path;
+    publication_registry.catalog = &catalog;
+
+    g_immutable_extent_catalog.store(&catalog, std::memory_order_release);
+    g_manifest_publication_registry.store(&publication_registry, std::memory_order_release);
+
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(*fixture.shm, fixture.sb, meta, &meta_offset)) {
+        g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
+        g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+        cleanup_catalog_files(journal_path);
+        return false;
+    }
+
+    tachyon::worker::LocalDurableStageResult first_result{};
+    std::string error;
+    const bool first_staged = tachyon::worker::stage_file_pages_locally_durable(
+        *fixture.shm,
+        fixture.sb,
+        meta,
+        meta_offset,
+        &first_result,
+        &error);
+    const auto metrics_after_first_stage = catalog.metrics();
+
+    constexpr uint32_t kSecondChunkOffset = 3 * 64 * 1024;
+    std::memset(data, 'B', 64);
+    std::memset(data + kSecondChunkOffset, 'C', 64);
+    page->write_epoch.store(2, std::memory_order_release);
+    tachyon_test_merge_page_local_durable_dirty_range(page, 0, 64);
+    tachyon_test_merge_page_local_durable_dirty_range(
+        page,
+        kSecondChunkOffset,
+        kSecondChunkOffset + 64);
+
+    tachyon::worker::LocalDurableStageResult second_result{};
+    const bool second_staged = tachyon::worker::stage_file_pages_locally_durable(
+        *fixture.shm,
+        fixture.sb,
+        meta,
+        meta_offset,
+        &second_result,
+        &error);
+    const auto metrics_after_second_stage = catalog.metrics();
+
+    const bool ok =
+        first_staged &&
+        second_staged &&
+        error.empty() &&
+        first_result.staged_bytes == kPageSize &&
+        second_result.staged_extent_count == 2 &&
+        TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES == kExpectedDirtyChunkBytes &&
+        second_result.staged_bytes == 2 * kExpectedDirtyChunkBytes &&
+        metrics_after_first_stage.payload_store_fsync_count == 1 &&
+        metrics_after_first_stage.staged_record_journal_fsync_count == 0 &&
+        metrics_after_second_stage.payload_store_fsync_count == 2 &&
+        metrics_after_second_stage.staged_record_journal_fsync_count == 0 &&
         !file_has_non_local_durable_pages(*fixture.shm, fixture.sb, meta) &&
         page->local_durable_epoch.load(std::memory_order_acquire) == 2 &&
         page->local_durable_dirty_start.load(std::memory_order_acquire) == 0 &&
@@ -1013,6 +1106,11 @@ int main() {
     }
     if (!case_file_local_durable_stage_persists_only_dirty_tail_after_append()) {
         std::cerr << "[FAIL] file local durable stage must persist only the dirty tail after append."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_file_local_durable_stage_uses_chunk_bitmap_for_sparse_dirty_writes()) {
+        std::cerr << "[FAIL] file local durable stage must persist sparse dirty chunks without staging the full min/max range."
                   << std::endl;
         return 1;
     }

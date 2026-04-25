@@ -19,7 +19,7 @@ inline constexpr uint32_t kEmergencyLocalDurableStageMaxFilesPerPass = 2;
 inline constexpr int kEmergencyFinalizeMinIntervalMs = 1000;
 inline constexpr uint32_t kEmergencyNoProgressAbortStreak = 20;
 inline constexpr uint32_t kEmergencyFinalizeStormAbortStreak = 6;
-inline constexpr int kDefaultLocalDurablePublishIntentCoalesceMs = 5;
+inline constexpr int kDefaultLocalDurablePublishIntentCoalesceMs = 0;
 inline constexpr uint64_t kS3MultipartMinPartSize = 5ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kS3MultipartPreferredPartSize = 8ULL * 1024ULL * 1024ULL;
 

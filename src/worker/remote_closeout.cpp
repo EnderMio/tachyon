@@ -204,6 +204,46 @@ void handle_remote_closeout_task(Aws::S3::S3Client& s3_client,
         return;
     }
 
+    const RemoteCloseoutCoalesceResult coalesce_result =
+        coalesce_stale_remote_closeout_claim(
+            remote_closeout_pool,
+            meta_offset,
+            meta,
+            claimed_generation,
+            "REMOTE_CLOSEOUT_COALESCE");
+    if (coalesce_result == RemoteCloseoutCoalesceResult::COALESCED) {
+        std::cout << "[Upload][REMOTE_CLOSEOUT] Coalesced stale generation before upload"
+                  << " file=" << meta->filename
+                  << " generation=" << claimed_generation
+                  << " local_visible_generation="
+                  << meta->local_visible_generation.load(std::memory_order_acquire)
+                  << std::endl;
+        emit_remote_closeout_drain_sample(
+            std::cout,
+            shm,
+            sb,
+            meta,
+            meta_offset,
+            remote_closeout_pool);
+        return;
+    }
+    if (coalesce_result == RemoteCloseoutCoalesceResult::FAILED) {
+        std::cerr << "[Upload][REMOTE_CLOSEOUT] Failed to coalesce stale generation"
+                  << " file=" << meta->filename
+                  << " generation=" << claimed_generation
+                  << " local_visible_generation="
+                  << meta->local_visible_generation.load(std::memory_order_acquire)
+                  << std::endl;
+        emit_remote_closeout_drain_sample(
+            std::cerr,
+            shm,
+            sb,
+            meta,
+            meta_offset,
+            remote_closeout_pool);
+        return;
+    }
+
     RemoteCloseoutClaim claim{};
     claim.meta_offset = meta_offset;
     claim.generation = claimed_generation;

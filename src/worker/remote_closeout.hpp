@@ -17,6 +17,12 @@ class SharedMemoryManager;
 struct MPURuntimeContext;
 struct SuperBlock;
 
+enum class RemoteCloseoutCoalesceResult : uint8_t {
+    NOT_STALE = 0,
+    COALESCED = 1,
+    FAILED = 2,
+};
+
 inline bool enqueue_claimed_remote_closeout(BackgroundTaskPool& remote_closeout_pool,
                                             uint32_t meta_offset,
                                             uint64_t generation,
@@ -78,6 +84,50 @@ inline bool enqueue_remote_closeout_best_effort(BackgroundTaskPool& remote_close
         (void)cancel_remote_closeout_generation_claim(meta_offset, meta, claim.generation);
     }
     return enqueued;
+}
+
+inline RemoteCloseoutCoalesceResult coalesce_stale_remote_closeout_claim(
+    BackgroundTaskPool& remote_closeout_pool,
+    uint32_t meta_offset,
+    FileMeta* meta,
+    uint64_t claimed_generation,
+    const char* reason_tag) {
+    if (!meta || meta_offset == TachyonConfig::NULL_OFFSET || claimed_generation == 0) {
+        return RemoteCloseoutCoalesceResult::NOT_STALE;
+    }
+
+    const uint64_t reserved_generation =
+        meta->remote_closeout_reserved_generation.load(std::memory_order_acquire);
+    const uint64_t local_visible_generation =
+        meta->local_visible_generation.load(std::memory_order_acquire);
+    if (reserved_generation != claimed_generation ||
+        local_visible_generation <= claimed_generation) {
+        return RemoteCloseoutCoalesceResult::NOT_STALE;
+    }
+
+    if (!cancel_remote_closeout_generation_claim(meta_offset, meta, claimed_generation)) {
+        return RemoteCloseoutCoalesceResult::FAILED;
+    }
+
+    const uint64_t latest_visible_generation =
+        meta->local_visible_generation.load(std::memory_order_acquire);
+    if (latest_visible_generation == 0 ||
+        has_remote_object_store_completion_reached_generation(meta, latest_visible_generation)) {
+        return RemoteCloseoutCoalesceResult::COALESCED;
+    }
+
+    if (!enqueue_remote_closeout_best_effort(
+            remote_closeout_pool,
+            meta_offset,
+            meta,
+            reason_tag)) {
+        if (meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) != 0) {
+            return RemoteCloseoutCoalesceResult::COALESCED;
+        }
+        return RemoteCloseoutCoalesceResult::FAILED;
+    }
+
+    return RemoteCloseoutCoalesceResult::COALESCED;
 }
 
 inline bool complete_failed_remote_closeout_and_requeue_latest(

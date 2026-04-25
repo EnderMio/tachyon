@@ -446,13 +446,11 @@ int tachyon_worker_main() {
 
                 tachyon::worker::LocalDurableStageResult stage_result{};
                 std::string stage_error;
-                if (!tachyon::worker::stage_file_pages_locally_durable_and_enqueue_remote_closeout(
+                if (!tachyon::worker::stage_file_pages_locally_durable(
                         shm,
                         sb,
-                        &remote_closeout_pool,
                         meta,
                         task.meta_offset,
-                        "BACKGROUND",
                         &stage_result,
                         &stage_error)) {
                     std::cerr << "[Upload][LOCAL_DURABLE_STAGE] Failed for "
@@ -638,7 +636,11 @@ int tachyon_worker_main() {
                     handle_fsync_event(closeout_ctx, evt.payload_offset, evt.meta_offset);
                 }
                 else if (type == ManifestEventType::PUBLISH_RESULT) {
-                    handle_file_close_event(closeout_ctx, evt.payload_offset, evt.meta_offset);
+                    if (evt.meta_offset == 0) {
+                        (void)handle_remote_commit_request_event(closeout_ctx, evt.payload_offset);
+                    } else {
+                        handle_file_close_event(closeout_ctx, evt.payload_offset, evt.meta_offset);
+                    }
                 }
                 else if (type == ManifestEventType::READER_PIN_ACCOUNTING) {
                     WorkerTask read_miss_task;

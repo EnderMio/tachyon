@@ -1,0 +1,201 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="1260" viewBox="0 0 1180 1260">
+<rect width="100%" height="100%" fill="#fffdf8"/>
+<text x="590.0" y="38" text-anchor="middle" font-size="24" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">运行总览</text>
+<text x="590.0" y="66" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">统一零点：写阶段开始；应用为事件流，页池与后台为离散采样。</text>
+<rect x="92.0" y="94.0" width="1048.0" height="34.0" rx="10" fill="#f5efe6" stroke="#d8d1c7"/>
+<text x="80.0" y="115.0" text-anchor="end" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">阶段</text>
+<rect x="92.0" y="98.0" width="333.0" height="26.0" rx="8" fill="#dbeafe" stroke="#ffffff"/>
+<text x="258.5" y="115.0" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">写阶段</text>
+<rect x="425.0" y="98.0" width="514.7" height="26.0" rx="8" fill="#fef3c7" stroke="#ffffff"/>
+<text x="682.3" y="115.0" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">同步等待</text>
+<rect x="939.7" y="98.0" width="166.2" height="26.0" rx="8" fill="#ede9fe" stroke="#ffffff"/>
+<text x="1022.8" y="115.0" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">读阶段</text>
+<line x1="92.0" y1="136.0" x2="92.0" y2="1192.0" stroke="#efe7dc" stroke-width="1"/>
+<line x1="301.6" y1="136.0" x2="301.6" y2="1192.0" stroke="#efe7dc" stroke-width="1"/>
+<line x1="511.2" y1="136.0" x2="511.2" y2="1192.0" stroke="#efe7dc" stroke-width="1"/>
+<line x1="720.8" y1="136.0" x2="720.8" y2="1192.0" stroke="#efe7dc" stroke-width="1"/>
+<line x1="930.4" y1="136.0" x2="930.4" y2="1192.0" stroke="#efe7dc" stroke-width="1"/>
+<line x1="1140.0" y1="136.0" x2="1140.0" y2="1192.0" stroke="#efe7dc" stroke-width="1"/>
+<line x1="92.0" y1="128.0" x2="92.0" y2="1192.0" stroke="#dbeafe" stroke-dasharray="4 4" stroke-width="1.2"/>
+<line x1="425.0" y1="128.0" x2="425.0" y2="1192.0" stroke="#dbeafe" stroke-dasharray="4 4" stroke-width="1.2"/>
+<line x1="425.0" y1="128.0" x2="425.0" y2="1192.0" stroke="#fef3c7" stroke-dasharray="4 4" stroke-width="1.2"/>
+<line x1="939.6" y1="128.0" x2="939.6" y2="1192.0" stroke="#fef3c7" stroke-dasharray="4 4" stroke-width="1.2"/>
+<line x1="939.7" y1="128.0" x2="939.7" y2="1192.0" stroke="#ede9fe" stroke-dasharray="4 4" stroke-width="1.2"/>
+<line x1="1105.9" y1="128.0" x2="1105.9" y2="1192.0" stroke="#ede9fe" stroke-dasharray="4 4" stroke-width="1.2"/>
+<text x="92.0" y="152.0" font-size="16" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">应用推进</text>
+<text x="1140.0" y="152.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">单位：操作数</text>
+<line x1="92.0" y1="166.0" x2="1140.0" y2="166.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="170.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">2294</text>
+<line x1="92.0" y1="194.5" x2="1140.0" y2="194.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="198.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">1720</text>
+<line x1="92.0" y1="223.0" x2="1140.0" y2="223.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="227.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">1147</text>
+<line x1="92.0" y1="251.5" x2="1140.0" y2="251.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="255.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">573</text>
+<line x1="92.0" y1="280.0" x2="1140.0" y2="280.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="284.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.00</text>
+<line x1="100.0" y1="182.0" x2="120.0" y2="182.0" stroke="#0f766e" stroke-width="2"/>
+<text x="126.0" y="186.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">completed_ops</text>
+<path d="M 92.0 280.0 L 186.6 267.3 L 256.1 254.6 L 337.5 241.8 L 425.0 229.1 L 425.0 229.1 L 425.0 229.1 L 939.6 229.1 L 939.6 229.1 L 939.7 229.1 L 1002.3 216.4 L 1043.7 203.7 L 1074.6 190.9 L 1105.7 178.2 L 1105.9 178.2 L 1107.2 178.2" fill="none" stroke="#0f766e" stroke-width="2"/>
+<circle cx="92.0" cy="280.0" r="2.8" fill="#0f766e"/>
+<circle cx="186.6" cy="267.3" r="2.8" fill="#0f766e"/>
+<circle cx="256.1" cy="254.6" r="2.8" fill="#0f766e"/>
+<circle cx="337.5" cy="241.8" r="2.8" fill="#0f766e"/>
+<circle cx="425.0" cy="229.1" r="2.8" fill="#0f766e"/>
+<circle cx="425.0" cy="229.1" r="2.8" fill="#0f766e"/>
+<circle cx="425.0" cy="229.1" r="2.8" fill="#0f766e"/>
+<circle cx="939.6" cy="229.1" r="2.8" fill="#0f766e"/>
+<circle cx="939.6" cy="229.1" r="2.8" fill="#0f766e"/>
+<circle cx="939.7" cy="229.1" r="2.8" fill="#0f766e"/>
+<circle cx="1002.3" cy="216.4" r="2.8" fill="#0f766e"/>
+<circle cx="1043.7" cy="203.7" r="2.8" fill="#0f766e"/>
+<circle cx="1074.6" cy="190.9" r="2.8" fill="#0f766e"/>
+<circle cx="1105.7" cy="178.2" r="2.8" fill="#0f766e"/>
+<circle cx="1105.9" cy="178.2" r="2.8" fill="#0f766e"/>
+<circle cx="1107.2" cy="178.2" r="2.8" fill="#0f766e"/>
+<text x="92.0" y="304.0" font-size="16" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">写尾延迟</text>
+<text x="1140.0" y="304.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">单位：微秒</text>
+<line x1="92.0" y1="318.0" x2="1140.0" y2="318.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="322.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">2165</text>
+<line x1="92.0" y1="346.5" x2="1140.0" y2="346.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="350.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">1623</text>
+<line x1="92.0" y1="375.0" x2="1140.0" y2="375.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="379.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">1082</text>
+<line x1="92.0" y1="403.5" x2="1140.0" y2="403.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="407.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">541</text>
+<line x1="92.0" y1="432.0" x2="1140.0" y2="432.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="436.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.00</text>
+<line x1="100.0" y1="334.0" x2="120.0" y2="334.0" stroke="#b45309" stroke-width="2"/>
+<text x="126.0" y="338.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">write_p99_us</text>
+<path d="M 186.6 333.6 L 256.1 338.4 L 337.5 338.1 L 425.0 330.2" fill="none" stroke="#b45309" stroke-width="2"/>
+<circle cx="186.6" cy="333.6" r="2.8" fill="#b45309"/>
+<circle cx="256.1" cy="338.4" r="2.8" fill="#b45309"/>
+<circle cx="337.5" cy="338.1" r="2.8" fill="#b45309"/>
+<circle cx="425.0" cy="330.2" r="2.8" fill="#b45309"/>
+<text x="92.0" y="456.0" font-size="16" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">读尾延迟</text>
+<text x="1140.0" y="456.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">单位：微秒</text>
+<line x1="92.0" y1="470.0" x2="1140.0" y2="470.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="474.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">35.0</text>
+<line x1="92.0" y1="498.5" x2="1140.0" y2="498.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="502.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">26.2</text>
+<line x1="92.0" y1="527.0" x2="1140.0" y2="527.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="531.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">17.5</text>
+<line x1="92.0" y1="555.5" x2="1140.0" y2="555.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="559.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">8.75</text>
+<line x1="92.0" y1="584.0" x2="1140.0" y2="584.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="588.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.00</text>
+<line x1="100.0" y1="486.0" x2="120.0" y2="486.0" stroke="#7c3aed" stroke-width="2"/>
+<text x="126.0" y="490.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">read_p99_us</text>
+<path d="M 1002.3 533.9 L 1043.7 548.2 L 1074.6 564.8 L 1105.7 482.2" fill="none" stroke="#7c3aed" stroke-width="2"/>
+<circle cx="1002.3" cy="533.9" r="2.8" fill="#7c3aed"/>
+<circle cx="1043.7" cy="548.2" r="2.8" fill="#7c3aed"/>
+<circle cx="1074.6" cy="564.8" r="2.8" fill="#7c3aed"/>
+<circle cx="1105.7" cy="482.2" r="2.8" fill="#7c3aed"/>
+<text x="92.0" y="608.0" font-size="16" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">同步等待</text>
+<text x="1140.0" y="608.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">单位：毫秒</text>
+<text x="202.0" y="608.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">final fsync = 441.9 ms</text>
+<line x1="92.0" y1="622.0" x2="1140.0" y2="622.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="626.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">495</text>
+<line x1="92.0" y1="650.5" x2="1140.0" y2="650.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="654.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">371</text>
+<line x1="92.0" y1="679.0" x2="1140.0" y2="679.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="683.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">247</text>
+<line x1="92.0" y1="707.5" x2="1140.0" y2="707.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="711.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">124</text>
+<line x1="92.0" y1="736.0" x2="1140.0" y2="736.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="740.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.00</text>
+<line x1="100.0" y1="638.0" x2="120.0" y2="638.0" stroke="#334155" stroke-width="2"/>
+<text x="126.0" y="642.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">barrier_wait_ms</text>
+<line x1="425.0" y1="634.2" x2="939.6" y2="634.2" stroke="#334155" stroke-width="6" stroke-linecap="round"/>
+<circle cx="425.0" cy="634.2" r="4" fill="#334155"/>
+<circle cx="939.6" cy="634.2" r="4" fill="#334155"/>
+<text x="682.3" y="624.2" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">442</text>
+<text x="92.0" y="760.0" font-size="16" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">页池状态</text>
+<text x="1140.0" y="760.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">单位：页数</text>
+<text x="202.0" y="760.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">离散采样点，不连接成连续过程</text>
+<line x1="92.0" y1="774.0" x2="1140.0" y2="774.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="778.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">281</text>
+<line x1="92.0" y1="802.5" x2="1140.0" y2="802.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="806.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">208</text>
+<line x1="92.0" y1="831.0" x2="1140.0" y2="831.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="835.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">135</text>
+<line x1="92.0" y1="859.5" x2="1140.0" y2="859.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="863.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">62.4</text>
+<line x1="92.0" y1="888.0" x2="1140.0" y2="888.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="892.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">-10.5</text>
+<line x1="100.0" y1="790.0" x2="120.0" y2="790.0" stroke="#0f766e" stroke-width="2"/>
+<text x="126.0" y="794.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">free_pages</text>
+<circle cx="172.0" cy="785.8" r="4.2" fill="#0f766e"/>
+<text x="172.0" y="777.8" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f766e">251</text>
+<circle cx="769.2" cy="790.5" r="4.2" fill="#0f766e"/>
+<text x="769.2" y="782.5" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f766e">239</text>
+<line x1="270.0" y1="790.0" x2="290.0" y2="790.0" stroke="#dc2626" stroke-width="2"/>
+<text x="296.0" y="794.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">dirty_pages</text>
+<circle cx="172.0" cy="882.7" r="4.2" fill="#dc2626"/>
+<text x="172.0" y="874.7" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#dc2626">3.00</text>
+<circle cx="769.2" cy="882.3" r="4.2" fill="#dc2626"/>
+<text x="769.2" y="874.3" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#dc2626">4.00</text>
+<line x1="440.0" y1="790.0" x2="460.0" y2="790.0" stroke="#7c3aed" stroke-width="2"/>
+<text x="466.0" y="794.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">pinned_pages</text>
+<circle cx="172.0" cy="883.5" r="4.2" fill="#7c3aed"/>
+<text x="172.0" y="875.5" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#7c3aed">1.00</text>
+<circle cx="769.2" cy="883.9" r="4.2" fill="#7c3aed"/>
+<text x="769.2" y="875.9" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#7c3aed">0.00</text>
+<text x="92.0" y="912.0" font-size="16" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">确认收敛</text>
+<text x="1140.0" y="912.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">单位：差额</text>
+<text x="202.0" y="912.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">看是否回到 0，不比较不同曲线的绝对大小</text>
+<line x1="92.0" y1="926.0" x2="1140.0" y2="926.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="930.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">71.7</text>
+<line x1="92.0" y1="954.5" x2="1140.0" y2="954.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="958.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">53.8</text>
+<line x1="92.0" y1="983.0" x2="1140.0" y2="983.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="987.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">35.8</text>
+<line x1="92.0" y1="1011.5" x2="1140.0" y2="1011.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="1015.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">17.9</text>
+<line x1="92.0" y1="1040.0" x2="1140.0" y2="1040.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="1044.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.00</text>
+<line x1="100.0" y1="942.0" x2="120.0" y2="942.0" stroke="#1d4ed8" stroke-width="2"/>
+<text x="126.0" y="946.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">sync_gap</text>
+<circle cx="172.0" cy="1040.0" r="4.2" fill="#1d4ed8"/>
+<text x="172.0" y="1032.0" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">0.00</text>
+<circle cx="769.2" cy="1038.4" r="4.2" fill="#1d4ed8"/>
+<text x="769.2" y="1030.4" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">1.00</text>
+<line x1="270.0" y1="942.0" x2="290.0" y2="942.0" stroke="#9333ea" stroke-width="2"/>
+<text x="296.0" y="946.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">commit_lag</text>
+<circle cx="172.0" cy="938.2" r="4.2" fill="#9333ea"/>
+<text x="172.0" y="930.2" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#9333ea">64.0</text>
+<circle cx="769.2" cy="1040.0" r="4.2" fill="#9333ea"/>
+<text x="769.2" y="1032.0" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#9333ea">0.00</text>
+<text x="92.0" y="1064.0" font-size="16" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">后台队列</text>
+<text x="1140.0" y="1064.0" text-anchor="end" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">单位：任务数</text>
+<text x="202.0" y="1064.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#64748b">离散采样点，不连接成连续过程</text>
+<line x1="92.0" y1="1078.0" x2="1140.0" y2="1078.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="1082.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">3.36</text>
+<line x1="92.0" y1="1106.5" x2="1140.0" y2="1106.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="1110.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">2.52</text>
+<line x1="92.0" y1="1135.0" x2="1140.0" y2="1135.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="1139.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">1.68</text>
+<line x1="92.0" y1="1163.5" x2="1140.0" y2="1163.5" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="1167.5" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.84</text>
+<line x1="92.0" y1="1192.0" x2="1140.0" y2="1192.0" stroke="#e8e1d8" stroke-width="1"/>
+<text x="84.0" y="1196.0" text-anchor="end" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.00</text>
+<line x1="100.0" y1="1094.0" x2="120.0" y2="1094.0" stroke="#b45309" stroke-width="2"/>
+<text x="126.0" y="1098.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">mpu_queue_pending</text>
+<circle cx="349.3" cy="1090.2" r="4.2" fill="#b45309"/>
+<text x="349.3" y="1082.2" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#b45309">3.00</text>
+<circle cx="939.7" cy="1192.0" r="4.2" fill="#b45309"/>
+<text x="939.7" y="1184.0" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#b45309">0.00</text>
+<line x1="270.0" y1="1094.0" x2="290.0" y2="1094.0" stroke="#ea580c" stroke-width="2"/>
+<text x="296.0" y="1098.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">mpu_queue_inflight</text>
+<circle cx="349.3" cy="1090.2" r="4.2" fill="#ea580c"/>
+<text x="349.3" y="1082.2" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#ea580c">3.00</text>
+<circle cx="939.7" cy="1192.0" r="4.2" fill="#ea580c"/>
+<text x="939.7" y="1184.0" text-anchor="middle" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#ea580c">0.00</text>
+<text x="92.0" y="1212.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.00</text>
+<text x="301.6" y="1212.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.18</text>
+<text x="511.2" y="1212.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.36</text>
+<text x="720.8" y="1212.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.54</text>
+<text x="930.4" y="1212.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.72</text>
+<text x="1140.0" y="1212.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">0.90</text>
+<text x="590.0" y="1244.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">相对写阶段开始的统一时间 (s)</text>
+</svg>

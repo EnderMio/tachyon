@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <algorithm>
 #include <cstdint>
 #include "core/config.hpp"
 #include "core/spinlock.hpp"
@@ -7,7 +8,11 @@
 #include "core/ring_buffer.hpp"
 
 constexpr uint32_t TACHYON_MAGIC = 0x54414348;
-constexpr uint32_t TACHYON_SHM_ABI_VERSION = 3;
+constexpr uint32_t TACHYON_SHM_ABI_VERSION = 5;
+constexpr uint32_t TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES = 16 * 1024;
+constexpr uint32_t TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_WORDS = 4;
+constexpr uint32_t TACHYON_LOCAL_DURABLE_DIRTY_MAX_CHUNKS =
+    TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_WORDS * 64;
 
 // 共享内存生命周期状态机
 enum class SharedMemoryState : uint32_t {
@@ -218,6 +223,8 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
     // 页内尚未落入本地可恢复存储的字节范围 [start, end)；空范围表示回退到整页 epoch 判定。
     std::atomic<uint32_t> local_durable_dirty_start;
     std::atomic<uint32_t> local_durable_dirty_end;
+    // 对大页使用细粒度 bitmap 记录稀疏脏块，避免小随机写把整个 min/max 区间都落入本地 durable。
+    std::atomic<uint64_t> local_durable_dirty_chunks[TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_WORDS];
     // 已经成功提交到 S3 的最新写入版本
     std::atomic<uint32_t> committed_epoch;
 
@@ -230,7 +237,7 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
     // 文件逻辑偏移量 (用于 S3 Range Get)
     uint64_t file_offset;
 
-    uint8_t _padding[48];
+    uint8_t _padding[16];
     
     // // 填充对齐 (保持 32 或 64 字节对齐)
     // uint8_t _padding[48]; 
@@ -239,6 +246,103 @@ struct alignas(TACHYON_CACHE_LINE_SIZE) Page {
 // 编译期断言，防止意外修改导致布局破坏
 static_assert(sizeof(Page) == TACHYON_CACHE_LINE_SIZE, "Page descriptor size must stay one cache line");
 static_assert(sizeof(std::atomic<PageState>) == 4, "Atomic PageState must be 4 bytes");
+
+inline uint32_t tachyon_local_durable_dirty_chunk_count(uint64_t page_size) {
+    if (page_size <= TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES) {
+        return 0;
+    }
+    const uint64_t chunks =
+        (page_size + TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES - 1) /
+        TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES;
+    if (chunks == 0 || chunks > TACHYON_LOCAL_DURABLE_DIRTY_MAX_CHUNKS) {
+        return 0;
+    }
+    return static_cast<uint32_t>(chunks);
+}
+
+inline uint64_t tachyon_local_durable_dirty_chunk_word_mask(uint32_t start,
+                                                            uint32_t end,
+                                                            uint64_t page_size,
+                                                            uint32_t word_index) {
+    if (end <= start || start >= page_size) {
+        return 0;
+    }
+    const uint32_t chunk_count = tachyon_local_durable_dirty_chunk_count(page_size);
+    if (chunk_count == 0) {
+        return 0;
+    }
+    const uint64_t clamped_end = std::min<uint64_t>(end, page_size);
+    if (clamped_end <= start) {
+        return 0;
+    }
+    uint32_t first = start / TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES;
+    uint32_t last = static_cast<uint32_t>((clamped_end - 1) / TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES);
+    if (first >= chunk_count) {
+        return 0;
+    }
+    if (last >= chunk_count) {
+        last = chunk_count - 1;
+    }
+    const uint32_t word_first = word_index * 64;
+    const uint32_t word_last = word_first + 63;
+    if (last < word_first || first > word_last) {
+        return 0;
+    }
+    first = std::max<uint32_t>(first, word_first);
+    last = std::min<uint32_t>(last, word_last);
+    const uint32_t bit_start = first - word_first;
+    const uint32_t bit_count = last - first + 1;
+    const uint64_t bits =
+        (bit_count >= 64) ? UINT64_MAX : ((1ULL << bit_count) - 1ULL);
+    return bits << bit_start;
+}
+
+inline uint64_t tachyon_local_durable_dirty_chunk_mask(uint32_t start,
+                                                       uint32_t end,
+                                                       uint64_t page_size) {
+    return tachyon_local_durable_dirty_chunk_word_mask(start, end, page_size, 0);
+}
+
+inline void tachyon_clear_local_durable_dirty_chunks(
+    Page* page,
+    std::memory_order order = std::memory_order_relaxed) {
+    if (!page) {
+        return;
+    }
+    for (uint32_t word = 0; word < TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_WORDS; ++word) {
+        page->local_durable_dirty_chunks[word].store(0, order);
+    }
+}
+
+inline bool tachyon_has_local_durable_dirty_chunks(
+    const Page* page,
+    std::memory_order order = std::memory_order_acquire) {
+    if (!page) {
+        return false;
+    }
+    for (uint32_t word = 0; word < TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_WORDS; ++word) {
+        if (page->local_durable_dirty_chunks[word].load(order) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void tachyon_merge_local_durable_dirty_chunks(Page* page,
+                                                     uint32_t start,
+                                                     uint32_t end,
+                                                     uint64_t page_size) {
+    if (!page) {
+        return;
+    }
+    for (uint32_t word = 0; word < TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_WORDS; ++word) {
+        const uint64_t mask =
+            tachyon_local_durable_dirty_chunk_word_mask(start, end, page_size, word);
+        if (mask != 0) {
+            page->local_durable_dirty_chunks[word].fetch_or(mask, std::memory_order_acq_rel);
+        }
+    }
+}
 
 // 2. 超级块 (SuperBlock)
 struct alignas(TACHYON_CACHE_LINE_SIZE) SuperBlock {

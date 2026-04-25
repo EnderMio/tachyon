@@ -11,10 +11,12 @@
 当前限制：
 - T3 同时保留长表和宽表。宽表中的 `avg/p95/p99 latency` 取同一 backend 下读写两侧均值中的较大值，读写拆分列也一并保留。
 - T4 的 KE6 表按产品相关故障口径纳入 7 个 scenario；当前统计为 7 PASS。
-- T5 已完成最小真实版：三条 lane 均为真实 run，当前表基于 thesis sequential + FITS pipeline_transform 两个最小 workload。
+- T5 已完成真实扩展版：三条 lane 均为真实 run，当前表覆盖 7 个 workload：`cfitsio:create`、`cfitsio:update`、`realworld:pipeline_transform`、`thesis:mixed`、`thesis:random64k`、`thesis:sequential`、`thesis:w3_cfitsio_trace`。
+- D2 现在同时给出均值、标准差、95% 置信区间，以及按 backend 对比整理的效应量与区间重叠表；当前不额外引入外部统计库，所以不在主包里伪造 p 值。
+- T4 现在除产品相关故障矩阵外，额外给出跨多轮 KE6 run 的 scenario 级可靠性摘要；如果本机缺少 KE6 本地证据，则该部分会自然缺席。
+- CFITSIO 参数矩阵现在拆成 Tachyon 主图和 backend 对照图；RAMFS 的 1GiB 越界点用“-”标示，不再误标成 Tachyon 失败。
 - 运行过程图已接入结构化 runtime telemetry 子流水线；本次额外生成 13 张 runtime figure。
-- F4 refactored 写 p95 图使用 `realworld-write-p95-512m-disk-source-20260424-2`，source FITS 固定在 `/var/tmp` ext4 且只作为初始化阶段记录；主图/主 CSV 的 `write_p95_us` 使用 transform/target 写，历史 F4 对照只作为 mixed-methodology 参考，不作为同口径提升率。
-- F5 当前覆盖 working-set 规模、LT2 阶段长度、sync-frequency、backend fluctuation 四条真实轴。
+- F5 当前覆盖 working-set 规模、sync-frequency、backend fluctuation、LT2 阶段长度 4 条真实轴。
 - 收益边界相关主张已有四条单轴趋势和 X8 联合 sweep 共同支撑。
 - 当前已经覆盖补图清单中的全部图项。
 
@@ -33,7 +35,6 @@
 - `docs/review/paper_supplement_bundle/figures/f4_thesis_elapsed.svg`
 - `docs/review/paper_supplement_bundle/figures/f4_realworld_throughput.svg`
 - `docs/review/paper_supplement_bundle/figures/f4_realworld_write_p95.svg`
-- `docs/review/paper_supplement_bundle/figures/f4_realworld_write_p95_refactored.svg`
 - `docs/review/paper_supplement_bundle/figures/f4_realworld_sync_wait.svg`
 - `docs/review/paper_supplement_bundle/figures/f5_workingset_throughput.svg`
 - `docs/review/paper_supplement_bundle/figures/f5_workingset_read_p99.svg`
@@ -41,7 +42,6 @@
 - `docs/review/paper_supplement_bundle/figures/f5_backend_fluctuation_sync_wait.svg`
 - `docs/review/paper_supplement_bundle/figures/x9_backend_fluctuation_sync_wait.svg`
 - `docs/review/paper_supplement_bundle/figures/x6_queue_depth_sync_wait_correlation.svg`
-- `docs/review/paper_supplement_bundle/figures/x7_dirty_ratio_throughput_correlation.svg`
 - `docs/review/paper_supplement_bundle/figures/f5_sync_frequency_throughput.svg`
 - `docs/review/paper_supplement_bundle/figures/f5_sync_frequency_sync_wait.svg`
 - `docs/review/paper_supplement_bundle/figures/f23_workingset_offset_heatmap.svg`
@@ -64,3 +64,10 @@
 - `docs/review/paper_supplement_bundle/figures/x5_ke6_fault_heatmap.svg`
 - `docs/review/paper_supplement_bundle/figures/w4_tachyon_matrix.svg`
 - `docs/review/paper_supplement_bundle/figures/w4_backend_comparison_matrix.svg`
+- `figures/f5_stage_length_throughput.svg`
+- `figures/f5_stage_length_read_p99.svg`
+- `figures/f15_frontend_resource_evolution.svg`
+- `figures/f16_backend_writeback_evolution.svg`
+- `figures/w4_parameter_matrix.svg`
+- `figures/x7_dirty_ratio_throughput_correlation.svg`
+

@@ -35,6 +35,8 @@ struct ManifestPublishedGenerationRecord {
     ManifestGenerationId generation{};
     uint64_t visible_file_size{0};
     bool persisted_base_visible{false};
+    bool visible_extent_ids_are_delta{false};
+    std::vector<ManifestStagedExtentRecord> staged_extent_records;
     std::vector<uint64_t> visible_extent_ids;
     std::vector<uint64_t> retired_extent_ids;
 };
@@ -65,6 +67,8 @@ struct ManifestJournalRecoveryState {
 
 struct ManifestVisibleExtent {
     PublishedExtentRecord extent{};
+    uint64_t durable_payload_offset{0};
+    uint64_t durable_payload_length{0};
     uint64_t payload_offset{0};
     std::shared_ptr<const std::vector<char>> payload;
 };
@@ -172,6 +176,10 @@ std::filesystem::path default_manifest_journal_path(const std::string& shm_name)
 bool append_manifest_staged_extent(const std::filesystem::path& journal_path,
                                    const ManifestStagedExtentRecord& record,
                                    std::string* error);
+
+bool append_manifest_staged_extents(const std::filesystem::path& journal_path,
+                                    const std::vector<ManifestStagedExtentRecord>& records,
+                                    std::string* error);
 
 bool append_manifest_published_generation(const std::filesystem::path& journal_path,
                                           const ManifestPublishedGenerationRecord& record,

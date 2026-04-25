@@ -1,0 +1,17 @@
+workload,metric,value
+sequential,upload_part_requests,8.0
+sequential,range_get_requests,0.0
+sequential,range_get_bytes_mib,0.0
+sequential,event_read_miss_total,0.0
+random64k,upload_part_requests,8.0
+random64k,range_get_requests,0.0
+random64k,range_get_bytes_mib,0.0
+random64k,event_read_miss_total,0.0
+mixed,upload_part_requests,8.0
+mixed,range_get_requests,0.0
+mixed,range_get_bytes_mib,0.0
+mixed,event_read_miss_total,0.0
+pipeline_transform,upload_part_requests,0.0
+pipeline_transform,range_get_requests,0.0
+pipeline_transform,range_get_bytes_mib,0.0
+pipeline_transform,event_read_miss_total,0.0

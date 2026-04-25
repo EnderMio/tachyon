@@ -255,6 +255,8 @@ void merge_page_local_durable_dirty_range(Page* page, uint32_t start, uint32_t e
         return;
     }
 
+    tachyon_merge_local_durable_dirty_chunks(page, start, end, TachyonConfig::Get().page_size);
+
     const uint32_t current_end_for_empty =
         page->local_durable_dirty_end.load(std::memory_order_acquire);
     uint32_t current_start = page->local_durable_dirty_start.load(std::memory_order_acquire);

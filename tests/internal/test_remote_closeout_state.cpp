@@ -516,6 +516,60 @@ bool case_current_closeout_failure_does_not_spin_requeue_same_generation() {
            meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0;
 }
 
+bool case_stale_claim_is_coalesced_to_latest_generation_before_upload() {
+    ScopedPublicationRuntime runtime("stale_claim_coalesce_latest");
+
+    FileMeta meta{};
+    meta.local_visible_generation.store(0, std::memory_order_release);
+    meta.remote_committed_generation.store(0, std::memory_order_release);
+    meta.remote_closeout_reserved_generation.store(0, std::memory_order_release);
+    std::snprintf(meta.filename, sizeof(meta.filename), "%s", "/tachyon/stale_claim_coalesce.dat");
+
+    auto* publication = ensure_manifest_publication_state_locked(&runtime.registry, 96);
+    bool ok = publication != nullptr &&
+              publish_literal(*publication, runtime.catalog, 96, 1, 0, "GEN001");
+    meta.local_visible_generation.store(1, std::memory_order_release);
+    RemoteCloseoutClaim claim{};
+    std::string error;
+    ok = ok && claim_remote_closeout_generation(96, &meta, &claim, &error);
+    ok = ok && claim.generation == 1;
+
+    ok = ok && publication != nullptr &&
+         publish_literal(*publication, runtime.catalog, 96, 2, 1, "GEN002");
+    meta.local_visible_generation.store(2, std::memory_order_release);
+    if (!ok) {
+        return false;
+    }
+
+    std::atomic<uint64_t> observed_generation{0};
+    BackgroundTaskPool pool(1, [&](const WorkerTask& task) {
+        observed_generation.store(task.generation, std::memory_order_release);
+    });
+
+    const auto coalesce_result = coalesce_stale_remote_closeout_claim(
+        pool,
+        96,
+        &meta,
+        1,
+        "TEST_STALE_CLAIM_COALESCE");
+    pool.wait_for_file(96);
+
+    ManifestVisibleHead old_generation{};
+    ManifestVisibleHead latest_generation{};
+    std::string snapshot_error;
+    const bool old_snapshot_found =
+        publication->copy_visible_generation(1, &old_generation, &snapshot_error);
+    const bool latest_snapshot_found =
+        publication->copy_visible_generation(2, &latest_generation, &snapshot_error);
+
+    return coalesce_result == RemoteCloseoutCoalesceResult::COALESCED &&
+           observed_generation.load(std::memory_order_acquire) == 2 &&
+           meta.remote_committed_generation.load(std::memory_order_acquire) == 0 &&
+           meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 2 &&
+           !old_snapshot_found &&
+           latest_snapshot_found;
+}
+
 }  // namespace
 
 int main() {
@@ -581,6 +635,11 @@ int main() {
     }
     if (!case_current_closeout_failure_does_not_spin_requeue_same_generation()) {
         std::cerr << "[FAIL] current remote closeout failures should not spin-requeue the same generation."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_stale_claim_is_coalesced_to_latest_generation_before_upload()) {
+        std::cerr << "[FAIL] stale remote closeout claims should coalesce to the latest generation before upload."
                   << std::endl;
         return 1;
     }

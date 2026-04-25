@@ -33,3 +33,4 @@ struct WorkerCloseoutContext {
 void acknowledge_sync_request(FileMeta* meta, uint32_t req_seq, int ack_errno);
 void handle_fsync_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, uint32_t req_seq);
 void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, uint32_t req_seq);
+bool handle_remote_commit_request_event(WorkerCloseoutContext& ctx, uint32_t meta_offset);

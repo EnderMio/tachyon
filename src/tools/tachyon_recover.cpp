@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/allocator.hpp"
@@ -669,6 +670,7 @@ void mark_file_pages_locally_durable(SharedMemoryManager& shm, const SuperBlock*
         page->local_durable_epoch.store(write_epoch, std::memory_order_release);
         page->local_durable_dirty_start.store(0, std::memory_order_release);
         page->local_durable_dirty_end.store(0, std::memory_order_release);
+        tachyon_clear_local_durable_dirty_chunks(page, std::memory_order_release);
         current = page->next_offset;
     }
 }
@@ -1507,41 +1509,88 @@ bool collect_recover_non_local_durable_spans(SharedMemoryManager& shm,
         }
 
         const uint32_t data_len = page->data_len;
-        uint32_t dirty_start = page->local_durable_dirty_start.load(std::memory_order_acquire);
-        uint32_t dirty_end = page->local_durable_dirty_end.load(std::memory_order_acquire);
-        if (dirty_start >= dirty_end) {
-            dirty_start = 0;
-            dirty_end = data_len;
-        }
-        dirty_end = std::min<uint32_t>(dirty_end, data_len);
-        if (dirty_start >= dirty_end) {
-            continue;
-        }
-
-        const uint64_t dirty_file_offset = page->file_offset + dirty_start;
         const uint64_t visible_end =
             std::min<uint64_t>(meta->file_size, page->file_offset + page_size);
-        if (dirty_file_offset >= visible_end) {
-            continue;
-        }
         if (visible_end <= page->file_offset) {
             continue;
         }
 
-        const uint64_t visible_len64 =
-            std::min<uint64_t>(dirty_end - dirty_start, visible_end - dirty_file_offset);
-        if (visible_len64 == 0 || visible_len64 > static_cast<uint64_t>(UINT32_MAX)) {
+        std::vector<std::pair<uint32_t, uint32_t>> dirty_ranges;
+        const uint32_t chunk_count = tachyon_local_durable_dirty_chunk_count(page_size);
+        uint64_t dirty_chunk_words[TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_WORDS]{};
+        bool has_dirty_chunks = false;
+        for (uint32_t word = 0; word < TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_WORDS; ++word) {
+            dirty_chunk_words[word] =
+                page->local_durable_dirty_chunks[word].load(std::memory_order_acquire);
+            has_dirty_chunks = has_dirty_chunks || dirty_chunk_words[word] != 0;
+        }
+        if (has_dirty_chunks && chunk_count != 0) {
+            uint32_t chunk = 0;
+            while (chunk < chunk_count) {
+                const uint32_t word = chunk / 64;
+                const uint32_t bit = chunk % 64;
+                if ((dirty_chunk_words[word] & (1ULL << bit)) == 0) {
+                    ++chunk;
+                    continue;
+                }
+                const uint32_t range_start =
+                    chunk * TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES;
+                uint32_t end_chunk = chunk + 1;
+                while (end_chunk < chunk_count) {
+                    const uint32_t end_word = end_chunk / 64;
+                    const uint32_t end_bit = end_chunk % 64;
+                    if ((dirty_chunk_words[end_word] & (1ULL << end_bit)) == 0) {
+                        break;
+                    }
+                    ++end_chunk;
+                }
+                const uint32_t range_end = std::min<uint32_t>(
+                    data_len,
+                    end_chunk * TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES);
+                if (range_start < range_end) {
+                    dirty_ranges.emplace_back(range_start, range_end);
+                }
+                chunk = end_chunk;
+            }
+        } else {
+            uint32_t dirty_start = page->local_durable_dirty_start.load(std::memory_order_acquire);
+            uint32_t dirty_end = page->local_durable_dirty_end.load(std::memory_order_acquire);
+            if (dirty_start >= dirty_end) {
+                dirty_start = 0;
+                dirty_end = data_len;
+            }
+            dirty_end = std::min<uint32_t>(dirty_end, data_len);
+            if (dirty_start < dirty_end) {
+                dirty_ranges.emplace_back(dirty_start, dirty_end);
+            }
+        }
+        if (dirty_ranges.empty()) {
             continue;
         }
 
-        out_spans->push_back(RecoverResidentPageSpan{
-            .page_offset = static_cast<uint32_t>(shm.get_offset(page)),
-            .file_offset = dirty_file_offset,
-            .page_dirty_start = dirty_start,
-            .data_len = static_cast<uint32_t>(visible_len64),
-            .write_epoch = page->write_epoch.load(std::memory_order_acquire),
-            .data = static_cast<const char*>(shm.get_ptr(page->data_offset)),
-        });
+        const char* page_data = static_cast<const char*>(shm.get_ptr(page->data_offset));
+        for (const auto& dirty_range : dirty_ranges) {
+            const uint32_t dirty_start = dirty_range.first;
+            const uint32_t dirty_end = dirty_range.second;
+            const uint64_t dirty_file_offset = page->file_offset + dirty_start;
+            if (dirty_file_offset >= visible_end) {
+                continue;
+            }
+            const uint64_t visible_len64 =
+                std::min<uint64_t>(dirty_end - dirty_start, visible_end - dirty_file_offset);
+            if (visible_len64 == 0 || visible_len64 > static_cast<uint64_t>(UINT32_MAX)) {
+                continue;
+            }
+
+            out_spans->push_back(RecoverResidentPageSpan{
+                .page_offset = static_cast<uint32_t>(shm.get_offset(page)),
+                .file_offset = dirty_file_offset,
+                .page_dirty_start = dirty_start,
+                .data_len = static_cast<uint32_t>(visible_len64),
+                .write_epoch = page->write_epoch.load(std::memory_order_acquire),
+                .data = page_data,
+            });
+        }
     }
 
     std::sort(
@@ -1578,6 +1627,7 @@ void mark_recover_pages_locally_durable(SharedMemoryManager& shm,
                     std::memory_order_acquire)) {
                 page->local_durable_dirty_start.store(0, std::memory_order_release);
                 page->local_durable_dirty_end.store(0, std::memory_order_release);
+                tachyon_clear_local_durable_dirty_chunks(page, std::memory_order_release);
                 break;
             }
         }

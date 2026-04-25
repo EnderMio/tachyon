@@ -1,0 +1,50 @@
+workload,source_run,panel,series,render_style,ts_since_write_start_sec,value,annotation
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.0,0.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.081207644,256.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.140904758,512.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.210843463,768.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.285932802,1024.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.285953005,1024.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.285956158,1024.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.727873084,1024.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.727943663,1024.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.727956832,1024.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.781748308,1280.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.817297192,1536.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.843852631,1792.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.870539443,2048.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.870716872,2048.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,应用推进,completed_ops,line,0.871862032,2048.0,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,写尾延迟,write_p99_us,line,0.081207644,1869.12,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,写尾延迟,write_p99_us,line,0.140904758,1777.65,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,写尾延迟,write_p99_us,line,0.210843463,1783.44,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,写尾延迟,write_p99_us,line,0.285932802,1932.66,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,读尾延迟,read_p99_us,line,0.781748308,15.382,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,读尾延迟,read_p99_us,line,0.817297192,10.994,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,读尾延迟,read_p99_us,line,0.843852631,5.882,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,读尾延迟,read_p99_us,line,0.870539443,31.248,
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,同步等待,barrier_wait_ms,interval,0.285956158,441.905,final fsync = 441.9 ms
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,同步等待,barrier_wait_ms,interval,0.727943663,441.905,final fsync = 441.9 ms
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,页池状态,free_pages,points,0.068678691,251.0,离散采样点，不连接成连续过程
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,页池状态,free_pages,points,0.5815368,239.0,离散采样点，不连接成连续过程
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,页池状态,dirty_pages,points,0.068678691,3.0,离散采样点，不连接成连续过程
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,页池状态,dirty_pages,points,0.5815368,4.0,离散采样点，不连接成连续过程
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,页池状态,pinned_pages,points,0.068678691,1.0,离散采样点，不连接成连续过程
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,页池状态,pinned_pages,points,0.5815368,0.0,离散采样点，不连接成连续过程
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,确认收敛,sync_gap,points,0.068678691,0.0,看是否回到 0，不比较不同曲线的绝对大小
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,确认收敛,sync_gap,points,0.5815368,1.0,看是否回到 0，不比较不同曲线的绝对大小
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,确认收敛,commit_lag,points,0.068678691,64.0,看是否回到 0，不比较不同曲线的绝对大小
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,确认收敛,commit_lag,points,0.5815368,0.0,看是否回到 0，不比较不同曲线的绝对大小
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,后台队列,mpu_queue_pending,points,0.220965103,3.0,离散采样点，不连接成连续过程
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,后台队列,mpu_queue_pending,points,0.727959556,0.0,离散采样点，不连接成连续过程
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,后台队列,mpu_queue_inflight,points,0.220965103,3.0,离散采样点，不连接成连续过程
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,后台队列,mpu_queue_inflight,points,0.727959556,0.0,离散采样点，不连接成连续过程
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,stage_band,写阶段,span,0.0,0.285953005,#dbeafe
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,stage_band,同步等待,span,0.285956158,0.727943663,#fef3c7
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,stage_band,读阶段,span,0.727956832,0.870716872,#ede9fe
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,marker,phase start write,marker,0.0,,#7c3aed
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,marker,phase end write,marker,0.285953005,,#9333ea
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,marker,barrier start write,marker,0.285956158,,#b45309
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,marker,barrier end write,marker,0.727943663,,#0f766e
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,marker,phase start read,marker,0.727956832,,#7c3aed
+sequential,tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1,marker,phase end read,marker,0.870716872,,#9333ea

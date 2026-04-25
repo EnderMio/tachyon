@@ -311,6 +311,7 @@ add_executable(test_local_durable_state
 )
 target_link_libraries(test_local_durable_state PRIVATE
     tachyon_core
+    tachyon_shim
     ${CMAKE_DL_LIBS}
 )
 target_include_directories(test_local_durable_state PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -349,6 +350,7 @@ add_executable(test_closeout_dispatch_local_durable
     ${CMAKE_SOURCE_DIR}/src/worker/closeout_dispatch.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/closeout_policy.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/local_durable_closeout_wait.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/local_durable_stage.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp

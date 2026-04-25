@@ -1,4 +1,5 @@
 #include <atomic>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -17,6 +18,7 @@
 namespace {
 
 using tachyon::worker::ImmutableExtentCatalog;
+using tachyon::worker::ImmutableExtentStageRequest;
 using tachyon::worker::ImmutableExtentView;
 using namespace tachyon::worker::manifest_journal;
 
@@ -61,6 +63,63 @@ std::string visible_bytes(const ManifestVisibleExtent& extent) {
         return {};
     }
     return std::string(extent.payload->data() + begin, extent.payload->data() + begin + length);
+}
+
+bool visible_extents_have_no_overlap(const ManifestVisibleHead& head) {
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(head.visible_extents.size());
+    for (const ManifestVisibleExtent& extent : head.visible_extents) {
+        if (extent.extent.logical_length == 0) {
+            continue;
+        }
+        const uint64_t start = extent.extent.logical_offset;
+        if (start > UINT64_MAX - extent.extent.logical_length) {
+            return false;
+        }
+        ranges.emplace_back(start, start + extent.extent.logical_length);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    uint64_t previous_end = 0;
+    bool has_previous = false;
+    for (const auto& range : ranges) {
+        if (has_previous && range.first < previous_end) {
+            return false;
+        }
+        previous_end = range.second;
+        has_previous = true;
+    }
+    return true;
+}
+
+std::string materialize_visible_bytes(const ManifestVisibleHead& head,
+                                      uint64_t logical_offset,
+                                      uint64_t logical_length) {
+    std::vector<ManifestReadSegment> segments;
+    std::string error;
+    if (!resolve_read_segments_for_visible_manifest(
+            head,
+            logical_offset,
+            logical_length,
+            &segments,
+            &error)) {
+        return {};
+    }
+
+    std::string out(static_cast<size_t>(logical_length), '\0');
+    for (const ManifestReadSegment& segment : segments) {
+        if (segment.source != ManifestReadSource::EXTENT || !segment.payload) {
+            return {};
+        }
+        const size_t dst = static_cast<size_t>(segment.logical_offset - logical_offset);
+        const size_t src = static_cast<size_t>(segment.payload_offset);
+        const size_t len = static_cast<size_t>(segment.logical_length);
+        if (src > segment.payload->size() || len > segment.payload->size() - src ||
+            dst > out.size() || len > out.size() - dst) {
+            return {};
+        }
+        std::memcpy(out.data() + dst, segment.payload->data() + src, len);
+    }
+    return out;
 }
 
 struct TestPublicationRegistry {
@@ -220,6 +279,142 @@ bool case_overwrite_publish_retires_fully_superseded_extent() {
            visible.visible_extents[0].extent.logical_offset == 0 &&
            visible.retired_extent_ids.size() == 1 &&
            visible.retired_extent_ids[0] == old_extent;
+}
+
+bool case_partial_overwrite_publish_uses_delta_overlay_and_recovers() {
+    const auto journal_path = make_unique_catalog_journal_path("partial_overwrite_delta");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+
+    uint64_t base_extent = 0;
+    if (!stage_literal(catalog, 45, 0, "ABCDEFGHIJ", &base_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::string error;
+    if (!publication.publish(
+            45,
+            ManifestGenerationId{1, 0},
+            10,
+            ManifestStageBudgetReservation{10, 10, 1, 1, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    uint64_t patch_extent = 0;
+    if (!stage_literal(catalog, 45, 4, "xy", &patch_extent)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    if (!publication.publish(
+            45,
+            ManifestGenerationId{2, 1},
+            10,
+            ManifestStageBudgetReservation{2, 2, 1, 1, 1, 1},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const ManifestVisibleHead live_head = publication.visible_head();
+    const bool live_ok =
+        live_head.has_visible_generation &&
+        live_head.generation.generation == 2 &&
+        live_head.visible_file_size == 10 &&
+        live_head.visible_extents.size() == 2 &&
+        live_head.retired_extent_ids.empty() &&
+        !visible_extents_have_no_overlap(live_head) &&
+        materialize_visible_bytes(live_head, 0, 10) == "ABCDxyGHIJ";
+
+    ManifestJournalRecoveryState recovered{};
+    const ManifestJournalLoadResult load_result =
+        load_manifest_recovery_state(journal_path, &recovered);
+    const auto recovered_it = recovered.visible_heads_by_meta_offset.find(45);
+    if (load_result.status != ManifestJournalLoadStatus::OK ||
+        recovered_it == recovered.visible_heads_by_meta_offset.end()) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ImmutableExtentCatalog recovered_catalog(journal_path);
+    ManifestPublicationState recovered_publication(journal_path, &recovered_catalog);
+    if (!recovered_publication.seed_visible_head(recovered_it->second, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const ManifestVisibleHead recovered_head = recovered_publication.visible_head();
+    const bool recovered_ok =
+        recovered_head.has_visible_generation &&
+        recovered_head.generation.generation == 2 &&
+        recovered_head.visible_extents.size() == 2 &&
+        !visible_extents_have_no_overlap(recovered_head) &&
+        materialize_visible_bytes(recovered_head, 0, 10) == "ABCDxyGHIJ";
+
+    cleanup_file(journal_path);
+    return live_ok && recovered_ok && base_extent != 0 && patch_extent != 0;
+}
+
+bool case_deferred_staged_records_publish_replays_after_recovery() {
+    const auto journal_path = make_unique_catalog_journal_path("deferred_stage_delta");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+    const std::string left = "AAAA";
+    const std::string right = "BBBB";
+    std::vector<ImmutableExtentStageRequest> requests{
+        {0, 0, left.data(), left.size()},
+        {4, 4, right.data(), right.size()},
+    };
+    std::vector<uint64_t> extent_ids;
+    std::string error;
+    if (!catalog.stage_extents_deferred_journal(46, requests, &extent_ids, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const auto metrics_after_stage = catalog.metrics();
+    if (!publication.publish(
+            46,
+            ManifestGenerationId{1, 0},
+            8,
+            ManifestStageBudgetReservation{8, 8, 2, 2, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestJournalRecoveryState recovered{};
+    const ManifestJournalLoadResult load_result =
+        load_manifest_recovery_state(journal_path, &recovered);
+    const auto recovered_it = recovered.visible_heads_by_meta_offset.find(46);
+    if (load_result.status != ManifestJournalLoadStatus::OK ||
+        recovered_it == recovered.visible_heads_by_meta_offset.end()) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ImmutableExtentCatalog recovered_catalog(journal_path);
+    ManifestPublicationState recovered_publication(journal_path, &recovered_catalog);
+    if (!recovered_publication.seed_visible_head(recovered_it->second, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const ManifestVisibleHead recovered_head = recovered_publication.visible_head();
+    cleanup_file(journal_path);
+    return metrics_after_stage.payload_store_fsync_count == 1 &&
+           metrics_after_stage.staged_record_journal_fsync_count == 0 &&
+           extent_ids.size() == 2 &&
+           recovered_head.has_visible_generation &&
+           recovered_head.visible_extents.size() == 2 &&
+           materialize_visible_bytes(recovered_head, 0, 8) == "AAAABBBB";
 }
 
 bool case_truncate_publish_updates_visible_file_size() {
@@ -743,6 +938,16 @@ int main() {
     }
     if (!case_overwrite_publish_retires_fully_superseded_extent()) {
         std::cerr << "[FAIL] overwrite publish should retire fully superseded extents." << std::endl;
+        return 1;
+    }
+    if (!case_partial_overwrite_publish_uses_delta_overlay_and_recovers()) {
+        std::cerr << "[FAIL] partial overwrite publish should persist delta overlay records and recover."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_deferred_staged_records_publish_replays_after_recovery()) {
+        std::cerr << "[FAIL] deferred staged records should be journaled atomically with visible publish."
+                  << std::endl;
         return 1;
     }
     if (!case_truncate_publish_updates_visible_file_size()) {

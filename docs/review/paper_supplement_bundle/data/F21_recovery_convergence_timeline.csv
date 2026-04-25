@@ -1,0 +1,20 @@
+event,phase,event_category,ts_since_start_sec,annotation,error_detail,session_id,system_state,dirty_orphan_files,tracked_path,sync_request_seq,sync_ack_seq,sync_gap,sync_ack_errno,resident_pages,dirty_pages,pinned_pages,max_write_epoch,max_committed_epoch,commit_lag,owner_status,owner_heartbeat_age_ms,owner_takeover_eligible,source_run
+run_start,boot,runtime,0.0,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+worker_ready,boot,runtime,6.168228,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+write_start,write,runtime,6.190467,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+before_kill_snapshot,before_kill,snapshot,6.475584,state=READY session=9285175316869011313 sync=0/0 epoch=1024/0 dirty=9 orphans=1,,9285175316869011313,READY,1,/tachyon/recovery_auto_20260422_015259_2260940_13998.dat,0,0,0,0,10,9,1,1024,0,1024,alive,138,False,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+kill_done,write,runtime,7.003466,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+after_kill_snapshot,after_kill,snapshot,7.059841,state=READY session=9285175316869011313 sync=0/0 epoch=1024/0 dirty=124 orphans=1,,9285175316869011313,READY,1,/tachyon/recovery_auto_20260422_015259_2260940_13998.dat,0,0,0,0,124,124,0,1024,0,1024,dead,724,False,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+dd_barrier_start,barrier,runtime,7.081884,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+dd_barrier_done,barrier,runtime,7.21156,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+recover_start,recover,recover,7.24388,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+recover_done,recover,recover,10.762676,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+after_recover_snapshot,after_recover,snapshot,10.818044,state=READY session=9285175316869011313 sync=1/0 epoch=0/0 dirty=0 orphans=0,,9285175316869011313,READY,0,/tachyon/recovery_auto_20260422_015259_2260940_13998.dat,1,0,1,0,0,0,0,0,0,0,dead,4483,False,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+verify_start,verify,runtime,11.054134,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+verify_done,verify,runtime,16.862412,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+restart_wait_owner_start,restart,restart,16.88741,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+restart_takeover_ready,restart,restart,17.021354,takeover_ready,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+restart_start,restart,restart,17.04388,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+restart_ready,restart,restart,23.143575,worker_ready_again,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+after_restart_ready_snapshot,after_restart_ready,snapshot,23.198758,state=READY session=1980454254901744760 sync=1/1 epoch=0/0 dirty=0 orphans=0,sync_ack_errno=104,1980454254901744760,READY,0,/tachyon/recovery_auto_20260422_015259_2260940_13998.dat,1,1,0,104,0,0,0,0,0,0,alive,72,False,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+run_end,final,runtime,23.221056,,,,,,,,,,,,,,,,,,,,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1

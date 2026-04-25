@@ -274,6 +274,7 @@ void mark_pages_locally_durable(SharedMemoryManager& shm,
                     std::memory_order_acquire)) {
                 page->local_durable_dirty_start.store(0, std::memory_order_release);
                 page->local_durable_dirty_end.store(0, std::memory_order_release);
+                tachyon_clear_local_durable_dirty_chunks(page, std::memory_order_release);
                 break;
             }
         }

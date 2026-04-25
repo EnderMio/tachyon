@@ -359,6 +359,18 @@ def normalize_bundle_reference(output_dir: pathlib.Path, reference: Any) -> str:
     return bundle_relpath(output_dir, path)
 
 
+def output_relative_reference(output_dir: pathlib.Path, reference: Any) -> str:
+    text = str(reference or "").strip()
+    if not text:
+        return ""
+    path = pathlib.Path(text)
+    candidates = [path] if path.is_absolute() else [output_dir / path, REPO_ROOT / path]
+    for candidate in candidates:
+        if candidate.exists():
+            return bundle_relpath(output_dir, candidate)
+    return text
+
+
 def relpath(path: pathlib.Path) -> str:
     try:
         return str(path.resolve().relative_to(REPO_ROOT))
@@ -573,6 +585,26 @@ def resolve_artifact_path(raw_path: Any, *, base_dir: pathlib.Path) -> pathlib.P
     if not path.is_absolute():
         path = (base_dir / path).resolve()
     return path
+
+
+def resolve_run_artifact_path(raw_path: Any, *, run_dir: pathlib.Path, fallback_subdir: str = "") -> pathlib.Path:
+    text = str(raw_path or "").strip()
+    if not text:
+        return pathlib.Path()
+    path = pathlib.Path(text)
+    candidates = []
+    if path.is_absolute():
+        candidates.append(path)
+    else:
+        candidates.append((run_dir / path).resolve())
+    if fallback_subdir and path.name:
+        candidates.append(run_dir / fallback_subdir / path.name)
+    if path.name:
+        candidates.append(run_dir / path.name)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
 
 
 def stats_summary(values: Sequence[float]) -> Dict[str, float]:
@@ -1543,6 +1575,37 @@ def restore_t4_outputs_from_archive(output_dir: pathlib.Path, archive_path: path
     return restored
 
 
+def restore_outputs_from_archives(output_dir: pathlib.Path, relative_paths: Sequence[str]) -> List[str]:
+    restored: List[str] = []
+    for relative_path in relative_paths:
+        destination = output_dir / relative_path
+        if destination.is_file():
+            continue
+        for archive_path in archived_supplement_bundle_candidates():
+            try:
+                content = extract_archived_bundle_text(archive_path, relative_path)
+            except (FileNotFoundError, OSError, subprocess.CalledProcessError):
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(content, encoding="utf-8")
+            restored.append(relative_path)
+            break
+    return restored
+
+
+def include_existing_figure_paths(output_dir: pathlib.Path, figure_paths: List[str]) -> None:
+    seen = {
+        output_relative_reference(output_dir, path)
+        for path in figure_paths
+    }
+    for path in sorted((output_dir / "figures").glob("*.svg")):
+        relative_path = bundle_relpath(output_dir, path)
+        if relative_path in seen:
+            continue
+        figure_paths.append(relative_path)
+        seen.add(relative_path)
+
+
 def load_w4_matrix_rows(matrix_dir: pathlib.Path) -> List[Dict[str, str]]:
     results_path = matrix_dir / "results.csv"
     if results_path.is_file():
@@ -1681,7 +1744,8 @@ def build_t4_recovery_rows(recovery_dir: pathlib.Path) -> List[Tuple[Any, ...]]:
     target = result["target_file"]
     phase_rows = []
     for phase in result["phase_snapshots"]:
-        snap = load_json(pathlib.Path(phase["path"]))
+        snap_path = resolve_run_artifact_path(phase["path"], run_dir=recovery_dir, fallback_subdir="phase_snapshots")
+        snap = load_json(snap_path)
         tracked = next((row for row in snap["tracked_files"] if row["filename"] == target), None)
         if tracked is None:
             continue
@@ -1714,7 +1778,7 @@ def build_t4_ke6_rows(ke6_dir: pathlib.Path) -> List[Tuple[Any, ...]]:
     for scenario in load_t4_ke6_product_scenarios(ke6_dir):
         run_dir = pathlib.Path(scenario["decision_file"]).resolve().parent
         scenario_result = load_json(run_dir / "result.json") if (run_dir / "result.json").is_file() else {}
-        fault_phase_name, fault_snapshot, fault_file = select_fault_time_snapshot(scenario_result)
+        fault_phase_name, fault_snapshot, fault_file = select_fault_time_snapshot(scenario_result, run_dir)
         actual_result = derive_t4_ke6_actual_result(scenario)
         rows.append(
             (
@@ -1751,10 +1815,14 @@ def build_t4_ke6_rows(ke6_dir: pathlib.Path) -> List[Tuple[Any, ...]]:
     return rows
 
 
-def select_fault_time_snapshot(run_result: Dict[str, Any]) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+def select_fault_time_snapshot(run_result: Dict[str, Any], run_dir: pathlib.Path) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     target_file = str(run_result.get("target_file") or "").strip()
     snapshot_paths = {
-        str(item.get("phase") or "").strip(): pathlib.Path(str(item.get("path") or ""))
+        str(item.get("phase") or "").strip(): resolve_run_artifact_path(
+            item.get("path"),
+            run_dir=run_dir,
+            fallback_subdir="phase_snapshots",
+        )
         for item in (run_result.get("phase_snapshots") or [])
         if str(item.get("phase") or "").strip() and str(item.get("path") or "").strip()
     }
@@ -2557,7 +2625,7 @@ def generate_f4_figures(output_dir: pathlib.Path, thesis_dir: pathlib.Path, real
             thesis_values_by_group[workload] = {}
         thesis_values_by_group[workload][backend] = float(group["metrics"]["elapsed_seconds"]["mean"])
     thesis_svg = svg_grouped_bar_chart(
-        "F4-1 Thesis 总完成时间",
+        "Thesis 总完成时间",
         thesis_group_labels,
         backend_order,
         thesis_values_by_group,
@@ -2577,24 +2645,10 @@ def generate_f4_figures(output_dir: pathlib.Path, thesis_dir: pathlib.Path, real
         rw_labels.append(display_backend_label(group["backend"]))
         rw_tp.append(float(group["metrics"]["throughput_mib_per_s"]["mean"]))
         rw_colors.append(BACKEND_COLOR_MAP.get(group["backend"], "#999999"))
-    rw_svg = svg_bar_chart("F4-2 Real-World 吞吐", rw_labels, rw_tp, "MiB/s", rw_colors)
+    rw_svg = svg_bar_chart("Real-World 吞吐", rw_labels, rw_tp, "MiB/s", rw_colors)
     rw_path = figures_dir / "f4_realworld_throughput.svg"
     write_text(rw_path, rw_svg)
     written.append(relpath(rw_path))
-
-    latency_labels: List[str] = []
-    latency_values: List[float] = []
-    latency_colors: List[str] = []
-    for group in realworld_data["groups"]:
-        if "write_p95_latency_us" not in group["metrics"]:
-            continue
-        latency_labels.append(display_backend_label(group["backend"]))
-        latency_values.append(float(group["metrics"]["write_p95_latency_us"]["mean"]))
-        latency_colors.append(BACKEND_COLOR_MAP.get(group["backend"], "#999999"))
-    lat_svg = svg_bar_chart("F4-3 Real-World 写 p95 延迟", latency_labels, latency_values, "us", latency_colors)
-    lat_path = figures_dir / "f4_realworld_write_p95.svg"
-    write_text(lat_path, lat_svg)
-    written.append(relpath(lat_path))
 
     sync_labels: List[str] = []
     sync_values: List[float] = []
@@ -2605,11 +2659,22 @@ def generate_f4_figures(output_dir: pathlib.Path, thesis_dir: pathlib.Path, real
         sync_labels.append(display_backend_label(group["backend"]))
         sync_values.append(float(group["metrics"]["sync_wait_seconds"]["mean"]) * 1000.0)
         sync_colors.append(BACKEND_COLOR_MAP.get(group["backend"], "#999999"))
-    sync_svg = svg_bar_chart("F4-4 Real-World 同步等待", sync_labels, sync_values, "ms", sync_colors)
+    sync_svg = svg_bar_chart("Real-World 同步等待", sync_labels, sync_values, "ms", sync_colors)
     sync_path = figures_dir / "f4_realworld_sync_wait.svg"
     write_text(sync_path, sync_svg)
     written.append(relpath(sync_path))
     return written
+
+
+def generate_f4_write_p95_from_current_data(output_dir: pathlib.Path) -> List[str]:
+    data_path = output_dir / "data/F4_realworld_write_p95.csv"
+    if not data_path.is_file():
+        return []
+    from render_f4_realworld_write_p95 import load_current_values_from_csv, render_current_svg
+
+    figure_path = output_dir / "figures/f4_realworld_write_p95.svg"
+    write_text(figure_path, render_current_svg(load_current_values_from_csv(data_path)))
+    return [relpath(figure_path)]
 
 
 def svg_line_chart(title: str,
@@ -3326,15 +3391,20 @@ def has_local_t4_evidence() -> bool:
 
 
 def archived_supplement_bundle_path() -> Optional[pathlib.Path]:
+    candidates = archived_supplement_bundle_candidates()
+    return candidates[0] if candidates else None
+
+
+def archived_supplement_bundle_candidates() -> List[pathlib.Path]:
     candidates = sorted(
-        REPO_ROOT.glob("docs/review/tachyon_paper_supplement_*.tar.gz"),
+        (
+            *REPO_ROOT.glob("docs/review/tachyon_paper_supplement_*.tar.gz"),
+            *REPO_ROOT.glob(".tachyon-validation/packages/paper_supplement_bundle*.tar.gz"),
+        ),
         key=file_mtime,
         reverse=True,
     )
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate.resolve()
-    return None
+    return [candidate.resolve() for candidate in candidates if candidate.is_file()]
 
 
 def archived_bundle_member_prefix(archive_path: pathlib.Path) -> Optional[str]:
@@ -3348,7 +3418,7 @@ def archived_bundle_member_prefix(archive_path: pathlib.Path) -> Optional[str]:
         return None
     for line in output.splitlines():
         line = line.strip()
-        if line.endswith("/review/paper_supplement_bundle/README.md"):
+        if line.endswith("paper_supplement_bundle/README.md"):
             return line[:-len("/README.md")]
     return None
 
@@ -3362,6 +3432,7 @@ def extract_archived_bundle_text(archive_path: pathlib.Path, relative_path: str)
         ["tar", "-xOf", str(archive_path), member],
         text=True,
         encoding="utf-8",
+        stderr=subprocess.DEVNULL,
     )
 
 
@@ -3929,8 +4000,14 @@ def load_recovery_lifecycle(recovery_dir: pathlib.Path) -> Dict[str, Any]:
     result = safe_load_json(recovery_dir / "result.json")
     if not result:
         return {}
-    lifecycle_events_path = pathlib.Path(str(result.get("lifecycle_events_file") or recovery_dir / "lifecycle_events.jsonl"))
-    lifecycle_summary_path = pathlib.Path(str(result.get("lifecycle_summary_file") or recovery_dir / "lifecycle_summary.json"))
+    lifecycle_events_path = resolve_run_artifact_path(
+        result.get("lifecycle_events_file") or "lifecycle_events.jsonl",
+        run_dir=recovery_dir,
+    )
+    lifecycle_summary_path = resolve_run_artifact_path(
+        result.get("lifecycle_summary_file") or "lifecycle_summary.json",
+        run_dir=recovery_dir,
+    )
     events = safe_read_jsonl(lifecycle_events_path)
     summary = safe_load_json(lifecycle_summary_path)
     snapshots: Dict[str, Dict[str, Any]] = {}
@@ -3939,7 +4016,9 @@ def load_recovery_lifecycle(recovery_dir: pathlib.Path) -> Dict[str, Any]:
         phase_name = str(item.get("phase") or "").strip()
         if not path_text or not phase_name:
             continue
-        snapshot = safe_load_json(pathlib.Path(path_text))
+        snapshot = safe_load_json(
+            resolve_run_artifact_path(path_text, run_dir=recovery_dir, fallback_subdir="phase_snapshots")
+        )
         if snapshot:
             snapshots[phase_name] = snapshot
     target_file = str(result.get("target_file") or "").strip()
@@ -4498,7 +4577,7 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
             f21_svg = svg_event_timeline(
                 "恢复收敛过程",
                 recovery_lifecycle["events"],
-                subtitle=relpath(recovery_runtime_dir),
+                subtitle="基于恢复生命周期事件日志的阶段时间线",
             )
             if f21_svg:
                 f21_path = figures_dir / "f21_recovery_convergence.svg"
@@ -4639,7 +4718,10 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
                     write_text(x10_path, x10_svg)
                     figure_paths.append(relpath(x10_path))
 
-    produced_runtime_paths = set(figure_paths) | set(data_paths)
+    produced_runtime_paths = {
+        output_relative_reference(output_dir, path)
+        for path in [*figure_paths, *data_paths]
+    }
     remove_outputs(output_dir, [path for path in runtime_output_paths if path not in produced_runtime_paths])
     return {
         "figure_paths": figure_paths,
@@ -4877,7 +4959,7 @@ def generate_f15_frontend_resource_figure(output_dir: pathlib.Path,
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#fffdf8"/>',
     ]
-    append_svg_title_block(lines, width, "前端资源演化图组", subtitle="来源：12h LT2 worker-split gt_shm read50/write50 run 的 pool_timeseries.csv")
+    append_svg_title_block(lines, width, "前端资源演化图组", subtitle="LT2 12 小时长测")
 
     panel_top = margin_t
     for index, panel in enumerate(panels):
@@ -5065,7 +5147,7 @@ def generate_f16_backend_writeback_figure(output_dir: pathlib.Path,
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#fffdf8"/>',
     ]
-    append_svg_title_block(lines, width, "后台写回演化图组", subtitle="来源：12h LT2 worker-split gt_shm read50/write50 run 的 mechanism_timeseries.csv")
+    append_svg_title_block(lines, width, "后台写回演化图组", subtitle="LT2 12 小时长测")
 
     panel_top = margin_t
     for index, panel in enumerate(panels):
@@ -5264,7 +5346,7 @@ def generate_f26_applicability_map(output_dir: pathlib.Path, sweep_dir: pathlib.
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#fffdf8"/>',
     ]
-    append_svg_title_block(lines, width, "成功区间—敏感因素—退化条件地图", subtitle="基于 F5 四条真实边界轴的已测点摘要")
+    append_svg_title_block(lines, width, "成功区间—敏感因素—退化条件地图", subtitle="基于四条真实边界轴的已测点摘要")
 
     column_label_y = margin_t - 6.0
     for idx, (label, _) in enumerate(columns):
@@ -5736,7 +5818,7 @@ def generate_x8_joint_sweep_heatmap(output_dir: pathlib.Path, sweep_dir: pathlib
     lines.append(
         f'<text x="{y_axis_label_x:.1f}" y="{margin_t + panel_h/2:.1f}" transform="rotate(-90 {y_axis_label_x:.1f} {margin_t + panel_h/2:.1f})" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">{display_axis_label("working_set_mib")}</text>'
     )
-    note = f"联合 sweep 根目录：{relpath(sweep_dir)}；点位数={len(rows)}。"
+    note = f"联合 sweep；点位数={len(rows)}；每个点位为重复测量均值。"
     append_wrapped_svg_text(
         lines,
         x=margin_l,
@@ -6551,10 +6633,10 @@ def generate_f5_figures(output_dir: pathlib.Path,
     for values in grouped_p99.values():
         values.sort()
 
-    throughput_svg = svg_line_chart("F5-1 Working-Set 对吞吐的影响", grouped, "MiB/s", "alpha_pct")
+    throughput_svg = svg_line_chart("Working-Set 对吞吐的影响", grouped, "MiB/s", "alpha_pct")
     throughput_path = figures_dir / "f5_workingset_throughput.svg"
     write_text(throughput_path, throughput_svg)
-    p99_svg = svg_line_chart("F5-2 Working-Set 对 read p99 的影响", grouped_p99, "us", "alpha_pct")
+    p99_svg = svg_line_chart("Working-Set 对 read p99 的影响", grouped_p99, "us", "alpha_pct")
     p99_path = figures_dir / "f5_workingset_read_p99.svg"
     write_text(p99_path, p99_svg)
     written = [relpath(throughput_path), relpath(p99_path)]
@@ -6576,7 +6658,7 @@ def generate_f5_figures(output_dir: pathlib.Path,
             ]
         }
         stage_tp_svg = svg_line_chart(
-            "F5-3 LT2 阶段长度对派生吞吐的影响",
+            "LT2 阶段长度对派生吞吐的影响",
             stage_throughput,
             "MiB/s",
             "stage_length_minutes",
@@ -6587,7 +6669,7 @@ def generate_f5_figures(output_dir: pathlib.Path,
         written.append(relpath(stage_tp_path))
 
         stage_p99_svg = svg_line_chart(
-            "F5-4 LT2 阶段长度对 read p99 的影响",
+            "LT2 阶段长度对 read p99 的影响",
             stage_read_p99,
             "us",
             "stage_length_minutes",
@@ -6624,7 +6706,7 @@ def generate_f5_sync_frequency_figures(output_dir: pathlib.Path,
     }
     written: List[str] = []
     throughput_svg = svg_line_chart(
-        "F5-5 同步频率对吞吐的影响",
+        "同步频率对吞吐的影响",
         throughput_series,
         "MiB/s",
         "fsync_interval_ops",
@@ -6635,7 +6717,7 @@ def generate_f5_sync_frequency_figures(output_dir: pathlib.Path,
     written.append(relpath(throughput_path))
 
     sync_wait_svg = svg_line_chart(
-        "F5-6 同步频率对同步等待的影响",
+        "同步频率对同步等待的影响",
         sync_wait_series,
         "seconds",
         "fsync_interval_ops",
@@ -6671,7 +6753,7 @@ def generate_f5_backend_fluctuation_figures(output_dir: pathlib.Path,
     }
     written: List[str] = []
     throughput_svg = svg_line_chart(
-        "F5-7 后端波动对吞吐的影响",
+        "后端波动对吞吐的影响",
         throughput_series,
         "MiB/s",
         "delay_ms",
@@ -6682,7 +6764,7 @@ def generate_f5_backend_fluctuation_figures(output_dir: pathlib.Path,
     written.append(relpath(throughput_path))
 
     sync_wait_svg = svg_line_chart(
-        "F5-8 后端波动对同步等待的影响",
+        "后端波动对同步等待的影响",
         sync_wait_series,
         "seconds",
         "delay_ms",
@@ -6967,6 +7049,15 @@ def build_data_indexes(output_dir: pathlib.Path,
             "plan.csv; sweep_summary.csv; sweep_summary.json; decision.out; runs/*",
         ),
     ]
+    archive_paths = archived_supplement_bundle_candidates()
+    if archive_paths:
+        d1_rows.append(
+            (
+                "supplement_archives",
+                "; ".join(relpath(path) for path in archive_paths),
+                "archived paper_supplement_bundle outputs and raw evidence fallback",
+            )
+        )
     if stage_length_available:
         d1_rows.append(
             (
@@ -7121,7 +7212,7 @@ def build_readme(output_dir: pathlib.Path,
         pending_runtime_items.append("X8")
     if not x10_generated:
         pending_runtime_items.append("X10")
-        limit_lines.extend(
+    limit_lines.extend(
         [
             t5_limit,
             "- D2 现在同时给出均值、标准差、95% 置信区间，以及按 backend 对比整理的效应量与区间重叠表；当前不额外引入外部统计库，所以不在主包里伪造 p 值。",
@@ -7220,6 +7311,9 @@ def main() -> int:
             "figures/f16_backend_writeback_evolution.svg",
             "figures/f5_stage_length_throughput.svg",
             "figures/f5_stage_length_read_p99.svg",
+            "figures/f4_realworld_write_p95_refactored.svg",
+            "data/F4_realworld_write_p95_refactored.csv",
+            "data/F4_realworld_write_p95_refactored_comparison.csv",
         ),
     )
 
@@ -7443,6 +7537,7 @@ def main() -> int:
     figure_paths.extend(generate_f123_sources(output_dir))
     figure_paths.extend(generate_f6_f13_sources(output_dir))
     figure_paths.extend(generate_f4_figures(output_dir, thesis_dir, realworld_dir))
+    figure_paths.extend(generate_f4_write_p95_from_current_data(output_dir))
     stage_summary_csv = write_f5_stage_length_summary(output_dir, DEFAULT_F5_STAGE_LENGTH_RUNS)
     fluctuation_summary_csv = write_f5_backend_fluctuation_summary(output_dir, fluctuation_dir)
     sync_summary_csv = write_f5_sync_frequency_summary(output_dir, DEFAULT_F5_SYNC_FREQUENCY_RUNS)
@@ -7460,6 +7555,51 @@ def main() -> int:
     if ke6_available:
         figure_paths.extend(generate_x5_ke6_fault_heatmap(output_dir, ke6_dir))
     figure_paths.extend(generate_w4_parameter_matrix_figure(output_dir))
+    restored_outputs = restore_outputs_from_archives(
+        output_dir,
+        (
+            "data/F5_stage_length_summary.csv",
+            "data/F15_frontend_resource_evolution.csv",
+            "data/F16_backend_writeback_evolution.csv",
+            "data/F14_runtime_overview.csv",
+            "data/F17_sync_sequence_timeseries.csv",
+            "data/F18_epoch_progress_timeseries.csv",
+            "data/F19_barrier_window_timeseries.csv",
+            "data/F20_fault_injection_timeline.csv",
+            "data/F21_recovery_convergence_timeline.csv",
+            "data/F24_object_request_mix.csv",
+            "data/F25_recovery_stage_durations.csv",
+            "data/X1_sequential_single_run_timeseries.csv",
+            "data/X2_random64k_single_run_timeseries.csv",
+            "data/X3_mixed_single_run_timeseries.csv",
+            "data/X4_pipeline_transform_single_run_timeseries.csv",
+            "data/X10_abnormal_sample_snapshots.csv",
+            "figures/f5_stage_length_throughput.svg",
+            "figures/f5_stage_length_read_p99.svg",
+            "figures/f15_frontend_resource_evolution.svg",
+            "figures/f16_backend_writeback_evolution.svg",
+            "figures/f14_runtime_overview.svg",
+            "figures/f17_sync_sequence.svg",
+            "figures/f18_epoch_progress.svg",
+            "figures/f19_barrier_window.svg",
+            "figures/f20_fault_injection_timeline.svg",
+            "figures/f21_recovery_convergence.svg",
+            "figures/f24_object_request_mix.svg",
+            "figures/f25_recovery_stage_durations.svg",
+            "figures/x1_sequential_single_run.svg",
+            "figures/x2_random64k_single_run.svg",
+            "figures/x3_mixed_single_run.svg",
+            "figures/x4_pipeline_transform_single_run.svg",
+            "figures/x10_abnormal_sample_snapshots.svg",
+        ),
+    )
+    for relative_path in restored_outputs:
+        if relative_path.startswith("figures/"):
+            figure_paths.append(relative_path)
+        elif relative_path.startswith("data/"):
+            runtime_context.setdefault("data_paths", []).append(relative_path)
+    if stage_summary_csv is None and (output_dir / "data/F5_stage_length_summary.csv").is_file():
+        stage_summary_csv = output_dir / "data/F5_stage_length_summary.csv"
     build_f5_index(
         output_dir,
         sweep_dir,
@@ -7482,6 +7622,7 @@ def main() -> int:
         t5_metadata,
         runtime_context,
     )
+    include_existing_figure_paths(output_dir, figure_paths)
     build_readme(output_dir, figure_paths, t5_metadata, ke6_dir if ke6_available else None, runtime_context)
 
     index_payload = {
@@ -7509,8 +7650,12 @@ def main() -> int:
             "runtime_context": runtime_context.get("sources") or {},
         },
     }
+    archive_paths = archived_supplement_bundle_candidates()
+    if archive_paths:
+        index_payload["sources"]["supplement_archives"] = [relpath(path) for path in archive_paths]
     if (output_dir / "data/F5_stage_length_summary.csv").is_file():
         index_payload["sources"]["f5_stage_length_runs"] = [relpath(run_dir) for _, run_dir in DEFAULT_F5_STAGE_LENGTH_RUNS]
+        index_payload["sources"]["lt2_12h_policy"] = "retained_existing_longtest_result"
     if recovery_available:
         index_payload["sources"]["recovery"] = relpath(recovery_dir)
     if ke6_available:

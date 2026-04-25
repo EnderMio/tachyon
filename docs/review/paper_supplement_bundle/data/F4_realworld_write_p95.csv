@@ -1,0 +1,4 @@
+series,backend,write_p95_us,source_write_p95_us,transform_write_p95_us,source,measured_samples_us,source_samples_us,transform_samples_us,path_contract
+current_disk_source_512m,native_posix,37.938667,38.346333,37.938667,paper_current_f4_realworld_write_p95_20260425,37.271;38.207;38.338,37.606;38.855;38.578,37.271;38.207;38.338,disk_source_no_tmpfs_paths
+current_disk_source_512m,shm_only,38.382333,38.302000,38.382333,paper_current_f4_realworld_write_p95_20260425,39.123;37.547;38.477,38.478;37.890;38.538,39.123;37.547;38.477,disk_source_no_tmpfs_paths
+current_disk_source_512m,tachyon,38.954333,39.158000,38.954333,paper_current_f4_realworld_write_p95_20260425,38.835;40.203;37.825,39.409;39.573;38.492,38.835;40.203;37.825,disk_source_no_tmpfs_paths

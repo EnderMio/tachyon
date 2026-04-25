@@ -484,6 +484,7 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
         page->local_durable_epoch.store(current_epoch, std::memory_order_release);
         page->local_durable_dirty_start.store(0, std::memory_order_release);
         page->local_durable_dirty_end.store(0, std::memory_order_release);
+        tachyon_clear_local_durable_dirty_chunks(page, std::memory_order_release);
         page->committed_epoch.store(current_epoch, std::memory_order_release);
         page->state.store(PageState::READY, std::memory_order_release);
         emit_lt2_read_miss_trace(
@@ -653,6 +654,7 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
     page->local_durable_epoch.store(current_epoch, std::memory_order_release);
     page->local_durable_dirty_start.store(0, std::memory_order_release);
     page->local_durable_dirty_end.store(0, std::memory_order_release);
+    tachyon_clear_local_durable_dirty_chunks(page, std::memory_order_release);
     page->committed_epoch.store(current_epoch, std::memory_order_release);
     page->state.store(PageState::READY, std::memory_order_release);
     emit_lt2_read_miss_trace(

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1220" height="596" viewBox="0 0 1220 596">
 <rect width="100%" height="100%" fill="#fffdf8"/>
 <text x="610.0" y="38" text-anchor="middle" font-size="24" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">成功区间—敏感因素—退化条件地图</text>
-<text x="610.0" y="66" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">基于 F5 四条真实边界轴的已测点摘要</text>
+<text x="610.0" y="66" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">基于四条真实边界轴的已测点摘要</text>
 <text x="270.0" y="122.0" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">工作集规模</text>
 <text x="510.0" y="122.0" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">阶段长度</text>
 <text x="750.0" y="122.0" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">同步频率</text>

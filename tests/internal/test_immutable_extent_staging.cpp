@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "worker/immutable_extent_catalog.hpp"
+#include "worker/manifest_journal.hpp"
 
 namespace {
 
@@ -306,6 +307,50 @@ bool case_materialize_staged_range_uses_latest_frozen_overlay() {
            std::string(materialized.begin(), materialized.end()) == "ABXYEF";
 }
 
+bool case_batch_stage_extents_syncs_payload_and_journal_once() {
+    const auto journal_path = make_unique_catalog_journal_path("batch_stage_sync");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    const std::string first = "AAAA";
+    const std::string second = "BBBB";
+    const std::string third = "CCCC";
+    std::vector<tachyon::worker::ImmutableExtentStageRequest> requests{
+        {0, 0, first.data(), first.size()},
+        {4, 4, second.data(), second.size()},
+        {8, 8, third.data(), third.size()},
+    };
+
+    std::vector<uint64_t> extent_ids;
+    std::string error;
+    const bool staged = catalog.stage_extents(133, requests, &extent_ids, &error);
+    if (!staged || !error.empty() || extent_ids.size() != 3) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    const auto metrics = catalog.metrics();
+    auto extents = catalog.snapshot_staged_extents(133);
+    tachyon::worker::manifest_journal::ManifestJournalRecoveryState recovered{};
+    const auto load_result =
+        tachyon::worker::manifest_journal::load_manifest_recovery_state(journal_path, &recovered);
+
+    const bool recovered_all =
+        load_result.status == tachyon::worker::manifest_journal::ManifestJournalLoadStatus::OK &&
+        recovered.staged_extents_by_id.find(extent_ids[0]) != recovered.staged_extents_by_id.end() &&
+        recovered.staged_extents_by_id.find(extent_ids[1]) != recovered.staged_extents_by_id.end() &&
+        recovered.staged_extents_by_id.find(extent_ids[2]) != recovered.staged_extents_by_id.end();
+
+    cleanup_file(journal_path);
+    return metrics.payload_store_fsync_count == 1 &&
+           metrics.staged_record_journal_fsync_count == 1 &&
+           extents.size() == 3 &&
+           view_bytes(extents[0]) == "AAAA" &&
+           view_bytes(extents[1]) == "BBBB" &&
+           view_bytes(extents[2]) == "CCCC" &&
+           recovered_all;
+}
+
 }
 
 int main() {
@@ -337,6 +382,11 @@ int main() {
     }
     if (!case_materialize_staged_range_uses_latest_frozen_overlay()) {
         std::cerr << "[FAIL] materialized staged range should use latest frozen overlay bytes."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_batch_stage_extents_syncs_payload_and_journal_once()) {
+        std::cerr << "[FAIL] batch staging should sync payload and staged-record journal once while preserving recovery records."
                   << std::endl;
         return 1;
     }

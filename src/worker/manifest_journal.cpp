@@ -11,6 +11,8 @@
 #include <string>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -23,6 +25,7 @@ namespace tachyon::worker::manifest_journal {
 namespace {
 
 constexpr uint32_t kPublishedGenerationFlagPersistedBaseVisible = 1u << 0;
+constexpr uint32_t kPublishedGenerationFlagVisibleExtentIdsAreDelta = 1u << 1;
 
 void assign_error(std::string* error, const std::string& message) {
     if (error) {
@@ -159,13 +162,25 @@ bool load_or_init_file_header_for_append(int fd, std::string* error) {
     return validate_file_header(header, error);
 }
 
-bool append_record(const std::filesystem::path& journal_path,
-                   ManifestJournalRecordType type,
-                   const std::vector<uint8_t>& payload,
-                   std::string* error) {
-    if (payload.size() > kManifestJournalMaxPayloadBytes) {
-        assign_error(error, "manifest journal payload exceeds max size");
-        return false;
+struct EncodedJournalRecord {
+    ManifestJournalRecordType type{ManifestJournalRecordType::UNKNOWN};
+    std::vector<uint8_t> payload;
+};
+
+bool append_records(const std::filesystem::path& journal_path,
+                    const std::vector<EncodedJournalRecord>& records,
+                    std::string* error) {
+    if (records.empty()) {
+        if (error) {
+            error->clear();
+        }
+        return true;
+    }
+    for (const EncodedJournalRecord& record : records) {
+        if (record.payload.size() > kManifestJournalMaxPayloadBytes) {
+            assign_error(error, "manifest journal payload exceeds max size");
+            return false;
+        }
     }
 
     if (!ensure_parent_directory(journal_path, error)) {
@@ -190,33 +205,48 @@ bool append_record(const std::filesystem::path& journal_path,
             break;
         }
 
-        uint64_t total_record_bytes = sizeof(ManifestJournalRecordHeader);
-        if (!checked_add_u64(total_record_bytes, payload.size(), &total_record_bytes) ||
-            !checked_add_u64(total_record_bytes, sizeof(ManifestJournalRecordFooter), &total_record_bytes) ||
-            total_record_bytes > UINT32_MAX) {
-            assign_error(error, "manifest journal record size overflow");
-            break;
-        }
+        uint64_t next_sequence = static_cast<uint64_t>(end_offset);
+        bool wrote_all_records = true;
+        for (const EncodedJournalRecord& record : records) {
+            uint64_t total_record_bytes = sizeof(ManifestJournalRecordHeader);
+            if (!checked_add_u64(total_record_bytes, record.payload.size(), &total_record_bytes) ||
+                !checked_add_u64(total_record_bytes,
+                                 sizeof(ManifestJournalRecordFooter),
+                                 &total_record_bytes) ||
+                total_record_bytes > UINT32_MAX) {
+                assign_error(error, "manifest journal record size overflow");
+                wrote_all_records = false;
+                break;
+            }
 
-        ManifestJournalRecordHeader header{};
-        header.magic = kManifestJournalRecordMagic;
-        header.version = kManifestJournalFormatVersion;
-        header.type = type;
-        header.payload_bytes = static_cast<uint32_t>(payload.size());
-        header.payload_checksum = checksum_payload(payload.data(), payload.size());
-        header.sequence = static_cast<uint64_t>(end_offset);
+            ManifestJournalRecordHeader header{};
+            header.magic = kManifestJournalRecordMagic;
+            header.version = kManifestJournalFormatVersion;
+            header.type = record.type;
+            header.payload_bytes = static_cast<uint32_t>(record.payload.size());
+            header.payload_checksum = checksum_payload(record.payload.data(), record.payload.size());
+            header.sequence = next_sequence;
 
-        ManifestJournalRecordFooter footer{};
-        footer.magic = kManifestJournalRecordFooterMagic;
-        footer.record_bytes = static_cast<uint32_t>(total_record_bytes);
+            ManifestJournalRecordFooter footer{};
+            footer.magic = kManifestJournalRecordFooterMagic;
+            footer.record_bytes = static_cast<uint32_t>(total_record_bytes);
 
-        if (!write_all(fd, &header, sizeof(header), error)) {
-            break;
+            if (!write_all(fd, &header, sizeof(header), error)) {
+                wrote_all_records = false;
+                break;
+            }
+            if (!record.payload.empty() &&
+                !write_all(fd, record.payload.data(), record.payload.size(), error)) {
+                wrote_all_records = false;
+                break;
+            }
+            if (!write_all(fd, &footer, sizeof(footer), error)) {
+                wrote_all_records = false;
+                break;
+            }
+            next_sequence += total_record_bytes;
         }
-        if (!payload.empty() && !write_all(fd, payload.data(), payload.size(), error)) {
-            break;
-        }
-        if (!write_all(fd, &footer, sizeof(footer), error)) {
+        if (!wrote_all_records) {
             break;
         }
 
@@ -224,7 +254,6 @@ bool append_record(const std::filesystem::path& journal_path,
             assign_error(error, errno_message("fsync manifest journal failed"));
             break;
         }
-
         ok = true;
     } while (false);
 
@@ -252,8 +281,13 @@ bool encode_published_generation_payload(const ManifestPublishedGenerationRecord
 
     ManifestJournalPublishedGenerationPrefix prefix{};
     prefix.meta_offset = record.meta_offset;
-    prefix.reserved0 =
-        record.persisted_base_visible ? kPublishedGenerationFlagPersistedBaseVisible : 0;
+    prefix.reserved0 = 0;
+    if (record.persisted_base_visible) {
+        prefix.reserved0 |= kPublishedGenerationFlagPersistedBaseVisible;
+    }
+    if (record.visible_extent_ids_are_delta) {
+        prefix.reserved0 |= kPublishedGenerationFlagVisibleExtentIdsAreDelta;
+    }
     prefix.generation = record.generation;
     prefix.visible_file_size = record.visible_file_size;
     prefix.visible_extent_count = static_cast<uint32_t>(record.visible_extent_ids.size());
@@ -291,10 +325,12 @@ bool encode_published_generation_payload(const ManifestPublishedGenerationRecord
 bool decode_published_generation_payload(const std::vector<uint8_t>& payload,
                                          ManifestJournalPublishedGenerationPrefix* prefix,
                                          bool* persisted_base_visible,
+                                         bool* visible_extent_ids_are_delta,
                                          std::vector<uint64_t>* visible_extent_ids,
                                          std::vector<uint64_t>* retired_extent_ids,
                                          std::string* error) {
-    if (!prefix || !persisted_base_visible || !visible_extent_ids || !retired_extent_ids) {
+    if (!prefix || !persisted_base_visible || !visible_extent_ids_are_delta ||
+        !visible_extent_ids || !retired_extent_ids) {
         assign_error(error, "published generation decode output is null");
         return false;
     }
@@ -338,6 +374,8 @@ bool decode_published_generation_payload(const std::vector<uint8_t>& payload,
 
     *persisted_base_visible =
         (prefix->reserved0 & kPublishedGenerationFlagPersistedBaseVisible) != 0;
+    *visible_extent_ids_are_delta =
+        (prefix->reserved0 & kPublishedGenerationFlagVisibleExtentIdsAreDelta) != 0;
 
     return true;
 }
@@ -453,35 +491,6 @@ bool default_budget_validator(const ManifestStageBudgetReservation& reservation,
     return true;
 }
 
-bool range_fully_covered_by_staged(const PublishedExtentRecord& extent,
-                                   const std::vector<ImmutableExtentView>& staged_extents) {
-    if (extent.logical_length == 0) {
-        return true;
-    }
-
-    const uint64_t extent_start = extent.logical_offset;
-    const uint64_t extent_end = extent.logical_offset + extent.logical_length;
-    uint64_t covered_until = extent_start;
-
-    for (const ImmutableExtentView& staged : staged_extents) {
-        const uint64_t staged_start = staged.record.logical_offset;
-        const uint64_t staged_end = staged.record.logical_offset + staged.record.logical_length;
-        if (staged_end <= covered_until) {
-            continue;
-        }
-        if (staged_start > covered_until) {
-            break;
-        }
-
-        covered_until = std::min<uint64_t>(extent_end, staged_end);
-        if (covered_until >= extent_end) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 bool checked_add_extent_bytes(uint64_t current,
                               const ImmutableExtentView& extent,
                               uint64_t* out_total,
@@ -502,9 +511,80 @@ ManifestVisibleExtent build_visible_extent(const ImmutableExtentView& staged,
     visible.extent.logical_length = staged.record.logical_length;
     visible.extent.storage_offset = staged.record.storage_offset;
     visible.extent.storage_length = staged.record.storage_length;
+    visible.durable_payload_offset = staged.record.durable_payload_offset;
+    visible.durable_payload_length = staged.record.durable_payload_length;
     visible.payload_offset = staged.payload_offset;
     visible.payload = staged.payload;
     return visible;
+}
+
+bool build_sorted_staged_ranges(const std::vector<ImmutableExtentView>& staged_extents,
+                                std::vector<std::pair<uint64_t, uint64_t>>* out_ranges,
+                                std::string* error) {
+    if (!out_ranges) {
+        assign_error(error, "manifest publish staged range output is null");
+        return false;
+    }
+    out_ranges->clear();
+    out_ranges->reserve(staged_extents.size());
+    for (const ImmutableExtentView& staged : staged_extents) {
+        if (staged.record.logical_length == 0) {
+            continue;
+        }
+        uint64_t staged_end = 0;
+        if (!checked_add_u64(staged.record.logical_offset,
+                             staged.record.logical_length,
+                             &staged_end)) {
+            assign_error(error, "manifest publish staged range overflow");
+            return false;
+        }
+        out_ranges->emplace_back(staged.record.logical_offset, staged_end);
+    }
+    std::sort(out_ranges->begin(), out_ranges->end());
+    return true;
+}
+
+bool extent_fully_covered_by_ranges(
+    const PublishedExtentRecord& extent,
+    const std::vector<std::pair<uint64_t, uint64_t>>& staged_ranges,
+    bool* out_covered,
+    std::string* error) {
+    if (!out_covered) {
+        assign_error(error, "manifest publish covered output is null");
+        return false;
+    }
+    *out_covered = false;
+    if (extent.logical_length == 0) {
+        *out_covered = true;
+        return true;
+    }
+
+    uint64_t extent_start = 0;
+    uint64_t extent_end = 0;
+    if (!extent_range_bounds(extent, &extent_start, &extent_end, error)) {
+        return false;
+    }
+
+    uint64_t covered_until = extent_start;
+    auto it = std::upper_bound(
+        staged_ranges.begin(),
+        staged_ranges.end(),
+        std::make_pair(extent_start, std::numeric_limits<uint64_t>::max()));
+    if (it != staged_ranges.begin()) {
+        --it;
+    }
+    while (it != staged_ranges.end() && it->second <= covered_until) {
+        ++it;
+    }
+
+    for (; it != staged_ranges.end() && it->first <= covered_until; ++it) {
+        covered_until = std::max<uint64_t>(covered_until, std::min<uint64_t>(extent_end, it->second));
+        if (covered_until >= extent_end) {
+            *out_covered = true;
+            return true;
+        }
+    }
+    return true;
 }
 
 }
@@ -668,12 +748,16 @@ std::filesystem::path default_manifest_journal_path(const std::string& shm_name)
             ch = '_';
         }
     }
-    return std::filesystem::path("/tmp") / ("tachyon_manifest_journal_" + sanitized + ".bin");
+    return std::filesystem::path("/var/tmp") / ("tachyon_manifest_journal_" + sanitized + ".bin");
 }
 
-bool append_manifest_staged_extent(const std::filesystem::path& journal_path,
-                                   const ManifestStagedExtentRecord& record,
-                                   std::string* error) {
+bool encode_staged_extent_payload(const ManifestStagedExtentRecord& record,
+                                  std::vector<uint8_t>* encoded,
+                                  std::string* error) {
+    if (!encoded) {
+        assign_error(error, "manifest staged extent payload output is null");
+        return false;
+    }
     ManifestJournalStagedExtentPayload payload{};
     payload.extent_id = record.extent_id;
     payload.logical_offset = record.logical_offset;
@@ -683,10 +767,31 @@ bool append_manifest_staged_extent(const std::filesystem::path& journal_path,
     payload.durable_payload_offset = record.durable_payload_offset;
     payload.durable_payload_length = record.durable_payload_length;
 
-    std::vector<uint8_t> encoded(sizeof(payload));
-    std::memcpy(encoded.data(), &payload, sizeof(payload));
+    encoded->assign(sizeof(payload), 0);
+    std::memcpy(encoded->data(), &payload, sizeof(payload));
+    return true;
+}
 
-    return append_record(journal_path, ManifestJournalRecordType::STAGED_EXTENT, encoded, error);
+bool append_manifest_staged_extent(const std::filesystem::path& journal_path,
+                                   const ManifestStagedExtentRecord& record,
+                                   std::string* error) {
+    return append_manifest_staged_extents(journal_path, {record}, error);
+}
+
+bool append_manifest_staged_extents(const std::filesystem::path& journal_path,
+                                    const std::vector<ManifestStagedExtentRecord>& records,
+                                    std::string* error) {
+    std::vector<EncodedJournalRecord> encoded_records;
+    encoded_records.reserve(records.size());
+    for (const ManifestStagedExtentRecord& record : records) {
+        std::vector<uint8_t> encoded;
+        if (!encode_staged_extent_payload(record, &encoded, error)) {
+            return false;
+        }
+        encoded_records.push_back(
+            EncodedJournalRecord{ManifestJournalRecordType::STAGED_EXTENT, std::move(encoded)});
+    }
+    return append_records(journal_path, encoded_records, error);
 }
 
 bool append_manifest_published_generation(const std::filesystem::path& journal_path,
@@ -696,7 +801,23 @@ bool append_manifest_published_generation(const std::filesystem::path& journal_p
     if (!encode_published_generation_payload(record, &payload, error)) {
         return false;
     }
-    return append_record(journal_path, ManifestJournalRecordType::PUBLISHED_GENERATION, payload, error);
+    std::vector<EncodedJournalRecord> records;
+    records.reserve(record.staged_extent_records.size() + 1);
+    for (const ManifestStagedExtentRecord& staged_record : record.staged_extent_records) {
+        std::vector<uint8_t> staged_payload;
+        if (!encode_staged_extent_payload(staged_record, &staged_payload, error)) {
+            return false;
+        }
+        records.push_back(EncodedJournalRecord{
+            ManifestJournalRecordType::STAGED_EXTENT,
+            std::move(staged_payload),
+        });
+    }
+    records.push_back(EncodedJournalRecord{
+        ManifestJournalRecordType::PUBLISHED_GENERATION,
+        std::move(payload),
+    });
+    return append_records(journal_path, records, error);
 }
 
 ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::path& journal_path,
@@ -854,11 +975,13 @@ ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::pa
             } else if (record_header.type == ManifestJournalRecordType::PUBLISHED_GENERATION) {
                 ManifestJournalPublishedGenerationPrefix prefix{};
                 bool persisted_base_visible = false;
+                bool visible_extent_ids_are_delta = false;
                 std::vector<uint64_t> visible_extent_ids;
                 std::vector<uint64_t> retired_extent_ids;
                 if (!decode_published_generation_payload(payload,
                                                          &prefix,
                                                          &persisted_base_visible,
+                                                         &visible_extent_ids_are_delta,
                                                          &visible_extent_ids,
                                                          &retired_extent_ids,
                                                          &read_error)) {
@@ -867,34 +990,78 @@ ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::pa
                 }
 
                 ManifestRecoveredFileState recovered_head{};
-                recovered_head.has_visible_generation = true;
-                recovered_head.visible_generation = prefix.generation;
-                recovered_head.visible_file_size = prefix.visible_file_size;
-                recovered_head.persisted_base_visible = persisted_base_visible;
-                recovered_head.visible_extent_ids = visible_extent_ids;
-                recovered_head.retired_extent_ids = retired_extent_ids;
-                recovered_head.visible_extents.reserve(visible_extent_ids.size());
+                if (visible_extent_ids_are_delta) {
+                    const auto previous_it =
+                        out_state->visible_heads_by_meta_offset.find(prefix.meta_offset);
+                    if (previous_it != out_state->visible_heads_by_meta_offset.end()) {
+                        recovered_head = previous_it->second;
+                    }
 
-                for (uint64_t extent_id : visible_extent_ids) {
-                    const auto it = staged_extents.find(extent_id);
-                    if (it == staged_extents.end()) {
-                        result = corrupted_result(
-                            "published generation references unknown staged extent id=" +
-                            std::to_string(extent_id));
+                    if (!retired_extent_ids.empty()) {
+                        std::unordered_set<uint64_t> retired_set(
+                            retired_extent_ids.begin(),
+                            retired_extent_ids.end());
+                        auto& visible_extents = recovered_head.visible_extents;
+                        visible_extents.erase(
+                            std::remove_if(
+                                visible_extents.begin(),
+                                visible_extents.end(),
+                                [&retired_set](const ManifestStagedExtentRecord& extent) {
+                                    return retired_set.find(extent.extent_id) != retired_set.end();
+                                }),
+                            visible_extents.end());
+                    }
+
+                    for (uint64_t extent_id : visible_extent_ids) {
+                        const auto it = staged_extents.find(extent_id);
+                        if (it == staged_extents.end()) {
+                            result = corrupted_result(
+                                "published generation references unknown staged extent id=" +
+                                std::to_string(extent_id));
+                            break;
+                        }
+                        recovered_head.visible_extents.push_back(it->second);
+                    }
+                    if (result.status != ManifestJournalLoadStatus::OK) {
                         break;
                     }
-                    recovered_head.visible_extents.push_back(it->second);
+
+                    recovered_head.visible_extent_ids.clear();
+                    recovered_head.visible_extent_ids.reserve(recovered_head.visible_extents.size());
+                    for (const ManifestStagedExtentRecord& extent : recovered_head.visible_extents) {
+                        recovered_head.visible_extent_ids.push_back(extent.extent_id);
+                    }
+                } else {
+                    recovered_head.visible_extent_ids = visible_extent_ids;
+                    recovered_head.visible_extents.reserve(visible_extent_ids.size());
+
+                    for (uint64_t extent_id : visible_extent_ids) {
+                        const auto it = staged_extents.find(extent_id);
+                        if (it == staged_extents.end()) {
+                            result = corrupted_result(
+                                "published generation references unknown staged extent id=" +
+                                std::to_string(extent_id));
+                            break;
+                        }
+                        recovered_head.visible_extents.push_back(it->second);
+                    }
                 }
                 if (result.status != ManifestJournalLoadStatus::OK) {
                     break;
                 }
+
+                recovered_head.has_visible_generation = true;
+                recovered_head.visible_generation = prefix.generation;
+                recovered_head.visible_file_size = prefix.visible_file_size;
+                recovered_head.persisted_base_visible = persisted_base_visible;
+                recovered_head.retired_extent_ids = retired_extent_ids;
 
                 out_state->visible_heads_by_meta_offset[prefix.meta_offset] = recovered_head;
                 out_state->has_visible_generation = true;
                 out_state->visible_generation = prefix.generation;
                 out_state->visible_file_size = prefix.visible_file_size;
                 out_state->persisted_base_visible = persisted_base_visible;
-                out_state->visible_extent_ids = visible_extent_ids;
+                out_state->visible_extent_ids = recovered_head.visible_extent_ids;
                 out_state->retired_extent_ids = retired_extent_ids;
                 out_state->visible_extents = recovered_head.visible_extents;
 
@@ -947,6 +1114,9 @@ bool ManifestPublicationState::seed_visible_head(const ManifestRecoveredFileStat
     visible_head_.retired_extent_ids = recovery_state.retired_extent_ids;
     visible_head_.visible_extents.reserve(recovery_state.visible_extents.size());
     for (const ManifestStagedExtentRecord& extent : recovery_state.visible_extents) {
+        if (catalog_) {
+            catalog_->observe_extent_id(extent.extent_id);
+        }
         ManifestVisibleExtent visible{};
         visible.extent.extent_id = extent.extent_id;
         visible.extent.generation = recovery_state.visible_generation;
@@ -954,6 +1124,8 @@ bool ManifestPublicationState::seed_visible_head(const ManifestRecoveredFileStat
         visible.extent.logical_length = extent.logical_length;
         visible.extent.storage_offset = extent.storage_offset;
         visible.extent.storage_length = extent.storage_length;
+        visible.durable_payload_offset = extent.durable_payload_offset;
+        visible.durable_payload_length = extent.durable_payload_length;
         if (catalog_) {
             tachyon::worker::ImmutableExtentView hydrated{};
             std::string hydrate_error;
@@ -1282,16 +1454,31 @@ bool ManifestPublicationState::publish(uint32_t meta_offset,
 
     std::vector<ManifestVisibleExtent> next_visible_extents;
     next_visible_extents.reserve(visible_head_.visible_extents.size() + staged_extents.size());
+    std::vector<std::pair<uint64_t, uint64_t>> staged_ranges;
+    if (!build_sorted_staged_ranges(staged_extents, &staged_ranges, error)) {
+        return false;
+    }
 
     for (const ManifestVisibleExtent& existing : visible_head_.visible_extents) {
         const bool retired_by_truncate = existing.extent.logical_offset >= visible_file_size;
-        const bool retired_by_overwrite = range_fully_covered_by_staged(existing.extent, staged_extents);
+        bool retired_by_overwrite = false;
+        if (!extent_fully_covered_by_ranges(
+                existing.extent,
+                staged_ranges,
+                &retired_by_overwrite,
+                error)) {
+            return false;
+        }
         if (retired_by_truncate || retired_by_overwrite) {
             retired_extent_ids.push_back(existing.extent.extent_id);
             continue;
         }
         next_visible_extents.push_back(existing);
     }
+
+    std::sort(retired_extent_ids.begin(), retired_extent_ids.end());
+    retired_extent_ids.erase(std::unique(retired_extent_ids.begin(), retired_extent_ids.end()),
+                             retired_extent_ids.end());
 
     if (retired_extent_ids.size() > reservation.retired_extent_count) {
         assign_error(error, "manifest publish retired extent count exceeds reservation");
@@ -1320,10 +1507,28 @@ bool ManifestPublicationState::publish(uint32_t meta_offset,
     record.generation = generation;
     record.visible_file_size = visible_file_size;
     record.persisted_base_visible = persisted_base_visible;
+    record.visible_extent_ids_are_delta = true;
     record.retired_extent_ids = retired_extent_ids;
-    record.visible_extent_ids.reserve(next_visible_extents.size());
-    for (const ManifestVisibleExtent& extent : next_visible_extents) {
-        record.visible_extent_ids.push_back(extent.extent.extent_id);
+    const auto deferred_staged_records =
+        catalog_->snapshot_deferred_staged_records(meta_offset);
+    record.staged_extent_records.reserve(deferred_staged_records.size());
+    for (const ImmutableExtentRecord& staged_record : deferred_staged_records) {
+        record.staged_extent_records.push_back(ManifestStagedExtentRecord{
+            .extent_id = staged_record.extent_id,
+            .logical_offset = staged_record.logical_offset,
+            .logical_length = staged_record.logical_length,
+            .storage_offset = staged_record.storage_offset,
+            .storage_length = staged_record.storage_length,
+            .durable_payload_offset = staged_record.durable_payload_offset,
+            .durable_payload_length = staged_record.durable_payload_length,
+        });
+    }
+    record.visible_extent_ids.reserve(staged_extents.size());
+    for (const ImmutableExtentView& staged : staged_extents) {
+        if (staged.record.logical_offset >= visible_file_size) {
+            continue;
+        }
+        record.visible_extent_ids.push_back(staged.record.extent_id);
     }
 
     if (!journal_appender_) {

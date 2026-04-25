@@ -203,7 +203,7 @@ bool case_fsync_does_not_route_through_upload_pipeline() {
     fixture.remote_closeout_pool.wait_for_file(meta_offset);
 
     return g_upload_file_to_s3_calls.load(std::memory_order_acquire) == 0 &&
-           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 1 &&
+           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 0 &&
            meta->sync_ack_seq.load(std::memory_order_acquire) == 7 &&
            meta->sync_ack_errno.load(std::memory_order_acquire) == 0 &&
            meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
@@ -226,14 +226,35 @@ bool case_file_close_does_not_route_through_upload_pipeline() {
     fixture.remote_closeout_pool.wait_for_file(meta_offset);
 
     return g_upload_file_to_s3_calls.load(std::memory_order_acquire) == 0 &&
-           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 1 &&
+           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 0 &&
            meta->sync_ack_seq.load(std::memory_order_acquire) == 9 &&
            meta->sync_ack_errno.load(std::memory_order_acquire) == 0 &&
            meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
            !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
 }
 
-bool case_background_local_durable_stage_auto_enqueues_remote_closeout() {
+bool case_explicit_remote_commit_request_enqueues_remote_closeout() {
+    Fixture fixture("explicit_remote_commit");
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    FileMeta* meta =
+        create_single_page_file(fixture, "/tachyon/explicit_remote_commit.dat", "CTRL", &meta_offset);
+    if (!meta || meta_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+
+    WorkerCloseoutContext ctx = make_closeout_context(fixture);
+    g_remote_closeout_enqueues.store(0, std::memory_order_release);
+    handle_remote_commit_request_event(ctx, meta_offset);
+    fixture.remote_closeout_pool.wait_for_file(meta_offset);
+
+    return g_remote_closeout_enqueues.load(std::memory_order_acquire) == 1 &&
+           meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
+           meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) ==
+               meta->local_visible_generation.load(std::memory_order_acquire) &&
+           !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
+}
+
+bool case_background_local_durable_stage_does_not_auto_enqueue_remote_closeout() {
     Fixture fixture("background_local_durable_auto_remote");
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
     FileMeta* meta =
@@ -254,13 +275,11 @@ bool case_background_local_durable_stage_auto_enqueues_remote_closeout() {
 
         tachyon::worker::LocalDurableStageResult stage_result{};
         std::string stage_error;
-        if (!tachyon::worker::stage_file_pages_locally_durable_and_enqueue_remote_closeout(
+        if (!tachyon::worker::stage_file_pages_locally_durable(
                 fixture.shm,
                 fixture.sb,
-                &fixture.remote_closeout_pool,
                 task_meta,
                 task.meta_offset,
-                "BACKGROUND",
                 &stage_result,
                 &stage_error)) {
             return;
@@ -276,13 +295,12 @@ bool case_background_local_durable_stage_auto_enqueues_remote_closeout() {
     fixture.remote_closeout_pool.wait_for_file(meta_offset);
 
     return submit_result == WorkerTaskSubmitResult::ACCEPTED &&
-           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 1 &&
+           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 0 &&
            meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
-           meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) ==
-               meta->local_visible_generation.load(std::memory_order_acquire);
+           meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0;
 }
 
-bool case_background_local_durable_stage_treats_reserved_remote_closeout_as_idempotent() {
+bool case_background_local_durable_stage_preserves_reserved_remote_closeout() {
     Fixture fixture("background_local_durable_reserved_remote");
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
     FileMeta* meta =
@@ -322,13 +340,11 @@ bool case_background_local_durable_stage_treats_reserved_remote_closeout_as_idem
 
     tachyon::worker::LocalDurableStageResult second_result{};
     error.clear();
-    const bool ok = tachyon::worker::stage_file_pages_locally_durable_and_enqueue_remote_closeout(
+    const bool ok = tachyon::worker::stage_file_pages_locally_durable(
         fixture.shm,
         fixture.sb,
-        &fixture.remote_closeout_pool,
         meta,
         meta_offset,
-        "BACKGROUND_SECOND",
         &second_result,
         &error);
 
@@ -364,13 +380,6 @@ std::atomic<uint64_t> g_bench_q3_dispatcher_fsync_wait_pending_ms_max{0};
 std::atomic<uint64_t> g_bench_q3_dispatcher_fsync_total_ms_max{0};
 std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_wait_pending_ms_max{0};
 std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_total_ms_max{0};
-
-uint64_t wait_for_file_closeout_ready(BackgroundTaskPool&,
-                                      BackgroundTaskPool&,
-                                      BackgroundTaskPool&,
-                                      uint32_t) {
-    return 0;
-}
 
 bool cleanup_terminal_failed_active_mpu_state(MPURuntimeContext&, uint32_t, const char*) {
     return false;
@@ -421,13 +430,18 @@ int main() {
         std::cerr << "[FAIL] file-close closeout still routes through upload pipeline." << std::endl;
         return 1;
     }
-    if (!case_background_local_durable_stage_auto_enqueues_remote_closeout()) {
-        std::cerr << "[FAIL] background local-durable stage should automatically enqueue remote closeout."
+    if (!case_explicit_remote_commit_request_enqueues_remote_closeout()) {
+        std::cerr << "[FAIL] explicit remote commit request should enqueue remote closeout."
                   << std::endl;
         return 1;
     }
-    if (!case_background_local_durable_stage_treats_reserved_remote_closeout_as_idempotent()) {
-        std::cerr << "[FAIL] background local-durable stage should tolerate an already-reserved remote closeout."
+    if (!case_background_local_durable_stage_does_not_auto_enqueue_remote_closeout()) {
+        std::cerr << "[FAIL] background local-durable stage should not automatically enqueue remote closeout."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_background_local_durable_stage_preserves_reserved_remote_closeout()) {
+        std::cerr << "[FAIL] background local-durable stage should preserve an already-reserved remote closeout."
                   << std::endl;
         return 1;
     }

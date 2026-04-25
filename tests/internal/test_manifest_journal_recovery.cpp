@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
@@ -471,9 +472,28 @@ bool verify_legacy_v2_journal_is_rejected_explicitly() {
            load_result.message == "manifest journal file header version mismatch";
 }
 
+bool verify_default_manifest_journal_path_uses_var_tmp_without_override() {
+    const char* previous = std::getenv("TACHYON_MANIFEST_JOURNAL_PATH");
+    const std::string previous_value = previous ? previous : "";
+    ::unsetenv("TACHYON_MANIFEST_JOURNAL_PATH");
+
+    const auto path = default_manifest_journal_path("tachyon/test shm");
+
+    if (previous) {
+        ::setenv("TACHYON_MANIFEST_JOURNAL_PATH", previous_value.c_str(), 1);
+    }
+
+    return path == std::filesystem::path("/var/tmp/tachyon_manifest_journal_tachyon_test_shm.bin");
+}
+
 }
 
 int main() {
+    if (!verify_default_manifest_journal_path_uses_var_tmp_without_override()) {
+        std::cerr << "[FAIL] Expected default manifest journal path to use /var/tmp, not tmpfs-backed /tmp." << std::endl;
+        return 1;
+    }
+
     if (!verify_clean_restart_chooses_last_durable_generation()) {
         std::cerr << "[FAIL] Expected restart recovery to select last durable generation." << std::endl;
         return 1;

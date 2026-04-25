@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="344" viewBox="0 0 1120 344">
+<rect width="100%" height="100%" fill="#fffdf8"/>
+<text x="560.0" y="38" text-anchor="middle" font-size="24" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">故障注入演化</text>
+<text x="560.0" y="66" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">runtime_netem_blackhole / network:runtime</text>
+<line x1="88" y1="202" x2="1080" y2="202" stroke="#475569" stroke-width="2"/>
+<line x1="88.0" y1="196" x2="88.0" y2="208" stroke="#475569" stroke-width="1"/>
+<text x="88.0" y="226.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.00</text>
+<line x1="286.4" y1="196" x2="286.4" y2="208" stroke="#475569" stroke-width="1"/>
+<text x="286.4" y="226.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">4.01</text>
+<line x1="484.8" y1="196" x2="484.8" y2="208" stroke="#475569" stroke-width="1"/>
+<text x="484.8" y="226.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">8.03</text>
+<line x1="683.2" y1="196" x2="683.2" y2="208" stroke="#475569" stroke-width="1"/>
+<text x="683.2" y="226.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">12.04</text>
+<line x1="881.6" y1="196" x2="881.6" y2="208" stroke="#475569" stroke-width="1"/>
+<text x="881.6" y="226.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">16.05</text>
+<line x1="1080.0" y1="196" x2="1080.0" y2="208" stroke="#475569" stroke-width="1"/>
+<text x="1080.0" y="226.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">20.07</text>
+<line x1="88.0" y1="202" x2="88.0" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="88.0" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="92.0" y="124.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">run_start</text>
+<line x1="399.1" y1="202" x2="399.1" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="399.1" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="403.1" y="158.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">worker_ready</text>
+<line x1="400.5" y1="202" x2="400.5" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="400.5" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="404.5" y="124.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">write_start</text>
+<line x1="413.1" y1="202" x2="413.1" y2="120" stroke="#b45309" stroke-width="1.6"/>
+<circle cx="413.1" cy="202.0" r="4.5" fill="#b45309"/>
+<text x="417.1" y="158.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#b45309">fault_apply_start</text>
+<text x="417.1" y="172.0" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">fault_applied</text>
+<line x1="414.4" y1="202" x2="414.4" y2="120" stroke="#b45309" stroke-width="1.6"/>
+<circle cx="414.4" cy="202.0" r="4.5" fill="#b45309"/>
+<text x="418.4" y="124.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#b45309">fault_apply_done</text>
+<text x="418.4" y="138.0" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">fault_applied</text>
+<line x1="540.4" y1="202" x2="540.4" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="540.4" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="544.4" y="158.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">kill_done</text>
+<line x1="543.4" y1="202" x2="543.4" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="543.4" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="547.4" y="124.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">after_kill_snapshot</text>
+<text x="547.4" y="138.0" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">state=READY session=1550835819579964684 sync=1/0 epoch=4/0 dirty=16 orphans=1</text>
+<line x1="544.4" y1="202" x2="544.4" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="544.4" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="548.4" y="158.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">dd_barrier_start</text>
+<line x1="545.7" y1="202" x2="545.7" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="545.7" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="549.7" y="124.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">dd_barrier_done</text>
+<line x1="547.4" y1="202" x2="547.4" y2="120" stroke="#0f766e" stroke-width="1.6"/>
+<circle cx="547.4" cy="202.0" r="4.5" fill="#0f766e"/>
+<text x="551.4" y="158.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f766e">recover_start</text>
+<line x1="571.7" y1="202" x2="571.7" y2="120" stroke="#0f766e" stroke-width="1.6"/>
+<circle cx="571.7" cy="202.0" r="4.5" fill="#0f766e"/>
+<text x="575.7" y="124.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f766e">recover_done</text>
+<line x1="574.5" y1="202" x2="574.5" y2="120" stroke="#0f766e" stroke-width="1.6"/>
+<circle cx="574.5" cy="202.0" r="4.5" fill="#0f766e"/>
+<text x="578.5" y="158.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f766e">after_recover_snapshot</text>
+<text x="578.5" y="172.0" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">state=READY session=1550835819579964684 sync=1/0 epoch=0/0 dirty=0 orphans=0</text>
+<line x1="580.3" y1="202" x2="580.3" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="580.3" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="584.3" y="124.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">verify_start</text>
+<line x1="715.2" y1="202" x2="715.2" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="715.2" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="719.2" y="158.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">verify_done</text>
+<line x1="716.4" y1="202" x2="716.4" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="716.4" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="720.4" y="124.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">restart_wait_owner_start</text>
+<line x1="770.5" y1="202" x2="770.5" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="770.5" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="774.5" y="158.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">restart_takeover_ready</text>
+<text x="774.5" y="172.0" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">takeover_ready</text>
+<line x1="771.6" y1="202" x2="771.6" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="771.6" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="775.6" y="124.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">restart_start</text>
+<line x1="1074.6" y1="202" x2="1074.6" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="1074.6" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="1078.6" y="158.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">restart_ready</text>
+<text x="1078.6" y="172.0" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">worker_ready_again</text>
+<line x1="1078.1" y1="202" x2="1078.1" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="1078.1" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="1082.1" y="124.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">after_restart_ready_snapshot</text>
+<text x="1082.1" y="138.0" font-size="10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">state=READY session=12175973537846257858 sync=1/1 epoch=0/0 dirty=0 orphans=0</text>
+<line x1="1080.0" y1="202" x2="1080.0" y2="120" stroke="#1d4ed8" stroke-width="1.6"/>
+<circle cx="1080.0" cy="202.0" r="4.5" fill="#1d4ed8"/>
+<text x="1084.0" y="158.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#1d4ed8">run_end</text>
+<text x="560.0" y="326.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">时间 (s)</text>
+</svg>

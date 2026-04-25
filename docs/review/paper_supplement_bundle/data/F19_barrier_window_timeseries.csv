@@ -1,0 +1,4 @@
+source,series,ts_since_write_start_sec,value,barrier_start_since_write_start_sec,barrier_end_since_write_start_sec
+pool,dirty_pages,0.5815368,4.0,0.285956158,0.727943663
+pool,free_pages,0.5815368,239.0,0.285956158,0.727943663
+pool,sync_gap,0.5815368,1.0,0.285956158,0.727943663

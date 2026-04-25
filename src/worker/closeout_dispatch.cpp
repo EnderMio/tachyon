@@ -177,11 +177,7 @@ void handle_fsync_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, uint32
     }
 
     if (success) {
-        (void)enqueue_remote_closeout_best_effort(
-            ctx.remote_closeout_pool,
-            meta_offset,
-            meta,
-            "FSYNC");
+        sync_errno = 0;
     }
     acknowledge_sync_request(meta, req_seq, success ? 0 : sync_errno);
     std::cout << "[Upload][FSYNC] Timing"
@@ -291,10 +287,85 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
                   << " pages free." << std::endl;
     }
 
-    (void)enqueue_remote_closeout_best_effort(
-        ctx.remote_closeout_pool,
-        meta_offset,
-        meta,
-        "FILE_CLOSE");
     acknowledge_sync_request(meta, req_seq, 0);
+}
+
+bool handle_remote_commit_request_event(WorkerCloseoutContext& ctx, uint32_t meta_offset) {
+    FileMeta* meta = meta_from_offset(ctx.shm, ctx.sb, meta_offset);
+    if (!meta || !meta->is_valid) {
+        std::cerr << "[Worker] Warning: REMOTE_COMMIT received invalid meta offset: "
+                  << meta_offset << std::endl;
+        return false;
+    }
+
+    (void)wait_for_file_closeout_ready(
+        ctx.read_miss_pool,
+        ctx.prefetch_pool,
+        ctx.local_durable_pool,
+        meta_offset);
+
+    bool has_cached_pages = false;
+    bool requires_local_durable_stage = false;
+    const std::string remote_commit_obs_path = meta->filename;
+    constexpr int kRemoteCommitPrecheckRetryMax = 2;
+    constexpr int kRemoteCommitPrecheckRetryBackoffMs = 10;
+    {
+        PerFileWriteGuard remote_commit_guard;
+        if (!acquire_per_file_write_guard_with_obs_retry(
+                &ctx.per_file_lock_table,
+                ctx.sb,
+                meta_offset,
+                "REMOTE_COMMIT",
+                "REMOTE_COMMIT",
+                "remote_commit_precheck",
+                remote_commit_obs_path,
+                kRemoteCommitPrecheckRetryMax,
+                kRemoteCommitPrecheckRetryBackoffMs,
+                &remote_commit_guard)) {
+            const int commit_errno = (errno != 0) ? errno : EIO;
+            std::cerr << "[Upload][REMOTE_COMMIT] Failed to acquire per-file lock for precheck: "
+                      << std::strerror(commit_errno)
+                      << " (meta_offset=" << meta_offset << ")" << std::endl;
+            return false;
+        }
+
+        has_cached_pages =
+            meta->file_size > 0 &&
+            meta->first_page_offset != TachyonConfig::NULL_OFFSET;
+        if (has_cached_pages) {
+            requires_local_durable_stage =
+                closeout_requires_local_durable_work(ctx.shm, ctx.sb, meta);
+        }
+    }
+
+    if (requires_local_durable_stage) {
+        int closeout_errno = 0;
+        if (!ensure_file_local_durable_ready(
+                ctx,
+                meta,
+                meta_offset,
+                "REMOTE_COMMIT",
+                &closeout_errno)) {
+            const int upload_errno = closeout_errno != 0 ? closeout_errno : ((errno != 0) ? errno : EIO);
+            std::cerr << "[Upload][REMOTE_COMMIT] Local durable stage failed."
+                      << " errno=" << upload_errno << std::endl;
+            return false;
+        }
+    }
+
+    const uint64_t local_visible_generation =
+        meta->local_visible_generation.load(std::memory_order_acquire);
+    if (local_visible_generation == 0 ||
+        has_remote_object_store_completion_reached_generation(meta, local_visible_generation)) {
+        return true;
+    }
+
+    if (!enqueue_remote_closeout_best_effort(
+            ctx.remote_closeout_pool,
+            meta_offset,
+            meta,
+            "REMOTE_COMMIT")) {
+        return meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) != 0;
+    }
+    return true;
 }

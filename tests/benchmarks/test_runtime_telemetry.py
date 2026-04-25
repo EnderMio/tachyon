@@ -17,7 +17,7 @@ import run_cfitsio_suite
 import run_fits_real_world_suite
 import run_thesis_final_suite
 import build_paper_supplement_bundle
-import render_f4_realworld_write_p95_refactored
+import render_f4_realworld_write_p95
 
 
 class RuntimeCompletionContractTest(unittest.TestCase):
@@ -36,6 +36,23 @@ class RuntimeCompletionContractTest(unittest.TestCase):
             "/var/tmp/tachyon_manifest_journal_tachyon_shm_pool_f4_case_run_tachyon_pipeline_transform.bin",
         )
         self.assertFalse(isolation.env["TACHYON_MANIFEST_JOURNAL_PATH"].startswith("/tmp/"))
+
+    def test_thesis_backend_env_uses_var_tmp_manifest_journal_by_default(self) -> None:
+        with mock.patch.dict(run_thesis_final_suite.os.environ, {}, clear=True):
+            env = run_thesis_final_suite.backend_env(
+                "tachyon",
+                run_id="thesis_case_run",
+                case_id="random64k",
+                unique_suffix="sample01",
+            )
+
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertEqual(
+            env["TACHYON_MANIFEST_JOURNAL_PATH"],
+            "/var/tmp/tachyon_manifest_journal_tachyon_shm_pool_thesis_case_run_random64k_sample01.bin",
+        )
+        self.assertFalse(env["TACHYON_MANIFEST_JOURNAL_PATH"].startswith("/tmp/"))
 
     def test_cleanup_case_isolation_removes_manifest_journal_and_payload(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
@@ -85,7 +102,7 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertTrue(cases[0]["baseline_source_path"].startswith("/var/tmp/tachyon-realworld-sources/"))
         self.assertEqual(cases[0]["source_path"], cases[0]["baseline_source_path"])
 
-    def test_f4_refactored_loader_rejects_tmpfs_paths(self) -> None:
+    def test_f4_write_p95_loader_rejects_tmpfs_paths(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
             run_dir = pathlib.Path(tmp_dir)
             (run_dir / "results.csv").write_text(
@@ -100,9 +117,9 @@ class RuntimeCompletionContractTest(unittest.TestCase):
             )
 
             with self.assertRaisesRegex(ValueError, "tmpfs"):
-                render_f4_realworld_write_p95_refactored.load_measured_write_p95(run_dir, "tachyon")
+                render_f4_realworld_write_p95.load_measured_write_p95(run_dir, "tachyon")
 
-    def test_f4_refactored_loader_excludes_source_initialization_write_from_primary_metric(self) -> None:
+    def test_f4_write_p95_loader_uses_transform_write_as_primary_metric(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
             run_dir = pathlib.Path(tmp_dir)
             (run_dir / "results.csv").write_text(
@@ -117,7 +134,7 @@ class RuntimeCompletionContractTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            write_p95_us, samples = render_f4_realworld_write_p95_refactored.load_measured_write_p95(
+            write_p95_us, samples = render_f4_realworld_write_p95.load_measured_write_p95(
                 run_dir,
                 "tachyon",
             )

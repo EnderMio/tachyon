@@ -141,6 +141,7 @@ uint32_t ensure_page_for_index(SharedMemoryManager& shm,
     new_page->local_durable_epoch.store(0, std::memory_order_relaxed);
     new_page->local_durable_dirty_start.store(0, std::memory_order_relaxed);
     new_page->local_durable_dirty_end.store(0, std::memory_order_relaxed);
+    tachyon_clear_local_durable_dirty_chunks(new_page, std::memory_order_relaxed);
     new_page->committed_epoch.store(0, std::memory_order_relaxed);
     new_page->pin_count.store(0, std::memory_order_relaxed);
     new_page->file_offset = target_offset;

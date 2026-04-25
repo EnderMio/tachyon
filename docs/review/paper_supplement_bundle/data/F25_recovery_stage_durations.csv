@@ -1,0 +1,6 @@
+stage,duration_sec,source_run
+recover_duration_sec,3.518796,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+restart_takeover_wait_sec,0.133944,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+verify_duration_sec,5.808278,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+restart_ready_duration_sec,6.099696,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1
+total_duration_sec,23.221056,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1

@@ -79,46 +79,106 @@ bool snapshot_non_local_durable_spans(SharedMemoryManager& shm,
         }
 
         const uint32_t data_len = page->data_len;
-        uint32_t dirty_start = page->local_durable_dirty_start.load(std::memory_order_acquire);
-        uint32_t dirty_end = page->local_durable_dirty_end.load(std::memory_order_acquire);
-        if (dirty_start >= dirty_end) {
-            dirty_start = 0;
-            dirty_end = data_len;
-        }
-        dirty_end = std::min<uint32_t>(dirty_end, data_len);
-        if (dirty_start >= dirty_end) {
-            continue;
-        }
-
-        const uint64_t dirty_file_offset = page->file_offset + dirty_start;
         const uint64_t page_visible_end =
             std::min<uint64_t>(visible_file_size, page->file_offset + page_size);
-        if (dirty_file_offset >= page_visible_end) {
-            continue;
-        }
         if (page_visible_end <= page->file_offset) {
             continue;
         }
-        const uint64_t visible_len64 =
-            std::min<uint64_t>(dirty_end - dirty_start, page_visible_end - dirty_file_offset);
-        if (visible_len64 > std::numeric_limits<uint32_t>::max()) {
-            if (error) {
-                *error = "local durable page span length overflow";
+
+        std::vector<std::pair<uint32_t, uint32_t>> dirty_ranges;
+        const uint32_t chunk_count = tachyon_local_durable_dirty_chunk_count(page_size);
+        uint64_t dirty_chunk_words[TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_WORDS]{};
+        bool has_dirty_chunks = false;
+        for (uint32_t word = 0; word < TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_WORDS; ++word) {
+            dirty_chunk_words[word] =
+                page->local_durable_dirty_chunks[word].load(std::memory_order_acquire);
+            has_dirty_chunks = has_dirty_chunks || dirty_chunk_words[word] != 0;
+        }
+        if (has_dirty_chunks && chunk_count != 0) {
+            uint32_t chunk = 0;
+            while (chunk < chunk_count) {
+                const uint32_t word = chunk / 64;
+                const uint32_t bit = chunk % 64;
+                if ((dirty_chunk_words[word] & (1ULL << bit)) == 0) {
+                    ++chunk;
+                    continue;
+                }
+                const uint32_t range_start =
+                    chunk * TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES;
+                uint32_t end_chunk = chunk + 1;
+                while (end_chunk < chunk_count) {
+                    const uint32_t end_word = end_chunk / 64;
+                    const uint32_t end_bit = end_chunk % 64;
+                    if ((dirty_chunk_words[end_word] & (1ULL << end_bit)) == 0) {
+                        break;
+                    }
+                    ++end_chunk;
+                }
+                const uint32_t range_end = std::min<uint32_t>(
+                    data_len,
+                    end_chunk * TACHYON_LOCAL_DURABLE_DIRTY_CHUNK_BYTES);
+                if (range_start < range_end) {
+                    dirty_ranges.emplace_back(range_start, range_end);
+                }
+                chunk = end_chunk;
             }
-            return false;
+        } else {
+            uint32_t dirty_start =
+                page->local_durable_dirty_start.load(std::memory_order_acquire);
+            uint32_t dirty_end =
+                page->local_durable_dirty_end.load(std::memory_order_acquire);
+            if (dirty_start >= dirty_end) {
+                dirty_start = 0;
+                dirty_end = data_len;
+            }
+            dirty_end = std::min<uint32_t>(dirty_end, data_len);
+            if (dirty_start < dirty_end) {
+                dirty_ranges.emplace_back(dirty_start, dirty_end);
+            }
+        }
+
+        if (dirty_ranges.empty()) {
+            continue;
         }
 
         const char* page_data = static_cast<const char*>(shm.get_ptr(page->data_offset));
-        PreparedFileLocalDurableSpan span{};
-        span.page_offset = static_cast<uint32_t>(shm.get_offset(page));
-        span.file_offset = dirty_file_offset;
-        span.write_epoch = page->write_epoch.load(std::memory_order_acquire);
-        span.data.assign(page_data + dirty_start,
-                         page_data + dirty_start + static_cast<size_t>(visible_len64));
-        out_snapshot->spans.push_back(std::move(span));
+        const uint32_t page_offset = static_cast<uint32_t>(shm.get_offset(page));
+        const uint32_t write_epoch = page->write_epoch.load(std::memory_order_acquire);
+        bool staged_page_bytes = false;
+        for (const auto& dirty_range : dirty_ranges) {
+            const uint32_t dirty_start = dirty_range.first;
+            const uint32_t dirty_end = dirty_range.second;
+            const uint64_t dirty_file_offset = page->file_offset + dirty_start;
+            if (dirty_file_offset >= page_visible_end) {
+                continue;
+            }
+            const uint64_t visible_len64 =
+                std::min<uint64_t>(dirty_end - dirty_start, page_visible_end - dirty_file_offset);
+            if (visible_len64 == 0) {
+                continue;
+            }
+            if (visible_len64 > std::numeric_limits<uint32_t>::max()) {
+                if (error) {
+                    *error = "local durable page span length overflow";
+                }
+                return false;
+            }
+
+            PreparedFileLocalDurableSpan span{};
+            span.page_offset = page_offset;
+            span.file_offset = dirty_file_offset;
+            span.write_epoch = write_epoch;
+            span.data.assign(page_data + dirty_start,
+                             page_data + dirty_start + static_cast<size_t>(visible_len64));
+            out_snapshot->spans.push_back(std::move(span));
+            staged_page_bytes = true;
+        }
+        if (!staged_page_bytes) {
+            continue;
+        }
         out_snapshot->dirty_pages.push_back(DirtyPageCommitInfo{
-            .page_offset = static_cast<uint32_t>(shm.get_offset(page)),
-            .write_epoch = out_snapshot->spans.back().write_epoch,
+            .page_offset = page_offset,
+            .write_epoch = write_epoch,
         });
     }
 
@@ -129,34 +189,6 @@ bool snapshot_non_local_durable_spans(SharedMemoryManager& shm,
             return lhs.file_offset < rhs.file_offset;
         });
     return true;
-}
-
-bool stage_span(ImmutableExtentCatalog& catalog,
-                uint32_t meta_offset,
-                const PreparedFileLocalDurableSpan& span,
-                uint64_t* out_extent_id,
-                std::string* error) {
-    if (span.data.empty()) {
-        if (error) {
-            *error = "local durable span length is zero";
-        }
-        return false;
-    }
-    uint64_t range_end = 0;
-    if (!checked_range_end(span.file_offset, span.data.size(), &range_end)) {
-        if (error) {
-            *error = "local durable span range overflow";
-        }
-        return false;
-    }
-    (void)range_end;
-    return catalog.stage_extent(meta_offset,
-                                span.file_offset,
-                                span.file_offset,
-                                span.data.data(),
-                                span.data.size(),
-                                out_extent_id,
-                                error);
 }
 
 }  // namespace
@@ -225,13 +257,41 @@ bool stage_prepared_file_local_durable_extents(ImmutableExtentCatalog& catalog,
         *out_result = LocalDurableStageResult{};
     }
     LocalDurableStageResult result{};
+    std::vector<ImmutableExtentStageRequest> requests;
+    requests.reserve(snapshot.spans.size());
     for (const PreparedFileLocalDurableSpan& span : snapshot.spans) {
-        uint64_t extent_id = 0;
-        if (!stage_span(catalog, snapshot.meta_offset, span, &extent_id, error)) {
+        if (span.data.empty()) {
+            if (error) {
+                *error = "local durable span length is zero";
+            }
             return false;
         }
+        uint64_t range_end = 0;
+        if (!checked_range_end(span.file_offset, span.data.size(), &range_end)) {
+            if (error) {
+                *error = "local durable span range overflow";
+            }
+            return false;
+        }
+        (void)range_end;
+        requests.push_back(ImmutableExtentStageRequest{
+            .logical_offset = span.file_offset,
+            .storage_offset = span.file_offset,
+            .bytes = span.data.data(),
+            .length = span.data.size(),
+        });
         result.staged_extent_count++;
         result.staged_bytes += span.data.size();
+    }
+    std::vector<uint64_t> extent_ids;
+    if (!catalog.stage_extents_deferred_journal(snapshot.meta_offset, requests, &extent_ids, error)) {
+        return false;
+    }
+    if (extent_ids.size() != snapshot.spans.size()) {
+        if (error) {
+            *error = "local durable batch staged extent count mismatch";
+        }
+        return false;
     }
     if (out_result) {
         *out_result = result;
