@@ -54,14 +54,19 @@ DEFAULT_CASES: Sequence[str] = (
     "unlink",
     "unlinkat",
     "remove",
-    "mixed_w2_like",
+    "write_lseek_alternating",
 )
+SUPPORTED_CASES: Sequence[str] = tuple(list(DEFAULT_CASES) + ["mixed_w2_like"])
+DEFAULT_ANALYSIS = "none"
+SUPPORTED_ANALYSES: Sequence[str] = ("none", "alternating_write_lseek")
 DEFAULT_OUTPUT_ROOT = pathlib.Path("tests/benchmarks/runs")
 DEFAULT_DATA_ROOT = pathlib.Path("/var/tmp/tachyon-api-k-vector")
 DEFAULT_ITERATIONS = 10000
 DEFAULT_QUICK_ITERATIONS = 16
 DEFAULT_BYTES_PER_OP = 4096
 DEFAULT_ALIGNMENT = 4096
+DEFAULT_WARMUP_MODE = "cold"
+SUPPORTED_WARMUP_MODES: Sequence[str] = ("cold", "logical_4k")
 
 
 @dataclass(frozen=True)
@@ -79,9 +84,17 @@ class RunPaths:
     raw_samples_csv: pathlib.Path
     k_vector_csv: pathlib.Path
     fit_summary_json: pathlib.Path
+    analysis_json: pathlib.Path
     logs_dir: pathlib.Path
     raw_json_dir: pathlib.Path
     data_root: pathlib.Path
+
+
+@dataclass(frozen=True)
+class BuildArtifacts:
+    build_dir: pathlib.Path
+    worker_bin: pathlib.Path
+    shim_lib: pathlib.Path
 
 
 def diff_cost_us(total_us: float, baseline_us: float, iterations: int) -> float:
@@ -211,6 +224,15 @@ def sanitize_token(value: str) -> str:
     return token or "default"
 
 
+def build_artifacts_from_bench_bin(bench_bin: pathlib.Path) -> BuildArtifacts:
+    build_dir = bench_bin.resolve().parents[1]
+    return BuildArtifacts(
+        build_dir=build_dir,
+        worker_bin=build_dir / "src" / "tachyon_worker",
+        shim_lib=build_dir / "src" / "libtachyon_shim.so",
+    )
+
+
 def build_run_paths(
     repo_root: pathlib.Path,
     output_root: pathlib.Path,
@@ -224,6 +246,7 @@ def build_run_paths(
         raw_samples_csv=output_dir / "raw_samples.csv",
         k_vector_csv=output_dir / "k_vector.csv",
         fit_summary_json=output_dir / "fit_summary.json",
+        analysis_json=output_dir / "analysis.json",
         logs_dir=output_dir / "logs",
         raw_json_dir=output_dir / "raw_json",
         data_root=data_root.expanduser() / run_id,
@@ -255,22 +278,46 @@ def parse_backends(raw: str) -> List[str]:
 
 
 def parse_cases(raw: str) -> List[str]:
-    return parse_csv_list(raw, DEFAULT_CASES, "case")
+    return parse_csv_list(raw, SUPPORTED_CASES, "case")
+
+
+def parse_analysis(raw: str) -> str:
+    values = parse_csv_list(raw, SUPPORTED_ANALYSES, "analysis")
+    if len(values) != 1:
+        raise argparse.ArgumentTypeError("exactly one analysis mode must be selected")
+    return values[0]
 
 
 def backend_env(
     backend: str,
     run_id: str,
     case_name: str,
+    build_dir: pathlib.Path,
     base_env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, str]:
     if backend not in DEFAULT_BACKENDS:
         raise ValueError(f"unsupported backend: {backend}")
     env = dict(os.environ if base_env is None else base_env)
     if backend == "shm_only":
+        env["TACHYON_BUILD_DIR"] = str(build_dir)
         env["TACHYON_PERSISTENCE_MODE"] = "shm_only"
         env["TACHYON_SHM_NAME"] = f"tachyon_api_k_vector_{sanitize_token(run_id)}_{sanitize_token(case_name)}"
+        env["TACHYON_MANIFEST_JOURNAL_PATH"] = env.get(
+            "TACHYON_MANIFEST_JOURNAL_PATH",
+            str(pathlib.Path("/var/tmp") / f"tachyon_manifest_journal_{sanitize_token(env['TACHYON_SHM_NAME'])}.bin"),
+        )
+        env["TACHYON_PAGE_SIZE"] = env.get("TACHYON_PAGE_SIZE", str(4 * 1024 * 1024))
+        env["TACHYON_POOL_SIZE"] = env.get("TACHYON_POOL_SIZE", str(1024 * 1024 * 1024))
+        env["TACHYON_MAX_FILES"] = env.get("TACHYON_MAX_FILES", "1024")
+        env["TACHYON_PREFIX"] = env.get("TACHYON_PREFIX", "/tachyon/")
+        env.pop("LD_PRELOAD", None)
     return env
+
+
+def shim_command_env(env: Mapping[str, str], shim_lib: pathlib.Path) -> Dict[str, str]:
+    command_env = dict(env)
+    command_env["LD_PRELOAD"] = str(shim_lib)
+    return command_env
 
 
 def shm_object_path(env: Mapping[str, str]) -> Optional[pathlib.Path]:
@@ -283,13 +330,25 @@ def shm_object_path(env: Mapping[str, str]) -> Optional[pathlib.Path]:
 def cleanup_shm(env: Mapping[str, str]) -> None:
     path = shm_object_path(env)
     if path is None:
-        return
-    try:
-        path.unlink()
-    except FileNotFoundError:
         pass
-    except OSError:
-        pass
+    else:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    journal_path_raw = env.get("TACHYON_MANIFEST_JOURNAL_PATH")
+    if journal_path_raw:
+        journal_path = pathlib.Path(journal_path_raw)
+        for candidate in (journal_path, pathlib.Path(str(journal_path) + ".payload")):
+            try:
+                candidate.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
 
 
 def build_command(
@@ -302,6 +361,7 @@ def build_command(
     iterations: int,
     bytes_per_op: int,
     alignment: int,
+    warmup_mode: str = DEFAULT_WARMUP_MODE,
 ) -> List[str]:
     command = [
         str(bench_bin),
@@ -315,13 +375,15 @@ def build_command(
         str(bytes_per_op),
         "--alignment",
         str(alignment),
+        "--warmup-mode",
+        warmup_mode,
         "--json-out",
         str(json_out),
     ]
     if backend == "native_posix":
         return command
     if backend == "shm_only":
-        return [str(repo_root / "run_shim.sh"), *command]
+        return command
     raise ValueError(f"unsupported backend: {backend}")
 
 
@@ -329,6 +391,12 @@ def data_path_for_case(paths: RunPaths, backend: str, case_name: str) -> pathlib
     if backend == "shm_only":
         return pathlib.Path("/tachyon") / f"api_k_vector_{sanitize_token(case_name)}.dat"
     return paths.data_root / backend / f"api_k_vector_{sanitize_token(case_name)}.dat"
+
+
+def ensure_data_parent(paths: RunPaths, backend: str, data_path: pathlib.Path) -> None:
+    if backend == "shm_only" and str(data_path).startswith("/tachyon/"):
+        return
+    data_path.parent.mkdir(parents=True, exist_ok=True)
 
 
 def normalize_raw_record(backend: str, raw: Mapping[str, Any]) -> Dict[str, Any]:
@@ -342,6 +410,10 @@ def normalize_raw_record(backend: str, raw: Mapping[str, Any]) -> Dict[str, Any]
         "iterations": iterations,
         "bytes_per_op": int(raw.get("bytes_per_op", 0) or 0),
         "alignment_bytes": int(raw.get("alignment_bytes", 0) or 0),
+        "warmup_mode": str(raw.get("warmup_mode", DEFAULT_WARMUP_MODE) or DEFAULT_WARMUP_MODE),
+        "warmup_bytes": int(raw.get("warmup_bytes", 0) or 0),
+        "warmup_step_bytes": int(raw.get("warmup_step_bytes", 0) or 0),
+        "warmup_us": float(raw.get("warmup_us", 0.0) or 0.0),
         "baseline_us": baseline_us,
         "measured_us": measured_us,
         "net_us": net_us,
@@ -379,6 +451,10 @@ def write_raw_samples_csv(path: pathlib.Path, rows: Sequence[Mapping[str, Any]],
         "iterations",
         "bytes_per_op",
         "alignment_bytes",
+        "warmup_mode",
+        "warmup_bytes",
+        "warmup_step_bytes",
+        "warmup_us",
         "baseline_us",
         "measured_us",
         "net_us",
@@ -426,12 +502,12 @@ def load_json(path: pathlib.Path) -> Dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def start_worker(repo_root: pathlib.Path, env: Mapping[str, str], log_path: pathlib.Path) -> subprocess.Popen[str]:
+def start_worker(worker_bin: pathlib.Path, env: Mapping[str, str], log_path: pathlib.Path) -> subprocess.Popen[str]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fp = log_path.open("w", encoding="utf-8")
     proc = subprocess.Popen(
-        [str(repo_root / "run_worker.sh")],
-        cwd=str(repo_root),
+        [str(worker_bin)],
+        cwd=str(worker_bin.parents[1]),
         env=dict(env),
         stdout=log_fp,
         stderr=subprocess.STDOUT,
@@ -462,6 +538,7 @@ def stop_worker(proc: subprocess.Popen[str]) -> None:
 def run_case(
     repo_root: pathlib.Path,
     bench_bin: pathlib.Path,
+    artifacts: BuildArtifacts,
     paths: RunPaths,
     run_id: str,
     backend: str,
@@ -469,19 +546,20 @@ def run_case(
     iterations: int,
     bytes_per_op: int,
     alignment: int,
+    warmup_mode: str,
 ) -> Dict[str, Any]:
     case_token = f"{backend}_{case_name}"
-    env = backend_env(backend, run_id, case_name)
+    env = backend_env(backend, run_id, case_name, artifacts.build_dir)
     json_out = paths.raw_json_dir / f"{case_token}.json"
     data_path = data_path_for_case(paths, backend, case_name)
-    data_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_data_parent(paths, backend, data_path)
     json_out.parent.mkdir(parents=True, exist_ok=True)
     paths.logs_dir.mkdir(parents=True, exist_ok=True)
     cleanup_shm(env)
 
     worker_proc: Optional[subprocess.Popen[str]] = None
     if backend == "shm_only":
-        worker_proc = start_worker(repo_root, env, paths.logs_dir / f"{case_token}.worker.log")
+        worker_proc = start_worker(artifacts.worker_bin, env, paths.logs_dir / f"{case_token}.worker.log")
         if worker_proc.poll() is not None:
             close_worker_log(worker_proc)
             raise RuntimeError(f"worker exited early for {case_token}: {worker_proc.returncode}")
@@ -496,16 +574,18 @@ def run_case(
         iterations=iterations,
         bytes_per_op=bytes_per_op,
         alignment=alignment,
+        warmup_mode=warmup_mode,
     )
     command_log = paths.logs_dir / f"{case_token}.command.txt"
     stdout_log = paths.logs_dir / f"{case_token}.stdout.log"
     stderr_log = paths.logs_dir / f"{case_token}.stderr.log"
     command_log.write_text(shlex.join(command) + "\n", encoding="utf-8")
     try:
+        command_env = shim_command_env(env, artifacts.shim_lib) if backend == "shm_only" else env
         proc = subprocess.run(
             command,
             cwd=str(repo_root),
-            env=env,
+            env=command_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -530,6 +610,38 @@ def group_rows_by_backend(rows: Sequence[Mapping[str, Any]]) -> Dict[str, List[M
     return grouped
 
 
+def _row_for_case(rows: Sequence[Mapping[str, Any]], case_name: str) -> Mapping[str, Any]:
+    for row in rows:
+        if str(row.get("case", "")) == case_name:
+            return row
+    raise ValueError(f"missing case row: {case_name}")
+
+
+def summarize_alternating_write_lseek_analysis(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    grouped = group_rows_by_backend(rows)
+    summary: Dict[str, Any] = {
+        "schema_version": 1,
+        "analysis": "alternating_write_lseek",
+        "backends": {},
+    }
+    for backend, backend_rows in grouped.items():
+        write_row = _row_for_case(backend_rows, "write")
+        lseek_row = _row_for_case(backend_rows, "lseek")
+        alternating_row = _row_for_case(backend_rows, "write_lseek_alternating")
+        linear_sum = float(write_row["unit_us"]) + float(lseek_row["unit_us"])
+        measured = float(alternating_row["unit_us"])
+        nonlinear_penalty = measured - linear_sum
+        summary["backends"][backend] = {
+            "linear_sum_us_per_pair": linear_sum,
+            "measured_us_per_pair": measured,
+            "nonlinear_penalty_us_per_pair": nonlinear_penalty,
+            "absolute_penalty_us": abs(nonlinear_penalty),
+            "penalty_ratio": (measured / linear_sum) if linear_sum != 0.0 else 0.0,
+            "pair_iterations": int(alternating_row.get("iterations", 0) or 0),
+        }
+    return summary
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Measure and fit fd-path POSIX API k-vector coefficients for native_posix and Tachyon shm_only."
@@ -541,6 +653,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--quick", action="store_true", help="Use a tiny iteration count for smoke validation.")
     parser.add_argument("--bytes-per-op", type=int, default=DEFAULT_BYTES_PER_OP)
     parser.add_argument("--alignment", type=int, default=DEFAULT_ALIGNMENT)
+    parser.add_argument("--warmup-mode", choices=SUPPORTED_WARMUP_MODES, default=DEFAULT_WARMUP_MODE)
+    parser.add_argument("--analysis", type=parse_analysis, default=DEFAULT_ANALYSIS)
     parser.add_argument("--data-root", type=pathlib.Path, default=DEFAULT_DATA_ROOT)
     parser.add_argument("--output-root", type=pathlib.Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--output-dir", type=pathlib.Path)
@@ -571,6 +685,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raw_samples_csv=output_dir / "raw_samples.csv",
             k_vector_csv=output_dir / "k_vector.csv",
             fit_summary_json=output_dir / "fit_summary.json",
+            analysis_json=output_dir / "analysis.json",
             logs_dir=output_dir / "logs",
             raw_json_dir=output_dir / "raw_json",
             data_root=paths.data_root,
@@ -578,6 +693,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_bin = resolve_path(repo_root, pathlib.Path(args.bench_bin))
     if not bench_bin.exists():
         raise FileNotFoundError(f"benchmark binary not found: {bench_bin}")
+    artifacts = build_artifacts_from_bench_bin(bench_bin)
+    if "shm_only" in args.backends:
+        if not artifacts.worker_bin.exists():
+            raise FileNotFoundError(f"worker binary not found: {artifacts.worker_bin}")
+        if not artifacts.shim_lib.exists():
+            raise FileNotFoundError(f"shim library not found: {artifacts.shim_lib}")
     paths.output_dir.mkdir(parents=True, exist_ok=True)
     paths.data_root.mkdir(parents=True, exist_ok=True)
 
@@ -589,6 +710,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 run_case(
                     repo_root=repo_root,
                     bench_bin=bench_bin,
+                    artifacts=artifacts,
                     paths=paths,
                     run_id=run_id,
                     backend=backend,
@@ -596,6 +718,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     iterations=iterations,
                     bytes_per_op=args.bytes_per_op,
                     alignment=args.alignment,
+                    warmup_mode=args.warmup_mode,
                 )
             )
 
@@ -611,6 +734,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "iterations": iterations,
             "bytes_per_op": args.bytes_per_op,
             "alignment_bytes": args.alignment,
+            "warmup_mode": args.warmup_mode,
             "backends": list(args.backends),
             "cases": list(args.cases),
             "api_names": list(API_NAMES),
@@ -619,6 +743,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "data_root": str(paths.data_root),
                 "raw_samples_csv": str(paths.raw_samples_csv),
                 "k_vector_csv": str(paths.k_vector_csv),
+                "build_dir": str(artifacts.build_dir),
+                "worker_bin": str(artifacts.worker_bin),
+                "shim_lib": str(artifacts.shim_lib),
             },
             "cpu_governors": governor_summary,
             "fits": {
@@ -634,6 +761,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             },
         },
     )
+    if args.analysis == "alternating_write_lseek":
+        write_fit_summary_json(
+            paths.analysis_json,
+            summarize_alternating_write_lseek_analysis(rows),
+        )
     print(f"API k-vector artifacts written to {paths.output_dir}")
     if governor_summary.get("governor_warning"):
         print(f"WARNING: {governor_summary['governor_warning']}")

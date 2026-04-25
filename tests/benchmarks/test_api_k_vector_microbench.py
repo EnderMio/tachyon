@@ -15,6 +15,9 @@ import run_api_k_vector_microbench as kbench
 
 
 class ApiKVectorMicrobenchTest(unittest.TestCase):
+    def test_default_cases_include_write_lseek_alternating(self) -> None:
+        self.assertIn("write_lseek_alternating", kbench.DEFAULT_CASES)
+
     def test_diff_cost_us_subtracts_baseline_and_divides_by_iterations(self) -> None:
         self.assertAlmostEqual(kbench.diff_cost_us(1100.0, 100.0, 100), 10.0)
 
@@ -74,6 +77,29 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
         self.assertEqual(row["unit_us"], 10.0)
         self.assertEqual(row["api_counts"]["write"], 4)
 
+    def test_normalize_raw_record_preserves_warmup_metadata(self) -> None:
+        row = kbench.normalize_raw_record(
+            backend="shm_only",
+            raw={
+                "case": "write",
+                "iterations": 4,
+                "bytes_per_op": 4096,
+                "alignment_bytes": 4096,
+                "warmup_mode": "logical_4k",
+                "warmup_bytes": 16384,
+                "warmup_step_bytes": 4096,
+                "warmup_us": 123.5,
+                "baseline_us": 10.0,
+                "measured_us": 50.0,
+                "api_counts": {"write": 4},
+            },
+        )
+
+        self.assertEqual(row["warmup_mode"], "logical_4k")
+        self.assertEqual(row["warmup_bytes"], 16384)
+        self.assertEqual(row["warmup_step_bytes"], 4096)
+        self.assertEqual(row["warmup_us"], 123.5)
+
     def test_read_cpu_governors_summarizes_non_performance_values(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
             root = pathlib.Path(tmp_dir)
@@ -105,7 +131,7 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
         self.assertEqual(paths.data_root, pathlib.Path("/var/tmp/tachyon-api-k-vector/api-k-vector-test"))
         self.assertFalse(str(paths.data_root).startswith("/tmp/"))
 
-    def test_build_command_wraps_shm_only_with_run_shim(self) -> None:
+    def test_build_command_keeps_shm_only_unwrapped(self) -> None:
         command = kbench.build_command(
             repo_root=pathlib.Path("/repo"),
             bench_bin=pathlib.Path("/repo/build/tests/api_k_vector_microbench"),
@@ -118,11 +144,28 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
             alignment=4096,
         )
 
-        self.assertEqual(command[0], "/repo/run_shim.sh")
-        self.assertEqual(command[1], "/repo/build/tests/api_k_vector_microbench")
+        self.assertEqual(command[0], "/repo/build/tests/api_k_vector_microbench")
+        self.assertNotIn("/repo/run_shim.sh", command)
         self.assertIn("--case", command)
         self.assertIn("write", command)
         self.assertIn("/tachyon/k-vector-write.dat", command)
+
+    def test_build_command_passes_warmup_mode(self) -> None:
+        command = kbench.build_command(
+            repo_root=pathlib.Path("/repo"),
+            bench_bin=pathlib.Path("/repo/build/tests/api_k_vector_microbench"),
+            backend="native_posix",
+            case_name="write",
+            data_path=pathlib.Path("/var/tmp/k-vector-write.dat"),
+            json_out=pathlib.Path("/repo/out/write.json"),
+            iterations=8,
+            bytes_per_op=4096,
+            alignment=4096,
+            warmup_mode="logical_4k",
+        )
+
+        self.assertIn("--warmup-mode", command)
+        self.assertEqual(command[command.index("--warmup-mode") + 1], "logical_4k")
 
     def test_build_command_keeps_native_unwrapped(self) -> None:
         command = kbench.build_command(
@@ -140,16 +183,161 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
         self.assertEqual(command[0], "/repo/build/tests/api_k_vector_microbench")
         self.assertNotIn("/repo/run_shim.sh", command)
 
+    def test_data_parent_is_created_only_for_real_filesystem_backends(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            paths = kbench.build_run_paths(
+                repo_root=pathlib.Path("/repo"),
+                output_root=root / "runs",
+                data_root=root / "data",
+                run_id="api-k-vector-test",
+            )
+
+            kbench.ensure_data_parent(paths, "native_posix", pathlib.Path("/var/tmp/native.dat"))
+            self.assertTrue(pathlib.Path("/var/tmp").exists())
+
+            kbench.ensure_data_parent(paths, "shm_only", pathlib.Path("/tachyon/shm.dat"))
+            self.assertFalse(pathlib.Path("/tachyon").exists())
+
     def test_backend_env_sets_shm_only_mode_and_unique_name(self) -> None:
-        env = kbench.backend_env("shm_only", "run-a", "case-b", base_env={"PATH": "/bin"})
+        env = kbench.backend_env(
+            "shm_only",
+            "run-a",
+            "case-b",
+            build_dir=pathlib.Path("/repo/build-perf"),
+            base_env={"PATH": "/bin"},
+        )
 
         self.assertEqual(env["PATH"], "/bin")
+        self.assertEqual(env["TACHYON_BUILD_DIR"], "/repo/build-perf")
         self.assertEqual(env["TACHYON_PERSISTENCE_MODE"], "shm_only")
         self.assertEqual(env["TACHYON_SHM_NAME"], "tachyon_api_k_vector_run_a_case_b")
+        self.assertEqual(env["TACHYON_PAGE_SIZE"], str(4 * 1024 * 1024))
+        self.assertEqual(env["TACHYON_POOL_SIZE"], str(1024 * 1024 * 1024))
+        self.assertEqual(env["TACHYON_MAX_FILES"], "1024")
+        self.assertEqual(env["TACHYON_PREFIX"], "/tachyon/")
+        self.assertEqual(
+            env["TACHYON_MANIFEST_JOURNAL_PATH"],
+            "/var/tmp/tachyon_manifest_journal_tachyon_api_k_vector_run_a_case_b.bin",
+        )
+        self.assertNotIn("LD_PRELOAD", env)
+
+    def test_backend_env_preserves_explicit_resource_limits(self) -> None:
+        env = kbench.backend_env(
+            "shm_only",
+            "run-a",
+            "case-b",
+            build_dir=pathlib.Path("/repo/build-perf"),
+            base_env={
+                "PATH": "/bin",
+                "TACHYON_POOL_SIZE": str(2 * 1024 * 1024 * 1024),
+                "TACHYON_MAX_FILES": "32768",
+            },
+        )
+
+        self.assertEqual(env["TACHYON_POOL_SIZE"], str(2 * 1024 * 1024 * 1024))
+        self.assertEqual(env["TACHYON_MAX_FILES"], "32768")
+
+    def test_shim_command_env_sets_ld_preload_without_polluting_worker_env(self) -> None:
+        worker_env = kbench.backend_env(
+            "shm_only",
+            "run-a",
+            "case-b",
+            build_dir=pathlib.Path("/repo/build-perf"),
+            base_env={"PATH": "/bin"},
+        )
+
+        command_env = kbench.shim_command_env(worker_env, pathlib.Path("/repo/build-perf/src/libtachyon_shim.so"))
+
+        self.assertNotIn("LD_PRELOAD", worker_env)
+        self.assertEqual(command_env["LD_PRELOAD"], "/repo/build-perf/src/libtachyon_shim.so")
+        self.assertEqual(command_env["TACHYON_BUILD_DIR"], "/repo/build-perf")
+
+    def test_cleanup_shm_removes_manifest_journal_and_payload_store(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            journal_path = root / "manifest.bin"
+            payload_path = pathlib.Path(str(journal_path) + ".payload")
+            journal_path.write_text("", encoding="utf-8")
+            payload_path.write_text("", encoding="utf-8")
+
+            kbench.cleanup_shm(
+                {
+                    "TACHYON_SHM_NAME": "tachyon_shm_pool_test",
+                    "TACHYON_MANIFEST_JOURNAL_PATH": str(journal_path),
+                }
+            )
+
+            self.assertFalse(journal_path.exists())
+            self.assertFalse(payload_path.exists())
+
+    def test_build_artifacts_are_derived_from_benchmark_binary(self) -> None:
+        artifacts = kbench.build_artifacts_from_bench_bin(
+            pathlib.Path("/repo/build-perf-relwithdebinfo/tests/api_k_vector_microbench")
+        )
+
+        self.assertEqual(artifacts.build_dir, pathlib.Path("/repo/build-perf-relwithdebinfo"))
+        self.assertEqual(artifacts.worker_bin, pathlib.Path("/repo/build-perf-relwithdebinfo/src/tachyon_worker"))
+        self.assertEqual(artifacts.shim_lib, pathlib.Path("/repo/build-perf-relwithdebinfo/src/libtachyon_shim.so"))
 
     def test_backend_env_rejects_unknown_backend(self) -> None:
         with self.assertRaises(ValueError):
-            kbench.backend_env("tachyon", "run-a", "case-b", base_env={})
+            kbench.backend_env("tachyon", "run-a", "case-b", build_dir=pathlib.Path("/repo/build"), base_env={})
+
+    def test_parse_args_accepts_warmup_mode(self) -> None:
+        args = kbench.parse_args(["--warmup-mode", "logical_4k"])
+
+        self.assertEqual(args.warmup_mode, "logical_4k")
+
+    def test_parse_args_accepts_alternating_analysis_mode(self) -> None:
+        args = kbench.parse_args(
+            [
+                "--analysis",
+                "alternating_write_lseek",
+                "--cases",
+                "write,lseek,write_lseek_alternating",
+            ]
+        )
+
+        self.assertEqual(args.analysis, "alternating_write_lseek")
+        self.assertEqual(args.cases, ["write", "lseek", "write_lseek_alternating"])
+
+    def test_summarize_alternating_write_lseek_analysis_reports_penalty(self) -> None:
+        summary = kbench.summarize_alternating_write_lseek_analysis(
+            [
+                {
+                    "backend": "native_posix",
+                    "case": "write",
+                    "iterations": 10,
+                    "unit_us": 4.0,
+                    "net_us": 40.0,
+                    "api_counts": {"write": 10},
+                },
+                {
+                    "backend": "native_posix",
+                    "case": "lseek",
+                    "iterations": 10,
+                    "unit_us": 1.0,
+                    "net_us": 10.0,
+                    "api_counts": {"lseek": 10},
+                },
+                {
+                    "backend": "native_posix",
+                    "case": "write_lseek_alternating",
+                    "iterations": 10,
+                    "unit_us": 7.5,
+                    "net_us": 75.0,
+                    "api_counts": {"write": 10, "lseek": 10},
+                },
+            ]
+        )
+
+        backend_summary = summary["backends"]["native_posix"]
+        self.assertAlmostEqual(backend_summary["linear_sum_us_per_pair"], 5.0)
+        self.assertAlmostEqual(backend_summary["measured_us_per_pair"], 7.5)
+        self.assertAlmostEqual(backend_summary["nonlinear_penalty_us_per_pair"], 2.5)
+        self.assertAlmostEqual(backend_summary["absolute_penalty_us"], 2.5)
+        self.assertAlmostEqual(backend_summary["penalty_ratio"], 1.5)
 
 
 if __name__ == "__main__":

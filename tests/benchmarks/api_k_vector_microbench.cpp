@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -49,6 +50,12 @@ struct Options {
     uint64_t iterations = 1000;
     size_t bytes_per_op = 4096;
     size_t alignment = 4096;
+    std::string warmup_mode = "cold";
+    std::string file_mode = "create";
+    std::string ready_file;
+    std::string resume_file;
+    uint64_t pause_timeout_ms = 300000;
+    bool prewarm_only = false;
 };
 
 struct Counts {
@@ -63,6 +70,13 @@ struct Counts {
     void add(const std::string& name) {
         values[name] += 1;
     }
+};
+
+struct WarmupResult {
+    std::string mode = "cold";
+    uint64_t bytes = 0;
+    size_t step_bytes = 0;
+    double us = 0.0;
 };
 
 struct AlignedBuffer {
@@ -90,7 +104,11 @@ struct AlignedBuffer {
     std::cerr
         << "Usage: " << argv0
         << " --case <name> --path <path> --iterations <n>"
-        << " --bytes-per-op <n> --alignment <n> --json-out <path>\n";
+        << " --bytes-per-op <n> --alignment <n>"
+        << " --warmup-mode <cold|logical_4k>"
+        << " --file-mode <create|reuse> --prewarm-only"
+        << " --ready-file <path> --resume-file <path> --pause-timeout-ms <n>"
+        << " --json-out <path>\n";
     std::exit(2);
 }
 
@@ -125,6 +143,18 @@ Options parse_args(int argc, char** argv) {
             options.bytes_per_op = static_cast<size_t>(parse_u64(require_value(arg), arg));
         } else if (arg == "--alignment") {
             options.alignment = static_cast<size_t>(parse_u64(require_value(arg), arg));
+        } else if (arg == "--warmup-mode") {
+            options.warmup_mode = require_value(arg);
+        } else if (arg == "--file-mode") {
+            options.file_mode = require_value(arg);
+        } else if (arg == "--ready-file") {
+            options.ready_file = require_value(arg);
+        } else if (arg == "--resume-file") {
+            options.resume_file = require_value(arg);
+        } else if (arg == "--pause-timeout-ms") {
+            options.pause_timeout_ms = parse_u64(require_value(arg), arg);
+        } else if (arg == "--prewarm-only") {
+            options.prewarm_only = true;
         } else if (arg == "--json-out") {
             options.json_out = require_value(arg);
         } else if (arg == "--help" || arg == "-h") {
@@ -138,6 +168,21 @@ Options parse_args(int argc, char** argv) {
     }
     if (options.iterations == 0 || options.bytes_per_op == 0 || options.alignment == 0) {
         throw std::runtime_error("iterations, bytes-per-op, and alignment must be positive");
+    }
+    if (options.warmup_mode != "cold" && options.warmup_mode != "logical_4k") {
+        throw std::runtime_error("unsupported warmup mode: " + options.warmup_mode);
+    }
+    if (options.file_mode != "create" && options.file_mode != "reuse") {
+        throw std::runtime_error("unsupported file mode: " + options.file_mode);
+    }
+    if (options.prewarm_only && options.warmup_mode == "cold") {
+        throw std::runtime_error("prewarm-only requires a non-cold warmup mode");
+    }
+    if (options.ready_file.empty() != options.resume_file.empty()) {
+        throw std::runtime_error("ready-file and resume-file must be provided together");
+    }
+    if (!options.ready_file.empty() && options.pause_timeout_ms == 0) {
+        throw std::runtime_error("pause-timeout-ms must be positive when pause files are used");
     }
     return options;
 }
@@ -324,6 +369,123 @@ void raw_write_full(int fd, const char* data, size_t size) {
     }
 }
 
+uint64_t checked_logical_bytes(uint64_t iterations, size_t bytes_per_op) {
+    const uint64_t bytes = static_cast<uint64_t>(bytes_per_op);
+    if (bytes != 0 && iterations > std::numeric_limits<uint64_t>::max() / bytes) {
+        throw std::runtime_error("logical byte count overflow");
+    }
+    return iterations * bytes;
+}
+
+uint64_t warmup_logical_bytes_for_case(const Options& options) {
+    if (options.case_name == "mixed_w2_like" ||
+        options.case_name == "write_lseek_alternating") {
+        return static_cast<uint64_t>(options.bytes_per_op);
+    }
+    if (options.case_name == "write" ||
+        options.case_name == "fsync" ||
+        options.case_name == "fdatasync") {
+        return checked_logical_bytes(options.iterations, options.bytes_per_op);
+    }
+    return 0;
+}
+
+void raw_lseek64_to(int fd, uint64_t offset, const std::string& context) {
+    if (offset > static_cast<uint64_t>(std::numeric_limits<off64_t>::max())) {
+        throw std::runtime_error(context + " offset overflow");
+    }
+    if (::lseek64(fd, static_cast<off64_t>(offset), SEEK_SET) < 0) {
+        throw std::runtime_error(errno_message(context + " lseek failed"));
+    }
+}
+
+int open_write_target(const Options& options) {
+    if (options.file_mode == "create") {
+        ::unlink(options.path.c_str());
+        const int fd = ::open(options.path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            throw std::runtime_error(errno_message("open failed"));
+        }
+        return fd;
+    }
+    const int fd = ::open(options.path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        throw std::runtime_error(errno_message("open reuse failed"));
+    }
+    raw_lseek64_to(fd, 0, "reuse open reset");
+    return fd;
+}
+
+void raw_sync_after_warmup_if_needed(const Options& options, int fd) {
+    if (options.case_name == "fsync") {
+        if (::fsync(fd) != 0) {
+            throw std::runtime_error(errno_message("warmup fsync failed"));
+        }
+    } else if (options.case_name == "fdatasync") {
+        if (::fdatasync(fd) != 0) {
+            throw std::runtime_error(errno_message("warmup fdatasync failed"));
+        }
+    }
+}
+
+void pause_before_measure_if_requested(const Options& options) {
+    if (options.ready_file.empty()) {
+        return;
+    }
+
+    {
+        std::ofstream ready(options.ready_file, std::ios::out | std::ios::trunc);
+        if (!ready.is_open()) {
+            throw std::runtime_error("failed to write ready file: " + options.ready_file);
+        }
+        ready << "pid=" << static_cast<unsigned long long>(::getpid()) << "\n";
+    }
+
+    const auto start = Clock::now();
+    const auto timeout = std::chrono::milliseconds(options.pause_timeout_ms);
+    while (::access(options.resume_file.c_str(), F_OK) != 0) {
+        if (errno != ENOENT) {
+            throw std::runtime_error(errno_message("resume-file access failed"));
+        }
+        if (Clock::now() - start > timeout) {
+            throw std::runtime_error("timed out waiting for resume file: " + options.resume_file);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+WarmupResult run_warmup_for_open_fd(const Options& options, int fd, const char* data) {
+    constexpr size_t kLogicalWarmupStepBytes = 4096;
+    WarmupResult result;
+    result.mode = options.warmup_mode;
+    if (options.warmup_mode != "logical_4k") {
+        return result;
+    }
+
+    result.step_bytes = kLogicalWarmupStepBytes;
+    result.bytes = warmup_logical_bytes_for_case(options);
+    if (result.bytes == 0) {
+        return result;
+    }
+
+    const char warmup_byte = data == nullptr ? '\0' : data[0];
+    const auto start = Clock::now();
+    for (uint64_t offset = 0; offset < result.bytes; offset += kLogicalWarmupStepBytes) {
+        raw_lseek64_to(fd, offset, "warmup");
+        raw_write_full(fd, &warmup_byte, 1);
+    }
+    if (result.bytes > 0) {
+        raw_lseek64_to(fd, result.bytes - 1, "warmup final byte");
+        raw_write_full(fd, &warmup_byte, 1);
+    }
+    raw_sync_after_warmup_if_needed(options, fd);
+    raw_lseek64_to(fd, 0, "warmup reset");
+    const auto end = Clock::now();
+    compiler_barrier();
+    result.us = elapsed_us(start, end);
+    return result;
+}
+
 void prepare_file(const std::string& path, uint64_t blocks, size_t bytes_per_op, char* data) {
     ::unlink(path.c_str());
     const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
@@ -362,6 +524,37 @@ std::vector<int> prepare_open_fds(const std::string& path, uint64_t count) {
     return fds;
 }
 
+double measure_close_only_batched(const std::string& path, uint64_t iterations, Counts* counts) {
+    constexpr uint64_t kCloseOnlyBatchSize = 512;
+    uint64_t remaining = iterations;
+    uint64_t batch_index = 0;
+    double measured_us = 0.0;
+
+    while (remaining > 0) {
+        const uint64_t batch_count = std::min<uint64_t>(remaining, kCloseOnlyBatchSize);
+        const std::string batch_path = path + ".batch." + std::to_string(batch_index);
+        std::vector<int> fds = prepare_open_fds(batch_path, batch_count);
+
+        const auto start = Clock::now();
+        for (int fd : fds) {
+            counted_close(fd, counts);
+        }
+        const auto end = Clock::now();
+        measured_us += elapsed_us(start, end);
+        compiler_barrier();
+
+        for (uint64_t index = 0; index < batch_count; ++index) {
+            const std::string fd_path = batch_path + ".close." + std::to_string(index);
+            ::unlink(fd_path.c_str());
+        }
+
+        remaining -= batch_count;
+        ++batch_index;
+    }
+
+    return measured_us;
+}
+
 std::vector<std::string> prepare_existing_paths(
     const std::string& path,
     std::string_view suffix,
@@ -383,8 +576,18 @@ std::vector<std::string> prepare_existing_paths(
     return paths;
 }
 
-double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* counts) {
+double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* counts, WarmupResult* warmup) {
+    if (warmup) {
+        warmup->mode = options.warmup_mode;
+        warmup->bytes = 0;
+        warmup->step_bytes = options.warmup_mode == "logical_4k" ? 4096 : 0;
+        warmup->us = 0.0;
+    }
+
     if (options.case_name == "noop") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for noop");
+        }
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
             compiler_barrier();
@@ -393,11 +596,18 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "write") {
-        ::unlink(options.path.c_str());
-        const int fd = ::open(options.path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
-        if (fd < 0) {
-            throw std::runtime_error(errno_message("open failed"));
+        const int fd = open_write_target(options);
+        if (warmup) {
+            *warmup = run_warmup_for_open_fd(options, fd, buffer.data());
         }
+        if (options.prewarm_only) {
+            if (::close(fd) != 0) {
+                throw std::runtime_error(errno_message("close failed"));
+            }
+            compiler_barrier();
+            return 0.0;
+        }
+        pause_before_measure_if_requested(options);
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
             counted_write_full(fd, buffer.data(), options.bytes_per_op, counts);
@@ -409,6 +619,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "read") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for read");
+        }
         prepare_file(options.path, options.iterations, options.bytes_per_op, buffer.data());
         const int fd = ::open(options.path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
@@ -425,6 +638,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "lseek") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for lseek");
+        }
         prepare_file(options.path, 1, options.bytes_per_op, buffer.data());
         const int fd = ::open(options.path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
@@ -441,6 +657,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "lseek64") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for lseek64");
+        }
         prepare_file(options.path, 1, options.bytes_per_op, buffer.data());
         const int fd = ::open(options.path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
@@ -457,6 +676,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "fstat") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for fstat");
+        }
         prepare_file(options.path, 1, options.bytes_per_op, buffer.data());
         const int fd = ::open(options.path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
@@ -473,6 +695,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "fstat64") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for fstat64");
+        }
         prepare_file(options.path, 1, options.bytes_per_op, buffer.data());
         const int fd = ::open(options.path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
@@ -489,11 +714,18 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "fsync" || options.case_name == "fdatasync") {
-        ::unlink(options.path.c_str());
-        const int fd = ::open(options.path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
-        if (fd < 0) {
-            throw std::runtime_error(errno_message("open failed"));
+        const int fd = open_write_target(options);
+        if (warmup) {
+            *warmup = run_warmup_for_open_fd(options, fd, buffer.data());
         }
+        if (options.prewarm_only) {
+            if (::close(fd) != 0) {
+                throw std::runtime_error(errno_message("close failed"));
+            }
+            compiler_barrier();
+            return 0.0;
+        }
+        pause_before_measure_if_requested(options);
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
             counted_write_full(fd, buffer.data(), options.bytes_per_op, counts);
@@ -510,6 +742,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "open_only") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for open_only");
+        }
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
             const int fd = counted_open(options.path, O_CREAT | O_RDWR | O_CLOEXEC, 0644, counts);
@@ -519,6 +754,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "open64_only") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for open64_only");
+        }
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
             const int fd = counted_open64(options.path, O_CREAT | O_RDWR | O_CLOEXEC, 0644, counts);
@@ -528,15 +766,14 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "close_only") {
-        std::vector<int> fds = prepare_open_fds(options.path, options.iterations);
-        const auto start = Clock::now();
-        for (int fd : fds) {
-            counted_close(fd, counts);
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for close_only");
         }
-        const auto end = Clock::now();
-        compiler_barrier();
-        return elapsed_us(start, end);
+        return measure_close_only_batched(options.path, options.iterations, counts);
     } else if (options.case_name == "stat") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for stat");
+        }
         prepare_file(options.path, 1, options.bytes_per_op, buffer.data());
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
@@ -546,6 +783,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "access") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for access");
+        }
         prepare_file(options.path, 1, options.bytes_per_op, buffer.data());
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
@@ -555,6 +795,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "unlink") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for unlink");
+        }
         const std::vector<std::string> paths = prepare_existing_paths(options.path, "unlink", options.iterations);
         const auto start = Clock::now();
         for (const std::string& unlink_path : paths) {
@@ -564,6 +807,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "unlinkat") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for unlinkat");
+        }
         const std::vector<std::string> paths = prepare_existing_paths(options.path, "unlinkat", options.iterations);
         const auto start = Clock::now();
         for (const std::string& unlinkat_path : paths) {
@@ -573,6 +819,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         compiler_barrier();
         return elapsed_us(start, end);
     } else if (options.case_name == "remove") {
+        if (options.prewarm_only) {
+            throw std::runtime_error("prewarm-only is not supported for remove");
+        }
         const std::vector<std::string> paths = prepare_existing_paths(options.path, "remove", options.iterations);
         const auto start = Clock::now();
         for (const std::string& remove_path : paths) {
@@ -581,12 +830,20 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         const auto end = Clock::now();
         compiler_barrier();
         return elapsed_us(start, end);
-    } else if (options.case_name == "mixed_w2_like") {
-        ::unlink(options.path.c_str());
-        const int fd = ::open(options.path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
-        if (fd < 0) {
-            throw std::runtime_error(errno_message("open failed"));
+    } else if (options.case_name == "mixed_w2_like" ||
+               options.case_name == "write_lseek_alternating") {
+        const int fd = open_write_target(options);
+        if (warmup) {
+            *warmup = run_warmup_for_open_fd(options, fd, buffer.data());
         }
+        if (options.prewarm_only) {
+            if (::close(fd) != 0) {
+                throw std::runtime_error(errno_message("close failed"));
+            }
+            compiler_barrier();
+            return 0.0;
+        }
+        pause_before_measure_if_requested(options);
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
             counted_lseek(fd, 0, counts);
@@ -634,7 +891,11 @@ std::string json_escape(const std::string& value) {
     return escaped;
 }
 
-void write_json(const Options& options, double baseline_us, double measured_us, const Counts& counts) {
+void write_json(const Options& options,
+                const WarmupResult& warmup,
+                double baseline_us,
+                double measured_us,
+                const Counts& counts) {
     std::ofstream out(options.json_out, std::ios::out | std::ios::trunc);
     if (!out.is_open()) {
         throw std::runtime_error("failed to open json output: " + options.json_out);
@@ -645,6 +906,13 @@ void write_json(const Options& options, double baseline_us, double measured_us, 
     out << "  \"iterations\": " << options.iterations << ",\n";
     out << "  \"bytes_per_op\": " << options.bytes_per_op << ",\n";
     out << "  \"alignment_bytes\": " << options.alignment << ",\n";
+    out << "  \"warmup_mode\": \"" << json_escape(warmup.mode) << "\",\n";
+    out << "  \"file_mode\": \"" << json_escape(options.file_mode) << "\",\n";
+    out << "  \"prewarm_only\": " << (options.prewarm_only ? "true" : "false") << ",\n";
+    out << "  \"paused_before_measure\": " << (!options.ready_file.empty() ? "true" : "false") << ",\n";
+    out << "  \"warmup_bytes\": " << warmup.bytes << ",\n";
+    out << "  \"warmup_step_bytes\": " << warmup.step_bytes << ",\n";
+    out << "  \"warmup_us\": " << warmup.us << ",\n";
     out << "  \"baseline_us\": " << baseline_us << ",\n";
     out << "  \"measured_us\": " << measured_us << ",\n";
     out << "  \"api_counts\": {\n";
@@ -664,9 +932,10 @@ int main(int argc, char** argv) {
         const Options options = parse_args(argc, argv);
         AlignedBuffer buffer(options.bytes_per_op, options.alignment);
         Counts counts;
+        WarmupResult warmup;
         const double baseline_us = run_baseline(options.iterations);
-        const double measured_us = run_measured_case(options, buffer, &counts);
-        write_json(options, baseline_us, measured_us, counts);
+        const double measured_us = run_measured_case(options, buffer, &counts, &warmup);
+        write_json(options, warmup, baseline_us, measured_us, counts);
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "api_k_vector_microbench: " << ex.what() << "\n";

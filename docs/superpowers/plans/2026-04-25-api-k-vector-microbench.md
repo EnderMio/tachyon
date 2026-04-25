@@ -218,6 +218,71 @@ Expected: all commands pass.
 
 - [ ] **Step 4: Commit**
 
+### Task 5: Warm-k Logical 4KiB Prefault Mode
+
+**Files:**
+- Modify: `tests/benchmarks/api_k_vector_microbench.cpp`
+- Modify: `tests/benchmarks/run_api_k_vector_microbench.py`
+- Modify: `tests/benchmarks/test_api_k_vector_microbench.py`
+
+- [ ] **Step 1: Write failing runner tests**
+
+Extend `tests/benchmarks/test_api_k_vector_microbench.py` with tests that require:
+- `build_command(..., warmup_mode="logical_4k")` passes `--warmup-mode logical_4k` to the C++ benchmark.
+- `normalize_raw_record()` preserves `warmup_mode`, `warmup_bytes`, `warmup_step_bytes`, and `warmup_us`.
+- `parse_args()` accepts `--warmup-mode logical_4k`.
+
+- [ ] **Step 2: Verify RED**
+
+Run:
+
+```bash
+python3 -m unittest tests/benchmarks/test_api_k_vector_microbench.py
+```
+
+Expected: failure because the runner does not yet accept or preserve warmup metadata.
+
+- [ ] **Step 3: Implement runner support**
+
+Modify `tests/benchmarks/run_api_k_vector_microbench.py` so:
+- CLI accepts `--warmup-mode cold|logical_4k` with default `cold`.
+- `build_command()` appends `--warmup-mode <mode>`.
+- `run_case()` forwards `warmup_mode`.
+- raw CSV and fit summary include warmup fields.
+
+- [ ] **Step 4: Add C++ warmup mode**
+
+Modify `tests/benchmarks/api_k_vector_microbench.cpp` so:
+- `Options` carries `warmup_mode`.
+- CLI accepts `--warmup-mode cold|logical_4k`.
+- JSON emits `warmup_mode`, `warmup_bytes`, `warmup_step_bytes`, and `warmup_us`.
+- `write`, `fsync`, `fdatasync`, and `mixed_w2_like` can prewarm their measured logical byte range before the measured window.
+- The prewarm path opens the target file once, writes one byte every 4096 bytes through POSIX `write` after seeking to each offset, then seeks back to zero before measured writes start.
+- The prewarm path uses uncounted setup calls so the measured API vector remains the same as the formal measured window.
+
+- [ ] **Step 5: Verify unit tests and native JSON smoke**
+
+Run:
+
+```bash
+python3 -m unittest tests/benchmarks/test_api_k_vector_microbench.py
+cmake --build build-perf-relwithdebinfo --target api_k_vector_microbench -j 2
+build-perf-relwithdebinfo/tests/api_k_vector_microbench --case write --path /var/tmp/tachyon-api-k-vector-warm-smoke.dat --iterations 4 --bytes-per-op 4096 --alignment 4096 --warmup-mode logical_4k --json-out /var/tmp/tachyon-api-k-vector-warm-smoke.json
+python3 -m json.tool /var/tmp/tachyon-api-k-vector-warm-smoke.json >/dev/null
+```
+
+Expected: unit tests pass, build succeeds, and JSON contains `warmup_mode=logical_4k`, `warmup_bytes=16384`, `warmup_step_bytes=4096`, and non-negative `warmup_us`.
+
+- [ ] **Step 6: Verify Tachyon shm_only quick smoke**
+
+Run:
+
+```bash
+python3 tests/benchmarks/run_api_k_vector_microbench.py --quick --backends shm_only --cases write --bench-bin build-perf-relwithdebinfo/tests/api_k_vector_microbench --warmup-mode logical_4k --run-id api-k-vector-warm-shm-smoke
+```
+
+Expected: runner creates raw JSON/CSV artifacts with `warmup_mode=logical_4k`, `unit_us` based only on the measured window, and no leaked worker process.
+
 ```bash
 git add docs/review/API_K_VECTOR_MICROBENCH.md docs/review/PERFORMANCE_API_VECTOR_MODEL.md
 git commit -m "docs: document api k-vector microbench workflow"

@@ -359,7 +359,9 @@ $$
 
 这里 `shm_only` 只用于估计 Tachyon 前台路径成本 $k_T$，不触发 full Tachyon 的 local durable 和 remote closeout 工作。因此该微基准不估计 $R_T(W\mid g)$；$R_T(W\mid g)$ 仍通过 full Tachyon 与 `shm_only` 的宏观消融差值解释。
 
-第一版微基准只覆盖无缓冲 fd-path POSIX API，故意排除 `fopen/fopen64` 和 stdio buffering。正式测量必须记录 `bytes_per_op`、`alignment_bytes`、CPU governor、backend、case 集合与 solver 类型；若 `fit_summary.json` 中出现 `governor_warning`，该 run 只能作为 smoke 或工程排错证据，不应直接写入论文主结果。
+第一版微基准只覆盖无缓冲 fd-path POSIX API，故意排除 `fopen/fopen64` 和 stdio buffering。正式测量必须记录 `bytes_per_op`、`alignment_bytes`、`warmup_mode`、CPU governor、backend、case 集合与 solver 类型；若 `fit_summary.json` 中出现 `governor_warning`，该 run 只能作为 smoke 或工程排错证据，不应直接写入论文主结果。
+
+`warmup_mode=cold` 拟合的是包含首次页分配、缺页中断和清零成本的冷路径系数。`warmup_mode=logical_4k` 会在正式计时前通过同一 fd 写接口按 4KiB 步长触碰目标逻辑范围，用于拟合排除瞬态初始化后的稳态前台成本。同一张表中不得混合这两种 $k$ 口径。
 
 ## 8. W2 代入
 
