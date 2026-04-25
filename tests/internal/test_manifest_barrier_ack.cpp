@@ -123,15 +123,15 @@ bool case_timeout_retry_and_recovery_preserves_seq_and_errno_contract() {
            barrier.ack_errno == 0;
 }
 
-bool case_ready_page_rewrite_requires_local_durable_publish_intent() {
-    const bool ready_rewrite_needs_intent =
+bool case_write_path_does_not_enqueue_publish_intent() {
+    const bool ready_rewrite_skips_intent =
         tachyon_test_should_enqueue_publish_intent_after_write(PageState::READY, 8, 7);
     const bool ready_already_durable_skips_intent =
         tachyon_test_should_enqueue_publish_intent_after_write(PageState::READY, 8, 8);
     const bool allocated_write_skips_intent_until_visible =
         tachyon_test_should_enqueue_publish_intent_after_write(PageState::ALLOCATED, 8, 7);
 
-    return ready_rewrite_needs_intent &&
+    return !ready_rewrite_skips_intent &&
            !ready_already_durable_skips_intent &&
            !allocated_write_skips_intent_until_visible;
 }
@@ -201,8 +201,8 @@ int main() {
         return 1;
     }
 
-    if (!case_ready_page_rewrite_requires_local_durable_publish_intent()) {
-        std::cerr << "[FAIL] READY page rewrites must enqueue local durable publish intent." << std::endl;
+    if (!case_write_path_does_not_enqueue_publish_intent()) {
+        std::cerr << "[FAIL] ordinary writes should not enqueue local durable publish intent." << std::endl;
         return 1;
     }
     if (!case_write_path_merges_local_durable_dirty_range()) {

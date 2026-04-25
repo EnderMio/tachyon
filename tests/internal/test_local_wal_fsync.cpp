@@ -23,6 +23,21 @@ extern "C" int tachyon_test_commit_meta_to_local_wal(SharedMemoryManager* shm,
                                                       uint32_t meta_offset,
                                                       uint64_t owner_session_id,
                                                       uint64_t* out_tx_id);
+extern "C" void* tachyon_test_create_handle_for_meta(FileMeta* meta, uint64_t session_id);
+extern "C" void tachyon_test_destroy_handle(void* handle);
+extern "C" void tachyon_test_record_local_wal_write_for_meta(FileMeta* meta,
+                                                              SharedMemoryManager* shm,
+                                                              Page* page,
+                                                              uint32_t page_offset,
+                                                              uint32_t offset_in_page,
+                                                              uint32_t length,
+                                                              uint32_t write_epoch);
+extern "C" int tachyon_test_commit_pending_local_wal_for_meta(SharedMemoryManager* shm,
+                                                               const SuperBlock* sb,
+                                                               FileMeta* meta,
+                                                               uint32_t meta_offset,
+                                                               uint64_t owner_session_id,
+                                                               uint64_t* out_tx_id);
 
 namespace {
 
@@ -133,11 +148,226 @@ bool case_commit_meta_to_local_wal_persists_dirty_page() {
            fixture.page->local_durable_dirty_end.load(std::memory_order_acquire) == 0;
 }
 
+bool case_commit_meta_to_local_wal_preserves_sparse_dirty_segments() {
+    const auto wal_path = make_unique_wal_path("sparse_segments");
+    cleanup_file(wal_path);
+    setenv("TACHYON_LOCAL_WAL_PATH", wal_path.c_str(), 1);
+    TachyonConfig::Reload();
+
+    ShmFixture fixture("sparse_segments");
+    fixture.meta->file_size = 4096;
+    fixture.page->data_len = 4096;
+    fixture.page->write_epoch.store(11, std::memory_order_release);
+    fixture.page->local_durable_epoch.store(0, std::memory_order_release);
+    fixture.page->local_durable_dirty_start.store(0, std::memory_order_release);
+    fixture.page->local_durable_dirty_end.store(0, std::memory_order_release);
+
+    auto* page_data = static_cast<char*>(fixture.shm->get_ptr(fixture.page->data_offset));
+    std::memset(page_data, 0, 4096);
+    std::memcpy(page_data + 64, "ABCDEFGH", 8);
+    tachyon_test_record_local_wal_write_for_meta(
+        fixture.meta,
+        fixture.shm.get(),
+        fixture.page,
+        fixture.page_offset,
+        64,
+        8,
+        10);
+    std::memcpy(page_data + 2048, "QRSTUVWX", 8);
+    tachyon_test_record_local_wal_write_for_meta(
+        fixture.meta,
+        fixture.shm.get(),
+        fixture.page,
+        fixture.page_offset,
+        2048,
+        8,
+        11);
+
+    uint64_t tx_id = 0;
+    const int rc = tachyon_test_commit_pending_local_wal_for_meta(
+        fixture.shm.get(),
+        fixture.sb,
+        fixture.meta,
+        fixture.meta_offset,
+        0xBEEF0002ULL,
+        &tx_id);
+    if (rc != 0) {
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    tachyon::core::local_wal::ReplayState state{};
+    const auto load = tachyon::core::local_wal::load_replay_state(wal_path, &state);
+    cleanup_file(wal_path);
+
+    return tx_id != 0 &&
+           load.status == tachyon::core::local_wal::LoadStatus::OK &&
+           state.transactions.size() == 1 &&
+           state.transactions[0].writes.size() == 2 &&
+           state.transactions[0].writes[0].file_offset == 64 &&
+           state.transactions[0].writes[0].data.size() == 8 &&
+           std::string(state.transactions[0].writes[0].data.begin(),
+                       state.transactions[0].writes[0].data.end()) == "ABCDEFGH" &&
+           state.transactions[0].writes[1].file_offset == 2048 &&
+           state.transactions[0].writes[1].data.size() == 8 &&
+           std::string(state.transactions[0].writes[1].data.begin(),
+                       state.transactions[0].writes[1].data.end()) == "QRSTUVWX" &&
+           fixture.page->local_durable_epoch.load(std::memory_order_acquire) == 11 &&
+           fixture.page->local_durable_dirty_end.load(std::memory_order_acquire) == 0;
+}
+
+bool case_commit_pending_local_wal_is_file_scoped() {
+    const auto wal_path = make_unique_wal_path("file_scoped");
+    cleanup_file(wal_path);
+    setenv("TACHYON_LOCAL_WAL_PATH", wal_path.c_str(), 1);
+    TachyonConfig::Reload();
+
+    ShmFixture fixture("file_scoped");
+    fixture.meta->file_size = 4096;
+    fixture.page->data_len = 4096;
+    fixture.page->write_epoch.store(21, std::memory_order_release);
+    fixture.page->local_durable_epoch.store(0, std::memory_order_release);
+    fixture.page->local_durable_dirty_start.store(0, std::memory_order_release);
+    fixture.page->local_durable_dirty_end.store(0, std::memory_order_release);
+
+    auto* page_data = static_cast<char*>(fixture.shm->get_ptr(fixture.page->data_offset));
+    std::memset(page_data, 0, 4096);
+    void* handle_a = tachyon_test_create_handle_for_meta(
+        fixture.meta,
+        fixture.sb->session_id.load(std::memory_order_acquire));
+    void* handle_b = tachyon_test_create_handle_for_meta(
+        fixture.meta,
+        fixture.sb->session_id.load(std::memory_order_acquire));
+    if (!handle_a || !handle_b) {
+        tachyon_test_destroy_handle(handle_a);
+        tachyon_test_destroy_handle(handle_b);
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    std::memcpy(page_data + 128, "HANDLEA!", 8);
+    tachyon_test_record_local_wal_write_for_meta(
+        fixture.meta,
+        fixture.shm.get(),
+        fixture.page,
+        fixture.page_offset,
+        128,
+        8,
+        21);
+
+    uint64_t tx_id = 0;
+    const int rc = tachyon_test_commit_pending_local_wal_for_meta(
+        fixture.shm.get(),
+        fixture.sb,
+        fixture.meta,
+        fixture.meta_offset,
+        0xBEEF0003ULL,
+        &tx_id);
+    tachyon_test_destroy_handle(handle_a);
+    tachyon_test_destroy_handle(handle_b);
+    if (rc != 0) {
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    tachyon::core::local_wal::ReplayState state{};
+    const auto load = tachyon::core::local_wal::load_replay_state(wal_path, &state);
+    cleanup_file(wal_path);
+
+    return tx_id != 0 &&
+           load.status == tachyon::core::local_wal::LoadStatus::OK &&
+           state.transactions.size() == 1 &&
+           state.transactions[0].writes.size() == 1 &&
+           state.transactions[0].writes[0].file_offset == 128 &&
+           std::string(state.transactions[0].writes[0].data.begin(),
+                       state.transactions[0].writes[0].data.end()) == "HANDLEA!" &&
+           fixture.page->local_durable_epoch.load(std::memory_order_acquire) == 21 &&
+           fixture.page->local_durable_dirty_end.load(std::memory_order_acquire) == 0;
+}
+
+bool case_pending_local_wal_coalesces_overlaps_to_final_bytes() {
+    const auto wal_path = make_unique_wal_path("overlap_order");
+    cleanup_file(wal_path);
+    setenv("TACHYON_LOCAL_WAL_PATH", wal_path.c_str(), 1);
+    TachyonConfig::Reload();
+
+    ShmFixture fixture("overlap_order");
+    fixture.meta->file_size = 4096;
+    fixture.page->data_len = 4096;
+    fixture.page->write_epoch.store(32, std::memory_order_release);
+    fixture.page->local_durable_epoch.store(0, std::memory_order_release);
+    fixture.page->local_durable_dirty_start.store(0, std::memory_order_release);
+    fixture.page->local_durable_dirty_end.store(0, std::memory_order_release);
+
+    auto* page_data = static_cast<char*>(fixture.shm->get_ptr(fixture.page->data_offset));
+    std::memset(page_data, 0, 4096);
+    std::memcpy(page_data + 512, "BBBB", 4);
+    tachyon_test_record_local_wal_write_for_meta(
+        fixture.meta,
+        fixture.shm.get(),
+        fixture.page,
+        fixture.page_offset,
+        512,
+        4,
+        31);
+    std::memcpy(page_data + 510, "AAAAAA", 6);
+    tachyon_test_record_local_wal_write_for_meta(
+        fixture.meta,
+        fixture.shm.get(),
+        fixture.page,
+        fixture.page_offset,
+        510,
+        6,
+        32);
+
+    uint64_t tx_id = 0;
+    const int rc = tachyon_test_commit_pending_local_wal_for_meta(
+        fixture.shm.get(),
+        fixture.sb,
+        fixture.meta,
+        fixture.meta_offset,
+        0xBEEF0004ULL,
+        &tx_id);
+    if (rc != 0) {
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    tachyon::core::local_wal::ReplayState state{};
+    const auto load = tachyon::core::local_wal::load_replay_state(wal_path, &state);
+    cleanup_file(wal_path);
+
+    return tx_id != 0 &&
+           load.status == tachyon::core::local_wal::LoadStatus::OK &&
+           state.transactions.size() == 1 &&
+           state.transactions[0].writes.size() == 1 &&
+           state.transactions[0].writes[0].file_offset == 510 &&
+           std::string(state.transactions[0].writes[0].data.begin(),
+                       state.transactions[0].writes[0].data.end()) == "AAAAAA" &&
+           fixture.page->local_durable_epoch.load(std::memory_order_acquire) == 32 &&
+           fixture.page->local_durable_dirty_end.load(std::memory_order_acquire) == 0;
+}
+
 }  // namespace
 
 int main() {
     if (!case_commit_meta_to_local_wal_persists_dirty_page()) {
         std::cerr << "[FAIL] local WAL fsync helper did not persist and acknowledge the dirty page."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_commit_meta_to_local_wal_preserves_sparse_dirty_segments()) {
+        std::cerr << "[FAIL] local WAL fsync helper expanded sparse dirty segments."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_commit_pending_local_wal_is_file_scoped()) {
+        std::cerr << "[FAIL] local WAL pending state is not file scoped."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_pending_local_wal_coalesces_overlaps_to_final_bytes()) {
+        std::cerr << "[FAIL] local WAL pending records did not coalesce overlapping writes to final bytes."
                   << std::endl;
         return 1;
     }

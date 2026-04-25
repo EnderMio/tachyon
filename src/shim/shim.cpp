@@ -248,7 +248,10 @@ bool shim_consume_read_miss_worker_outcome(PageState state,
 bool should_enqueue_publish_intent_after_write(PageState page_state,
                                                uint32_t write_epoch,
                                                uint32_t local_durable_epoch) {
-    return page_state == PageState::READY && write_epoch != local_durable_epoch;
+    (void)page_state;
+    (void)write_epoch;
+    (void)local_durable_epoch;
+    return false;
 }
 
 struct ShimDirtyPageCommitInfo {
@@ -261,6 +264,23 @@ struct ShimLocalWalSnapshot {
     std::vector<tachyon::core::local_wal::WriteRange> writes;
     std::vector<ShimDirtyPageCommitInfo> dirty_pages;
 };
+
+struct ShimPendingLocalWalWrite {
+    uint32_t page_offset{TachyonConfig::NULL_OFFSET};
+    uint32_t offset_in_page{0};
+    uint32_t length{0};
+    uint32_t write_epoch{0};
+};
+
+struct ShimPendingLocalWalSet {
+    std::vector<ShimPendingLocalWalWrite> writes;
+    std::vector<ShimDirtyPageCommitInfo> dirty_pages;
+};
+
+int shim_append_local_wal_snapshot(FileMeta* meta,
+                                   uint32_t req_seq,
+                                   const ShimLocalWalSnapshot& snapshot,
+                                   const std::filesystem::path& wal_path);
 
 uint32_t shim_page_desc_area_start(const SuperBlock* sb) {
     return sb->file_index_offset + sb->file_index_capacity * sizeof(uint32_t);
@@ -489,6 +509,36 @@ bool shim_collect_local_wal_snapshot(SharedMemoryManager& shm,
     return true;
 }
 
+bool shim_file_has_non_local_durable_pages(SharedMemoryManager& shm,
+                                           const SuperBlock* sb,
+                                           FileMeta* meta) {
+    if (!sb || !meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > static_cast<size_t>(sb->total_pages) + 1 ||
+            !shim_is_valid_page_offset(sb, current)) {
+            return true;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        current = page->next_offset;
+        if (page->state.load(std::memory_order_acquire) != PageState::READY) {
+            continue;
+        }
+        const uint32_t write_epoch = page->write_epoch.load(std::memory_order_acquire);
+        const uint32_t local_durable_epoch =
+            page->local_durable_epoch.load(std::memory_order_acquire);
+        if (write_epoch != local_durable_epoch) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int shim_commit_meta_to_local_wal_impl(SharedMemoryManager& shm,
                                        const SuperBlock* sb,
                                        FileMeta* meta,
@@ -528,18 +578,7 @@ int shim_commit_meta_to_local_wal_impl(SharedMemoryManager& shm,
     }
 
     if (!snapshot.writes.empty()) {
-        std::string wal_error;
-        const bool append_ok = tachyon::core::local_wal::append_transaction(
-            wal_path,
-            tachyon::core::local_wal::AppendRequest{
-                .file_id = meta->id,
-                .tx_id = req_seq,
-                .visible_file_size = snapshot.visible_file_size,
-                .writes = snapshot.writes,
-            },
-            &wal_error);
-        if (!append_ok) {
-            errno = errno != 0 ? errno : EIO;
+        if (shim_append_local_wal_snapshot(meta, req_seq, snapshot, wal_path) != 0) {
             meta->sync_ack_errno.store(errno, std::memory_order_release);
             meta->sync_ack_seq.store(req_seq, std::memory_order_release);
             return -1;
@@ -853,6 +892,376 @@ uint64_t shim_lock_owner_session_id(const TachyonHandle* handle) {
         return kShimPerFileOwnerTag;
     }
     return handle->session_id ^ kShimPerFileOwnerTag;
+}
+
+std::mutex g_pending_local_wal_mutex;
+std::unordered_map<FileMeta*, ShimPendingLocalWalSet> g_pending_local_wal_by_meta;
+
+void shim_clear_pending_local_wal_for_meta(FileMeta* meta) {
+    if (!meta) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(g_pending_local_wal_mutex);
+    g_pending_local_wal_by_meta.erase(meta);
+}
+
+void shim_record_local_wal_span_for_meta(FileMeta* meta,
+                                         Page* page,
+                                         uint32_t page_offset,
+                                         uint32_t offset_in_page,
+                                         uint32_t length,
+                                         uint32_t write_epoch) {
+    if (!meta || !page || length == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> guard(g_pending_local_wal_mutex);
+    ShimPendingLocalWalSet& pending = g_pending_local_wal_by_meta[meta];
+    pending.writes.push_back(ShimPendingLocalWalWrite{
+        .page_offset = page_offset,
+        .offset_in_page = offset_in_page,
+        .length = length,
+        .write_epoch = write_epoch,
+    });
+    pending.dirty_pages.push_back(ShimDirtyPageCommitInfo{
+        .page_offset = page_offset,
+        .write_epoch = write_epoch,
+    });
+}
+
+bool shim_materialize_pending_local_wal_snapshot(SharedMemoryManager& shm,
+                                                 const SuperBlock* sb,
+                                                 FileMeta* meta,
+                                                 const ShimPendingLocalWalSet& pending,
+                                                 ShimLocalWalSnapshot* out_snapshot) {
+    if (!sb || !meta || !out_snapshot) {
+        errno = EINVAL;
+        return false;
+    }
+
+    ShimLocalWalSnapshot snapshot{};
+    snapshot.visible_file_size = meta->file_size;
+
+    struct Span {
+        uint32_t page_offset{TachyonConfig::NULL_OFFSET};
+        uint32_t start{0};
+        uint32_t end{0};
+        uint32_t write_epoch{0};
+    };
+
+    std::vector<Span> spans;
+    spans.reserve(pending.writes.size());
+    for (const ShimPendingLocalWalWrite& pending_write : pending.writes) {
+        if (pending_write.length == 0 ||
+            !shim_is_valid_page_offset(sb, pending_write.page_offset)) {
+            continue;
+        }
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(pending_write.page_offset));
+        const uint64_t write_file_offset =
+            page->file_offset + static_cast<uint64_t>(pending_write.offset_in_page);
+        if (write_file_offset >= snapshot.visible_file_size) {
+            continue;
+        }
+        const uint32_t data_len = page->data_len;
+        if (pending_write.offset_in_page >= data_len) {
+            continue;
+        }
+        const uint32_t available_len = data_len - pending_write.offset_in_page;
+        const uint64_t visible_len64 = std::min<uint64_t>(
+            std::min<uint32_t>(pending_write.length, available_len),
+            snapshot.visible_file_size - write_file_offset);
+        if (visible_len64 == 0 || visible_len64 > std::numeric_limits<uint32_t>::max()) {
+            continue;
+        }
+
+        spans.push_back(Span{
+            .page_offset = pending_write.page_offset,
+            .start = pending_write.offset_in_page,
+            .end = static_cast<uint32_t>(pending_write.offset_in_page + visible_len64),
+            .write_epoch = pending_write.write_epoch,
+        });
+    }
+
+    std::sort(spans.begin(),
+              spans.end(),
+              [](const Span& lhs, const Span& rhs) {
+                  if (lhs.page_offset != rhs.page_offset) {
+                      return lhs.page_offset < rhs.page_offset;
+                  }
+                  if (lhs.start != rhs.start) {
+                      return lhs.start < rhs.start;
+                  }
+                  return lhs.end < rhs.end;
+              });
+
+    auto append_span = [&](const Span& span) {
+        if (span.end <= span.start ||
+            !shim_is_valid_page_offset(sb, span.page_offset)) {
+            return;
+        }
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(span.page_offset));
+        if (span.start >= page->data_len) {
+            return;
+        }
+        const uint32_t end = std::min<uint32_t>(span.end, page->data_len);
+        if (end <= span.start) {
+            return;
+        }
+        const uint64_t file_offset = page->file_offset + span.start;
+        if (file_offset >= snapshot.visible_file_size) {
+            return;
+        }
+        const uint64_t visible_len64 = std::min<uint64_t>(
+            end - span.start,
+            snapshot.visible_file_size - file_offset);
+        if (visible_len64 == 0 || visible_len64 > std::numeric_limits<uint32_t>::max()) {
+            return;
+        }
+        const char* data_ptr = static_cast<const char*>(shm.get_ptr(page->data_offset));
+        tachyon::core::local_wal::WriteRange write{};
+        write.file_offset = file_offset;
+        write.write_epoch = span.write_epoch;
+        write.data.assign(data_ptr + span.start,
+                          data_ptr + span.start +
+                              static_cast<size_t>(visible_len64));
+        snapshot.writes.push_back(std::move(write));
+
+        auto dirty_it = std::find_if(
+            snapshot.dirty_pages.begin(),
+            snapshot.dirty_pages.end(),
+            [&](const ShimDirtyPageCommitInfo& info) {
+                return info.page_offset == span.page_offset;
+            });
+        if (dirty_it == snapshot.dirty_pages.end()) {
+            snapshot.dirty_pages.push_back(ShimDirtyPageCommitInfo{
+                .page_offset = span.page_offset,
+                .write_epoch = span.write_epoch,
+            });
+        } else {
+            dirty_it->write_epoch = std::max(dirty_it->write_epoch, span.write_epoch);
+        }
+    };
+
+    Span current{};
+    bool has_current = false;
+    for (const Span& span : spans) {
+        if (!has_current) {
+            current = span;
+            has_current = true;
+            continue;
+        }
+        if (span.page_offset == current.page_offset && span.start <= current.end) {
+            current.end = std::max(current.end, span.end);
+            current.write_epoch = std::max(current.write_epoch, span.write_epoch);
+            continue;
+        }
+        append_span(current);
+        current = span;
+    }
+    if (has_current) {
+        append_span(current);
+    }
+
+    *out_snapshot = std::move(snapshot);
+    return true;
+}
+
+void shim_restore_pending_local_wal_for_meta(FileMeta* meta, ShimPendingLocalWalSet pending_set) {
+    if (!meta || pending_set.writes.empty()) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> guard(g_pending_local_wal_mutex);
+    ShimPendingLocalWalSet& pending = g_pending_local_wal_by_meta[meta];
+    if (pending.writes.empty() && pending.dirty_pages.empty()) {
+        pending = std::move(pending_set);
+        return;
+    }
+
+    pending_set.writes.insert(pending_set.writes.end(),
+                              pending.writes.begin(),
+                              pending.writes.end());
+    pending_set.dirty_pages.insert(pending_set.dirty_pages.end(),
+                                   pending.dirty_pages.begin(),
+                                   pending.dirty_pages.end());
+    pending = std::move(pending_set);
+}
+
+int shim_append_local_wal_snapshot(FileMeta* meta,
+                                   uint32_t req_seq,
+                                   const ShimLocalWalSnapshot& snapshot,
+                                   const std::filesystem::path& wal_path) {
+    if (snapshot.writes.empty()) {
+        return 0;
+    }
+
+    std::string wal_error;
+    const bool append_ok = tachyon::core::local_wal::append_transaction(
+        wal_path,
+        tachyon::core::local_wal::AppendRequest{
+            .file_id = meta->id,
+            .tx_id = req_seq,
+            .visible_file_size = snapshot.visible_file_size,
+            .writes = snapshot.writes,
+        },
+        &wal_error);
+    if (!append_ok) {
+        errno = errno != 0 ? errno : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+int shim_commit_pending_local_wal_for_meta_impl(SharedMemoryManager& shm,
+                                                const SuperBlock* sb,
+                                                FileMeta* meta,
+                                                uint32_t meta_offset,
+                                                uint64_t owner_session_id,
+                                                const std::filesystem::path& wal_path,
+                                                uint64_t* out_tx_id) {
+    if (out_tx_id) {
+        *out_tx_id = 0;
+    }
+    if (!sb || !meta || !shim_is_valid_meta_offset(sb, meta_offset)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    PerFileRWLockTable lock_table(shm.get_base());
+    PerFileWriteGuard write_guard;
+    const auto& timing = shim_lock_timing();
+    if (!lock_table.try_acquire_write(meta_offset,
+                                      owner_session_id,
+                                      timing.timeout_ns,
+                                      timing.lease_ns,
+                                      &write_guard)) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+
+    const uint32_t req_seq =
+        meta->sync_request_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    ShimPendingLocalWalSet pending_set{};
+    ShimLocalWalSnapshot snapshot{};
+    bool used_precise_pending = false;
+    {
+        std::lock_guard<std::mutex> guard(g_pending_local_wal_mutex);
+        auto it = g_pending_local_wal_by_meta.find(meta);
+        if (it != g_pending_local_wal_by_meta.end()) {
+            pending_set = std::move(it->second);
+            g_pending_local_wal_by_meta.erase(it);
+            used_precise_pending = true;
+        }
+    }
+
+    if (used_precise_pending) {
+        if (!shim_materialize_pending_local_wal_snapshot(
+                shm,
+                sb,
+                meta,
+                pending_set,
+                &snapshot)) {
+            meta->sync_ack_errno.store(errno != 0 ? errno : EIO, std::memory_order_release);
+            meta->sync_ack_seq.store(req_seq, std::memory_order_release);
+            return -1;
+        }
+    } else {
+        std::string snapshot_error;
+        if (!shim_collect_local_wal_snapshot(shm, sb, meta, &snapshot, &snapshot_error)) {
+            meta->sync_ack_errno.store(errno != 0 ? errno : EIO, std::memory_order_release);
+            meta->sync_ack_seq.store(req_seq, std::memory_order_release);
+            return -1;
+        }
+    }
+
+    snapshot.visible_file_size = meta->file_size;
+    if (shim_append_local_wal_snapshot(meta, req_seq, snapshot, wal_path) != 0) {
+        const int append_errno = errno != 0 ? errno : EIO;
+        if (used_precise_pending) {
+            shim_restore_pending_local_wal_for_meta(meta, std::move(pending_set));
+        }
+        errno = append_errno;
+        meta->sync_ack_errno.store(errno, std::memory_order_release);
+        meta->sync_ack_seq.store(req_seq, std::memory_order_release);
+        return -1;
+    }
+
+    shim_mark_pages_locally_durable(shm, sb, snapshot.dirty_pages);
+
+    if (used_precise_pending && shim_file_has_non_local_durable_pages(shm, sb, meta)) {
+        ShimLocalWalSnapshot fallback_snapshot{};
+        std::string snapshot_error;
+        if (!shim_collect_local_wal_snapshot(shm, sb, meta, &fallback_snapshot, &snapshot_error)) {
+            meta->sync_ack_errno.store(errno != 0 ? errno : EIO, std::memory_order_release);
+            meta->sync_ack_seq.store(req_seq, std::memory_order_release);
+            return -1;
+        }
+        if (shim_append_local_wal_snapshot(meta, req_seq, fallback_snapshot, wal_path) != 0) {
+            meta->sync_ack_errno.store(errno != 0 ? errno : EIO, std::memory_order_release);
+            meta->sync_ack_seq.store(req_seq, std::memory_order_release);
+            return -1;
+        }
+        shim_mark_pages_locally_durable(shm, sb, fallback_snapshot.dirty_pages);
+    }
+
+    meta->sync_ack_errno.store(0, std::memory_order_release);
+    meta->sync_ack_seq.store(req_seq, std::memory_order_release);
+    if (out_tx_id) {
+        *out_tx_id = req_seq;
+    }
+    return 0;
+}
+
+extern "C" void* tachyon_test_create_handle_for_meta(FileMeta* meta, uint64_t session_id) {
+    if (!meta) {
+        return nullptr;
+    }
+    return new TachyonHandle(meta, session_id);
+}
+
+extern "C" void tachyon_test_destroy_handle(void* handle) {
+    delete static_cast<TachyonHandle*>(handle);
+}
+
+extern "C" void tachyon_test_record_local_wal_write_for_meta(FileMeta* meta,
+                                                              SharedMemoryManager* shm,
+                                                              Page* page,
+                                                              uint32_t page_offset,
+                                                              uint32_t offset_in_page,
+                                                              uint32_t length,
+                                                              uint32_t write_epoch) {
+    if (!meta || !shm) {
+        return;
+    }
+    (void)shm;
+    shim_record_local_wal_span_for_meta(
+        meta,
+        page,
+        page_offset,
+        offset_in_page,
+        length,
+        write_epoch);
+}
+
+extern "C" int tachyon_test_commit_pending_local_wal_for_meta(SharedMemoryManager* shm,
+                                                               const SuperBlock* sb,
+                                                               FileMeta* meta,
+                                                               uint32_t meta_offset,
+                                                               uint64_t owner_session_id,
+                                                               uint64_t* out_tx_id) {
+    if (!shm) {
+        errno = EINVAL;
+        return -1;
+    }
+    return shim_commit_pending_local_wal_for_meta_impl(
+        *shm,
+        sb,
+        meta,
+        meta_offset,
+        owner_session_id,
+        TachyonConfig::Get().local_wal_path,
+        out_tx_id);
 }
 
 bool shim_close_trace_enabled() {
@@ -1448,6 +1857,7 @@ void rollback_readonly_registration(TachyonShimContext& ctx, FileMeta* meta) {
     if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
         ctx.allocator->deallocate_chain(meta->first_page_offset);
     }
+    shim_clear_pending_local_wal_for_meta(meta);
     meta->first_page_offset = TachyonConfig::NULL_OFFSET;
     meta->last_page_offset = TachyonConfig::NULL_OFFSET;
     meta->file_size = 0;
@@ -2343,6 +2753,7 @@ TachyonHandle* open_tachyon_handle(const char* path,
             if (meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
                 ctx.allocator->deallocate_chain(meta->first_page_offset);
             }
+            shim_clear_pending_local_wal_for_meta(meta);
             meta->first_page_offset = TachyonConfig::NULL_OFFSET;
             meta->last_page_offset = TachyonConfig::NULL_OFFSET;
             meta->file_size = 0;
@@ -2865,25 +3276,21 @@ ssize_t shim_fwrite(void* cookie, const char* buf, size_t size) {
             page,
             static_cast<uint32_t>(offset_in_page),
             static_cast<uint32_t>(offset_in_page + to_write));
+        if (TachyonConfig::Get().persistence_mode != "shm_only") {
+            shim_record_local_wal_span_for_meta(
+                handle->meta,
+                page,
+                page_addr_offset,
+                static_cast<uint32_t>(offset_in_page),
+                static_cast<uint32_t>(to_write),
+                write_epoch_after);
+        }
 
         page_state = page->state.load(std::memory_order_acquire);
         if (page_state != PageState::READY) {
             if (page->state.compare_exchange_strong(page_state, PageState::READY, std::memory_order_acquire)) {
                 page_state = PageState::READY;
             }
-        }
-        const uint32_t local_durable_epoch =
-            page->local_durable_epoch.load(std::memory_order_acquire);
-        if (should_enqueue_publish_intent_after_write(page_state,
-                                                      write_epoch_after,
-                                                      local_durable_epoch) &&
-            !shim_push_ring_event_bounded(ctx,
-                                          ManifestEventType::PUBLISH_INTENT,
-                                          page_addr_offset,
-                                          meta_offset,
-                                          "publish_intent_retry")) {
-            unpin_page_for_io(page);
-            return cookie_write_error_result(bytes_written, 0);
         }
 
         src += to_write;
@@ -3403,14 +3810,22 @@ int shim_fsync_handle(TachyonHandle* handle) {
         return -1;
     }
 
+    if (TachyonConfig::Get().persistence_mode == "shm_only") {
+        const uint32_t req_seq =
+            handle->meta->sync_request_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+        handle->meta->sync_ack_errno.store(0, std::memory_order_release);
+        handle->meta->sync_ack_seq.store(req_seq, std::memory_order_release);
+        return 0;
+    }
+
     uint64_t tx_id = 0;
-    return shim_commit_meta_to_local_wal_impl(*ctx.shm,
-                                              ctx.sb,
-                                              handle->meta,
-                                              meta_offset,
-                                              shim_lock_owner_session_id(handle),
-                                              TachyonConfig::Get().local_wal_path,
-                                              &tx_id);
+    return shim_commit_pending_local_wal_for_meta_impl(*ctx.shm,
+                                                       ctx.sb,
+                                                       handle->meta,
+                                                       meta_offset,
+                                                       shim_lock_owner_session_id(handle),
+                                                       TachyonConfig::Get().local_wal_path,
+                                                       &tx_id);
 
     SHIM_EXCEPTION_GUARD_END_RETURN(-1)
 }
@@ -3438,10 +3853,23 @@ int shim_fclose(void* cookie) {
                 if (!resolve_meta_offset(ctx, handle, &meta_offset)) {
                     sync_rc = -1;
                 } else {
+                    if (TachyonConfig::Get().persistence_mode != "shm_only") {
+                        uint64_t tx_id = 0;
+                        sync_rc = shim_commit_pending_local_wal_for_meta_impl(
+                            *ctx.shm,
+                            ctx.sb,
+                            handle->meta,
+                            meta_offset,
+                            shim_lock_owner_session_id(handle),
+                            TachyonConfig::Get().local_wal_path,
+                            &tx_id);
+                    }
+
                     uint32_t req_seq = 0;
                     bool fsync_queued = false;
                     trace_shim_close("before_queue_file_close", handle, meta_offset, req_seq);
-                    if (shim_queue_sync_request_accept_only(
+                    if (sync_rc == 0 &&
+                        shim_queue_sync_request_accept_only(
                             handle,
                             ctx,
                             ManifestEventType::PUBLISH_RESULT,
@@ -3450,8 +3878,10 @@ int shim_fclose(void* cookie) {
                         trace_shim_close("queue_file_close_failed", handle, meta_offset, req_seq);
                         sync_rc = -1;
                     } else {
-                        fsync_queued = true;
-                        trace_shim_close("after_queue_file_close", handle, meta_offset, req_seq);
+                        if (sync_rc == 0) {
+                            fsync_queued = true;
+                            trace_shim_close("after_queue_file_close", handle, meta_offset, req_seq);
+                        }
                     }
 
                     if (fsync_queued &&
