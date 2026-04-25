@@ -387,6 +387,10 @@ def build_case_shm_name(run_id: str, backend: str, workload: str) -> str:
     return f"tachyon_shm_pool_{run_token}_{case_token}"
 
 
+def build_case_manifest_journal_path(shm_name: str) -> str:
+    return str(pathlib.Path("/var/tmp") / f"tachyon_manifest_journal_{sanitize_isolation_token(shm_name)}.bin")
+
+
 def build_case_isolation(
     run_id: str,
     backend: str,
@@ -400,6 +404,10 @@ def build_case_isolation(
         env.pop("TACHYON_PERSISTENCE_MODE", None)
     shm_name = build_case_shm_name(run_id, backend, workload)
     env["TACHYON_SHM_NAME"] = shm_name
+    env["TACHYON_MANIFEST_JOURNAL_PATH"] = env.get(
+        "TACHYON_MANIFEST_JOURNAL_PATH",
+        build_case_manifest_journal_path(shm_name),
+    )
     return CaseIsolation(
         shm_name=shm_name,
         shm_object_path=f"/dev/shm/{shm_name.lstrip('/')}",
@@ -417,6 +425,15 @@ def cleanup_case_isolation(repo_root: pathlib.Path, isolation: Optional[CaseIsol
         stderr=subprocess.DEVNULL,
         check=False,
     )
+    journal_path = isolation.env.get("TACHYON_MANIFEST_JOURNAL_PATH")
+    if journal_path:
+        subprocess.run(
+            ["rm", "-f", journal_path, f"{journal_path}.payload"],
+            cwd=str(repo_root),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
 
 def start_isolated_worker(
     repo_root: pathlib.Path,

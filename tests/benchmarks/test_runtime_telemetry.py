@@ -5,6 +5,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -20,6 +21,43 @@ import render_f4_realworld_write_p95_refactored
 
 
 class RuntimeCompletionContractTest(unittest.TestCase):
+    def test_case_isolation_uses_var_tmp_manifest_journal_by_default(self) -> None:
+        with mock.patch.dict(run_fits_real_world_suite.os.environ, {}, clear=True):
+            isolation = run_fits_real_world_suite.build_case_isolation(
+                "f4_case_run",
+                "tachyon",
+                "pipeline_transform",
+            )
+
+        self.assertIsNotNone(isolation)
+        assert isolation is not None
+        self.assertEqual(
+            isolation.env["TACHYON_MANIFEST_JOURNAL_PATH"],
+            "/var/tmp/tachyon_manifest_journal_tachyon_shm_pool_f4_case_run_tachyon_pipeline_transform.bin",
+        )
+        self.assertFalse(isolation.env["TACHYON_MANIFEST_JOURNAL_PATH"].startswith("/tmp/"))
+
+    def test_cleanup_case_isolation_removes_manifest_journal_and_payload(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            shm_path = root / "tachyon_shm_pool_case"
+            journal_path = root / "journal.bin"
+            payload_path = pathlib.Path(str(journal_path) + ".payload")
+            shm_path.write_text("", encoding="utf-8")
+            journal_path.write_text("", encoding="utf-8")
+            payload_path.write_text("", encoding="utf-8")
+
+            isolation = run_fits_real_world_suite.CaseIsolation(
+                shm_name="tachyon_shm_pool_case",
+                shm_object_path=str(shm_path),
+                env={"TACHYON_MANIFEST_JOURNAL_PATH": str(journal_path)},
+            )
+            run_fits_real_world_suite.cleanup_case_isolation(pathlib.Path("/"), isolation)
+
+            self.assertFalse(shm_path.exists())
+            self.assertFalse(journal_path.exists())
+            self.assertFalse(payload_path.exists())
+
     def test_realworld_case_paths_use_configurable_disk_source_root(self) -> None:
         paths = run_fits_real_world_suite.case_paths(
             "native_posix",
@@ -276,9 +314,16 @@ class RuntimeCompletionContractTest(unittest.TestCase):
             elapsed_seconds=1.0,
             write_seconds=0.1,
             read_transform_seconds=0.2,
+            source_read_seconds=0.21,
+            transform_compute_seconds=0.22,
+            transform_write_seconds=0.23,
             verify_seconds=0.3,
             flush_seconds=0.4,
             close_seconds=0.5,
+            source_create_close_seconds=0.51,
+            source_read_close_seconds=0.52,
+            transform_close_seconds=0.53,
+            verify_close_seconds=0.54,
             source_write_ops=1,
             source_read_ops=1,
             transform_write_ops=1,
