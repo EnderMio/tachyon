@@ -127,6 +127,7 @@
 - `linear_sum_us_per_pair`
 - `measured_us_per_pair`
 - `nonlinear_penalty_us_per_pair`
+- `absolute_penalty_us`
 - `penalty_ratio`
 - `backend`
 - `run_id`
@@ -187,6 +188,7 @@
 - `branch-misses`
 - `L1-dcache-loads`
 - `L1-dcache-load-misses`
+- `LLC-load-misses`
 
 辅助 sanity 事件：
 
@@ -307,6 +309,18 @@ runner 固定计算：
 
 - `mu_out_configured` 来自 `tc` 设定值
 - `mu_out_observed` 来自 runtime telemetry 实测上传速率
+
+### Transport-Layer Boundary
+
+`tc` 限制的是网络层发送速率，而本机 LocalStack 场景仍然经过 TCP 发送缓冲区。
+
+因此在 `mu_out` 刚刚低于 `lambda_in` 的区间里，超出的数据可能先在内核 TCP send buffer 中堆积，而不会立刻让 worker 的 socket write/send 路径阻塞。共享内存页池水位和 shim 背压信号会在发送缓冲逐步填满后才表现出来。
+
+这意味着：
+
+- 短时 run 中，实测 `p_block` 可能低于纯 fluid 模型预测；
+- 较长窗口下，这种瞬态效应会被摊薄，观测值应更接近模型；
+- runner 的结果解释必须同时保留“按配置速率预测”和“按实测速率预测”两列，避免把 TCP 缓冲瞬态误判成模型失败。
 
 ### tc Safety Rules
 
