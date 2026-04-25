@@ -6,6 +6,7 @@
 #include "core/allocator.hpp"
 #include "core/config.hpp"
 #include "core/layout.hpp"
+#include "core/local_wal.hpp"
 #include "core/shm_manager.hpp"
 #include "worker/local_durable_stage.hpp"
 #include "worker/manifest_publication_runtime.hpp"
@@ -87,6 +88,30 @@ StartupDirtyOrphanRecoveryStats recover_dirty_orphan_files_on_startup(
     }
 
     auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+    tachyon::core::local_wal::ApplyResult wal_apply_result{};
+    std::string wal_error;
+    if (!tachyon::core::local_wal::load_and_replay_to_shared_memory(
+            TachyonConfig::Get().local_wal_path,
+            shm,
+            sb,
+            metas,
+            allocator,
+            &wal_apply_result,
+            &wal_error)) {
+        stats.failed_files++;
+        std::cerr << "[Worker] Crash recovery local WAL replay failed"
+                  << " path=" << TachyonConfig::Get().local_wal_path
+                  << " detail=" << wal_error << std::endl;
+        return stats;
+    }
+    if (wal_apply_result.transaction_count > 0) {
+        std::cout << "[Worker] Crash recovery replayed committed local WAL"
+                  << " path=" << TachyonConfig::Get().local_wal_path
+                  << " tx_count=" << wal_apply_result.transaction_count
+                  << " ignored_torn_tail=" << (wal_apply_result.ignored_torn_tail ? 1 : 0)
+                  << std::endl;
+    }
+
     for (uint32_t i = 0; i < sb->max_files; ++i) {
         FileMeta* meta = &metas[i];
         if (!meta->is_valid || meta->file_size == 0 ||

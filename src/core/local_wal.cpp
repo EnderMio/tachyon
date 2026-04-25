@@ -682,4 +682,40 @@ bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,
     return true;
 }
 
+bool load_and_replay_to_shared_memory(const std::filesystem::path& wal_path,
+                                      SharedMemoryManager& shm,
+                                      const SuperBlock* sb,
+                                      FileMeta* metas,
+                                      PageAllocator& allocator,
+                                      ApplyResult* out_result,
+                                      std::string* error) {
+    if (error) {
+        error->clear();
+    }
+    if (out_result) {
+        *out_result = ApplyResult{};
+    }
+
+    ReplayState state;
+    const LoadResult load_result = load_replay_state(wal_path, &state);
+    if (load_result.status != LoadStatus::OK) {
+        if (error) {
+            *error = "local wal replay load failed path=" + wal_path.string() +
+                     " status=" + std::to_string(static_cast<uint32_t>(load_result.status)) +
+                     " detail=" + load_result.message;
+        }
+        return false;
+    }
+
+    if (!replay_transactions_to_shared_memory(shm, sb, metas, allocator, state, error)) {
+        return false;
+    }
+
+    if (out_result) {
+        out_result->transaction_count = state.transactions.size();
+        out_result->ignored_torn_tail = load_result.ignored_torn_tail;
+    }
+    return true;
+}
+
 }  // namespace tachyon::core::local_wal

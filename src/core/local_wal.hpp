@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -48,6 +49,11 @@ struct LoadResult {
     std::string message;
 };
 
+struct ApplyResult {
+    size_t transaction_count{0};
+    bool ignored_torn_tail{false};
+};
+
 std::filesystem::path default_local_wal_path(const std::string& shm_name);
 
 bool append_transaction(const std::filesystem::path& wal_path,
@@ -63,5 +69,13 @@ bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,
                                           PageAllocator& allocator,
                                           const ReplayState& state,
                                           std::string* error);
+
+bool load_and_replay_to_shared_memory(const std::filesystem::path& wal_path,
+                                      SharedMemoryManager& shm,
+                                      const SuperBlock* sb,
+                                      FileMeta* metas,
+                                      PageAllocator& allocator,
+                                      ApplyResult* out_result,
+                                      std::string* error);
 
 }  // namespace tachyon::core::local_wal

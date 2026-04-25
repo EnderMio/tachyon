@@ -20,6 +20,7 @@
 #include "core/backpressure.hpp"
 #include "core/config.hpp"
 #include "core/file_crc32.hpp"
+#include "core/local_wal.hpp"
 #include "core/layout.hpp"
 #include "core/per_file_lock_tuning.hpp"
 #include "core/per_file_rwlock.hpp"
@@ -1445,6 +1446,44 @@ bool initialize_recover_manifest_runtime(RecoverManifestRuntime& runtime,
     return true;
 }
 
+bool replay_committed_local_wal_for_recover(SharedMemoryManager& shm,
+                                            const SuperBlock* sb,
+                                            FileMeta* metas,
+                                            PageAllocator* allocator,
+                                            std::string* error) {
+    if (error) {
+        error->clear();
+    }
+    if (!sb || !metas || !allocator) {
+        if (error) {
+            *error = "invalid arguments for recover local wal replay";
+        }
+        return false;
+    }
+
+    tachyon::core::local_wal::ApplyResult apply_result{};
+    if (!tachyon::core::local_wal::load_and_replay_to_shared_memory(
+            TachyonConfig::Get().local_wal_path,
+            shm,
+            sb,
+            metas,
+            *allocator,
+            &apply_result,
+            error)) {
+        return false;
+    }
+    if (apply_result.transaction_count == 0) {
+        return true;
+    }
+
+    std::cout << "[Recover] Replayed committed local WAL transactions"
+              << " path=" << TachyonConfig::Get().local_wal_path
+              << " tx_count=" << apply_result.transaction_count
+              << " ignored_torn_tail=" << (apply_result.ignored_torn_tail ? 1 : 0)
+              << std::endl;
+    return true;
+}
+
 struct RecoverDirtyPageCommitInfo {
     uint32_t page_offset{TachyonConfig::NULL_OFFSET};
     uint32_t write_epoch{0};
@@ -1829,6 +1868,13 @@ bool recover_orphans(SharedMemoryManager& shm,
     uint32_t failed = 0;
     PageAllocator allocator(shm.get_base());
     PerFileRWLockTable lock_table(shm.get_base());
+    std::string wal_error;
+    if (!replay_committed_local_wal_for_recover(shm, sb, metas, &allocator, &wal_error)) {
+        errno = EIO;
+        std::cerr << "[Recover] Failed to replay committed local WAL before recover-orphans: "
+                  << wal_error << std::endl;
+        return false;
+    }
     RecoverManifestRuntime manifest_runtime(shm_name);
     std::string manifest_error;
     if (!initialize_recover_manifest_runtime(manifest_runtime, &manifest_error)) {

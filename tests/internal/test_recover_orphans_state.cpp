@@ -13,6 +13,7 @@
 #include "core/allocator.hpp"
 #include "core/config.hpp"
 #include "core/layout.hpp"
+#include "core/local_wal.hpp"
 #include "core/shm_manager.hpp"
 
 #define main tachyon_recover_main_for_test
@@ -43,10 +44,24 @@ std::filesystem::path make_unique_manifest_journal_path(const char* case_name) {
                    std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
 }
 
+std::filesystem::path make_unique_local_wal_path(const char* case_name) {
+    const auto pid = static_cast<unsigned long long>(::getpid());
+    const auto tick = static_cast<unsigned long long>(
+        std::filesystem::file_time_type::clock::now().time_since_epoch().count());
+    return std::filesystem::path("/var/tmp") /
+           (std::string("tachyon_recover_orphans_local_wal_") + case_name + "_" +
+            std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
+}
+
 void cleanup_manifest_files(const std::filesystem::path& journal_path) {
     std::error_code ec;
     std::filesystem::remove(journal_path, ec);
     std::filesystem::remove(std::filesystem::path(journal_path.string() + ".payload"), ec);
+}
+
+void cleanup_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 struct ShmFixture {
@@ -202,6 +217,71 @@ bool case_recover_orphans_stages_local_durable_without_closing_background_object
            meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
            meta->remote_committed_generation.load(std::memory_order_acquire) == 0 &&
            meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0;
+}
+
+bool case_recover_orphans_replays_local_wal_before_staging_shm_residue() {
+    ShmFixture fixture("recover_orphans_local_wal_replay");
+    FileMeta* metas = first_meta(*fixture.shm, fixture.sb);
+    FileMeta* meta = metas;
+    meta->is_valid = true;
+    meta->id = 0;
+    meta->file_size = 5;
+    std::snprintf(meta->filename, sizeof(meta->filename), "/recover-orphans-local-wal-replay");
+
+    const uint32_t page_offset = fixture.allocator->allocate();
+    if (page_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+    Page* page = reinterpret_cast<Page*>(fixture.shm->get_ptr(page_offset));
+    page->state.store(PageState::READY, std::memory_order_release);
+    page->file_offset = 0;
+    page->data_len = 5;
+    page->write_epoch.store(9, std::memory_order_release);
+    page->local_durable_epoch.store(0, std::memory_order_release);
+    page->committed_epoch.store(0, std::memory_order_release);
+    page->pin_count.store(0, std::memory_order_release);
+    page->next_offset = TachyonConfig::NULL_OFFSET;
+    meta->first_page_offset = page_offset;
+    meta->last_page_offset = page_offset;
+    std::memcpy(fixture.shm->get_ptr(page->data_offset), "WORLD", 5);
+
+    const auto journal_path =
+        make_unique_manifest_journal_path("recover_orphans_local_wal_replay");
+    const auto wal_path =
+        make_unique_local_wal_path("recover_orphans_local_wal_replay");
+    cleanup_manifest_files(journal_path);
+    cleanup_file(wal_path);
+
+    tachyon::core::local_wal::AppendRequest request{};
+    request.file_id = 0;
+    request.tx_id = 1;
+    request.visible_file_size = 5;
+    request.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 0,
+        .write_epoch = 7,
+        .data = {'H', 'E', 'L', 'L', 'O'},
+    });
+    std::string wal_error;
+    if (!tachyon::core::local_wal::append_transaction(wal_path, request, &wal_error)) {
+        cleanup_manifest_files(journal_path);
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    setenv("TACHYON_MANIFEST_JOURNAL_PATH", journal_path.c_str(), 1);
+    setenv("TACHYON_LOCAL_WAL_PATH", wal_path.c_str(), 1);
+    const CommandResult result =
+        invoke_recover_command(fixture, {"tachyon_recover", "recover-orphans"});
+    unsetenv("TACHYON_LOCAL_WAL_PATH");
+    unsetenv("TACHYON_MANIFEST_JOURNAL_PATH");
+    cleanup_manifest_files(journal_path);
+    cleanup_file(wal_path);
+
+    const char* page_data = static_cast<const char*>(fixture.shm->get_ptr(page->data_offset));
+    return result.exit_code == 0 &&
+           std::string(page_data, page_data + 5) == "HELLO" &&
+           page->write_epoch.load(std::memory_order_acquire) == 7 &&
+           page->local_durable_epoch.load(std::memory_order_acquire) == 7;
 }
 
 bool case_show_stats_json_exposes_foreground_and_background_completion_fields() {
@@ -443,6 +523,11 @@ int main() {
     }
     if (!case_recover_orphans_stages_local_durable_without_closing_background_object_store_gap()) {
         std::cerr << "[FAIL] recover-orphans must advance only local durable state and leave background object-store completion outstanding."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_recover_orphans_replays_local_wal_before_staging_shm_residue()) {
+        std::cerr << "[FAIL] recover-orphans must replay committed local WAL before trusting newer SHM residue."
                   << std::endl;
         return 1;
     }
