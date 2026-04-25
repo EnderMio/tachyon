@@ -17,6 +17,7 @@ struct TachyonConfig {
     std::string intercept_prefix;
     std::string shm_name;
     std::string persistence_mode;
+    std::string local_wal_path;
 
     // S3 配置成员变量
     std::string s3_endpoint;

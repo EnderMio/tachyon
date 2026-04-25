@@ -1,0 +1,55 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace tachyon::core::local_wal {
+
+enum class LoadStatus : uint8_t {
+    OK = 0,
+    IO_ERROR = 1,
+    CORRUPTED = 2,
+};
+
+struct WriteRange {
+    uint64_t file_offset{0};
+    uint32_t write_epoch{0};
+    std::vector<char> data;
+};
+
+struct AppendRequest {
+    uint32_t file_id{0};
+    uint64_t tx_id{0};
+    uint64_t visible_file_size{0};
+    std::vector<WriteRange> writes;
+};
+
+struct CommittedTransaction {
+    uint32_t file_id{0};
+    uint64_t tx_id{0};
+    uint64_t visible_file_size{0};
+    std::vector<WriteRange> writes;
+};
+
+struct ReplayState {
+    std::vector<CommittedTransaction> transactions;
+};
+
+struct LoadResult {
+    LoadStatus status{LoadStatus::OK};
+    bool ignored_torn_tail{false};
+    std::string message;
+};
+
+std::filesystem::path default_local_wal_path(const std::string& shm_name);
+
+bool append_transaction(const std::filesystem::path& wal_path,
+                        const AppendRequest& request,
+                        std::string* error);
+
+LoadResult load_replay_state(const std::filesystem::path& wal_path,
+                             ReplayState* out_state);
+
+}  // namespace tachyon::core::local_wal

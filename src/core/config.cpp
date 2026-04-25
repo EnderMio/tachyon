@@ -1,4 +1,5 @@
 #include "core/config.hpp"
+#include "core/local_wal.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -121,6 +122,9 @@ TachyonConfig::TachyonConfig() {
     persistence_mode = normalize_persistence_mode(
         get_env_string("TACHYON_PERSISTENCE_MODE", "full")
     );
+    local_wal_path = get_env_string(
+        "TACHYON_LOCAL_WAL_PATH",
+        tachyon::core::local_wal::default_local_wal_path(shm_name).string().c_str());
 
     // 2. S3 配置
     s3_bucket = get_env_string("S3_BUCKET", "tachyon-data");
@@ -153,6 +157,7 @@ TachyonConfig::TachyonConfig() {
     if (std::getenv("TACHYON_DEBUG")) {
         std::cout << "[Config] Pool: " << pool_size << ", Page: " << page_size
                   << ", Persistence: " << persistence_mode
+                  << ", Local WAL: " << local_wal_path
                   << ", S3 Endpoint: " << s3_endpoint
                   << std::endl;
     }

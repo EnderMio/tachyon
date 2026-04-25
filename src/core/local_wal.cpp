@@ -1,0 +1,528 @@
+#include "core/local_wal.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace tachyon::core::local_wal {
+namespace {
+
+constexpr uint64_t kFileMagic = 0x5441434857414C31ULL;    // "TACHWAL1"
+constexpr uint32_t kFileVersion = 1;
+constexpr uint64_t kRecordMagic = 0x5441434852454331ULL;  // "TACHREC1"
+constexpr uint64_t kFooterMagic = 0x54414348464F4F31ULL;  // "TACHFOO1"
+constexpr uint32_t kCommittedTxRecordType = 1;
+
+struct FileHeader {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t header_bytes;
+};
+
+struct RecordHeader {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t type;
+    uint32_t payload_bytes;
+    uint32_t payload_checksum;
+    uint64_t sequence;
+};
+
+struct RecordFooter {
+    uint64_t magic;
+    uint32_t record_bytes;
+    uint32_t reserved;
+};
+
+struct TxPrefix {
+    uint32_t file_id;
+    uint32_t write_count;
+    uint64_t tx_id;
+    uint64_t visible_file_size;
+};
+
+struct WritePrefix {
+    uint64_t file_offset;
+    uint32_t write_epoch;
+    uint32_t data_bytes;
+};
+
+static_assert(sizeof(FileHeader) == 16);
+static_assert(sizeof(RecordHeader) == 32);
+static_assert(sizeof(RecordFooter) == 16);
+static_assert(sizeof(TxPrefix) == 24);
+static_assert(sizeof(WritePrefix) == 16);
+
+uint32_t payload_checksum(const std::vector<uint8_t>& payload) {
+    uint32_t value = 2166136261u;
+    for (const uint8_t byte : payload) {
+        value ^= static_cast<uint32_t>(byte);
+        value *= 16777619u;
+    }
+    return value;
+}
+
+template <typename T>
+void append_bytes(std::vector<uint8_t>* out, const T& value) {
+    const auto* ptr = reinterpret_cast<const uint8_t*>(&value);
+    out->insert(out->end(), ptr, ptr + sizeof(T));
+}
+
+void append_raw_bytes(std::vector<uint8_t>* out, const char* data, size_t size) {
+    const auto* ptr = reinterpret_cast<const uint8_t*>(data);
+    out->insert(out->end(), ptr, ptr + size);
+}
+
+bool checked_total_size(size_t current, size_t add, size_t* out) {
+    if (!out || current > std::numeric_limits<size_t>::max() - add) {
+        return false;
+    }
+    *out = current + add;
+    return true;
+}
+
+bool write_all(int fd, const void* data, size_t bytes) {
+    const auto* cursor = static_cast<const uint8_t*>(data);
+    size_t written = 0;
+    while (written < bytes) {
+        const ssize_t rc = ::write(fd, cursor + written, bytes - written);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        written += static_cast<size_t>(rc);
+    }
+    return true;
+}
+
+bool read_exact(int fd, void* data, size_t bytes) {
+    auto* cursor = static_cast<uint8_t*>(data);
+    size_t read_bytes = 0;
+    while (read_bytes < bytes) {
+        const ssize_t rc = ::read(fd, cursor + read_bytes, bytes - read_bytes);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (rc == 0) {
+            return false;
+        }
+        read_bytes += static_cast<size_t>(rc);
+    }
+    return true;
+}
+
+std::string errno_message(const char* action) {
+    return std::string(action) + ": " + std::strerror(errno);
+}
+
+std::string sanitize_shm_name(std::string value) {
+    std::replace(value.begin(), value.end(), '/', '_');
+    if (!value.empty() && value.front() == '_') {
+        value.erase(value.begin());
+    }
+    if (value.empty()) {
+        value = "tachyon_shm_pool";
+    }
+    return value;
+}
+
+bool encode_transaction_payload(const AppendRequest& request,
+                                std::vector<uint8_t>* out_payload,
+                                std::string* error) {
+    if (!out_payload) {
+        if (error) {
+            *error = "local wal payload output is null";
+        }
+        return false;
+    }
+    if (request.writes.empty()) {
+        if (error) {
+            *error = "local wal transaction has no writes";
+        }
+        return false;
+    }
+    if (request.writes.size() > std::numeric_limits<uint32_t>::max()) {
+        if (error) {
+            *error = "local wal write count exceeds uint32 range";
+        }
+        return false;
+    }
+
+    size_t payload_bytes = sizeof(TxPrefix);
+    for (const WriteRange& write : request.writes) {
+        size_t next_size = 0;
+        if (!checked_total_size(payload_bytes, sizeof(WritePrefix), &next_size) ||
+            !checked_total_size(next_size, write.data.size(), &payload_bytes)) {
+            if (error) {
+                *error = "local wal payload size overflow";
+            }
+            return false;
+        }
+        if (write.data.size() > std::numeric_limits<uint32_t>::max()) {
+            if (error) {
+                *error = "local wal write size exceeds uint32 range";
+            }
+            return false;
+        }
+    }
+    if (payload_bytes > std::numeric_limits<uint32_t>::max()) {
+        if (error) {
+            *error = "local wal payload bytes exceed uint32 range";
+        }
+        return false;
+    }
+
+    out_payload->clear();
+    out_payload->reserve(payload_bytes);
+
+    const TxPrefix tx_prefix{
+        .file_id = request.file_id,
+        .write_count = static_cast<uint32_t>(request.writes.size()),
+        .tx_id = request.tx_id,
+        .visible_file_size = request.visible_file_size,
+    };
+    append_bytes(out_payload, tx_prefix);
+    for (const WriteRange& write : request.writes) {
+        const WritePrefix prefix{
+            .file_offset = write.file_offset,
+            .write_epoch = write.write_epoch,
+            .data_bytes = static_cast<uint32_t>(write.data.size()),
+        };
+        append_bytes(out_payload, prefix);
+        append_raw_bytes(out_payload, write.data.data(), write.data.size());
+    }
+    return true;
+}
+
+LoadResult corrupted_result(const std::string& message) {
+    LoadResult result{};
+    result.status = LoadStatus::CORRUPTED;
+    result.message = message;
+    return result;
+}
+
+LoadResult io_error_result(const std::string& message) {
+    LoadResult result{};
+    result.status = LoadStatus::IO_ERROR;
+    result.message = message;
+    return result;
+}
+
+bool decode_transaction_payload(const std::vector<uint8_t>& payload,
+                                CommittedTransaction* out_tx,
+                                std::string* error) {
+    if (!out_tx) {
+        if (error) {
+            *error = "local wal decode output is null";
+        }
+        return false;
+    }
+    if (payload.size() < sizeof(TxPrefix)) {
+        if (error) {
+            *error = "local wal payload too short for tx prefix";
+        }
+        return false;
+    }
+
+    size_t cursor = 0;
+    TxPrefix tx_prefix{};
+    std::memcpy(&tx_prefix, payload.data(), sizeof(tx_prefix));
+    cursor += sizeof(tx_prefix);
+
+    CommittedTransaction tx{};
+    tx.file_id = tx_prefix.file_id;
+    tx.tx_id = tx_prefix.tx_id;
+    tx.visible_file_size = tx_prefix.visible_file_size;
+    tx.writes.reserve(tx_prefix.write_count);
+
+    for (uint32_t index = 0; index < tx_prefix.write_count; ++index) {
+        if (cursor + sizeof(WritePrefix) > payload.size()) {
+            if (error) {
+                *error = "local wal payload truncated before write prefix";
+            }
+            return false;
+        }
+        WritePrefix write_prefix{};
+        std::memcpy(&write_prefix, payload.data() + cursor, sizeof(write_prefix));
+        cursor += sizeof(write_prefix);
+        if (cursor + write_prefix.data_bytes > payload.size()) {
+            if (error) {
+                *error = "local wal payload truncated before write bytes";
+            }
+            return false;
+        }
+
+        WriteRange write{};
+        write.file_offset = write_prefix.file_offset;
+        write.write_epoch = write_prefix.write_epoch;
+        write.data.assign(
+            reinterpret_cast<const char*>(payload.data() + cursor),
+            reinterpret_cast<const char*>(payload.data() + cursor + write_prefix.data_bytes));
+        cursor += write_prefix.data_bytes;
+        tx.writes.push_back(std::move(write));
+    }
+
+    if (cursor != payload.size()) {
+        if (error) {
+            *error = "local wal payload trailing bytes after decode";
+        }
+        return false;
+    }
+
+    *out_tx = std::move(tx);
+    return true;
+}
+
+}  // namespace
+
+std::filesystem::path default_local_wal_path(const std::string& shm_name) {
+    const std::string sanitized = sanitize_shm_name(shm_name);
+    return std::filesystem::path("/var/tmp") / ("tachyon_local_wal_" + sanitized + ".bin");
+}
+
+bool append_transaction(const std::filesystem::path& wal_path,
+                        const AppendRequest& request,
+                        std::string* error) {
+    if (error) {
+        error->clear();
+    }
+    std::error_code ec;
+    const auto parent = wal_path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            if (error) {
+                *error = "failed to create local wal directory: " + ec.message();
+            }
+            return false;
+        }
+    }
+
+    std::vector<uint8_t> payload;
+    if (!encode_transaction_payload(request, &payload, error)) {
+        return false;
+    }
+
+    const int fd = ::open(wal_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        if (error) {
+            *error = errno_message("failed to open local wal");
+        }
+        return false;
+    }
+
+    bool ok = false;
+    do {
+        struct stat st {};
+        if (::fstat(fd, &st) != 0) {
+            if (error) {
+                *error = errno_message("failed to stat local wal");
+            }
+            break;
+        }
+        if (st.st_size == 0) {
+            const FileHeader file_header{
+                .magic = kFileMagic,
+                .version = kFileVersion,
+                .header_bytes = sizeof(FileHeader),
+            };
+            if (!write_all(fd, &file_header, sizeof(file_header))) {
+                if (error) {
+                    *error = errno_message("failed to write local wal header");
+                }
+                break;
+            }
+        } else if (::lseek(fd, 0, SEEK_END) < 0) {
+            if (error) {
+                *error = errno_message("failed to seek local wal");
+            }
+            break;
+        }
+
+        const off_t record_offset = ::lseek(fd, 0, SEEK_END);
+        if (record_offset < 0) {
+            if (error) {
+                *error = errno_message("failed to query local wal end offset");
+            }
+            break;
+        }
+
+        const RecordHeader record_header{
+            .magic = kRecordMagic,
+            .version = kFileVersion,
+            .type = kCommittedTxRecordType,
+            .payload_bytes = static_cast<uint32_t>(payload.size()),
+            .payload_checksum = payload_checksum(payload),
+            .sequence = static_cast<uint64_t>(record_offset),
+        };
+
+        const size_t record_bytes =
+            sizeof(record_header) + payload.size() + sizeof(RecordFooter);
+        if (record_bytes > std::numeric_limits<uint32_t>::max()) {
+            if (error) {
+                *error = "local wal record bytes exceed uint32 range";
+            }
+            break;
+        }
+        const RecordFooter record_footer{
+            .magic = kFooterMagic,
+            .record_bytes = static_cast<uint32_t>(record_bytes),
+            .reserved = 0,
+        };
+
+        if (!write_all(fd, &record_header, sizeof(record_header)) ||
+            !write_all(fd, payload.data(), payload.size()) ||
+            !write_all(fd, &record_footer, sizeof(record_footer))) {
+            if (error) {
+                *error = errno_message("failed to append local wal record");
+            }
+            break;
+        }
+        if (::fdatasync(fd) != 0) {
+            if (error) {
+                *error = errno_message("failed to fdatasync local wal");
+            }
+            break;
+        }
+        ok = true;
+    } while (false);
+
+    const int close_rc = ::close(fd);
+    if (!ok && close_rc != 0 && error && error->empty()) {
+        *error = errno_message("failed to close local wal after append");
+    }
+    return ok;
+}
+
+LoadResult load_replay_state(const std::filesystem::path& wal_path,
+                             ReplayState* out_state) {
+    if (out_state) {
+        *out_state = ReplayState{};
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(wal_path, ec)) {
+        return LoadResult{};
+    }
+    if (ec) {
+        return io_error_result("failed to check local wal existence: " + ec.message());
+    }
+
+    const int fd = ::open(wal_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return io_error_result(errno_message("failed to open local wal for read"));
+    }
+
+    LoadResult result{};
+    bool ok = true;
+
+    do {
+        struct stat st {};
+        if (::fstat(fd, &st) != 0) {
+            result = io_error_result(errno_message("failed to stat local wal for read"));
+            ok = false;
+            break;
+        }
+        if (st.st_size == 0) {
+            break;
+        }
+
+        FileHeader file_header{};
+        if (!read_exact(fd, &file_header, sizeof(file_header))) {
+            result = corrupted_result("local wal file header truncated");
+            ok = false;
+            break;
+        }
+        if (file_header.magic != kFileMagic || file_header.version != kFileVersion ||
+            file_header.header_bytes != sizeof(FileHeader)) {
+            result = corrupted_result("local wal file header invalid");
+            ok = false;
+            break;
+        }
+
+        while (true) {
+            RecordHeader record_header{};
+            const ssize_t header_rc = ::read(fd, &record_header, sizeof(record_header));
+            if (header_rc == 0) {
+                break;
+            }
+            if (header_rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                result = io_error_result(errno_message("failed to read local wal record header"));
+                ok = false;
+                break;
+            }
+            if (static_cast<size_t>(header_rc) != sizeof(record_header)) {
+                result.ignored_torn_tail = true;
+                break;
+            }
+            if (record_header.magic != kRecordMagic ||
+                record_header.version != kFileVersion ||
+                record_header.type != kCommittedTxRecordType) {
+                result = corrupted_result("local wal record header invalid");
+                ok = false;
+                break;
+            }
+
+            std::vector<uint8_t> payload(record_header.payload_bytes);
+            if (!read_exact(fd, payload.data(), payload.size())) {
+                result.ignored_torn_tail = true;
+                break;
+            }
+
+            RecordFooter footer{};
+            if (!read_exact(fd, &footer, sizeof(footer))) {
+                result.ignored_torn_tail = true;
+                break;
+            }
+            const uint32_t expected_record_bytes =
+                static_cast<uint32_t>(sizeof(record_header) + payload.size() + sizeof(footer));
+            if (footer.magic != kFooterMagic || footer.record_bytes != expected_record_bytes) {
+                result = corrupted_result("local wal footer invalid");
+                ok = false;
+                break;
+            }
+            if (record_header.payload_checksum != payload_checksum(payload)) {
+                result = corrupted_result("local wal payload checksum mismatch");
+                ok = false;
+                break;
+            }
+
+            CommittedTransaction tx{};
+            std::string decode_error;
+            if (!decode_transaction_payload(payload, &tx, &decode_error)) {
+                result = corrupted_result(decode_error);
+                ok = false;
+                break;
+            }
+            if (out_state) {
+                out_state->transactions.push_back(std::move(tx));
+            }
+        }
+    } while (false);
+
+    const int close_rc = ::close(fd);
+    if (ok && close_rc != 0) {
+        return io_error_result(errno_message("failed to close local wal after read"));
+    }
+    return result;
+}
+
+}  // namespace tachyon::core::local_wal
