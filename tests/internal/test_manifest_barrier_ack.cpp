@@ -198,8 +198,8 @@ bool case_close_accept_does_not_wait_for_worker_ack() {
     return !tachyon_test_shim_close_should_wait_for_worker_ack();
 }
 
-bool case_fsync_barrier_still_waits_for_worker_ack() {
-    return tachyon_test_shim_sync_event_should_wait_for_worker_ack(
+bool case_sync_events_do_not_wait_for_worker_ack() {
+    return !tachyon_test_shim_sync_event_should_wait_for_worker_ack(
                ManifestEventType::BARRIER_BOOKKEEPING) &&
            !tachyon_test_shim_sync_event_should_wait_for_worker_ack(
                ManifestEventType::PUBLISH_RESULT);
@@ -234,8 +234,8 @@ int main() {
         std::cerr << "[FAIL] close should return after local accept instead of waiting for worker ack." << std::endl;
         return 1;
     }
-    if (!case_fsync_barrier_still_waits_for_worker_ack()) {
-        std::cerr << "[FAIL] fsync/barrier should still wait for worker ack while close does not." << std::endl;
+    if (!case_sync_events_do_not_wait_for_worker_ack()) {
+        std::cerr << "[FAIL] fsync and close should no longer wait for worker ack under local WAL semantics." << std::endl;
         return 1;
     }
 

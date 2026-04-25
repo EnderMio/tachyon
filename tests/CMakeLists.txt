@@ -175,6 +175,20 @@ target_link_libraries(test_manifest_barrier_ack PRIVATE
 target_include_directories(test_manifest_barrier_ack PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_manifest_barrier_ack COMMAND test_manifest_barrier_ack)
 
+add_executable(test_local_wal_fsync
+    internal/test_local_wal_fsync.cpp
+)
+target_link_libraries(test_local_wal_fsync PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+    tachyon_shim
+)
+target_include_directories(test_local_wal_fsync PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_local_wal_fsync COMMAND test_local_wal_fsync)
+set_tests_properties(test_local_wal_fsync PROPERTIES
+    ENVIRONMENT "TACHYON_PERSISTENCE_MODE=full;S3_ENDPOINT=http://127.0.0.1:4566;S3_ACCESS_KEY=test;S3_SECRET_KEY=test"
+)
+
 add_executable(test_manifest_journal_recovery
     internal/test_manifest_journal_recovery.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
