@@ -42,7 +42,7 @@ void run_writer() {
     sb->extent = PublishedExtentRecord{101, ManifestGenerationId{11, 10}, 4096, 2048, 8192, 2048};
     sb->intent = ManifestPublishIntent{ManifestGenerationId{11, 10}, 3, 12288, ManifestCutoverMode::ONE_SHOT, 77, 9, 0};
     sb->result = ManifestPublishResult{ManifestGenerationId{11, 10}, 3, 6144, ManifestPublishOutcome::PUBLISHED, 0, 9, 0};
-    sb->barrier = ManifestBarrierBookkeeping{9, 9, 0, 2, 11, 11};
+    sb->barrier = ManifestBarrierBookkeeping{9, 9, 0, 2};
     sb->reader_pins = ManifestReaderPinAccounting{11, 10, 2, 3, 6144};
     sb->budget = ManifestStageBudgetReservation{12288, 6144, 3, 3, 1, 1};
     std::strcpy(sb->message, "Hello from the manifest generation contract!");
@@ -73,7 +73,6 @@ bool run_reader() {
         sb->intent.file_meta_offset == 77 &&
         sb->result.outcome == ManifestPublishOutcome::PUBLISHED &&
         sb->result.barrier_ack_seq == 9 &&
-        sb->barrier.requested_generation == 11 &&
         sb->barrier.reader_pins_observed == 2 &&
         sb->reader_pins.pinned_bytes == 6144 &&
         sb->budget.retired_extent_count == 1 &&

@@ -42,7 +42,7 @@ int main() {
         assert(sb->magic == TACHYON_MAGIC);
         std::cout << "  -> PASS: Magic Number is correct." << std::endl;
 
-        constexpr uint32_t kExpectedShmAbiVersion = 3;
+        constexpr uint32_t kExpectedShmAbiVersion = 4;
         std::cout << "[Check] ABI Version: " << sb->version << std::endl;
         assert(sb->version == kExpectedShmAbiVersion);
         std::cout << "  -> PASS: Shared-memory ABI version matches current layout." << std::endl;
@@ -124,14 +124,14 @@ int main() {
         assert(sizeof(PublishedExtentRecord) == 56);
         assert(sizeof(ManifestPublishIntent) == 48);
         assert(sizeof(ManifestPublishResult) == 48);
-        assert(sizeof(ManifestBarrierBookkeeping) == 32);
+        assert(sizeof(ManifestBarrierBookkeeping) == 16);
         assert(sizeof(ManifestReaderPinAccounting) == 32);
         assert(sizeof(ManifestStageBudgetReservation) == 32);
         assert(sizeof(PressureAuthorityState) == 56);
         assert(offsetof(PublishedExtentRecord, generation) == 8);
         assert(offsetof(ManifestPublishIntent, staged_bytes_reserved) == 24);
         assert(offsetof(ManifestPublishResult, visible_bytes) == 24);
-        assert(offsetof(ManifestBarrierBookkeeping, requested_generation) == 16);
+        assert(offsetof(ManifestBarrierBookkeeping, reader_pins_observed) == 12);
         assert(offsetof(ManifestReaderPinAccounting, pinned_bytes) == 24);
         assert(offsetof(ManifestStageBudgetReservation, retired_extent_count) == 24);
         assert(offsetof(PressureAuthorityState, episode_id) == 16);

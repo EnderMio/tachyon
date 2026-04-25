@@ -58,8 +58,6 @@ class RuntimeCompletionContractTest(unittest.TestCase):
                             "filename": "/tachyon/test.dat",
                             "sync_request_seq": 9,
                             "sync_ack_seq": 9,
-                            "sync_requested_generation": 3,
-                            "sync_acked_generation": 3,
                             "local_visible_generation": 17,
                             "remote_committed_generation": 5,
                             "max_write_epoch": 11,
@@ -80,6 +78,8 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(row["sync_gap"], "0")
+        self.assertNotIn("sync_requested_generation", row)
+        self.assertNotIn("sync_acked_generation", row)
         self.assertEqual(row["local_visible_generation"], "17")
         self.assertEqual(row["remote_committed_generation"], "5")
         self.assertEqual(row["generation_gap"], "12")

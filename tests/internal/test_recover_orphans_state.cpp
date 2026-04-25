@@ -291,8 +291,6 @@ bool case_show_stats_json_exposes_foreground_and_background_completion_fields() 
     meta->id = 2;
     meta->file_size = 4096;
     std::snprintf(meta->filename, sizeof(meta->filename), "/recover-stats-json");
-    meta->sync_requested_generation.store(11, std::memory_order_release);
-    meta->sync_acked_generation.store(11, std::memory_order_release);
     meta->local_visible_generation.store(11, std::memory_order_release);
     meta->remote_committed_generation.store(7, std::memory_order_release);
     meta->remote_closeout_reserved_generation.store(11, std::memory_order_release);
@@ -301,7 +299,8 @@ bool case_show_stats_json_exposes_foreground_and_background_completion_fields() 
         show_stats_json(*fixture.shm, fixture.sb, meta);
     });
 
-    return json_text.find("\"sync_acked_generation\": 11") != std::string::npos &&
+    return json_text.find("\"sync_requested_generation\":") == std::string::npos &&
+           json_text.find("\"sync_acked_generation\":") == std::string::npos &&
            json_text.find("\"local_visible_generation\": 11") != std::string::npos &&
            json_text.find("\"remote_committed_generation\": 7") != std::string::npos &&
            json_text.find("\"remote_closeout_reserved_generation\": 11") != std::string::npos;
@@ -367,8 +366,6 @@ bool case_trigger_recovery_queues_file_close_event_for_live_worker() {
     meta->first_page_offset = page_offset;
     meta->last_page_offset = page_offset;
 
-    meta->sync_requested_generation.store(11, std::memory_order_release);
-    meta->sync_acked_generation.store(11, std::memory_order_release);
     meta->local_visible_generation.store(11, std::memory_order_release);
     meta->remote_committed_generation.store(7, std::memory_order_release);
     meta->remote_closeout_reserved_generation.store(0, std::memory_order_release);
@@ -460,7 +457,6 @@ bool case_fence_command_reports_current_foreground_generation() {
     meta->id = 6;
     meta->file_size = 4096;
     std::snprintf(meta->filename, sizeof(meta->filename), "/recover-fence");
-    meta->sync_acked_generation.store(11, std::memory_order_release);
     meta->local_visible_generation.store(14, std::memory_order_release);
     meta->remote_committed_generation.store(8, std::memory_order_release);
 
@@ -468,11 +464,11 @@ bool case_fence_command_reports_current_foreground_generation() {
         invoke_recover_command(fixture, {"tachyon_recover", "fence", "0"});
     return result.exit_code == 0 &&
            result.stdout_text.find("target_generation=14") != std::string::npos &&
-           result.stdout_text.find("sync_acked_generation=11") != std::string::npos &&
+           result.stdout_text.find("sync_acked_generation=") == std::string::npos &&
            result.stdout_text.find("remote_committed_generation=8") != std::string::npos;
 }
 
-bool case_commit_complete_command_waits_until_requested_generation() {
+bool case_commit_complete_command_waits_until_target_generation() {
     ShmFixture fixture("commit_complete");
     FileMeta* metas = first_meta(*fixture.shm, fixture.sb);
     FileMeta* meta = metas;
@@ -570,7 +566,7 @@ int main() {
                   << std::endl;
         return 1;
     }
-    if (!case_commit_complete_command_waits_until_requested_generation()) {
+    if (!case_commit_complete_command_waits_until_target_generation()) {
         std::cerr << "[FAIL] commit_complete must wait only until the requested generation."
                   << std::endl;
         return 1;

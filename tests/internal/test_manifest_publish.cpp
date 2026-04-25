@@ -391,8 +391,6 @@ bool case_local_durable_publish_advances_visible_generation() {
     FileMeta meta{};
     std::strncpy(meta.filename, "/tachyon/local_durable_success.dat", sizeof(meta.filename) - 1);
     meta.file_size = 4;
-    meta.sync_requested_generation.store(0, std::memory_order_release);
-    meta.sync_acked_generation.store(0, std::memory_order_release);
     meta.local_visible_generation.store(0, std::memory_order_release);
     meta.remote_committed_generation.store(0, std::memory_order_release);
     meta.remote_closeout_reserved_generation.store(0, std::memory_order_release);
@@ -415,8 +413,6 @@ bool case_local_durable_publish_advances_visible_generation() {
         state->visible_head().visible_file_size == 4 &&
         state->visible_head().visible_extents.size() == 1 &&
         state->visible_head().visible_extents[0].extent.extent_id == extent_id &&
-        meta.sync_requested_generation.load(std::memory_order_acquire) == 1 &&
-        meta.sync_acked_generation.load(std::memory_order_acquire) == 1 &&
         meta.local_visible_generation.load(std::memory_order_acquire) == 1 &&
         meta.remote_committed_generation.load(std::memory_order_acquire) == 0 &&
         meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0 &&
@@ -445,8 +441,6 @@ bool case_local_durable_publish_reports_publish_failure() {
     FileMeta meta{};
     std::strncpy(meta.filename, "/tachyon/local_durable_failure.dat", sizeof(meta.filename) - 1);
     meta.file_size = 4;
-    meta.sync_requested_generation.store(0, std::memory_order_release);
-    meta.sync_acked_generation.store(0, std::memory_order_release);
     meta.local_visible_generation.store(0, std::memory_order_release);
     meta.remote_committed_generation.store(0, std::memory_order_release);
     meta.remote_closeout_reserved_generation.store(0, std::memory_order_release);
@@ -489,8 +483,6 @@ bool case_local_durable_publish_reports_publish_failure() {
         error == "injected manifest journal append failure" &&
         state != nullptr &&
         !state->visible_head().has_visible_generation &&
-        meta.sync_requested_generation.load(std::memory_order_acquire) == 0 &&
-        meta.sync_acked_generation.load(std::memory_order_acquire) == 0 &&
         meta.local_visible_generation.load(std::memory_order_acquire) == 0 &&
         meta.remote_committed_generation.load(std::memory_order_acquire) == 0 &&
         meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0 &&
@@ -525,8 +517,6 @@ bool case_bootstrap_recovery_hydrates_file_meta_visible_generation_on_publish_fa
     FileMeta meta{};
     std::strncpy(meta.filename, "/tachyon/bootstrap_hydrate_fast_path.dat", sizeof(meta.filename) - 1);
     meta.file_size = 4;
-    meta.sync_requested_generation.store(0, std::memory_order_release);
-    meta.sync_acked_generation.store(0, std::memory_order_release);
     meta.local_visible_generation.store(0, std::memory_order_release);
     meta.remote_committed_generation.store(0, std::memory_order_release);
     meta.remote_closeout_reserved_generation.store(0, std::memory_order_release);
@@ -547,9 +537,7 @@ bool case_bootstrap_recovery_hydrates_file_meta_visible_generation_on_publish_fa
         state->visible_head().visible_file_size == 4 &&
         meta.local_visible_generation.load(std::memory_order_acquire) == 7 &&
         meta.remote_committed_generation.load(std::memory_order_acquire) == 0 &&
-        meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0 &&
-        meta.sync_requested_generation.load(std::memory_order_acquire) == 0 &&
-        meta.sync_acked_generation.load(std::memory_order_acquire) == 0;
+        meta.remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0;
 
     g_manifest_publication_registry.store(old_registry, std::memory_order_release);
     g_immutable_extent_catalog.store(old_catalog, std::memory_order_release);

@@ -249,7 +249,6 @@ bool case_backpressure_wakeup_timeout_preserves_errno() {
 bool case_reclaimed_durable_page_triggers_read_miss_instead_of_zero_fill() {
     FileMeta brand_new_sparse_meta{};
     brand_new_sparse_meta.file_size = 8192;
-    brand_new_sparse_meta.sync_acked_generation.store(0, std::memory_order_release);
     brand_new_sparse_meta.local_visible_generation.store(0, std::memory_order_release);
     brand_new_sparse_meta.file_crc32_file_size.store(0, std::memory_order_release);
     if (!tachyon_test_missing_page_maps_to_implicit_zeros(&brand_new_sparse_meta, 0)) {
@@ -258,7 +257,6 @@ bool case_reclaimed_durable_page_triggers_read_miss_instead_of_zero_fill() {
 
     FileMeta meta{};
     meta.file_size = 8192;
-    meta.sync_acked_generation.store(1, std::memory_order_release);
     meta.local_visible_generation.store(1, std::memory_order_release);
     meta.file_crc32_file_size.store(0, std::memory_order_release);
 

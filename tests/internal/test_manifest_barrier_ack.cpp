@@ -35,8 +35,7 @@ extern "C" bool tachyon_test_shim_sync_event_should_wait_for_worker_ack(Manifest
 int wait_sync_outcome_with_timeout(const FileMeta* meta,
                                    uint32_t req_seq,
                                    ManifestBarrierBookkeeping* barrier,
-                                   std::chrono::milliseconds timeout,
-                                   uint64_t* out_acked_generation) {
+                                   std::chrono::milliseconds timeout) {
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + timeout;
     while (true) {
@@ -49,9 +48,6 @@ int wait_sync_outcome_with_timeout(const FileMeta* meta,
             &sync_errno,
             &observed_ack_seq);
         if (consumed) {
-            if (out_acked_generation) {
-                *out_acked_generation = barrier ? barrier->acked_generation : 0;
-            }
             return sync_errno;
         }
 
@@ -89,55 +85,42 @@ bool case_read_miss_completion_consumes_worker_state() {
     return rollback_consumed && !ready && read_errno == EAGAIN;
 }
 
-bool case_timeout_retry_and_recovery_preserve_generation_authority() {
+bool case_timeout_retry_and_recovery_preserves_seq_and_errno_contract() {
     FileMeta meta{};
     meta.sync_ack_seq.store(0, std::memory_order_release);
     meta.sync_ack_errno.store(0, std::memory_order_release);
-    meta.sync_requested_generation.store(80, std::memory_order_release);
-    meta.sync_acked_generation.store(80, std::memory_order_release);
 
-    ManifestBarrierBookkeeping barrier{0, 0, 0, 0, 0, 80};
+    ManifestBarrierBookkeeping barrier{0, 0, 0, 0};
 
     const uint32_t req1 = 1;
-    const int timeout_rc = wait_sync_outcome_with_timeout(&meta, req1, &barrier, 2ms, nullptr);
+    const int timeout_rc = wait_sync_outcome_with_timeout(&meta, req1, &barrier, 2ms);
     if (timeout_rc != ETIMEDOUT) {
         return false;
     }
 
     meta.sync_ack_seq.store(req1, std::memory_order_release);
     meta.sync_ack_errno.store(ECONNRESET, std::memory_order_release);
-    meta.sync_requested_generation.store(100, std::memory_order_release);
-    meta.sync_acked_generation.store(80, std::memory_order_release);
-    const int recovery_errno = wait_sync_outcome_with_timeout(&meta, req1, &barrier, 5ms, nullptr);
+    const int recovery_errno = wait_sync_outcome_with_timeout(&meta, req1, &barrier, 5ms);
     if (recovery_errno != ECONNRESET) {
         return false;
     }
     if (barrier.request_seq != req1 || barrier.ack_seq != req1 ||
-        barrier.ack_errno != ECONNRESET ||
-        barrier.requested_generation != 100 ||
-        barrier.acked_generation != 80) {
+        barrier.ack_errno != ECONNRESET) {
         return false;
     }
 
     const uint32_t req2 = 2;
     meta.sync_ack_seq.store(req2, std::memory_order_release);
     meta.sync_ack_errno.store(0, std::memory_order_release);
-    meta.sync_requested_generation.store(101, std::memory_order_release);
-    meta.sync_acked_generation.store(101, std::memory_order_release);
-    uint64_t retry_acked_generation = 0;
     const int retry_rc = wait_sync_outcome_with_timeout(
         &meta,
         req2,
         &barrier,
-        5ms,
-        &retry_acked_generation);
+        5ms);
     return retry_rc == 0 &&
            barrier.request_seq == req2 &&
            barrier.ack_seq == req2 &&
-           barrier.ack_errno == 0 &&
-           barrier.requested_generation == 101 &&
-           barrier.acked_generation == 101 &&
-           retry_acked_generation == 101;
+           barrier.ack_errno == 0;
 }
 
 bool case_ready_page_rewrite_requires_local_durable_publish_intent() {
@@ -213,8 +196,8 @@ int main() {
         return 1;
     }
 
-    if (!case_timeout_retry_and_recovery_preserve_generation_authority()) {
-        std::cerr << "[FAIL] Sync barrier outcome consumption violated timeout/retry/recovery generation contract." << std::endl;
+    if (!case_timeout_retry_and_recovery_preserves_seq_and_errno_contract()) {
+        std::cerr << "[FAIL] Sync barrier outcome consumption violated timeout/retry/recovery seq+errno contract." << std::endl;
         return 1;
     }
 

@@ -334,14 +334,9 @@ bool shim_consume_sync_worker_outcome(const FileMeta* meta,
     }
 
     const int sync_errno = meta->sync_ack_errno.load(std::memory_order_acquire);
-    const uint64_t requested_generation =
-        meta->sync_requested_generation.load(std::memory_order_acquire);
-    const uint64_t acked_generation =
-        meta->sync_acked_generation.load(std::memory_order_acquire);
     barrier->ack_seq = ack_seq;
     barrier->ack_errno = sync_errno;
-    barrier->requested_generation = requested_generation;
-    barrier->acked_generation = acked_generation;
+    barrier->reader_pins_observed = 0;
 
     *out_sync_errno = sync_errno;
     return true;
@@ -523,16 +518,12 @@ int shim_commit_meta_to_local_wal_impl(SharedMemoryManager& shm,
 
     const uint32_t req_seq =
         meta->sync_request_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
-    const uint64_t current_visible_generation =
-        meta->local_visible_generation.load(std::memory_order_acquire);
-    meta->sync_requested_generation.store(current_visible_generation, std::memory_order_release);
 
     ShimLocalWalSnapshot snapshot{};
     std::string snapshot_error;
     if (!shim_collect_local_wal_snapshot(shm, sb, meta, &snapshot, &snapshot_error)) {
         meta->sync_ack_errno.store(errno != 0 ? errno : EIO, std::memory_order_release);
         meta->sync_ack_seq.store(req_seq, std::memory_order_release);
-        meta->sync_acked_generation.store(current_visible_generation, std::memory_order_release);
         return -1;
     }
 
@@ -551,7 +542,6 @@ int shim_commit_meta_to_local_wal_impl(SharedMemoryManager& shm,
             errno = errno != 0 ? errno : EIO;
             meta->sync_ack_errno.store(errno, std::memory_order_release);
             meta->sync_ack_seq.store(req_seq, std::memory_order_release);
-            meta->sync_acked_generation.store(current_visible_generation, std::memory_order_release);
             return -1;
         }
         shim_mark_pages_locally_durable(shm, sb, snapshot.dirty_pages);
@@ -559,7 +549,6 @@ int shim_commit_meta_to_local_wal_impl(SharedMemoryManager& shm,
 
     meta->sync_ack_errno.store(0, std::memory_order_release);
     meta->sync_ack_seq.store(req_seq, std::memory_order_release);
-    meta->sync_acked_generation.store(current_visible_generation, std::memory_order_release);
     if (out_tx_id) {
         *out_tx_id = req_seq;
     }
@@ -1319,7 +1308,7 @@ bool shim_has_no_committed_file_baseline(const FileMeta* meta) {
     if (!meta) {
         return true;
     }
-    if (meta->sync_acked_generation.load(std::memory_order_acquire) != 0) {
+    if (meta->local_visible_generation.load(std::memory_order_acquire) != 0) {
         return false;
     }
     return shim_last_committed_file_size(meta) == 0;
@@ -3329,7 +3318,7 @@ static int shim_wait_no_fsync_inflight(TachyonHandle* handle,
 static int shim_wait_fsync_ack(TachyonHandle* handle,
                                TachyonShimContext& ctx,
                                uint32_t req_seq) {
-    ManifestBarrierBookkeeping barrier{0, 0, 0, 0, 0, 0};
+    ManifestBarrierBookkeeping barrier{0, 0, 0, 0};
     const auto& wait_cfg = get_shim_wait_env_config();
     const auto start = std::chrono::steady_clock::now();
     const auto deadline =

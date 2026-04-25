@@ -63,8 +63,6 @@ POOL_TIMESERIES_FIELDS = (
     "sync_request_seq",
     "sync_ack_seq",
     "sync_gap",
-    "sync_requested_generation",
-    "sync_acked_generation",
     "local_visible_generation",
     "remote_committed_generation",
     "generation_gap",
@@ -589,8 +587,6 @@ class RecoverStatsSampler:
             item = tracked_by_name.get(tracked_path) or {}
             sync_request_seq = optional_int(item.get("sync_request_seq"))
             sync_ack_seq = optional_int(item.get("sync_ack_seq"))
-            sync_requested_generation = optional_int(item.get("sync_requested_generation"))
-            sync_acked_generation = optional_int(item.get("sync_acked_generation"))
             local_visible_generation = optional_int(item.get("local_visible_generation"))
             remote_committed_generation = optional_int(item.get("remote_committed_generation"))
             max_write_epoch = optional_int(item.get("max_write_epoch"))
@@ -619,8 +615,6 @@ class RecoverStatsSampler:
                     if sync_request_seq is None or sync_ack_seq is None
                     else max(0, sync_request_seq - sync_ack_seq)
                 ),
-                "sync_requested_generation": sync_requested_generation,
-                "sync_acked_generation": sync_acked_generation,
                 "local_visible_generation": local_visible_generation,
                 "remote_committed_generation": remote_committed_generation,
                 "generation_gap": (
