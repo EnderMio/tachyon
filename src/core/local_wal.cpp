@@ -1,5 +1,9 @@
 #include "core/local_wal.hpp"
 
+#include "core/allocator.hpp"
+#include "core/layout.hpp"
+#include "core/shm_manager.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -88,6 +92,84 @@ bool checked_total_size(size_t current, size_t add, size_t* out) {
         return false;
     }
     *out = current + add;
+    return true;
+}
+
+uint32_t page_desc_area_start(const SuperBlock* sb) {
+    return sb->file_index_offset + sb->file_index_capacity * sizeof(uint32_t);
+}
+
+bool is_valid_page_offset(const SuperBlock* sb, uint32_t page_offset) {
+    const uint64_t start = page_desc_area_start(sb);
+    const uint64_t end = start + static_cast<uint64_t>(sb->total_pages) * sizeof(Page);
+    const uint64_t candidate_end = static_cast<uint64_t>(page_offset) + sizeof(Page);
+    if (page_offset < start || candidate_end > end) {
+        return false;
+    }
+    return ((page_offset - static_cast<uint32_t>(start)) % sizeof(Page)) == 0;
+}
+
+bool find_or_allocate_page_for_offset(SharedMemoryManager& shm,
+                                      FileMeta* meta,
+                                      PageAllocator& allocator,
+                                      uint64_t target_page_offset,
+                                      uint32_t* out_page_offset,
+                                      Page** out_page) {
+    if (!meta || !out_page_offset || !out_page) {
+        return false;
+    }
+
+    uint32_t prev_page_offset = TachyonConfig::NULL_OFFSET;
+    uint32_t current_page_offset = meta->first_page_offset;
+    while (current_page_offset != TachyonConfig::NULL_OFFSET) {
+        Page* current_page = reinterpret_cast<Page*>(shm.get_ptr(current_page_offset));
+        if (current_page->file_offset >= target_page_offset) {
+            break;
+        }
+        prev_page_offset = current_page_offset;
+        current_page_offset = current_page->next_offset;
+    }
+
+    if (current_page_offset != TachyonConfig::NULL_OFFSET) {
+        Page* current_page = reinterpret_cast<Page*>(shm.get_ptr(current_page_offset));
+        if (current_page->file_offset == target_page_offset) {
+            *out_page_offset = current_page_offset;
+            *out_page = current_page;
+            return true;
+        }
+    }
+
+    const uint32_t new_page_offset = allocator.allocate();
+    if (new_page_offset == TachyonConfig::NULL_OFFSET) {
+        errno = ENOMEM;
+        return false;
+    }
+
+    Page* new_page = reinterpret_cast<Page*>(shm.get_ptr(new_page_offset));
+    std::memset(shm.get_ptr(new_page->data_offset), 0, TachyonConfig::Get().page_size);
+    new_page->file_offset = target_page_offset;
+    new_page->next_offset = current_page_offset;
+    new_page->state.store(PageState::READY, std::memory_order_release);
+    new_page->data_len = 0;
+    new_page->write_epoch.store(0, std::memory_order_release);
+    new_page->local_durable_epoch.store(0, std::memory_order_release);
+    new_page->local_durable_dirty_start.store(0, std::memory_order_release);
+    new_page->local_durable_dirty_end.store(0, std::memory_order_release);
+    new_page->committed_epoch.store(0, std::memory_order_release);
+
+    if (prev_page_offset == TachyonConfig::NULL_OFFSET) {
+        meta->first_page_offset = new_page_offset;
+    } else {
+        Page* prev_page = reinterpret_cast<Page*>(shm.get_ptr(prev_page_offset));
+        prev_page->next_offset = new_page_offset;
+    }
+    if (current_page_offset == TachyonConfig::NULL_OFFSET ||
+        meta->last_page_offset == TachyonConfig::NULL_OFFSET) {
+        meta->last_page_offset = new_page_offset;
+    }
+
+    *out_page_offset = new_page_offset;
+    *out_page = new_page;
     return true;
 }
 
@@ -523,6 +605,81 @@ LoadResult load_replay_state(const std::filesystem::path& wal_path,
         return io_error_result(errno_message("failed to close local wal after read"));
     }
     return result;
+}
+
+bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,
+                                          const SuperBlock* sb,
+                                          FileMeta* metas,
+                                          PageAllocator& allocator,
+                                          const ReplayState& state,
+                                          std::string* error) {
+    if (error) {
+        error->clear();
+    }
+    if (!sb || !metas) {
+        if (error) {
+            *error = "invalid replay arguments";
+        }
+        return false;
+    }
+
+    const uint64_t page_size = static_cast<uint64_t>(TachyonConfig::Get().page_size);
+    for (const CommittedTransaction& tx : state.transactions) {
+        if (tx.file_id >= sb->max_files) {
+            if (error) {
+                *error = "local wal replay file id out of range";
+            }
+            return false;
+        }
+        FileMeta* meta = &metas[tx.file_id];
+        if (!meta->is_valid) {
+            if (error) {
+                *error = "local wal replay target file slot is invalid";
+            }
+            return false;
+        }
+
+        for (const WriteRange& write : tx.writes) {
+            const uint64_t target_page_offset = (write.file_offset / page_size) * page_size;
+            const uint32_t offset_in_page = static_cast<uint32_t>(write.file_offset % page_size);
+            if (offset_in_page + write.data.size() > page_size) {
+                if (error) {
+                    *error = "local wal replay write crosses page boundary";
+                }
+                return false;
+            }
+
+            uint32_t page_offset = TachyonConfig::NULL_OFFSET;
+            Page* page = nullptr;
+            if (!find_or_allocate_page_for_offset(
+                    shm, meta, allocator, target_page_offset, &page_offset, &page)) {
+                if (error) {
+                    *error = errno_message("failed to allocate replay page");
+                }
+                return false;
+            }
+            if (!is_valid_page_offset(sb, page_offset)) {
+                if (error) {
+                    *error = "local wal replay allocated invalid page offset";
+                }
+                return false;
+            }
+
+            char* data_ptr = static_cast<char*>(shm.get_ptr(page->data_offset));
+            std::memcpy(data_ptr + offset_in_page, write.data.data(), write.data.size());
+            page->state.store(PageState::READY, std::memory_order_release);
+            page->data_len = std::max<uint32_t>(
+                page->data_len,
+                static_cast<uint32_t>(offset_in_page + write.data.size()));
+            page->write_epoch.store(write.write_epoch, std::memory_order_release);
+            page->local_durable_epoch.store(write.write_epoch, std::memory_order_release);
+            page->local_durable_dirty_start.store(0, std::memory_order_release);
+            page->local_durable_dirty_end.store(0, std::memory_order_release);
+        }
+
+        meta->file_size = tx.visible_file_size;
+    }
+    return true;
 }
 
 }  // namespace tachyon::core::local_wal

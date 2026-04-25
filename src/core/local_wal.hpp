@@ -5,6 +5,11 @@
 #include <string>
 #include <vector>
 
+class PageAllocator;
+class SharedMemoryManager;
+struct FileMeta;
+struct SuperBlock;
+
 namespace tachyon::core::local_wal {
 
 enum class LoadStatus : uint8_t {
@@ -51,5 +56,12 @@ bool append_transaction(const std::filesystem::path& wal_path,
 
 LoadResult load_replay_state(const std::filesystem::path& wal_path,
                              ReplayState* out_state);
+
+bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,
+                                          const SuperBlock* sb,
+                                          FileMeta* metas,
+                                          PageAllocator& allocator,
+                                          const ReplayState& state,
+                                          std::string* error);
 
 }  // namespace tachyon::core::local_wal

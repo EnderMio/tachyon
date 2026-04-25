@@ -211,6 +211,16 @@ target_link_libraries(test_local_wal PRIVATE
 target_include_directories(test_local_wal PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_local_wal COMMAND test_local_wal)
 
+add_executable(test_local_wal_recover
+    internal/test_local_wal_recover.cpp
+)
+target_link_libraries(test_local_wal_recover PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_local_wal_recover PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_local_wal_recover COMMAND test_local_wal_recover)
+
 add_executable(test_active_mpu_policy
     internal/test_active_mpu_policy.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/active_mpu_policy.cpp
