@@ -465,6 +465,40 @@ $$
 
 Tachyon 的收益不是由系统调用数量单独决定，而是由 $S_g$ 选择后的目标事件口径下，API 路径替换收益与可靠性残余成本的差决定。W2 的 write 事件中 native API/kernel 路径强度高，所以收益显著；F4 的 write 事件中前台收益较小，且 full Tachyon 的可靠性残余成本接近或超过前台收益，因此 write p95 没有明显改善。若目标指标换成 read、fsync、close 或阶段级事件，只需要重新定义 $S_g$ 与 $\omega_i$，主公式不变。
 
+### 10.1 R_T 微观闭环表述
+
+`R_T(W\mid g)` 在本文主公式中仍作为可靠性残余随机变量存在，但当前已经有
+独立的 hard-gate 微观闭环证据。详见：
+
+- `docs/review/PERFORMANCE_MODEL_AND_EXPERIMENTS.md`
+- `docs/review/PERFORMANCE_MEASUREMENT_THEORY.md`
+- `tests/benchmarks/runs/rt-closure-mu-evict-20260426T204600Z-h12288-bp53`
+
+该 run 的关键结论是：前台 backpressure wait 与 worker 端
+`mu_evict_observed_mib_per_s` 闭合，而不是与 proxy/S3 上传速率
+`mu_wan_observed_mib_per_s` 闭合。严格水位下界为 `high-low+1=10` 页；
+实测批量释放为 12 页。代入实际释放页数后，单次 gate wait 预测与 shim
+实测等待的残差为 0.53 到 0.71 ms。
+
+因此论文中可将 $R_T$ 分成两层报告：
+
+1. 宏观层：继续用
+   $\mathrm{ReliabilityTax}_p=T_{T,p}-T_{S,p}$ 描述 full Tachyon 相对
+   `shm_only` 的端到端残余影响。
+2. 微观层：对 backpressure hard gate，使用
+
+$$
+T_{gate}
+=\frac{\mathrm{page\_size}\cdot
+\mathrm{evicted\_pages\_during\_episode}}
+{\mu_{evict,observed}}
+$$
+
+解释单次阻塞等待。
+
+该区分避免把 $R_T$ 错误摊入 $k_T$，也避免把 $\mu_{WAN}$ 错当作前台
+gate reopen 的直接排空速率。
+
 ## 11. 使用边界
 
 1. 不应把 `strace -c total` 直接当成 $M_b(W\mid g)$，因为它可能包含 `clock_nanosleep`、`sched_yield`、runner shell、telemetry 等非热路径噪声。本文的 $M_b(W\mid g)$ 必须按第 2 节定义；若报告汇总均值 $\mathbb{E}[M_b(W\mid g)]$，则只能在目标测量窗口 $\Omega_b(W)$ 内按被统计目标事件样本数 $N_b(W\mid g)$ 归一化。

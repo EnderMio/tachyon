@@ -1,47 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1380" height="430" viewBox="0 0 1380 430">
-<rect width="100%" height="100%" fill="#fffdf8"/>
-<text x="690.0" y="34" text-anchor="middle" font-size="24" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">异常样本状态个例</text>
-<text x="690.0" y="58" text-anchor="middle" font-size="12" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#475569">runtime_netem_blackhole / network:runtime</text>
-<line x1="60.0" y1="96.0" x2="1320.0" y2="96.0" stroke="#cbd5e1" stroke-width="2"/>
-<line x1="263.3" y1="96.0" x2="690.0" y2="96.0" stroke="#94a3b8" stroke-width="2"/>
-<polygon points="682.0,91.0 690.0,96.0 682.0,101.0" fill="#94a3b8"/>
-<circle cx="263.3" cy="96.0" r="6" fill="#b45309"/>
-<text x="263.3" y="84.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">9.21s</text>
-<rect x="60.0" y="130.0" width="406.7" height="230.0" rx="12" fill="#ffffff" stroke="#b45309" stroke-width="2"/>
-<rect x="60.0" y="130.0" width="406.7" height="40" rx="12" fill="#b45309" opacity="0.10"/>
-<text x="78.0" y="156.0" font-size="16" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#b45309">故障后</text>
-<text x="78.0" y="198.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">state=READY</text>
-<text x="78.0" y="222.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">session=1550835819579964684</text>
-<text x="78.0" y="246.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">sync=1/NA  gap=1</text>
-<text x="78.0" y="270.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">dirty=16  resident=16</text>
-<text x="78.0" y="294.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">epoch=4/NA  lag=4</text>
-<text x="78.0" y="318.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">orphans=1  owner=dead</text>
-<text x="78.0" y="342.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">path=/tachyon/recovery_auto_ke6_paper_d2_t4_ke6_20260422_r13_runtime_netem_blackhole.dat</text>
-<line x1="690.0" y1="96.0" x2="1116.7" y2="96.0" stroke="#94a3b8" stroke-width="2"/>
-<polygon points="1108.7,91.0 1116.7,96.0 1108.7,101.0" fill="#94a3b8"/>
-<circle cx="690.0" cy="96.0" r="6" fill="#0f766e"/>
-<text x="690.0" y="84.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">9.84s</text>
-<rect x="486.7" y="130.0" width="406.7" height="230.0" rx="12" fill="#ffffff" stroke="#0f766e" stroke-width="2"/>
-<rect x="486.7" y="130.0" width="406.7" height="40" rx="12" fill="#0f766e" opacity="0.10"/>
-<text x="504.7" y="156.0" font-size="16" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f766e">恢复后</text>
-<text x="504.7" y="198.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">state=READY</text>
-<text x="504.7" y="222.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">session=1550835819579964684</text>
-<text x="504.7" y="246.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">sync=1/NA  gap=1</text>
-<text x="504.7" y="270.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">dirty=NA  resident=NA</text>
-<text x="504.7" y="294.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">epoch=NA/NA  lag=NA</text>
-<text x="504.7" y="318.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">orphans=NA  owner=dead</text>
-<text x="504.7" y="342.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">path=/tachyon/recovery_auto_ke6_paper_d2_t4_ke6_20260422_r13_runtime_netem_blackhole.dat</text>
-<circle cx="1116.7" cy="96.0" r="6" fill="#7c3aed"/>
-<text x="1116.7" y="84.0" text-anchor="middle" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155">20.03s</text>
-<rect x="913.3" y="130.0" width="406.7" height="230.0" rx="12" fill="#ffffff" stroke="#7c3aed" stroke-width="2"/>
-<rect x="913.3" y="130.0" width="406.7" height="40" rx="12" fill="#7c3aed" opacity="0.10"/>
-<text x="931.3" y="156.0" font-size="16" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#7c3aed">重启就绪</text>
-<text x="931.3" y="198.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">state=READY</text>
-<text x="931.3" y="222.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">session=12175973537846257858</text>
-<text x="931.3" y="246.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">sync=1/1  gap=NA</text>
-<text x="931.3" y="270.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">dirty=NA  resident=NA</text>
-<text x="931.3" y="294.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">epoch=NA/NA  lag=NA</text>
-<text x="931.3" y="318.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">orphans=NA  owner=alive</text>
-<text x="931.3" y="342.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">sync_ack_errno=104</text>
-<text x="931.3" y="366.0" font-size="11" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">path=/tachyon/recovery_auto_ke6_paper_d2_t4_ke6_20260422_r13_runtime_netem_blackhole.dat</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1553.0" height="400.0" viewBox="42.00 -11.60 1553.0 400.0">
+<rect x="42.00" y="-11.60" width="1553.0" height="400.0" fill="#ffffff"/>
+<text x="690.0" y="34" text-anchor="middle" font-size="27.60" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">异常样本状态个例</text>
+<text x="690.0" y="58" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#535353">runtime_netem_blackhole / network:runtime</text>
+<line x1="60.0" y1="96.0" x2="1320.0" y2="96.0" stroke="#d4d4d4" stroke-width="2"/>
+<line x1="263.3" y1="96.0" x2="690.0" y2="96.0" stroke="#a1a1a1" stroke-width="2"/>
+<polygon points="682.0,91.0 690.0,96.0 682.0,101.0" fill="#a1a1a1"/>
+<circle cx="263.3" cy="96.0" r="6" fill="#626262"/>
+<text x="263.3" y="84.0" text-anchor="middle" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#3f3f3f">9.21s</text>
+<rect x="60.0" y="130.0" width="406.7" height="230.0" rx="12" fill="#ffffff" stroke="#626262" stroke-width="2"/>
+<rect x="60.0" y="130.0" width="406.7" height="40" rx="12" fill="#626262" opacity="0.10"/>
+<text x="78.0" y="156.0" font-size="18.40" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#626262">故障后</text>
+<text x="78.0" y="198.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">state=READY</text>
+<text x="78.0" y="222.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">session=1550835819579964684</text>
+<text x="78.0" y="246.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">sync=1/NA  gap=1</text>
+<text x="78.0" y="270.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">dirty=16  resident=16</text>
+<text x="78.0" y="294.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">epoch=4/NA  lag=4</text>
+<text x="78.0" y="318.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">orphans=1  owner=dead</text>
+<text x="78.0" y="342.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">path=/tachyon/recovery_auto_ke6_paper_d2_t4_ke6_20260422_r13_runtime_netem_blackhole.dat</text>
+<line x1="690.0" y1="96.0" x2="1116.7" y2="96.0" stroke="#a1a1a1" stroke-width="2"/>
+<polygon points="1108.7,91.0 1116.7,96.0 1108.7,101.0" fill="#a1a1a1"/>
+<circle cx="690.0" cy="96.0" r="6" fill="#606060"/>
+<text x="690.0" y="84.0" text-anchor="middle" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#3f3f3f">9.84s</text>
+<rect x="486.7" y="130.0" width="406.7" height="230.0" rx="12" fill="#ffffff" stroke="#606060" stroke-width="2"/>
+<rect x="486.7" y="130.0" width="406.7" height="40" rx="12" fill="#606060" opacity="0.10"/>
+<text x="504.7" y="156.0" font-size="18.40" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#606060">恢复后</text>
+<text x="504.7" y="198.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">state=READY</text>
+<text x="504.7" y="222.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">session=1550835819579964684</text>
+<text x="504.7" y="246.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">sync=1/NA  gap=1</text>
+<text x="504.7" y="270.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">dirty=NA  resident=NA</text>
+<text x="504.7" y="294.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">epoch=NA/NA  lag=NA</text>
+<text x="504.7" y="318.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">orphans=NA  owner=dead</text>
+<text x="504.7" y="342.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">path=/tachyon/recovery_auto_ke6_paper_d2_t4_ke6_20260422_r13_runtime_netem_blackhole.dat</text>
+<circle cx="1116.7" cy="96.0" r="6" fill="#555555"/>
+<text x="1116.7" y="84.0" text-anchor="middle" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#3f3f3f">20.03s</text>
+<rect x="913.3" y="130.0" width="406.7" height="230.0" rx="12" fill="#ffffff" stroke="#555555" stroke-width="2"/>
+<rect x="913.3" y="130.0" width="406.7" height="40" rx="12" fill="#555555" opacity="0.10"/>
+<text x="931.3" y="156.0" font-size="18.40" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#555555">重启就绪</text>
+<text x="931.3" y="198.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">state=READY</text>
+<text x="931.3" y="222.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">session=12175973537846257858</text>
+<text x="931.3" y="246.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">sync=1/1  gap=NA</text>
+<text x="931.3" y="270.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">dirty=NA  resident=NA</text>
+<text x="931.3" y="294.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">epoch=NA/NA  lag=NA</text>
+<text x="931.3" y="318.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">orphans=NA  owner=alive</text>
+<text x="931.3" y="342.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">sync_ack_errno=104</text>
+<text x="931.3" y="366.0" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">path=/tachyon/recovery_auto_ke6_paper_d2_t4_ke6_20260422_r13_runtime_netem_blackhole.dat</text>
 </svg>

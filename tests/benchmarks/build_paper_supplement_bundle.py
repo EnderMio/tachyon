@@ -7,6 +7,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 from collections import defaultdict
@@ -153,14 +154,49 @@ KE6_DISPLAY_LABEL = {
 W4_PARAMETER_MATRIX_BACKEND_ORDER = ("native_posix", "shm_only", "tachyon")
 BACKEND_COLOR_MAP = {
     "native_posix": "#475569",
-    "shm_only": "#1d4ed8",
-    "tachyon": "#0f766e",
+    "shm_only": "#6b7280",
+    "tachyon": "#111827",
 }
 TITLE_FONT_FAMILY = "KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif"
 BODY_FONT_FAMILY = "STSong, Songti SC, SimSun, Noto Serif CJK SC, serif"
-FIGURE_TITLE_FONT_SIZE = 24
-FIGURE_TITLE_Y_COMPACT = 38
-FIGURE_SUBTITLE_Y_COMPACT = 66
+FIGURE_TITLE_FONT_SIZE = 28
+FIGURE_TITLE_Y_COMPACT = 42
+FIGURE_SUBTITLE_Y_COMPACT = 72
+MONOCHROME_ALLOWED_HEX = {
+    "#000000",
+    "#111111",
+    "#111827",
+    "#1f2937",
+    "#333333",
+    "#334155",
+    "#374151",
+    "#444444",
+    "#475569",
+    "#4b5563",
+    "#555555",
+    "#64748b",
+    "#666666",
+    "#6b7280",
+    "#777777",
+    "#888888",
+    "#999999",
+    "#aaaaaa",
+    "#bbbbbb",
+    "#c0c0c0",
+    "#cbd5e1",
+    "#d1d5db",
+    "#d6d6d6",
+    "#d8d8d8",
+    "#dddddd",
+    "#e5e5e5",
+    "#e5e7eb",
+    "#eeeeee",
+    "#f3f4f6",
+    "#f5f5f5",
+    "#f8f8f8",
+    "#fafafa",
+    "#ffffff",
+}
 FIGURE_TITLE_PREFIXES = (
     "F1 ",
     "F2 ",
@@ -539,6 +575,269 @@ def append_wrapped_svg_text(lines: List[str],
     return len(wrapped)
 
 
+def _hex_to_monochrome(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    if raw.startswith("#") and len(raw) == 4:
+        r = int(raw[1] * 2, 16)
+        g = int(raw[2] * 2, 16)
+        b = int(raw[3] * 2, 16)
+    else:
+        r = int(raw[1:3], 16)
+        g = int(raw[3:5], 16)
+        b = int(raw[5:7], 16)
+    gray = round(0.2126 * r + 0.7152 * g + 0.0722 * b)
+    if gray >= 250:
+        gray = 255
+    elif gray <= 8:
+        gray = 0
+    return f"#{gray:02x}{gray:02x}{gray:02x}"
+
+
+def monochrome_svg(svg_text: str) -> str:
+    return re.sub(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?\b", _hex_to_monochrome, svg_text)
+
+
+def svg_uses_only_monochrome_palette(svg_text: str) -> bool:
+    for raw in re.findall(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?\b", svg_text):
+        if len(raw) == 4:
+            r = int(raw[1] * 2, 16)
+            g = int(raw[2] * 2, 16)
+            b = int(raw[3] * 2, 16)
+        else:
+            r = int(raw[1:3], 16)
+            g = int(raw[3:5], 16)
+            b = int(raw[5:7], 16)
+        if not (abs(r - g) <= 1 and abs(g - b) <= 1):
+            return False
+    return True
+
+
+def enlarge_svg_fonts(svg_text: str, *, min_font_size: float = 12.0, scale: float = 1.15) -> str:
+    def replace(match: re.Match[str]) -> str:
+        value = float(match.group(1))
+        next_value = max(min_font_size, value * scale)
+        return f'font-size="{format_svg_number(next_value)}"'
+
+    return re.sub(r'font-size="([0-9]+(?:\.[0-9]+)?)"', replace, svg_text)
+
+
+def _append_bbox(bboxes: List[Tuple[float, float, float, float]],
+                 x0: Optional[float],
+                 y0: Optional[float],
+                 x1: Optional[float],
+                 y1: Optional[float]) -> None:
+    if None in (x0, y0, x1, y1):
+        return
+    assert x0 is not None and y0 is not None and x1 is not None and y1 is not None
+    if not all(math.isfinite(value) for value in (x0, y0, x1, y1)):
+        return
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    bboxes.append((x0, y0, x1, y1))
+
+
+def _svg_attr(tag: str, name: str) -> Optional[float]:
+    match = re.search(rf'{name}="(-?[0-9]+(?:\.[0-9]+)?)"', tag)
+    if not match:
+        return None
+    return float(match.group(1))
+
+
+def _svg_root_viewbox(svg_text: str) -> Optional[Tuple[float, float, float, float]]:
+    match = re.search(r'<svg\b[^>]*\bviewBox="([^"]+)"', svg_text)
+    if not match:
+        return None
+    values = [float(value) for value in re.findall(r"-?[0-9]+(?:\.[0-9]+)?", match.group(1))]
+    if len(values) != 4:
+        return None
+    return (values[0], values[1], values[2], values[3])
+
+
+def _svg_rect_is_canvas_background(tag: str, root_viewbox: Optional[Tuple[float, float, float, float]]) -> bool:
+    if 'width="100%"' in tag or 'height="100%"' in tag:
+        return True
+    fill_match = re.search(r'\bfill="([^"]+)"', tag)
+    if not fill_match or fill_match.group(1).lower() not in ("#ffffff", "#fff"):
+        return False
+    if root_viewbox is None:
+        return False
+    x = _svg_attr(tag, "x") or 0.0
+    y = _svg_attr(tag, "y") or 0.0
+    w = _svg_attr(tag, "width")
+    h = _svg_attr(tag, "height")
+    if w is None or h is None:
+        return False
+    vx, vy, vw, vh = root_viewbox
+    return (
+        abs(x - vx) <= 0.05
+        and abs(y - vy) <= 0.05
+        and abs(w - vw) <= 0.05
+        and abs(h - vh) <= 0.05
+    )
+
+
+def _svg_points_bbox(raw_points: str) -> Optional[Tuple[float, float, float, float]]:
+    values = [
+        float(value)
+        for value in re.findall(r"-?[0-9]+(?:\.[0-9]+)?", raw_points)
+    ]
+    if len(values) < 2:
+        return None
+    xs = values[0::2]
+    ys = values[1::2]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _path_numeric_bbox(path_d: str) -> Optional[Tuple[float, float, float, float]]:
+    values = [
+        float(value)
+        for value in re.findall(r"-?[0-9]+(?:\.[0-9]+)?", path_d)
+    ]
+    if len(values) < 2:
+        return None
+    xs = values[0::2]
+    ys = values[1::2]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def estimate_svg_content_bbox(svg_text: str) -> Optional[Tuple[float, float, float, float]]:
+    bboxes: List[Tuple[float, float, float, float]] = []
+    root_viewbox = _svg_root_viewbox(svg_text)
+    for match in re.finditer(r"<(rect|line|circle|ellipse|text|path|polyline|polygon)\b[^>]*>", svg_text):
+        tag = match.group(0)
+        name = match.group(1)
+        if name == "rect":
+            if _svg_rect_is_canvas_background(tag, root_viewbox):
+                continue
+            x = _svg_attr(tag, "x") or 0.0
+            y = _svg_attr(tag, "y") or 0.0
+            w = _svg_attr(tag, "width")
+            h = _svg_attr(tag, "height")
+            if w is None or h is None:
+                continue
+            _append_bbox(bboxes, x, y, x + w, y + h)
+        elif name == "line":
+            _append_bbox(bboxes, _svg_attr(tag, "x1"), _svg_attr(tag, "y1"), _svg_attr(tag, "x2"), _svg_attr(tag, "y2"))
+        elif name == "circle":
+            cx = _svg_attr(tag, "cx")
+            cy = _svg_attr(tag, "cy")
+            r = _svg_attr(tag, "r") or 0.0
+            if cx is not None and cy is not None:
+                _append_bbox(bboxes, cx - r, cy - r, cx + r, cy + r)
+        elif name == "ellipse":
+            cx = _svg_attr(tag, "cx")
+            cy = _svg_attr(tag, "cy")
+            rx = _svg_attr(tag, "rx") or 0.0
+            ry = _svg_attr(tag, "ry") or 0.0
+            if cx is not None and cy is not None:
+                _append_bbox(bboxes, cx - rx, cy - ry, cx + rx, cy + ry)
+        elif name == "text":
+            x = _svg_attr(tag, "x")
+            y = _svg_attr(tag, "y")
+            if x is None or y is None:
+                continue
+            font_size = _svg_attr(tag, "font-size") or 12.0
+            end = svg_text.find("</text>", match.end())
+            text_content = ""
+            if end >= 0:
+                text_content = re.sub(r"<[^>]+>", "", svg_text[match.end():end])
+            width = max(font_size * 1.2, estimate_svg_text_width(text_content, font_size))
+            anchor = re.search(r'text-anchor="([^"]+)"', tag)
+            if anchor and anchor.group(1) == "middle":
+                x0 = x - width / 2.0
+                x1 = x + width / 2.0
+            elif anchor and anchor.group(1) == "end":
+                x0 = x - width
+                x1 = x
+            else:
+                x0 = x
+                x1 = x + width
+            _append_bbox(bboxes, x0, y - font_size, x1, y + font_size * 0.35)
+        elif name in ("polyline", "polygon"):
+            points_match = re.search(r'points="([^"]+)"', tag)
+            if points_match:
+                bbox = _svg_points_bbox(points_match.group(1))
+                if bbox:
+                    bboxes.append(bbox)
+        elif name == "path":
+            path_match = re.search(r'd="([^"]+)"', tag)
+            if path_match:
+                bbox = _path_numeric_bbox(path_match.group(1))
+                if bbox:
+                    bboxes.append(bbox)
+    if not bboxes:
+        return None
+    return (
+        min(item[0] for item in bboxes),
+        min(item[1] for item in bboxes),
+        max(item[2] for item in bboxes),
+        max(item[3] for item in bboxes),
+    )
+
+
+def compact_svg_canvas(svg_text: str, *, padding: float = 18.0) -> str:
+    bbox = estimate_svg_content_bbox(svg_text)
+    if bbox is None:
+        return svg_text
+    x0, y0, x1, y1 = bbox
+    x0 -= padding
+    y0 -= padding
+    x1 += padding
+    y1 += padding
+    width = max(1.0, x1 - x0)
+    height = max(1.0, y1 - y0)
+    width_text = format_svg_number(width)
+    height_text = format_svg_number(height)
+    view_box_text = " ".join(format_svg_number(value) for value in (x0, y0, width, height))
+    svg_text = re.sub(r'\bwidth="[^"]+"', f'width="{width_text}"', svg_text, count=1)
+    svg_text = re.sub(r'\bheight="[^"]+"', f'height="{height_text}"', svg_text, count=1)
+    if re.search(r'\bviewBox="[^"]+"', svg_text):
+        svg_text = re.sub(r'\bviewBox="[^"]+"', f'viewBox="{view_box_text}"', svg_text, count=1)
+    else:
+        svg_text = svg_text.replace("<svg ", f'<svg viewBox="{view_box_text}" ', 1)
+    background = (
+        f'<rect x="{format_svg_number(x0)}" y="{format_svg_number(y0)}" '
+        f'width="{width_text}" height="{height_text}" fill="#ffffff"/>'
+    )
+    svg_text = re.sub(
+        r'<rect\s+width="100%"\s+height="100%"\s+fill="[^"]+"\s*/>',
+        background,
+        svg_text,
+        count=1,
+    )
+    return svg_text
+
+
+def postprocess_svg_for_print(svg_text: str) -> str:
+    svg_text = monochrome_svg(svg_text)
+    svg_text = enlarge_svg_fonts(svg_text)
+    svg_text = compact_svg_canvas(svg_text)
+    return svg_text
+
+
+def postprocess_svg_for_presentation(svg_text: str) -> str:
+    svg_text = enlarge_svg_fonts(svg_text)
+    svg_text = compact_svg_canvas(svg_text)
+    return svg_text
+
+
+def postprocess_bundle_svgs_for_print(output_dir: pathlib.Path) -> List[str]:
+    presentation_color_figures = {"f4_api_k_distribution_density.svg"}
+    processed: List[str] = []
+    for path in sorted((output_dir / "figures").glob("*.svg")):
+        original = path.read_text(encoding="utf-8")
+        if path.name in presentation_color_figures:
+            rendered = postprocess_svg_for_presentation(original)
+        else:
+            rendered = postprocess_svg_for_print(original)
+        if rendered != original:
+            path.write_text(rendered, encoding="utf-8")
+        processed.append(relpath(path))
+    return processed
+
+
 def optional_float(value: Any) -> Optional[float]:
     if value in (None, ""):
         return None
@@ -761,6 +1060,1166 @@ def collect_t2_rows() -> List[Tuple[str, str, str, str, str, str, str, str, str,
         ("CFITSIO update", "run_cfitsio_suite.py:update", "64 MiB", "1", "1024 次 4 KiB 覆盖写", "4 KiB", "1", "close-only", "1 x 3 measured samples", "W4"),
         ("FITS 真实流水线", "run_fits_real_world_suite.py:pipeline_transform", "512 MiB image", "2", "读源图并写转换图", "按行，约 64 KiB", "1", "flush_interval_rows=0", "3", "real-world 主结果"),
     ]
+
+
+CHAPTER5_API_ORDER: Sequence[str] = (
+    "open",
+    "read",
+    "write",
+    "lseek",
+    "fstat",
+    "fsync",
+    "close",
+    "fdatasync",
+    "unlink",
+)
+CHAPTER5_API_K_DISTRIBUTION_REQUIRED_APIS: Sequence[str] = (
+    "open",
+    "read",
+    "write",
+    "lseek",
+    "fstat",
+    "close",
+    "unlink",
+)
+CHAPTER5_BACKEND_ORDER: Sequence[str] = ("native_posix", "shm_only", "tachyon")
+API_K_VECTOR_APIS: Sequence[str] = (
+    "open",
+    "open64",
+    "read",
+    "write",
+    "lseek",
+    "lseek64",
+    "close",
+    "fsync",
+    "fdatasync",
+    "unlink",
+    "unlinkat",
+    "remove",
+    "access",
+    "fstat",
+    "fstat64",
+    "stat",
+)
+API_K_VECTOR_FORMAL_CASES: Sequence[str] = (
+    "write",
+    "read",
+    "lseek",
+    "lseek64",
+    "fstat",
+    "fstat64",
+    "fsync",
+    "fdatasync",
+    "open_only",
+    "open64_only",
+    "close_only",
+    "stat",
+    "access",
+    "unlink",
+    "unlinkat",
+    "remove",
+    "write_lseek_alternating",
+)
+
+
+def _formal_api_k_vector_reason(run_dir: pathlib.Path) -> str:
+    summary = safe_load_json(run_dir / "fit_summary.json")
+    if not summary:
+        return "missing fit_summary.json"
+    if int(summary.get("iterations") or 0) < 10000:
+        return "iterations below formal threshold"
+    if int(summary.get("bytes_per_op") or 0) != 4096:
+        return "bytes_per_op must be 4096"
+    if int(summary.get("alignment_bytes") or 0) != 4096:
+        return "alignment_bytes must be 4096"
+    if str(summary.get("warmup_mode") or "") != "logical_4k":
+        return "warmup_mode must be logical_4k"
+    if bool(summary.get("collect_latency_samples")):
+        return "per-operation latency sampling was enabled"
+    if set(summary.get("backends") or []) != {"native_posix", "shm_only"}:
+        return "backends must be native_posix and shm_only"
+    if set(summary.get("cases") or []) != set(API_K_VECTOR_FORMAL_CASES):
+        return "case set is incomplete"
+    if str((summary.get("cpu_governors") or {}).get("governor_warning") or ""):
+        return "cpu governor warning present"
+    fits = summary.get("fits")
+    if not isinstance(fits, dict):
+        return "missing fits"
+    for backend in ("native_posix", "shm_only"):
+        fit = fits.get(backend)
+        if not isinstance(fit, dict):
+            return f"missing fit for {backend}"
+        if int(fit.get("rank") or 0) < len(API_K_VECTOR_APIS):
+            return f"rank below {len(API_K_VECTOR_APIS)} for {backend}"
+        if int(fit.get("columns") or 0) != len(API_K_VECTOR_APIS):
+            return f"column count mismatch for {backend}"
+    k_rows = safe_read_csv_rows(run_dir / "k_vector.csv")
+    expected = {(backend, api) for backend in ("native_posix", "shm_only") for api in API_K_VECTOR_APIS}
+    observed = {
+        (str(row.get("backend") or "").strip(), str(row.get("api") or "").strip())
+        for row in k_rows
+        if str(row.get("backend") or "").strip() in ("native_posix", "shm_only")
+    }
+    if expected - observed:
+        return "k_vector.csv missing backend/API rows"
+    return ""
+
+
+def is_formal_api_k_vector_run(run_dir: pathlib.Path) -> bool:
+    return _formal_api_k_vector_reason(run_dir) == ""
+
+
+def discover_api_k_vector_runs(search_root: pathlib.Path = BENCH_RUNS_ROOT) -> List[pathlib.Path]:
+    if not search_root.exists():
+        return []
+    candidates = [path.parent for path in search_root.rglob("k_vector.csv")]
+    unique: Dict[pathlib.Path, pathlib.Path] = {candidate.resolve(): candidate for candidate in candidates}
+    return sorted(unique.values(), key=lambda path: (file_mtime(path / "k_vector.csv"), str(path)), reverse=True)
+
+
+def discover_formal_api_k_vector_runs(search_root: pathlib.Path = BENCH_RUNS_ROOT) -> List[pathlib.Path]:
+    return [run_dir for run_dir in discover_api_k_vector_runs(search_root) if is_formal_api_k_vector_run(run_dir)]
+
+
+def _formal_api_k_distribution_reason(run_dir: pathlib.Path) -> str:
+    summary = safe_load_json(run_dir / "fit_summary.json")
+    if not summary:
+        return "missing fit_summary.json"
+    if str(summary.get("distribution_method") or "") != "batch_linear_fit":
+        return "distribution_method must be batch_linear_fit"
+    if str(summary.get("k_estimator") or "") != "per_repeat_nnls":
+        return "k_estimator must be per_repeat_nnls"
+    if int(summary.get("bytes_per_op") or 0) != 4096:
+        return "bytes_per_op must be 4096"
+    if int(summary.get("alignment_bytes") or 0) != 4096:
+        return "alignment_bytes must be 4096"
+    batch_sizes = [int(value) for value in (summary.get("batch_sizes") or []) if int(value) > 0]
+    if len(batch_sizes) < 3 or min(batch_sizes) < 1000:
+        return "batch_sizes must include at least three values and min >= 1000"
+    if int(summary.get("repeats") or 0) < 30:
+        return "repeats below formal threshold"
+    if int(summary.get("tachyon_max_files") or 0) < 32768:
+        return "tachyon_max_files below formal threshold"
+    if str(summary.get("build_type") or "") not in ("Release", "RelWithDebInfo"):
+        return "build_type must be Release or RelWithDebInfo"
+    if str(summary.get("warmup_mode") or "") != "logical_4k":
+        return "warmup_mode must be logical_4k"
+    if bool(summary.get("collect_latency_samples")):
+        return "per-operation latency sampling was enabled"
+    if set(summary.get("backends") or []) != {"native_posix", "shm_only"}:
+        return "backends must be native_posix and shm_only"
+    if str((summary.get("cpu_governors") or {}).get("governor_warning") or ""):
+        return "cpu governor warning present"
+    rows = safe_read_csv_rows(run_dir / "k_distribution.csv")
+    if not rows:
+        return "missing k_distribution.csv rows"
+    repeat_counts: Dict[Tuple[str, str], set[int]] = defaultdict(set)
+    for row in rows:
+        backend = str(row.get("backend") or "").strip()
+        api = str(row.get("api") or "").strip()
+        repeat_id = int(optional_float(row.get("repeat_id")) or 0)
+        if backend in ("native_posix", "shm_only") and api in CHAPTER5_API_K_DISTRIBUTION_REQUIRED_APIS:
+            if repeat_id > 0 and optional_float(row.get("k_us")) is not None:
+                repeat_counts[(backend, api)].add(repeat_id)
+    for backend in ("native_posix", "shm_only"):
+        for api in CHAPTER5_API_K_DISTRIBUTION_REQUIRED_APIS:
+            if len(repeat_counts[(backend, api)]) < 30:
+                return f"k_distribution.csv has fewer than 30 repeats for {backend}/{api}"
+    return ""
+
+
+def is_formal_api_k_distribution_run(run_dir: pathlib.Path) -> bool:
+    return _formal_api_k_distribution_reason(run_dir) == ""
+
+
+def discover_api_k_distribution_runs(search_root: pathlib.Path = BENCH_RUNS_ROOT) -> List[pathlib.Path]:
+    if not search_root.exists():
+        return []
+    candidates = [path.parent for path in search_root.rglob("k_distribution.csv")]
+    unique: Dict[pathlib.Path, pathlib.Path] = {candidate.resolve(): candidate for candidate in candidates}
+    return sorted(unique.values(), key=lambda path: (file_mtime(path / "k_distribution.csv"), str(path)), reverse=True)
+
+
+def discover_formal_api_k_distribution_runs(search_root: pathlib.Path = BENCH_RUNS_ROOT) -> List[pathlib.Path]:
+    return [run_dir for run_dir in discover_api_k_distribution_runs(search_root) if is_formal_api_k_distribution_run(run_dir)]
+
+
+def build_chapter5_api_k_vector_rows(search_root: pathlib.Path = BENCH_RUNS_ROOT) -> List[Tuple[Any, ...]]:
+    runs = discover_formal_api_k_vector_runs(search_root)
+    if not runs:
+        return []
+    source_dir = runs[0]
+    summary = safe_load_json(source_dir / "fit_summary.json")
+    run_id = str(summary.get("run_id") or source_dir.name)
+    warmup_mode = str(summary.get("warmup_mode") or "logical_4k")
+    rows: List[Tuple[Any, ...]] = []
+    for row in safe_read_csv_rows(source_dir / "k_vector.csv"):
+        backend = str(row.get("backend") or "").strip()
+        api = str(row.get("api") or "").strip()
+        if backend not in ("native_posix", "shm_only") or api not in CHAPTER5_API_ORDER:
+            continue
+        k_us = optional_float(row.get("k_us"))
+        if k_us is None:
+            continue
+        rows.append((backend, api, f"{k_us:.9f}", run_id, warmup_mode))
+    return rows
+
+
+def build_chapter5_api_k_distribution_rows(search_root: pathlib.Path = BENCH_RUNS_ROOT) -> List[Tuple[Any, ...]]:
+    runs = discover_formal_api_k_distribution_runs(search_root)
+    if not runs:
+        return []
+    source_dir = runs[0]
+    summary = safe_load_json(source_dir / "fit_summary.json")
+    run_id = str(summary.get("run_id") or source_dir.name)
+    warmup_mode = str(summary.get("warmup_mode") or "logical_4k")
+    rows: List[Tuple[Any, ...]] = []
+    for row in safe_read_csv_rows(source_dir / "k_distribution.csv"):
+        backend = str(row.get("backend") or "").strip()
+        api = str(row.get("api") or "").strip()
+        if backend not in ("native_posix", "shm_only") or api not in CHAPTER5_API_ORDER:
+            continue
+        k_us = optional_float(row.get("k_us"))
+        if k_us is None:
+            continue
+        rows.append(
+            (
+                backend,
+                api,
+                int(float(row.get("repeat_id") or 0)),
+                f"{k_us:.9f}",
+                run_id,
+                warmup_mode,
+            )
+        )
+    return rows
+
+
+def _status_ok(row: Mapping[str, str]) -> bool:
+    return str(row.get("status") or "ok").strip() in ("", "ok", "SUCCESS", "PASS")
+
+
+def _sample_kind_ok(row: Mapping[str, str]) -> bool:
+    return str(row.get("sample_kind") or "measured").strip() in ("", "measured")
+
+
+def _intish(value: Any) -> int:
+    parsed = optional_float(value)
+    return 0 if parsed is None else int(round(parsed))
+
+
+def _logical_api_count(row: Mapping[str, str], api_name: str) -> int:
+    if api_name == "open":
+        return _intish(row.get("strace_open_calls"))
+    if api_name == "read":
+        return _intish(row.get("strace_read_calls") or row.get("read_ops") or row.get("source_read_ops") or row.get("verify_sample_count"))
+    if api_name == "write":
+        return _intish(row.get("strace_write_calls") or row.get("write_ops") or row.get("source_write_ops") or row.get("data_write_ops"))
+    if api_name == "lseek":
+        return _intish(row.get("strace_seek_calls"))
+    if api_name == "fstat":
+        return _intish(row.get("strace_fstat_calls"))
+    if api_name == "fsync":
+        return _intish(row.get("strace_fsync_calls") or row.get("fsync_count") or row.get("flush_count"))
+    if api_name == "close":
+        close_calls = _intish(row.get("strace_close_calls"))
+        if close_calls:
+            return close_calls
+        return 1 if optional_float(row.get("close_seconds")) is not None else 0
+    if api_name == "fdatasync":
+        return 0
+    if api_name == "unlink":
+        return _intish(row.get("strace_unlink_calls"))
+    return 0
+
+
+def _chapter5_result_rows_from_run(run_dir: pathlib.Path, *, suite: str) -> List[Dict[str, str]]:
+    if not run_dir.is_dir():
+        return []
+    if suite == "thesis":
+        return build_thesis_derived_rows(run_dir)
+    if suite == "realworld":
+        return build_realworld_derived_rows(run_dir)
+    if suite == "w4":
+        return build_w4_derived_rows(run_dir)
+    return []
+
+
+def build_chapter5_api_call_vector_rows(
+    thesis_dir: pathlib.Path,
+    realworld_dir: pathlib.Path,
+    w4_dir: pathlib.Path,
+) -> List[Tuple[Any, ...]]:
+    grouped: Dict[Tuple[str, str], List[List[int]]] = {}
+    for suite, run_dir in (("thesis", thesis_dir), ("realworld", realworld_dir), ("w4", w4_dir)):
+        for row in _chapter5_result_rows_from_run(run_dir, suite=suite):
+            if not _status_ok(row) or not _sample_kind_ok(row):
+                continue
+            workload = str(row.get("workload") or "").strip()
+            backend = str(row.get("backend") or "").strip()
+            if not workload or backend not in CHAPTER5_BACKEND_ORDER:
+                continue
+            counts = [_logical_api_count(row, api_name) for api_name in CHAPTER5_API_ORDER]
+            total_ops = sum(counts)
+            if total_ops <= 0:
+                total_ops = _intish(row.get("op_count"))
+            if total_ops <= 0:
+                continue
+            grouped.setdefault((workload, backend), []).append([*counts, total_ops])
+    rows: List[Tuple[Any, ...]] = []
+    for (workload, backend), samples in sorted(grouped.items()):
+        medians: List[int] = []
+        for index in range(len(CHAPTER5_API_ORDER) + 1):
+            values = sorted(sample[index] for sample in samples)
+            medians.append(values[len(values) // 2])
+        rows.append((workload, backend, *medians))
+    return rows
+
+
+def _mean_rows_by_key(rows: Sequence[Mapping[str, str]],
+                      key_fields: Sequence[str],
+                      numeric_fields: Sequence[str]) -> List[Tuple[Tuple[str, ...], Dict[str, float]]]:
+    grouped: Dict[Tuple[str, ...], Dict[str, List[float]]] = {}
+    for row in rows:
+        if not _status_ok(row) or not _sample_kind_ok(row):
+            continue
+        key = tuple(str(row.get(field) or "").strip() for field in key_fields)
+        if any(not part for part in key):
+            continue
+        bucket = grouped.setdefault(key, {field: [] for field in numeric_fields})
+        for field in numeric_fields:
+            value = optional_float(row.get(field))
+            if value is not None:
+                bucket[field].append(value)
+    result: List[Tuple[Tuple[str, ...], Dict[str, float]]] = []
+    for key, values_by_field in sorted(grouped.items()):
+        result.append(
+            (
+                key,
+                {
+                    field: fmean(values)
+                    for field, values in values_by_field.items()
+                    if values
+                },
+            )
+        )
+    return result
+
+
+def build_chapter5_residual_breakdown_rows(
+    thesis_dir: pathlib.Path,
+    realworld_dir: pathlib.Path,
+    w4_dir: pathlib.Path,
+) -> List[Tuple[Any, ...]]:
+    numeric_fields = (
+        "elapsed_seconds",
+        "write_seconds",
+        "read_seconds",
+        "barrier_seconds",
+        "close_seconds",
+        "sync_wait_seconds",
+        "foreground_completion_seconds",
+        "background_object_store_completion_seconds",
+        "backend_drain_after_foreground_seconds",
+        "object_putobject_calls",
+        "object_upload_part_calls",
+        "object_complete_multipart_calls",
+    )
+    rows: List[Tuple[Any, ...]] = []
+    for suite, run_dir in (("thesis", thesis_dir), ("realworld", realworld_dir), ("w4", w4_dir)):
+        source_rows = _chapter5_result_rows_from_run(run_dir, suite=suite)
+        for (workload, backend), metrics in _mean_rows_by_key(source_rows, ("workload", "backend"), numeric_fields):
+            rows.append(
+                (
+                    f"{suite}:{workload}",
+                    backend,
+                    format_num(metrics.get("elapsed_seconds"), 6),
+                    format_num(metrics.get("write_seconds"), 6),
+                    format_num(metrics.get("read_seconds"), 6),
+                    format_num(metrics.get("barrier_seconds"), 6),
+                    format_num(metrics.get("close_seconds"), 6),
+                    format_num(metrics.get("sync_wait_seconds"), 6),
+                    format_num(metrics.get("background_object_store_completion_seconds"), 6),
+                    format_num(metrics.get("backend_drain_after_foreground_seconds"), 6),
+                    "" if "object_putobject_calls" not in metrics else str(int(round(metrics["object_putobject_calls"]))),
+                    "" if "object_upload_part_calls" not in metrics else str(int(round(metrics["object_upload_part_calls"]))),
+                    "" if "object_complete_multipart_calls" not in metrics else str(int(round(metrics["object_complete_multipart_calls"]))),
+                )
+            )
+    return rows
+
+
+def svg_api_k_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
+    api_order = [api for api in CHAPTER5_API_ORDER if any(str(row[1]) == api for row in rows)]
+    if not rows or not api_order:
+        return concept_canvas("接口单位代价向量", "缺少完整正式 k-vector run；请先运行 API k-vector microbench。", [])
+    grouped: Dict[Tuple[str, str], float] = {}
+    run_id = ""
+    warmup_mode = ""
+    for backend, api, k_us, item_run_id, item_warmup_mode in rows:
+        grouped[(str(api), str(backend))] = float(k_us)
+        run_id = run_id or str(item_run_id)
+        warmup_mode = warmup_mode or str(item_warmup_mode)
+
+    positive_values = [value for value in grouped.values() if value > 0.0]
+    if positive_values:
+        domain_min = 10.0 ** math.floor(math.log10(min(positive_values)))
+        domain_max = 10.0 ** math.ceil(math.log10(max(positive_values)))
+    else:
+        domain_min = 0.001
+        domain_max = 1.0
+    if domain_max <= domain_min:
+        domain_max = domain_min * 10.0
+    log_min = math.log10(domain_min)
+    log_max = math.log10(domain_max)
+
+    def global_x_for(value: float) -> float:
+        clamped = max(value, domain_min)
+        return margin_l + ((math.log10(clamped) - log_min) / (log_max - log_min)) * plot_w
+
+    def format_api_k_us(value: float) -> str:
+        if value <= 0.0:
+            return "0.000"
+        if value < 10.0:
+            return f"{value:.3f}"
+        if value < 1000.0:
+            return f"{value:.1f}"
+        return f"{value:.0f}"
+
+    def format_speedup(posix_value: float, shm_value: float) -> str:
+        if shm_value <= 0.0:
+            return "inf"
+        return f"{posix_value / shm_value:.1f}x"
+
+    def format_log_tick(value: float) -> str:
+        if value >= 1.0:
+            return str(int(round(value)))
+        return f"{value:.3f}".rstrip("0").rstrip(".")
+
+    tick_values = []
+    tick_power_min = int(math.ceil(log_min))
+    tick_power_max = int(math.floor(log_max))
+    for power in range(tick_power_min, tick_power_max + 1):
+        tick_values.append(10.0 ** power)
+    if not tick_values:
+        tick_values = [domain_min, domain_max]
+
+    width = 1120
+    row_h = 46
+    height = 188 + len(api_order) * row_h
+    margin_l = 120
+    margin_t = 136
+    plot_w = 560.0
+    table_x = margin_l + plot_w + 64.0
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+    ]
+    append_svg_title_block(
+        lines,
+        width,
+        "接口单位代价向量",
+        subtitle="正式 warm-k 拟合结果；单位开销 k (us/op)；全局 log scale",
+    )
+    axis_y = margin_t - 26.0
+    lines.append(f'<line x1="{margin_l:.1f}" y1="{axis_y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{axis_y:.1f}" stroke="#bbbbbb" stroke-width="1"/>')
+    for tick in tick_values:
+        x = global_x_for(tick)
+        tick_label = format_log_tick(tick)
+        lines.append(f'<line x1="{x:.1f}" y1="{axis_y - 4.0:.1f}" x2="{x:.1f}" y2="{axis_y + 4.0:.1f}" stroke="#bbbbbb" stroke-width="1"/>')
+        lines.append(f'<text x="{x:.1f}" y="{axis_y - 8.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#64748b">{tick_label}</text>')
+    lines.append(f'<text x="{table_x:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">k_N(us)</text>')
+    lines.append(f'<text x="{table_x + 92:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">k_T(us)</text>')
+    lines.append(f'<text x="{table_x + 176:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">N/T</text>')
+    point_styles = {"native_posix": ("#111111", ""), "shm_only": ("#777777", ' stroke-dasharray="4 3"')}
+    for index, api in enumerate(api_order):
+        y = margin_t + index * row_h
+        center_y = y + 14.0
+        posix = grouped.get((api, "native_posix"), 0.0)
+        shm = grouped.get((api, "shm_only"), 0.0)
+
+        lines.append(f'<text x="{margin_l - 18:.1f}" y="{center_y + 4:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">{svg_escape(api)}</text>')
+        lines.append(f'<line x1="{margin_l:.1f}" y1="{center_y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{center_y:.1f}" stroke="#dddddd" stroke-width="1"/>')
+        point_positions: List[Tuple[str, float]] = []
+        for backend in ("native_posix", "shm_only"):
+            value = grouped.get((api, backend), 0.0)
+            point_positions.append((backend, global_x_for(value)))
+        if len(point_positions) == 2:
+            lines.append(f'<line x1="{point_positions[0][1]:.1f}" y1="{center_y:.1f}" x2="{point_positions[1][1]:.1f}" y2="{center_y:.1f}" stroke="#999999" stroke-width="1"/>')
+        for backend, x in point_positions:
+            color, dash = point_styles[backend]
+            lines.append(f'<circle cx="{x:.1f}" cy="{center_y:.1f}" r="5" fill="{color}" stroke="#111111"{dash}/>')
+        lines.append(f'<text x="{table_x:.1f}" y="{center_y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_api_k_us(posix)}</text>')
+        lines.append(f'<text x="{table_x + 92.0:.1f}" y="{center_y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_api_k_us(shm)}</text>')
+        lines.append(f'<text x="{table_x + 176.0:.1f}" y="{center_y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_speedup(posix, shm)}</text>')
+    legend_y = height - 28.0
+    lines.append(f'<circle cx="{margin_l:.1f}" cy="{legend_y - 4.0:.1f}" r="5" fill="#111111" stroke="#111111"/>')
+    lines.append(f'<text x="{margin_l + 14.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">POSIX</text>')
+    lines.append(f'<circle cx="{margin_l + 86.0:.1f}" cy="{legend_y - 4.0:.1f}" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>')
+    lines.append(f'<text x="{margin_l + 100.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">SHM</text>')
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def svg_api_k_distribution_ecdf_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
+    api_order = [api for api in CHAPTER5_API_ORDER if any(str(row[1]) == api for row in rows)]
+    if not rows or not api_order:
+        return concept_canvas("接口单位代价 ECDF", "缺少批量拟合 k distribution run。", [])
+    grouped: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+    for backend, api, _repeat_id, k_us, _run_id, _warmup_mode in rows:
+        grouped[(str(api), str(backend))].append(float(k_us))
+
+    width = 980
+    panel_h = 164
+    height = 132 + len(api_order) * panel_h
+    margin_l = 112
+    margin_t = 108
+    plot_w = 560.0
+    plot_h = 90.0
+    summary_x = margin_l + plot_w + 42.0
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+    ]
+    append_svg_title_block(
+        lines,
+        width,
+        "接口单位代价分布",
+        subtitle="批量拟合样本的经验 ECDF；按组剔除 IQR 离群点；横轴为单位开销 k (us/op)",
+    )
+    series_specs = (
+        ("native_posix", "N", "#111111", ""),
+        ("shm_only", "T", "#777777", ' stroke-dasharray="6 4"'),
+    )
+    for index, api in enumerate(api_order):
+        y0 = margin_t + index * panel_h
+        plot_top = y0 + 20.0
+        plot_bottom = plot_top + plot_h
+        filtered_grouped = {
+            backend: filter_iqr_outliers(grouped.get((api, backend), []))
+            for backend in ("native_posix", "shm_only")
+        }
+        values = [value for backend in ("native_posix", "shm_only") for value in filtered_grouped.get(backend, [])]
+        min_x = max(0.001, min(values) if values else 0.001)
+        max_x = max(values) if values else 1.0
+        if max_x <= min_x:
+            max_x = min_x + max(min_x * 0.10, 0.001)
+        x_ticks = (
+            min_x,
+            (min_x + max_x) / 2.0,
+            max_x,
+        )
+        lines.append(f'<text x="34.0" y="{plot_top + plot_h / 2 + 4:.1f}" font-size="14" font-family="{BODY_FONT_FAMILY}" font-weight="600">{svg_escape(api)}</text>')
+        lines.append(f'<text x="{margin_l:.1f}" y="{plot_top - 10.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">累计概率 F(k)</text>')
+        for tick in range(3):
+            p = tick / 2.0
+            y = plot_bottom - p * plot_h
+            lines.append(f'<line x1="{margin_l:.1f}" y1="{y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{y:.1f}" stroke="#dddddd" stroke-width="1"/>')
+            lines.append(f'<text x="{margin_l - 8:.1f}" y="{y + 4:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_svg_number(p)}</text>')
+        for tick_value in x_ticks:
+            x = margin_l + ((tick_value - min_x) / (max_x - min_x)) * plot_w
+            lines.append(f'<line x1="{x:.1f}" y1="{plot_top:.1f}" x2="{x:.1f}" y2="{plot_bottom:.1f}" stroke="#eeeeee" stroke-width="1"/>')
+            lines.append(f'<text x="{x:.1f}" y="{plot_bottom + 17.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_svg_number(tick_value)}</text>')
+        lines.append(f'<line x1="{margin_l:.1f}" y1="{plot_bottom:.1f}" x2="{margin_l + plot_w:.1f}" y2="{plot_bottom:.1f}" stroke="#111111" stroke-width="1"/>')
+        lines.append(f'<line x1="{margin_l:.1f}" y1="{plot_top:.1f}" x2="{margin_l:.1f}" y2="{plot_bottom:.1f}" stroke="#111111" stroke-width="1"/>')
+        for backend, mechanism_label, color, dash in series_specs:
+            series = sorted(filtered_grouped.get(backend, []))
+            if not series:
+                continue
+            path_cmd = empirical_ecdf_svg_path(
+                series,
+                min_x=min_x,
+                max_x=max_x,
+                margin_l=margin_l,
+                plot_top=plot_top,
+                plot_bottom=plot_bottom,
+                plot_w=plot_w,
+            )
+            lines.append(f'<path d="{path_cmd}" fill="none" stroke="{color}" stroke-width="2"{dash}/>')
+            median = series[len(series) // 2]
+            label_y = plot_top + 26.0 + 30.0 * (0 if backend == "native_posix" else 1)
+            lines.append(f'<line x1="{summary_x:.1f}" y1="{label_y - 4.0:.1f}" x2="{summary_x + 24.0:.1f}" y2="{label_y - 4.0:.1f}" stroke="{color}" stroke-width="2"{dash}/>')
+            lines.append(
+                f'<text x="{summary_x + 32.0:.1f}" y="{label_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">'
+                f'{mechanism_label}: k<tspan baseline-shift="sub" font-size="10">{svg_escape(api)},{mechanism_label}</tspan></text>'
+            )
+            lines.append(f'<text x="{summary_x + 116.0:.1f}" y="{label_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">p50={format_svg_number(median)}</text>')
+        lines.append(f'<text x="{margin_l + plot_w / 2:.1f}" y="{plot_bottom + 38.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">单位开销 k (us/op)</text>')
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def quantile_linear(values: Sequence[float], probability: float) -> float:
+    ordered = sorted(float(value) for value in values)
+    if not ordered:
+        return 0.0
+    if len(ordered) == 1:
+        return ordered[0]
+    position = max(0.0, min(1.0, probability)) * (len(ordered) - 1)
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return ordered[lower]
+    ratio = position - lower
+    return ordered[lower] * (1.0 - ratio) + ordered[upper] * ratio
+
+
+def filter_iqr_outliers(series: Sequence[float]) -> List[float]:
+    values = sorted(float(value) for value in series if float(value) > 0.0)
+    if len(values) < 4:
+        return values
+    q1 = quantile_linear(values, 0.25)
+    q3 = quantile_linear(values, 0.75)
+    iqr = q3 - q1
+    if iqr <= 0.0:
+        return values
+    low = q1 - 1.5 * iqr
+    high = q3 + 1.5 * iqr
+    filtered = [value for value in values if low <= value <= high]
+    return filtered or values
+
+
+def empirical_ecdf_svg_path(
+    series: Sequence[float],
+    *,
+    min_x: float,
+    max_x: float,
+    margin_l: float,
+    plot_top: float,
+    plot_bottom: float,
+    plot_w: float,
+) -> str:
+    values = sorted(max(float(value), 1e-12) for value in series if float(value) > 0.0)
+    if not values:
+        return ""
+    domain_min = max(min_x, 0.0)
+    if max_x > domain_min:
+        domain_max = max_x
+    else:
+        domain_max = domain_min + max(domain_min * 0.10, 0.001)
+
+    def x_for(value: float) -> float:
+        return margin_l + ((value - domain_min) / (domain_max - domain_min)) * plot_w
+
+    def y_for(probability: float) -> float:
+        return plot_bottom - probability * (plot_bottom - plot_top)
+
+    n = len(values)
+    points: List[Tuple[float, float]] = [(x_for(values[0]), y_for(0.0))]
+    previous_probability = 0.0
+    for index, value in enumerate(values, start=1):
+        x = x_for(value)
+        next_probability = index / float(n)
+        points.append((x, y_for(previous_probability)))
+        points.append((x, y_for(next_probability)))
+        previous_probability = next_probability
+    points.append((x_for(values[-1]), y_for(1.0)))
+
+    path = [f"M {points[0][0]:.1f} {points[0][1]:.1f}"]
+    for x, y in points[1:]:
+        path.append(f"L {x:.1f} {y:.1f}")
+    return " ".join(path)
+
+
+def svg_api_k_distribution_density_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
+    api_order = [api for api in CHAPTER5_API_ORDER if any(str(row[1]) == api for row in rows)]
+    if not rows or not api_order:
+        return concept_canvas("接口单位代价密度分布", "缺少批量拟合 k distribution run。", [])
+    grouped: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+    for backend, api, _repeat_id, k_us, _run_id, _warmup_mode in rows:
+        grouped[(str(api), str(backend))].append(float(k_us))
+
+    all_values = [
+        value
+        for values in grouped.values()
+        for value in values
+        if value > 0.0
+    ]
+    min_x = max(0.001, min(all_values) if all_values else 0.001)
+    max_x = max(all_values) if all_values else 1.0
+    if max_x <= min_x:
+        max_x = min_x + max(min_x * 0.10, 0.001)
+    log_min = math.log10(min_x)
+    log_max = math.log10(max_x)
+    if log_max <= log_min:
+        log_max = log_min + 0.10
+
+    width = 1260
+    height = 620
+    margin_l = 106.0
+    margin_t = 124.0
+    plot_w = 780.0
+    plot_h = 350.0
+    plot_top = margin_t
+    plot_bottom = margin_t + plot_h
+    legend_x = margin_l + plot_w + 58.0
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+    ]
+    append_svg_title_block(
+        lines,
+        width,
+        "接口单位代价密度分布",
+        subtitle="重复批量拟合样本的核密度估计；统一坐标系；曲线颜色区分测试项；横轴为 log scale",
+    )
+
+    api_colors = {
+        "open": "#2563eb",
+        "read": "#dc2626",
+        "write": "#059669",
+        "lseek": "#7c3aed",
+        "fstat": "#0891b2",
+        "fsync": "#b45309",
+        "close": "#ea580c",
+        "fdatasync": "#4f46e5",
+        "unlink": "#be185d",
+    }
+    fallback_colors = ("#2563eb", "#dc2626", "#059669", "#7c3aed", "#ea580c", "#0891b2")
+    backend_specs = (
+        ("native_posix", "N", "", 0.92, 0.10),
+        ("shm_only", "T", ' stroke-dasharray="7 5"', 0.82, 0.06),
+    )
+
+    density_by_series: Dict[Tuple[str, str], List[Tuple[float, float]]] = {}
+    max_density = 0.0
+    for api in api_order:
+        for backend, _mechanism_label, _dash, _stroke_opacity, _fill_opacity in backend_specs:
+            series = sorted(grouped.get((api, backend), []))
+            if not series:
+                continue
+            density_points = log10_kernel_density_points(
+                series,
+                log_min=log_min,
+                log_max=log_max,
+                point_count=128,
+            )
+            if not density_points:
+                continue
+            density_by_series[(api, backend)] = density_points
+            max_density = max(max_density, max((density for _x_value, density in density_points), default=0.0))
+    if max_density <= 0.0:
+        return concept_canvas("接口单位代价密度分布", "缺少可绘制的正值 k 样本。", [])
+
+    def x_for_log_value(log_value: float) -> float:
+        return margin_l + ((log_value - log_min) / (log_max - log_min)) * plot_w
+
+    def x_for(value: float) -> float:
+        clamped = min(max(float(value), min_x), max_x)
+        return x_for_log_value(math.log10(clamped))
+
+    def y_for_density(density: float) -> float:
+        return plot_bottom - (density / max_density) * plot_h
+
+    grid_color = "#d6d6d6"
+    axis_color = "#111111"
+    for tick in range(5):
+        ratio = tick / 4.0
+        y = plot_bottom - ratio * plot_h
+        density_value = ratio * max_density
+        lines.append(f'<line x1="{margin_l:.1f}" y1="{y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{y:.1f}" stroke="{grid_color}" stroke-width="1" stroke-opacity="0.70"/>')
+        lines.append(f'<text x="{margin_l - 10.0:.1f}" y="{y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_svg_number(density_value)}</text>')
+
+    x_tick_values = [min_x, 10 ** ((log_min + log_max) / 2.0), max_x]
+    for tick_value in sorted(set(round(value, 12) for value in x_tick_values)):
+        x = x_for(tick_value)
+        lines.append(f'<line x1="{x:.1f}" y1="{plot_top:.1f}" x2="{x:.1f}" y2="{plot_bottom:.1f}" stroke="#eeeeee" stroke-width="1"/>')
+        lines.append(f'<text x="{x:.1f}" y="{plot_bottom + 28.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_svg_number(tick_value)}</text>')
+    lines.append(f'<line x1="{margin_l:.1f}" y1="{plot_bottom:.1f}" x2="{margin_l + plot_w:.1f}" y2="{plot_bottom:.1f}" stroke="{axis_color}" stroke-width="1.2"/>')
+    lines.append(f'<line x1="{margin_l:.1f}" y1="{plot_top:.1f}" x2="{margin_l:.1f}" y2="{plot_bottom:.1f}" stroke="{axis_color}" stroke-width="1.2"/>')
+    lines.append(f'<text x="{margin_l + plot_w / 2:.1f}" y="{plot_bottom + 60.0:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">单位开销 k (us/op, log scale)</text>')
+    lines.append(f'<text x="{margin_l - 72.0:.1f}" y="{plot_top + plot_h / 2:.1f}" transform="rotate(-90 {margin_l - 72.0:.1f} {plot_top + plot_h / 2:.1f})" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">概率密度</text>')
+
+    for api_index, api in enumerate(api_order):
+        color = api_colors.get(api, fallback_colors[api_index % len(fallback_colors)])
+        for backend, mechanism_label, dash, stroke_opacity, fill_opacity in backend_specs:
+            density_points = density_by_series.get((api, backend), [])
+            series = sorted(grouped.get((api, backend), []))
+            if not density_points or not series:
+                continue
+            top_points = [
+                (
+                    x_for_log_value(log_x_value),
+                    y_for_density(density),
+                )
+                for log_x_value, density in density_points
+            ]
+            area_path = smooth_area_svg_path(top_points, plot_bottom)
+            line_path = smooth_line_svg_path(top_points)
+            series_key = f"{svg_escape(api)},{mechanism_label}"
+            lines.append(f'<path data-series="{series_key}" d="{area_path}" fill="{color}" fill-opacity="{fill_opacity:.2f}" stroke="none"/>')
+            lines.append(f'<path data-series="{series_key}" d="{line_path}" fill="none" stroke="{color}" stroke-width="2.4" stroke-opacity="{stroke_opacity:.2f}"{dash}/>')
+            median = series[len(series) // 2]
+            median_x = x_for(median)
+            lines.append(f'<line data-series="{series_key}" x1="{median_x:.1f}" y1="{plot_bottom:.1f}" x2="{median_x:.1f}" y2="{plot_bottom - 26.0:.1f}" stroke="{color}" stroke-width="1.4" stroke-opacity="0.55" stroke-dasharray="3 4"/>')
+
+    lines.append(f'<text x="{legend_x:.1f}" y="{plot_top + 4.0:.1f}" font-size="13" font-family="{BODY_FONT_FAMILY}" font-weight="600">机制</text>')
+    for legend_index, (_backend, mechanism_label, dash, _stroke_opacity, _fill_opacity) in enumerate(backend_specs):
+        legend_y = plot_top + 32.0 + legend_index * 30.0
+        lines.append(f'<path d="M {legend_x:.1f} {legend_y:.1f} C {legend_x + 12.0:.1f} {legend_y - 13.0:.1f} {legend_x + 32.0:.1f} {legend_y - 13.0:.1f} {legend_x + 44.0:.1f} {legend_y:.1f}" fill="none" stroke="#111111" stroke-width="2.8"{dash}/>')
+        lines.append(f'<text x="{legend_x + 56.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">k<tspan baseline-shift="sub" font-size="10">测试项,{mechanism_label}</tspan></text>')
+    lines.append(f'<line x1="{legend_x:.1f}" y1="{plot_top + 88.0:.1f}" x2="{legend_x:.1f}" y2="{plot_top + 112.0:.1f}" stroke="#111111" stroke-width="1.6" stroke-opacity="0.60" stroke-dasharray="3 4"/>')
+    lines.append(f'<text x="{legend_x + 16.0:.1f}" y="{plot_top + 104.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">p50 辅助线</text>')
+    lines.append(f'<text x="{legend_x:.1f}" y="{plot_top + 142.0:.1f}" font-size="13" font-family="{BODY_FONT_FAMILY}" font-weight="600">测试项</text>')
+    for api_index, api in enumerate(api_order):
+        color = api_colors.get(api, fallback_colors[api_index % len(fallback_colors)])
+        legend_y = plot_top + 170.0 + api_index * 28.0
+        lines.append(f'<rect x="{legend_x:.1f}" y="{legend_y - 12.0:.1f}" width="22" height="10" fill="{color}" fill-opacity="0.72"/>')
+        lines.append(f'<text x="{legend_x + 34.0:.1f}" y="{legend_y - 3.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{svg_escape(api)}</text>')
+    note_y = min(height - 28.0, plot_top + 170.0 + len(api_order) * 28.0 + 22.0)
+    lines.append(f'<text x="{legend_x:.1f}" y="{note_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}" fill="#475569">同一坐标系比较曲线位置与宽度</text>')
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def kernel_density_points(
+    series: Sequence[float],
+    *,
+    min_x: float,
+    max_x: float,
+    point_count: int = 96,
+) -> List[Tuple[float, float]]:
+    positive = [float(value) for value in series if float(value) > 0.0]
+    if not positive:
+        return []
+    n = len(positive)
+    if n > 1:
+        mean = sum(positive) / n
+        variance = sum((value - mean) ** 2 for value in positive) / (n - 1)
+        sigma = math.sqrt(max(variance, 1e-12))
+        bandwidth = 1.06 * sigma * (n ** -0.2)
+    else:
+        bandwidth = 0.0
+    global_span = max(max_x - min_x, 1e-9)
+    bandwidth = max(bandwidth, global_span / 80.0, 1e-6)
+    sample_low = min(positive) - 4.0 * bandwidth
+    sample_high = max(positive) + 4.0 * bandwidth
+    draw_low = max(min_x, sample_low)
+    draw_high = min(max_x, sample_high)
+    if draw_high <= draw_low:
+        center = min(max(positive[0], min_x), max_x)
+        draw_low = max(min_x, center - 4.0 * bandwidth)
+        draw_high = min(max_x, center + 4.0 * bandwidth)
+    if draw_high <= draw_low:
+        draw_low = min_x
+        draw_high = max_x
+    normalizer = n * bandwidth * math.sqrt(2.0 * math.pi)
+    points: List[Tuple[float, float]] = []
+    for index in range(max(2, point_count)):
+        ratio = index / float(max(1, point_count - 1))
+        x_value = draw_low + ratio * (draw_high - draw_low)
+        density = sum(math.exp(-0.5 * ((x_value - sample) / bandwidth) ** 2) for sample in positive) / normalizer
+        points.append((x_value, density))
+    return points
+
+
+def log10_kernel_density_points(
+    series: Sequence[float],
+    *,
+    log_min: float,
+    log_max: float,
+    point_count: int = 96,
+) -> List[Tuple[float, float]]:
+    positive = [float(value) for value in series if float(value) > 0.0]
+    if not positive:
+        return []
+    log_values = [math.log10(value) for value in positive]
+    n = len(log_values)
+    if n > 1:
+        mean = sum(log_values) / n
+        variance = sum((value - mean) ** 2 for value in log_values) / (n - 1)
+        sigma = math.sqrt(max(variance, 1e-12))
+        bandwidth = 1.06 * sigma * (n ** -0.2)
+    else:
+        bandwidth = 0.0
+    global_span = max(log_max - log_min, 1e-9)
+    bandwidth = max(bandwidth, global_span / 42.0, 0.025)
+    sample_low = min(log_values) - 4.0 * bandwidth
+    sample_high = max(log_values) + 4.0 * bandwidth
+    draw_low = max(log_min, sample_low)
+    draw_high = min(log_max, sample_high)
+    if draw_high <= draw_low:
+        center = min(max(log_values[0], log_min), log_max)
+        draw_low = max(log_min, center - 4.0 * bandwidth)
+        draw_high = min(log_max, center + 4.0 * bandwidth)
+    if draw_high <= draw_low:
+        draw_low = log_min
+        draw_high = log_max
+    normalizer = n * bandwidth * math.sqrt(2.0 * math.pi)
+    points: List[Tuple[float, float]] = []
+    for index in range(max(2, point_count)):
+        ratio = index / float(max(1, point_count - 1))
+        log_value = draw_low + ratio * (draw_high - draw_low)
+        density = sum(math.exp(-0.5 * ((log_value - sample) / bandwidth) ** 2) for sample in log_values) / normalizer
+        points.append((log_value, density))
+    return points
+
+
+def smooth_line_svg_path(points: Sequence[Tuple[float, float]]) -> str:
+    if not points:
+        return ""
+    path = [f"M {points[0][0]:.1f} {points[0][1]:.1f}"]
+    for start, end in zip(points, points[1:]):
+        x0, y0 = start
+        x1, y1 = end
+        control_dx = (x1 - x0) / 3.0
+        path.append(f"C {x0 + control_dx:.1f} {y0:.1f} {x1 - control_dx:.1f} {y1:.1f} {x1:.1f} {y1:.1f}")
+    return " ".join(path)
+
+
+def smooth_area_svg_path(points: Sequence[Tuple[float, float]], baseline_y: float) -> str:
+    if not points:
+        return ""
+    line_path = smooth_line_svg_path(points)
+    first_x = points[0][0]
+    last_x = points[-1][0]
+    return f"M {first_x:.1f} {baseline_y:.1f} L {points[0][0]:.1f} {points[0][1]:.1f} {line_path[2:]} L {last_x:.1f} {baseline_y:.1f} Z"
+
+
+def fitted_lognormal_cdf_svg_path(
+    series: Sequence[float],
+    *,
+    min_x: float,
+    max_x: float,
+    margin_l: float,
+    plot_top: float,
+    plot_bottom: float,
+    plot_w: float,
+    point_count: int = 48,
+) -> str:
+    positive = [max(float(value), 1e-12) for value in series if float(value) > 0.0]
+    if not positive:
+        return ""
+    log_values = [math.log(value) for value in positive]
+    mean = sum(log_values) / len(log_values)
+    if len(log_values) > 1:
+        variance = sum((value - mean) ** 2 for value in log_values) / (len(log_values) - 1)
+        sigma = math.sqrt(max(variance, 1e-12))
+    else:
+        sigma = max(abs(mean) * 0.05, 1e-3)
+    log_min = math.log10(min_x)
+    log_max = math.log10(max_x)
+    if log_max <= log_min:
+        log_max = log_min + 1.0
+
+    series_log_min = min(math.log10(value) for value in positive)
+    series_log_max = max(math.log10(value) for value in positive)
+    if series_log_max <= series_log_min:
+        pad = 0.05
+    else:
+        pad = max(0.02, (series_log_max - series_log_min) * 0.35)
+    draw_log_min = max(log_min, series_log_min - pad)
+    draw_log_max = min(log_max, series_log_max + pad)
+    if draw_log_max <= draw_log_min:
+        center = (series_log_min + series_log_max) / 2.0
+        draw_log_min = max(log_min, center - pad)
+        draw_log_max = min(log_max, center + pad)
+
+    def cdf_at_log10(x_log: float) -> float:
+        x_value = 10 ** x_log
+        z = (math.log(max(x_value, 1e-12)) - mean) / (sigma * math.sqrt(2.0))
+        return min(1.0, max(0.0, 0.5 * (1.0 + math.erf(z))))
+
+    def solve_log10_for_probability(target: float, low: float, high: float) -> float:
+        left = low
+        right = high
+        for _ in range(48):
+            mid = (left + right) / 2.0
+            if cdf_at_log10(mid) < target:
+                left = mid
+            else:
+                right = mid
+        return (left + right) / 2.0
+
+    probability_low = 0.01
+    probability_stop = 0.998
+    left_probability = cdf_at_log10(draw_log_min)
+    right_probability = cdf_at_log10(draw_log_max)
+    if left_probability < probability_low < right_probability:
+        draw_log_min = solve_log10_for_probability(probability_low, draw_log_min, draw_log_max)
+    if cdf_at_log10(draw_log_min) < probability_stop < right_probability:
+        draw_log_max = solve_log10_for_probability(probability_stop, draw_log_min, draw_log_max)
+    if draw_log_max <= draw_log_min:
+        draw_log_min = max(log_min, series_log_min - pad)
+        draw_log_max = min(log_max, series_log_max + pad)
+
+    points: List[Tuple[float, float]] = []
+    for index in range(max(2, point_count)):
+        ratio = index / float(max(1, point_count - 1))
+        x_log = draw_log_min + ratio * (draw_log_max - draw_log_min)
+        probability = cdf_at_log10(x_log)
+        x = margin_l + ((x_log - log_min) / (log_max - log_min)) * plot_w
+        y = plot_bottom - probability * (plot_bottom - plot_top)
+        points.append((x, y))
+
+    path = [f"M {points[0][0]:.1f} {points[0][1]:.1f}"]
+    for start, end in zip(points, points[1:]):
+        x0, y0 = start
+        x1, y1 = end
+        control_dx = (x1 - x0) / 3.0
+        path.append(f"C {x0 + control_dx:.1f} {y0:.1f} {x1 - control_dx:.1f} {y1:.1f} {x1:.1f} {y1:.1f}")
+    return " ".join(path)
+
+
+def svg_api_call_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
+    if not rows:
+        return concept_canvas("工作负载 POSIX 调用向量", "缺少可汇总的 results.csv 调用计数字段。", [])
+    selected = [row for row in rows if str(row[1]) in ("native_posix", "shm_only", "tachyon")]
+    workloads = sorted({str(row[0]) for row in selected})[:8]
+    width = 980
+    height = 160 + len(workloads) * 54
+    margin_l = 180
+    margin_t = 94
+    cell_w = 72
+    cell_h = 34
+    max_value = max((float(row[-1]) for row in selected), default=1.0)
+    if max_value <= 0:
+        max_value = 1.0
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+    ]
+    append_svg_title_block(lines, width, "工作负载 POSIX 调用向量", subtitle="单元格为逻辑接口调用次数，颜色深度表示相对规模")
+    for col, api in enumerate(CHAPTER5_API_ORDER):
+        x = margin_l + col * cell_w
+        lines.append(f'<text x="{x + cell_w/2:.1f}" y="{margin_t - 18:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(api)}</text>')
+    row_lookup = {(str(row[0]), str(row[1])): row for row in selected}
+    y = margin_t
+    for workload in workloads:
+        lines.append(f'<text x="{margin_l - 16:.1f}" y="{y + cell_h/2 + 4:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{svg_escape(workload)}</text>')
+        for backend_idx, backend in enumerate(CHAPTER5_BACKEND_ORDER):
+            row = row_lookup.get((workload, backend))
+            if row is None:
+                continue
+            backend_y = y + backend_idx * (cell_h + 3)
+            lines.append(f'<text x="52" y="{backend_y + cell_h/2 + 4:.1f}" font-size="11" font-family="{BODY_FONT_FAMILY}">{display_backend_label(backend)}</text>')
+            for col, value in enumerate(row[2:2 + len(CHAPTER5_API_ORDER)]):
+                count = float(value)
+                ratio = min(1.0, math.log10(count + 1.0) / math.log10(max_value + 1.0))
+                shade = int(round(242 - ratio * 165))
+                fill = f"#{shade:02x}{shade:02x}{shade:02x}"
+                x = margin_l + col * cell_w
+                lines.append(f'<rect x="{x:.1f}" y="{backend_y:.1f}" width="{cell_w - 6:.1f}" height="{cell_h:.1f}" fill="{fill}" stroke="#bbbbbb"/>')
+                label = str(int(count)) if count < 100000 else f"{count/1000.0:.0f}k"
+                text_fill = "#ffffff" if shade < 120 else "#111111"
+                lines.append(f'<text x="{x + (cell_w - 6)/2:.1f}" y="{backend_y + cell_h/2 + 4:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="{text_fill}">{label}</text>')
+        y += 3 * (cell_h + 3) + 14
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
+    if not rows:
+        return concept_canvas("对象侧残余分解", "缺少可汇总的 completion / object request 字段。", [])
+    selected = [row for row in rows if str(row[1]) in ("shm_only", "tachyon")]
+    selected = selected[:14]
+    width = 980
+    height = 180 + len(selected) * 44
+    margin_l = 260
+    margin_t = 96
+    plot_w = 560
+    max_total = 1.0
+    parsed_rows = []
+    for row in selected:
+        workload, backend = str(row[0]), str(row[1])
+        write_s = optional_float(row[3]) or 0.0
+        read_s = optional_float(row[4]) or 0.0
+        barrier_s = optional_float(row[5]) or 0.0
+        close_s = optional_float(row[6]) or 0.0
+        background_s = optional_float(row[8]) or 0.0
+        drain_s = optional_float(row[9]) or 0.0
+        values = [write_s + read_s, barrier_s + close_s, background_s, drain_s]
+        max_total = max(max_total, sum(values))
+        parsed_rows.append((workload, backend, values))
+    stage_labels = ("前台读写", "阶段等待", "对象完成", "后台排空")
+    fills = ("#111111", "#777777", "#bbbbbb", "#e5e5e5")
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+    ]
+    append_svg_title_block(lines, width, "对象侧残余分解", subtitle="按阶段汇总平均耗时，单位为秒")
+    legend_x = margin_l
+    for idx, label in enumerate(stage_labels):
+        x = legend_x + idx * 128
+        lines.append(f'<rect x="{x:.1f}" y="76" width="18" height="12" fill="{fills[idx]}" stroke="#555555"/>')
+        lines.append(f'<text x="{x + 26:.1f}" y="87" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(label)}</text>')
+    for idx, (workload, backend, values) in enumerate(parsed_rows):
+        y = margin_t + idx * 44
+        lines.append(f'<text x="{margin_l - 14:.1f}" y="{y + 16:.1f}" text-anchor="end" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(workload)} {display_backend_label(backend)}</text>')
+        x = margin_l
+        for stage_idx, value in enumerate(values):
+            w = (value / max_total) * plot_w
+            lines.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="24" fill="{fills[stage_idx]}" stroke="#555555" stroke-width="0.5"/>')
+            if w > 34:
+                text_fill = "#ffffff" if stage_idx < 2 else "#111111"
+                lines.append(f'<text x="{x + w/2:.1f}" y="{y + 16:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="{text_fill}">{format_svg_number(value)}</text>')
+            x += w
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def generate_chapter5_materials(output_dir: pathlib.Path,
+                                thesis_dir: pathlib.Path,
+                                realworld_dir: pathlib.Path,
+                                w4_dir: pathlib.Path) -> List[str]:
+    data_dir = output_dir / "data"
+    figures_dir = output_dir / "figures"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+
+    api_k_rows = build_chapter5_api_k_vector_rows()
+    api_k_distribution_rows = build_chapter5_api_k_distribution_rows()
+    call_vector_rows = build_chapter5_api_call_vector_rows(thesis_dir, realworld_dir, w4_dir)
+    residual_rows = build_chapter5_residual_breakdown_rows(thesis_dir, realworld_dir, w4_dir)
+
+    write_csv(
+        data_dir / "F4_api_k_vector.csv",
+        ("backend", "api", "k_us", "run_id", "warmup_mode"),
+        api_k_rows,
+    )
+    write_csv(
+        data_dir / "F4_api_k_distribution.csv",
+        ("backend", "api", "repeat_id", "k_us", "run_id", "warmup_mode"),
+        api_k_distribution_rows,
+    )
+    write_csv(
+        data_dir / "F4_api_call_vector.csv",
+        ("workload", "backend", *CHAPTER5_API_ORDER, "total_ops"),
+        call_vector_rows,
+    )
+    write_csv(
+        data_dir / "F4_residual_breakdown.csv",
+        (
+            "workload",
+            "backend",
+            "elapsed_seconds",
+            "write_seconds",
+            "read_seconds",
+            "barrier_seconds",
+            "close_seconds",
+            "sync_wait_seconds",
+            "background_object_store_completion_seconds",
+            "backend_drain_after_foreground_seconds",
+            "object_putobject_calls",
+            "object_upload_part_calls",
+            "object_complete_multipart_calls",
+        ),
+        residual_rows,
+    )
+
+    figure_specs = (
+        ("f4_api_k_vector.svg", svg_api_k_vector_figure(api_k_rows)),
+        ("f4_api_k_ecdf.svg", svg_api_k_distribution_ecdf_figure(api_k_distribution_rows)),
+        ("f4_api_k_distribution_density.svg", svg_api_k_distribution_density_figure(api_k_distribution_rows)),
+        ("f4_api_call_vector.svg", svg_api_call_vector_figure(call_vector_rows)),
+        ("f4_residual_breakdown.svg", svg_residual_breakdown_figure(residual_rows)),
+    )
+    written: List[str] = []
+    for filename, svg_text in figure_specs:
+        path = figures_dir / filename
+        write_text(path, svg_text)
+        written.append(relpath(path))
+    return written
 
 
 def aggregate_metric_groups(rows: Sequence[Dict[str, str]], group_keys: Sequence[str], metrics: Dict[str, str]) -> List[Dict[str, Any]]:
@@ -7314,6 +8773,19 @@ def main() -> int:
             "figures/f4_realworld_write_p95_refactored.svg",
             "data/F4_realworld_write_p95_refactored.csv",
             "data/F4_realworld_write_p95_refactored_comparison.csv",
+            "data/F4_api_ecdf_samples.csv",
+            "data/F4_api_k_distribution.csv",
+            "data/F4_api_k_vector.csv",
+            "data/F4_api_call_vector.csv",
+            "data/F4_residual_breakdown.csv",
+            "figures/f4_api_ecdf.svg",
+            "figures/f4_api_k_ecdf.svg",
+            "figures/f4_api_k_ecdf_fitted_overlay.svg",
+            "figures/f4_api_k_distribution_strip.svg",
+            "figures/f4_api_k_distribution_density.svg",
+            "figures/f4_api_k_vector.svg",
+            "figures/f4_api_call_vector.svg",
+            "figures/f4_residual_breakdown.svg",
         ),
     )
 
@@ -7537,6 +9009,7 @@ def main() -> int:
     figure_paths.extend(generate_f123_sources(output_dir))
     figure_paths.extend(generate_f6_f13_sources(output_dir))
     figure_paths.extend(generate_f4_figures(output_dir, thesis_dir, realworld_dir))
+    figure_paths.extend(generate_chapter5_materials(output_dir, thesis_dir, realworld_dir, w4_dir))
     figure_paths.extend(generate_f4_write_p95_from_current_data(output_dir))
     stage_summary_csv = write_f5_stage_length_summary(output_dir, DEFAULT_F5_STAGE_LENGTH_RUNS)
     fluctuation_summary_csv = write_f5_backend_fluctuation_summary(output_dir, fluctuation_dir)
@@ -7623,6 +9096,12 @@ def main() -> int:
         runtime_context,
     )
     include_existing_figure_paths(output_dir, figure_paths)
+    postprocess_bundle_svgs_for_print(output_dir)
+    figure_paths = sorted(
+        str(path.relative_to(output_dir))
+        for path in (output_dir / "figures").glob("*.svg")
+        if path.is_file()
+    )
     build_readme(output_dir, figure_paths, t5_metadata, ke6_dir if ke6_available else None, runtime_context)
 
     index_payload = {

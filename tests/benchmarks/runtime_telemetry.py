@@ -42,6 +42,15 @@ MECHANISM_TIMESERIES_FIELDS = (
     "backpressure_wait_wakeup_total",
     "backpressure_wait_timeout_total",
     "backpressure_gate_state",
+    "gate_episode_count",
+    "gate_episode_duration_ns_total",
+    "gate_episode_duration_ns_max",
+    "gate_episode_duration_ns_mean",
+    "evicted_pages_during_gate_episode_total",
+    "evicted_pages_during_gate_episode_max",
+    "evicted_pages_during_gate_episode_mean",
+    "mu_evict_observed_mib_per_s",
+    "notify_open_source",
 )
 POOL_TIMESERIES_FIELDS = (
     "sample_idx",
@@ -467,6 +476,21 @@ class WorkerTelemetryCapture:
             "backpressure_wait_wakeup_total": optional_int(parsed.get("backpressure_wait_wakeup_total")),
             "backpressure_wait_timeout_total": optional_int(parsed.get("backpressure_wait_timeout_total")),
             "backpressure_gate_state": parsed.get("backpressure_gate_state", ""),
+            "gate_episode_count": optional_int(parsed.get("gate_episode_count")),
+            "gate_episode_duration_ns_total": optional_int(parsed.get("gate_episode_duration_ns_total")),
+            "gate_episode_duration_ns_max": optional_int(parsed.get("gate_episode_duration_ns_max")),
+            "gate_episode_duration_ns_mean": optional_int(parsed.get("gate_episode_duration_ns_mean")),
+            "evicted_pages_during_gate_episode_total": optional_int(
+                parsed.get("evicted_pages_during_gate_episode_total")
+            ),
+            "evicted_pages_during_gate_episode_max": optional_int(
+                parsed.get("evicted_pages_during_gate_episode_max")
+            ),
+            "evicted_pages_during_gate_episode_mean": optional_float(
+                parsed.get("evicted_pages_during_gate_episode_mean")
+            ),
+            "mu_evict_observed_mib_per_s": optional_float(parsed.get("mu_evict_observed_mib_per_s")),
+            "notify_open_source": parsed.get("notify_open_source", ""),
         }
         self._mechanism_writer.writerow(row)
         assert self._mechanism_fp is not None

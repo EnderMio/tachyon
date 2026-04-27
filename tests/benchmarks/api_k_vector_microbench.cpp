@@ -47,6 +47,7 @@ struct Options {
     std::string case_name = "write";
     std::string path;
     std::string json_out;
+    std::string samples_out;
     uint64_t iterations = 1000;
     size_t bytes_per_op = 4096;
     size_t alignment = 4096;
@@ -79,6 +80,36 @@ struct WarmupResult {
     double us = 0.0;
 };
 
+struct LatencySample {
+    std::string api;
+    uint64_t sample_index = 0;
+    double latency_us = 0.0;
+};
+
+struct SampleRecorder {
+    std::vector<LatencySample>* samples = nullptr;
+
+    void add(const std::string& api, uint64_t sample_index, double latency_us) {
+        if (samples == nullptr) {
+            return;
+        }
+        samples->push_back(LatencySample{api, sample_index, latency_us});
+    }
+
+    template <typename Fn>
+    void measure(const std::string& api, uint64_t sample_index, Fn&& fn) {
+        if (samples == nullptr) {
+            fn();
+            return;
+        }
+        const auto op_start = Clock::now();
+        fn();
+        const auto op_end = Clock::now();
+        const double latency_us = std::chrono::duration<double, std::micro>(op_end - op_start).count();
+        add(api, sample_index, latency_us);
+    }
+};
+
 struct AlignedBuffer {
     void* ptr = nullptr;
     size_t size = 0;
@@ -108,7 +139,7 @@ struct AlignedBuffer {
         << " --warmup-mode <cold|logical_4k>"
         << " --file-mode <create|reuse> --prewarm-only"
         << " --ready-file <path> --resume-file <path> --pause-timeout-ms <n>"
-        << " --json-out <path>\n";
+        << " --json-out <path> --samples-out <path>\n";
     std::exit(2);
 }
 
@@ -157,6 +188,8 @@ Options parse_args(int argc, char** argv) {
             options.prewarm_only = true;
         } else if (arg == "--json-out") {
             options.json_out = require_value(arg);
+        } else if (arg == "--samples-out") {
+            options.samples_out = require_value(arg);
         } else if (arg == "--help" || arg == "-h") {
             die_usage(argv[0]);
         } else {
@@ -524,7 +557,10 @@ std::vector<int> prepare_open_fds(const std::string& path, uint64_t count) {
     return fds;
 }
 
-double measure_close_only_batched(const std::string& path, uint64_t iterations, Counts* counts) {
+double measure_close_only_batched(const std::string& path,
+                                  uint64_t iterations,
+                                  Counts* counts,
+                                  SampleRecorder* recorder) {
     constexpr uint64_t kCloseOnlyBatchSize = 512;
     uint64_t remaining = iterations;
     uint64_t batch_index = 0;
@@ -536,8 +572,15 @@ double measure_close_only_batched(const std::string& path, uint64_t iterations, 
         std::vector<int> fds = prepare_open_fds(batch_path, batch_count);
 
         const auto start = Clock::now();
-        for (int fd : fds) {
-            counted_close(fd, counts);
+        for (uint64_t index = 0; index < batch_count; ++index) {
+            const int fd = fds[static_cast<size_t>(index)];
+            if (recorder == nullptr) {
+                counted_close(fd, counts);
+            } else {
+                recorder->measure("close", iterations - remaining + index + 1, [&]() {
+                    counted_close(fd, counts);
+                });
+            }
         }
         const auto end = Clock::now();
         measured_us += elapsed_us(start, end);
@@ -576,7 +619,12 @@ std::vector<std::string> prepare_existing_paths(
     return paths;
 }
 
-double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* counts, WarmupResult* warmup) {
+double run_measured_case(const Options& options,
+                         AlignedBuffer& buffer,
+                         Counts* counts,
+                         WarmupResult* warmup,
+                         std::vector<LatencySample>* samples) {
+    SampleRecorder recorder{samples};
     if (warmup) {
         warmup->mode = options.warmup_mode;
         warmup->bytes = 0;
@@ -610,7 +658,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         pause_before_measure_if_requested(options);
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
-            counted_write_full(fd, buffer.data(), options.bytes_per_op, counts);
+            recorder.measure("write", index + 1, [&]() {
+                counted_write_full(fd, buffer.data(), options.bytes_per_op, counts);
+            });
         }
         const auto end = Clock::now();
         if (::close(fd) != 0) {
@@ -629,7 +679,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
-            counted_read_full(fd, buffer.data(), options.bytes_per_op, counts);
+            recorder.measure("read", index + 1, [&]() {
+                counted_read_full(fd, buffer.data(), options.bytes_per_op, counts);
+            });
         }
         const auto end = Clock::now();
         if (::close(fd) != 0) {
@@ -648,7 +700,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
-            counted_lseek(fd, 0, counts);
+            recorder.measure("lseek", index + 1, [&]() {
+                counted_lseek(fd, 0, counts);
+            });
         }
         const auto end = Clock::now();
         if (::close(fd) != 0) {
@@ -667,7 +721,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
-            counted_lseek64(fd, 0, counts);
+            recorder.measure("lseek64", index + 1, [&]() {
+                counted_lseek64(fd, 0, counts);
+            });
         }
         const auto end = Clock::now();
         if (::close(fd) != 0) {
@@ -686,7 +742,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
-            counted_fstat(fd, counts);
+            recorder.measure("fstat", index + 1, [&]() {
+                counted_fstat(fd, counts);
+            });
         }
         const auto end = Clock::now();
         if (::close(fd) != 0) {
@@ -705,7 +763,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
-            counted_fstat64(fd, counts);
+            recorder.measure("fstat64", index + 1, [&]() {
+                counted_fstat64(fd, counts);
+            });
         }
         const auto end = Clock::now();
         if (::close(fd) != 0) {
@@ -730,9 +790,13 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         for (uint64_t index = 0; index < options.iterations; ++index) {
             counted_write_full(fd, buffer.data(), options.bytes_per_op, counts);
             if (options.case_name == "fsync") {
-                counted_fsync(fd, counts);
+                recorder.measure("fsync", index + 1, [&]() {
+                    counted_fsync(fd, counts);
+                });
             } else {
-                counted_fdatasync(fd, counts);
+                recorder.measure("fdatasync", index + 1, [&]() {
+                    counted_fdatasync(fd, counts);
+                });
             }
         }
         const auto end = Clock::now();
@@ -747,7 +811,10 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
-            const int fd = counted_open(options.path, O_CREAT | O_RDWR | O_CLOEXEC, 0644, counts);
+            int fd = -1;
+            recorder.measure("open", index + 1, [&]() {
+                fd = counted_open(options.path, O_CREAT | O_RDWR | O_CLOEXEC, 0644, counts);
+            });
             counted_close(fd, counts);
         }
         const auto end = Clock::now();
@@ -759,7 +826,10 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
-            const int fd = counted_open64(options.path, O_CREAT | O_RDWR | O_CLOEXEC, 0644, counts);
+            int fd = -1;
+            recorder.measure("open64", index + 1, [&]() {
+                fd = counted_open64(options.path, O_CREAT | O_RDWR | O_CLOEXEC, 0644, counts);
+            });
             counted_close(fd, counts);
         }
         const auto end = Clock::now();
@@ -769,7 +839,7 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         if (options.prewarm_only) {
             throw std::runtime_error("prewarm-only is not supported for close_only");
         }
-        return measure_close_only_batched(options.path, options.iterations, counts);
+        return measure_close_only_batched(options.path, options.iterations, counts, &recorder);
     } else if (options.case_name == "stat") {
         if (options.prewarm_only) {
             throw std::runtime_error("prewarm-only is not supported for stat");
@@ -777,7 +847,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         prepare_file(options.path, 1, options.bytes_per_op, buffer.data());
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
-            counted_stat(options.path, counts);
+            recorder.measure("stat", index + 1, [&]() {
+                counted_stat(options.path, counts);
+            });
         }
         const auto end = Clock::now();
         compiler_barrier();
@@ -789,7 +861,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         prepare_file(options.path, 1, options.bytes_per_op, buffer.data());
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
-            counted_access(options.path, counts);
+            recorder.measure("access", index + 1, [&]() {
+                counted_access(options.path, counts);
+            });
         }
         const auto end = Clock::now();
         compiler_barrier();
@@ -800,8 +874,11 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         const std::vector<std::string> paths = prepare_existing_paths(options.path, "unlink", options.iterations);
         const auto start = Clock::now();
-        for (const std::string& unlink_path : paths) {
-            counted_unlink(unlink_path, counts);
+        for (uint64_t index = 0; index < paths.size(); ++index) {
+            const std::string& unlink_path = paths[index];
+            recorder.measure("unlink", index + 1, [&]() {
+                counted_unlink(unlink_path, counts);
+            });
         }
         const auto end = Clock::now();
         compiler_barrier();
@@ -812,8 +889,11 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         const std::vector<std::string> paths = prepare_existing_paths(options.path, "unlinkat", options.iterations);
         const auto start = Clock::now();
-        for (const std::string& unlinkat_path : paths) {
-            counted_unlinkat(unlinkat_path, counts);
+        for (uint64_t index = 0; index < paths.size(); ++index) {
+            const std::string& unlinkat_path = paths[index];
+            recorder.measure("unlinkat", index + 1, [&]() {
+                counted_unlinkat(unlinkat_path, counts);
+            });
         }
         const auto end = Clock::now();
         compiler_barrier();
@@ -824,8 +904,11 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         }
         const std::vector<std::string> paths = prepare_existing_paths(options.path, "remove", options.iterations);
         const auto start = Clock::now();
-        for (const std::string& remove_path : paths) {
-            counted_remove(remove_path, counts);
+        for (uint64_t index = 0; index < paths.size(); ++index) {
+            const std::string& remove_path = paths[index];
+            recorder.measure("remove", index + 1, [&]() {
+                counted_remove(remove_path, counts);
+            });
         }
         const auto end = Clock::now();
         compiler_barrier();
@@ -847,7 +930,9 @@ double run_measured_case(const Options& options, AlignedBuffer& buffer, Counts* 
         const auto start = Clock::now();
         for (uint64_t index = 0; index < options.iterations; ++index) {
             counted_lseek(fd, 0, counts);
-            counted_write_full(fd, buffer.data(), options.bytes_per_op, counts);
+            recorder.measure("write", index + 1, [&]() {
+                counted_write_full(fd, buffer.data(), options.bytes_per_op, counts);
+            });
         }
         const auto end = Clock::now();
         if (::close(fd) != 0) {
@@ -925,6 +1010,20 @@ void write_json(const Options& options,
     out << "}\n";
 }
 
+void write_samples_csv(const Options& options, const std::vector<LatencySample>& samples) {
+    if (options.samples_out.empty()) {
+        return;
+    }
+    std::ofstream out(options.samples_out, std::ios::out | std::ios::trunc);
+    if (!out.is_open()) {
+        throw std::runtime_error("failed to open samples output: " + options.samples_out);
+    }
+    out << "api,sample_index,latency_us\n";
+    for (const LatencySample& sample : samples) {
+        out << sample.api << "," << sample.sample_index << "," << sample.latency_us << "\n";
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -933,9 +1032,16 @@ int main(int argc, char** argv) {
         AlignedBuffer buffer(options.bytes_per_op, options.alignment);
         Counts counts;
         WarmupResult warmup;
+        std::vector<LatencySample> samples;
+        std::vector<LatencySample>* sample_sink = nullptr;
+        if (!options.samples_out.empty()) {
+            samples.reserve(static_cast<size_t>(std::min<uint64_t>(options.iterations, 1000000ULL)));
+            sample_sink = &samples;
+        }
         const double baseline_us = run_baseline(options.iterations);
-        const double measured_us = run_measured_case(options, buffer, &counts, &warmup);
+        const double measured_us = run_measured_case(options, buffer, &counts, &warmup, sample_sink);
         write_json(options, warmup, baseline_us, measured_us, counts);
+        write_samples_csv(options, samples);
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "api_k_vector_microbench: " << ex.what() << "\n";

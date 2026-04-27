@@ -87,6 +87,19 @@ void emit_bench_q3_v1(std::ostream& os,
        << " backpressure_exit_throttled_total=" << mechanism.backpressure_exit_throttled_total
        << " backpressure_wait_wakeup_total=" << mechanism.backpressure_wait_wakeup_total
        << " backpressure_wait_timeout_total=" << mechanism.backpressure_wait_timeout_total
+       << " gate_episode_count=" << mechanism.gate_episode_count
+       << " gate_episode_duration_ns_total=" << mechanism.gate_episode_duration_ns_total
+       << " gate_episode_duration_ns_max=" << mechanism.gate_episode_duration_ns_max
+       << " gate_episode_duration_ns_mean=" << mechanism.gate_episode_duration_ns_mean
+       << " evicted_pages_during_gate_episode_total="
+       << mechanism.evicted_pages_during_gate_episode_total
+       << " evicted_pages_during_gate_episode_max="
+       << mechanism.evicted_pages_during_gate_episode_max
+       << " evicted_pages_during_gate_episode_mean="
+       << mechanism.evicted_pages_during_gate_episode_mean
+       << " mu_evict_observed_mib_per_s=" << mechanism.mu_evict_observed_mib_per_s
+       << " notify_open_source="
+       << (mechanism.notify_open_source ? mechanism.notify_open_source : "")
        << " event_write_total=" << mechanism.event_write_total
        << " event_read_miss_total=" << mechanism.event_read_miss_total
        << " range_get_requests=" << mechanism.range_get_requests

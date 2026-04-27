@@ -258,6 +258,27 @@ target_link_libraries(test_pressure_authority_integration PRIVATE
 target_include_directories(test_pressure_authority_integration PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_pressure_authority_integration COMMAND test_pressure_authority_integration)
 
+add_executable(test_pressure_evict_telemetry
+    internal/test_pressure_evict_telemetry.cpp
+    internal/worker_test_support_globals.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/active_mpu_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/pressure_authority.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
+)
+target_link_libraries(test_pressure_evict_telemetry PRIVATE
+    tachyon_core
+    aws-cpp-sdk-core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_pressure_evict_telemetry PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_pressure_evict_telemetry COMMAND test_pressure_evict_telemetry)
+
 add_executable(test_shim_pressure_outcome
     internal/test_shim_pressure_outcome.cpp
 )

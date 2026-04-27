@@ -1,66 +1,66 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="560" viewBox="0 0 1180 560">
-<rect width="100%" height="100%" fill="#fffdf8"/>
-<text x="590.0" y="38" text-anchor="middle" font-size="24" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">模块—数据结构—可观测量映射图</text>
-<rect x="55.0" y="80.0" width="230.0" height="330.0" rx="16" fill="#f8fafc" stroke="#d8d1c7" stroke-width="1.2"/>
-<text x="170.0" y="104.0" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155" font-weight="600">运行模块</text>
-<rect x="380.0" y="70.0" width="290.0" height="410.0" rx="16" fill="#fff7ed" stroke="#d8d1c7" stroke-width="1.2"/>
-<text x="525.0" y="94.0" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155" font-weight="600">核心数据结构</text>
-<rect x="810.0" y="85.0" width="300.0" height="395.0" rx="16" fill="#f8fafc" stroke="#d8d1c7" stroke-width="1.2"/>
-<text x="960.0" y="109.0" text-anchor="middle" font-size="14" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#334155" font-weight="600">可观测量</text>
-<line x1="245.0" y1="156.0" x2="420.0" y2="130.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="420.0,130.0 412.9,135.6 411.6,126.7" fill="#64748b"/>
-<line x1="245.0" y1="156.0" x2="420.0" y2="225.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="420.0,225.0 411.1,226.3 414.4,218.0" fill="#64748b"/>
-<line x1="245.0" y1="251.0" x2="420.0" y2="320.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="420.0,320.0 411.1,321.3 414.4,313.0" fill="#64748b"/>
-<line x1="245.0" y1="251.0" x2="420.0" y2="415.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="420.0,415.0 411.2,412.9 417.4,406.4" fill="#64748b"/>
-<line x1="245.0" y1="251.0" x2="420.0" y2="225.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="420.0,225.0 412.9,230.6 411.6,221.7" fill="#64748b"/>
-<line x1="245.0" y1="346.0" x2="420.0" y2="225.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="420.0,225.0 416.1,233.1 411.0,225.8" fill="#64748b"/>
-<line x1="245.0" y1="346.0" x2="420.0" y2="130.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="420.0,130.0 418.6,138.9 411.6,133.3" fill="#64748b"/>
-<line x1="630.0" y1="130.0" x2="850.0" y2="169.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="850.0,169.0 841.5,172.0 843.1,163.2" fill="#64748b"/>
-<line x1="630.0" y1="320.0" x2="850.0" y2="169.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="850.0,169.0 846.1,177.1 841.0,169.7" fill="#64748b"/>
-<line x1="630.0" y1="225.0" x2="850.0" y2="289.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="850.0,289.0 841.3,291.1 843.7,282.5" fill="#64748b"/>
-<line x1="630.0" y1="415.0" x2="850.0" y2="289.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="850.0,289.0 845.4,296.8 841.0,289.0" fill="#64748b"/>
-<line x1="630.0" y1="225.0" x2="850.0" y2="409.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="850.0,409.0 841.1,407.4 846.9,400.6" fill="#64748b"/>
-<line x1="630.0" y1="130.0" x2="850.0" y2="409.0" stroke="#64748b" stroke-width="1.8"/>
-<polygon points="850.0,409.0 841.7,405.6 848.7,400.1" fill="#64748b"/>
-<rect x="95.0" y="130.0" width="150.0" height="52.0" rx="12.0" fill="#eff6ff" stroke="#d8d1c7" stroke-width="1.4"/>
-<text x="170.0" y="160.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">shim</text>
-<rect x="95.0" y="225.0" width="150.0" height="52.0" rx="12.0" fill="#fef3c7" stroke="#d8d1c7" stroke-width="1.4"/>
-<text x="170.0" y="255.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">worker</text>
-<rect x="95.0" y="320.0" width="150.0" height="52.0" rx="12.0" fill="#fee2e2" stroke="#d8d1c7" stroke-width="1.4"/>
-<text x="170.0" y="350.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">recover</text>
-<rect x="420.0" y="95.0" width="210.0" height="70.0" rx="12.0" fill="#fffefb" stroke="#d8d1c7" stroke-width="1.4"/>
-<text x="525.0" y="124.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">FileMeta</text>
-<text x="525.0" y="143.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">sync / ack / epoch</text>
-<rect x="420.0" y="190.0" width="210.0" height="70.0" rx="12.0" fill="#fffefb" stroke="#d8d1c7" stroke-width="1.4"/>
-<text x="525.0" y="219.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">SuperBlock</text>
-<text x="525.0" y="238.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">page pool / gate / owner</text>
-<rect x="420.0" y="285.0" width="210.0" height="70.0" rx="12.0" fill="#fffefb" stroke="#d8d1c7" stroke-width="1.4"/>
-<text x="525.0" y="314.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">ManifestVisibleHead</text>
-<text x="525.0" y="333.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">generation / extents</text>
-<rect x="420.0" y="380.0" width="210.0" height="70.0" rx="12.0" fill="#fffefb" stroke="#d8d1c7" stroke-width="1.4"/>
-<text x="525.0" y="409.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">BackendBudgetLedger</text>
-<text x="525.0" y="428.5" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">visible / retired / orphan</text>
-<rect x="850.0" y="130.0" width="220.0" height="78.0" rx="12.0" fill="#ecfdf5" stroke="#d8d1c7" stroke-width="1.4"/>
-<text x="960.0" y="154.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">确认观测</text>
-<text x="960.0" y="173.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">sync gap / errno</text>
-<text x="960.0" y="192.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">write-commit lag</text>
-<rect x="850.0" y="250.0" width="220.0" height="78.0" rx="12.0" fill="#dbeafe" stroke="#d8d1c7" stroke-width="1.4"/>
-<text x="960.0" y="274.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">压力观测</text>
-<text x="960.0" y="293.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">dirty pages / queue depth</text>
-<text x="960.0" y="312.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">backpressure state</text>
-<rect x="850.0" y="370.0" width="220.0" height="78.0" rx="12.0" fill="#ede9fe" stroke="#d8d1c7" stroke-width="1.4"/>
-<text x="960.0" y="394.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">恢复观测</text>
-<text x="960.0" y="413.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">session_id</text>
-<text x="960.0" y="432.0" text-anchor="middle" font-size="13" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#0f172a">READY / SYNCING</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1091.0" height="506.2" viewBox="37.00 -8.20 1091.0 506.2">
+<rect x="37.00" y="-8.20" width="1091.0" height="506.2" fill="#ffffff"/>
+<text x="590.0" y="42" text-anchor="middle" font-size="32.20" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">模块—数据结构—可观测量映射图</text>
+<rect x="55.0" y="80.0" width="230.0" height="330.0" rx="16" fill="#ffffff" stroke="#d2d2d2" stroke-width="1.2"/>
+<text x="170.0" y="104.0" text-anchor="middle" font-size="16.10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#3f3f3f" font-weight="600">运行模块</text>
+<rect x="380.0" y="70.0" width="290.0" height="410.0" rx="16" fill="#f8f8f8" stroke="#d2d2d2" stroke-width="1.2"/>
+<text x="525.0" y="94.0" text-anchor="middle" font-size="16.10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#3f3f3f" font-weight="600">核心数据结构</text>
+<rect x="810.0" y="85.0" width="300.0" height="395.0" rx="16" fill="#ffffff" stroke="#d2d2d2" stroke-width="1.2"/>
+<text x="960.0" y="109.0" text-anchor="middle" font-size="16.10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#3f3f3f" font-weight="600">可观测量</text>
+<line x1="245.0" y1="156.0" x2="420.0" y2="130.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="420.0,130.0 412.9,135.6 411.6,126.7" fill="#727272"/>
+<line x1="245.0" y1="156.0" x2="420.0" y2="225.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="420.0,225.0 411.1,226.3 414.4,218.0" fill="#727272"/>
+<line x1="245.0" y1="251.0" x2="420.0" y2="320.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="420.0,320.0 411.1,321.3 414.4,313.0" fill="#727272"/>
+<line x1="245.0" y1="251.0" x2="420.0" y2="415.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="420.0,415.0 411.2,412.9 417.4,406.4" fill="#727272"/>
+<line x1="245.0" y1="251.0" x2="420.0" y2="225.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="420.0,225.0 412.9,230.6 411.6,221.7" fill="#727272"/>
+<line x1="245.0" y1="346.0" x2="420.0" y2="225.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="420.0,225.0 416.1,233.1 411.0,225.8" fill="#727272"/>
+<line x1="245.0" y1="346.0" x2="420.0" y2="130.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="420.0,130.0 418.6,138.9 411.6,133.3" fill="#727272"/>
+<line x1="630.0" y1="130.0" x2="850.0" y2="169.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="850.0,169.0 841.5,172.0 843.1,163.2" fill="#727272"/>
+<line x1="630.0" y1="320.0" x2="850.0" y2="169.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="850.0,169.0 846.1,177.1 841.0,169.7" fill="#727272"/>
+<line x1="630.0" y1="225.0" x2="850.0" y2="289.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="850.0,289.0 841.3,291.1 843.7,282.5" fill="#727272"/>
+<line x1="630.0" y1="415.0" x2="850.0" y2="289.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="850.0,289.0 845.4,296.8 841.0,289.0" fill="#727272"/>
+<line x1="630.0" y1="225.0" x2="850.0" y2="409.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="850.0,409.0 841.1,407.4 846.9,400.6" fill="#727272"/>
+<line x1="630.0" y1="130.0" x2="850.0" y2="409.0" stroke="#727272" stroke-width="1.8"/>
+<polygon points="850.0,409.0 841.7,405.6 848.7,400.1" fill="#727272"/>
+<rect x="95.0" y="130.0" width="150.0" height="52.0" rx="12.0" fill="#f5f5f5" stroke="#d2d2d2" stroke-width="1.4"/>
+<text x="170.0" y="160.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">shim</text>
+<rect x="95.0" y="225.0" width="150.0" height="52.0" rx="12.0" fill="#f2f2f2" stroke="#d2d2d2" stroke-width="1.4"/>
+<text x="170.0" y="255.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">worker</text>
+<rect x="95.0" y="320.0" width="150.0" height="52.0" rx="12.0" fill="#e8e8e8" stroke="#d2d2d2" stroke-width="1.4"/>
+<text x="170.0" y="350.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">recover</text>
+<rect x="420.0" y="95.0" width="210.0" height="70.0" rx="12.0" fill="#ffffff" stroke="#d2d2d2" stroke-width="1.4"/>
+<text x="525.0" y="124.5" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">FileMeta</text>
+<text x="525.0" y="143.5" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">sync / ack / epoch</text>
+<rect x="420.0" y="190.0" width="210.0" height="70.0" rx="12.0" fill="#ffffff" stroke="#d2d2d2" stroke-width="1.4"/>
+<text x="525.0" y="219.5" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">SuperBlock</text>
+<text x="525.0" y="238.5" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">page pool / gate / owner</text>
+<rect x="420.0" y="285.0" width="210.0" height="70.0" rx="12.0" fill="#ffffff" stroke="#d2d2d2" stroke-width="1.4"/>
+<text x="525.0" y="314.5" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">ManifestVisibleHead</text>
+<text x="525.0" y="333.5" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">generation / extents</text>
+<rect x="420.0" y="380.0" width="210.0" height="70.0" rx="12.0" fill="#ffffff" stroke="#d2d2d2" stroke-width="1.4"/>
+<text x="525.0" y="409.5" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">BackendBudgetLedger</text>
+<text x="525.0" y="428.5" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">visible / retired / orphan</text>
+<rect x="850.0" y="130.0" width="220.0" height="78.0" rx="12.0" fill="#f9f9f9" stroke="#d2d2d2" stroke-width="1.4"/>
+<text x="960.0" y="154.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">确认观测</text>
+<text x="960.0" y="173.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">sync gap / errno</text>
+<text x="960.0" y="192.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">write-commit lag</text>
+<rect x="850.0" y="250.0" width="220.0" height="78.0" rx="12.0" fill="#e8e8e8" stroke="#d2d2d2" stroke-width="1.4"/>
+<text x="960.0" y="274.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">压力观测</text>
+<text x="960.0" y="293.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">dirty pages / queue depth</text>
+<text x="960.0" y="312.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">backpressure state</text>
+<rect x="850.0" y="370.0" width="220.0" height="78.0" rx="12.0" fill="#ebebeb" stroke="#d2d2d2" stroke-width="1.4"/>
+<text x="960.0" y="394.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">恢复观测</text>
+<text x="960.0" y="413.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">session_id</text>
+<text x="960.0" y="432.0" text-anchor="middle" font-size="14.95" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#171717">READY / SYNCING</text>
 </svg>

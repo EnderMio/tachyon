@@ -66,6 +66,7 @@ DEFAULT_QUICK_ITERATIONS = 16
 DEFAULT_BYTES_PER_OP = 4096
 DEFAULT_ALIGNMENT = 4096
 DEFAULT_WARMUP_MODE = "cold"
+DEFAULT_TACHYON_MAX_FILES = 1024
 SUPPORTED_WARMUP_MODES: Sequence[str] = ("cold", "logical_4k")
 
 
@@ -82,6 +83,7 @@ class FitResult:
 class RunPaths:
     output_dir: pathlib.Path
     raw_samples_csv: pathlib.Path
+    api_latency_samples_csv: pathlib.Path
     k_vector_csv: pathlib.Path
     fit_summary_json: pathlib.Path
     analysis_json: pathlib.Path
@@ -233,6 +235,17 @@ def build_artifacts_from_bench_bin(bench_bin: pathlib.Path) -> BuildArtifacts:
     )
 
 
+def read_cmake_build_type(build_dir: pathlib.Path) -> str:
+    cache_path = build_dir / "CMakeCache.txt"
+    if not cache_path.exists():
+        return ""
+    for line in cache_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("CMAKE_BUILD_TYPE:"):
+            _key, _sep, value = line.partition("=")
+            return value.strip()
+    return ""
+
+
 def build_run_paths(
     repo_root: pathlib.Path,
     output_root: pathlib.Path,
@@ -244,6 +257,7 @@ def build_run_paths(
     return RunPaths(
         output_dir=output_dir,
         raw_samples_csv=output_dir / "raw_samples.csv",
+        api_latency_samples_csv=output_dir / "api_latency_samples.csv",
         k_vector_csv=output_dir / "k_vector.csv",
         fit_summary_json=output_dir / "fit_summary.json",
         analysis_json=output_dir / "analysis.json",
@@ -294,6 +308,7 @@ def backend_env(
     case_name: str,
     build_dir: pathlib.Path,
     base_env: Optional[Mapping[str, str]] = None,
+    tachyon_max_files: Optional[int] = None,
 ) -> Dict[str, str]:
     if backend not in DEFAULT_BACKENDS:
         raise ValueError(f"unsupported backend: {backend}")
@@ -308,7 +323,10 @@ def backend_env(
         )
         env["TACHYON_PAGE_SIZE"] = env.get("TACHYON_PAGE_SIZE", str(4 * 1024 * 1024))
         env["TACHYON_POOL_SIZE"] = env.get("TACHYON_POOL_SIZE", str(1024 * 1024 * 1024))
-        env["TACHYON_MAX_FILES"] = env.get("TACHYON_MAX_FILES", "1024")
+        env["TACHYON_MAX_FILES"] = env.get(
+            "TACHYON_MAX_FILES",
+            str(tachyon_max_files or DEFAULT_TACHYON_MAX_FILES),
+        )
         env["TACHYON_PREFIX"] = env.get("TACHYON_PREFIX", "/tachyon/")
         env.pop("LD_PRELOAD", None)
     return env
@@ -362,6 +380,7 @@ def build_command(
     bytes_per_op: int,
     alignment: int,
     warmup_mode: str = DEFAULT_WARMUP_MODE,
+    sample_out: Optional[pathlib.Path] = None,
 ) -> List[str]:
     command = [
         str(bench_bin),
@@ -380,6 +399,8 @@ def build_command(
         "--json-out",
         str(json_out),
     ]
+    if sample_out is not None:
+        command.extend(["--samples-out", str(sample_out)])
     if backend == "native_posix":
         return command
     if backend == "shm_only":
@@ -420,6 +441,33 @@ def normalize_raw_record(backend: str, raw: Mapping[str, Any]) -> Dict[str, Any]
         "unit_us": diff_cost_us(measured_us, baseline_us, iterations),
         "api_counts": dict(raw.get("api_counts", {})),
     }
+
+
+def normalize_latency_sample_rows(
+    *,
+    backend: str,
+    case_name: str,
+    run_id: str,
+    warmup_mode: str,
+    raw_rows: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for row in raw_rows:
+        api = str(row.get("api") or "").strip()
+        if not api:
+            continue
+        rows.append(
+            {
+                "backend": backend,
+                "api": api,
+                "case": case_name,
+                "run_id": run_id,
+                "warmup_mode": warmup_mode,
+                "sample_index": int(row.get("sample_index", 0) or 0),
+                "latency_us": float(row.get("latency_us", 0.0) or 0.0),
+            }
+        )
+    return rows
 
 
 def read_cpu_governors(cpu_root: pathlib.Path = pathlib.Path("/sys/devices/system/cpu")) -> Dict[str, Any]:
@@ -470,6 +518,26 @@ def write_raw_samples_csv(path: pathlib.Path, rows: Sequence[Mapping[str, Any]],
             if isinstance(counts, Mapping):
                 for api_name in api_names:
                     output[f"count_{api_name}"] = counts.get(api_name, 0)
+            writer.writerow(output)
+
+
+def read_api_latency_samples_csv(path: pathlib.Path) -> List[Dict[str, str]]:
+    if not path.is_file():
+        return []
+    with path.open("r", newline="", encoding="utf-8") as fp:
+        return list(csv.DictReader(fp))
+
+
+def write_api_latency_samples_csv(path: pathlib.Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = ["backend", "api", "case", "run_id", "warmup_mode", "sample_index", "latency_us"]
+    with path.open("w", newline="", encoding="utf-8") as fp:
+        writer = csv.DictWriter(fp, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            output = {field: row.get(field, "") for field in fields}
+            if output.get("latency_us") not in ("", None):
+                output["latency_us"] = f"{float(output['latency_us']):.9f}"
             writer.writerow(output)
 
 
@@ -547,10 +615,13 @@ def run_case(
     bytes_per_op: int,
     alignment: int,
     warmup_mode: str,
+    collect_latency_samples: bool = False,
+    tachyon_max_files: Optional[int] = None,
 ) -> Dict[str, Any]:
     case_token = f"{backend}_{case_name}"
-    env = backend_env(backend, run_id, case_name, artifacts.build_dir)
+    env = backend_env(backend, run_id, case_name, artifacts.build_dir, tachyon_max_files=tachyon_max_files)
     json_out = paths.raw_json_dir / f"{case_token}.json"
+    sample_out = paths.raw_json_dir / f"{case_token}.samples.csv" if collect_latency_samples else None
     data_path = data_path_for_case(paths, backend, case_name)
     ensure_data_parent(paths, backend, data_path)
     json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -575,6 +646,7 @@ def run_case(
         bytes_per_op=bytes_per_op,
         alignment=alignment,
         warmup_mode=warmup_mode,
+        sample_out=sample_out,
     )
     command_log = paths.logs_dir / f"{case_token}.command.txt"
     stdout_log = paths.logs_dir / f"{case_token}.stdout.log"
@@ -595,7 +667,16 @@ def run_case(
         stderr_log.write_text(proc.stderr, encoding="utf-8")
         if proc.returncode != 0:
             raise RuntimeError(f"{case_token} failed with rc={proc.returncode}; see {stderr_log}")
-        return normalize_raw_record(backend, load_json(json_out))
+        row = normalize_raw_record(backend, load_json(json_out))
+        if sample_out is not None:
+            row["_api_latency_samples"] = normalize_latency_sample_rows(
+                backend=backend,
+                case_name=case_name,
+                run_id=run_id,
+                warmup_mode=warmup_mode,
+                raw_rows=read_api_latency_samples_csv(sample_out),
+            )
+        return row
     finally:
         if worker_proc is not None:
             stop_worker(worker_proc)
@@ -659,6 +740,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--output-root", type=pathlib.Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--output-dir", type=pathlib.Path)
     parser.add_argument("--run-id", default="")
+    parser.add_argument(
+        "--collect-latency-samples",
+        action="store_true",
+        help="Collect per-operation latency samples as an auxiliary artifact. Disabled by default because it adds Clock::now() calls to the measured loop.",
+    )
     return parser.parse_args(argv)
 
 
@@ -683,6 +769,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         paths = RunPaths(
             output_dir=output_dir,
             raw_samples_csv=output_dir / "raw_samples.csv",
+            api_latency_samples_csv=output_dir / "api_latency_samples.csv",
             k_vector_csv=output_dir / "k_vector.csv",
             fit_summary_json=output_dir / "fit_summary.json",
             analysis_json=output_dir / "analysis.json",
@@ -704,27 +791,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     governor_summary = read_cpu_governors()
     rows: List[Dict[str, Any]] = []
+    latency_rows: List[Dict[str, Any]] = []
     for backend in args.backends:
         for case_name in args.cases:
-            rows.append(
-                run_case(
-                    repo_root=repo_root,
-                    bench_bin=bench_bin,
-                    artifacts=artifacts,
-                    paths=paths,
-                    run_id=run_id,
-                    backend=backend,
-                    case_name=case_name,
-                    iterations=iterations,
-                    bytes_per_op=args.bytes_per_op,
-                    alignment=args.alignment,
-                    warmup_mode=args.warmup_mode,
-                )
+            row = run_case(
+                repo_root=repo_root,
+                bench_bin=bench_bin,
+                artifacts=artifacts,
+                paths=paths,
+                run_id=run_id,
+                backend=backend,
+                case_name=case_name,
+                iterations=iterations,
+                bytes_per_op=args.bytes_per_op,
+                alignment=args.alignment,
+                warmup_mode=args.warmup_mode,
+                collect_latency_samples=args.collect_latency_samples,
             )
+            latency_rows.extend(row.pop("_api_latency_samples", []))
+            rows.append(row)
 
     grouped = group_rows_by_backend(rows)
     fits = {backend: fit_k_vector(backend_rows, API_NAMES) for backend, backend_rows in grouped.items()}
     write_raw_samples_csv(paths.raw_samples_csv, rows, API_NAMES)
+    if args.collect_latency_samples:
+        write_api_latency_samples_csv(paths.api_latency_samples_csv, latency_rows)
     write_k_vector_csv(paths.k_vector_csv, fits)
     write_fit_summary_json(
         paths.fit_summary_json,
@@ -732,9 +823,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "schema_version": 1,
             "run_id": run_id,
             "iterations": iterations,
+            "build_type": read_cmake_build_type(artifacts.build_dir),
             "bytes_per_op": args.bytes_per_op,
             "alignment_bytes": args.alignment,
             "warmup_mode": args.warmup_mode,
+            "collect_latency_samples": bool(args.collect_latency_samples),
             "backends": list(args.backends),
             "cases": list(args.cases),
             "api_names": list(API_NAMES),
@@ -742,6 +835,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "output_dir": str(paths.output_dir),
                 "data_root": str(paths.data_root),
                 "raw_samples_csv": str(paths.raw_samples_csv),
+                "api_latency_samples_csv": str(paths.api_latency_samples_csv),
                 "k_vector_csv": str(paths.k_vector_csv),
                 "build_dir": str(artifacts.build_dir),
                 "worker_bin": str(artifacts.worker_bin),

@@ -40,6 +40,13 @@ class F4BackpressureTcRunnerTest(unittest.TestCase):
         self.assertAlmostEqual(prediction["t_block_pred_configured"], 1.6)
         self.assertAlmostEqual(prediction["t_block_pred_observed"], 2.0)
         self.assertAlmostEqual(prediction["p_block_pred"], 0.5)
+        self.assertEqual(prediction["delta_watermark_gate_bytes"], 21 * 4 * 1024 * 1024)
+        self.assertAlmostEqual(prediction["t_block_fluid_pred_configured"], 1.6)
+        self.assertAlmostEqual(prediction["t_block_gate_pred_configured"], 1.68)
+        self.assertAlmostEqual(prediction["t_block_fluid_pred_observed"], 2.0)
+        self.assertAlmostEqual(prediction["t_block_gate_pred_observed"], 2.1)
+        self.assertAlmostEqual(prediction["p_block_pred_configured"], 0.5)
+        self.assertAlmostEqual(prediction["p_block_pred_observed"], 0.6)
 
     def test_parse_docker_proxy_targets_discovers_container_hop(self) -> None:
         ps_text = "\n".join(
@@ -106,6 +113,31 @@ class F4BackpressureTcRunnerTest(unittest.TestCase):
         self.assertEqual(metrics["backpressure_wait_episode_count"], 2)
         self.assertEqual(metrics["backpressure_wait_ns_total"], 3500)
         self.assertEqual(metrics["backpressure_wait_ns_max"], 2500)
+        self.assertEqual(metrics["backpressure_wait_ns_mean"], 1750)
+
+    def test_parse_evict_metrics_summarizes_worker_notify_open_logs(self) -> None:
+        worker_text = "\n".join(
+            [
+                "[Worker][Backpressure] event=notify_open source=adaptive_uploaded_clean "
+                "episode_id=7 used_pages_enter_throttled=90 used_pages_notify_open=69 "
+                "evicted_pages_during_gate_episode=21 gate_episode_duration_ns=84000000 "
+                "mu_evict_observed_mib_per_s=1000.0",
+                "[Worker][Backpressure] event=notify_open source=adaptive_clean "
+                "episode_id=8 used_pages_enter_throttled=91 used_pages_notify_open=70 "
+                "evicted_pages_during_gate_episode=21 gate_episode_duration_ns=168000000 "
+                "mu_evict_observed_mib_per_s=500.0",
+            ]
+        )
+
+        metrics = f4tc.parse_evict_metrics(worker_text)
+
+        self.assertEqual(metrics["gate_episode_count"], 2)
+        self.assertEqual(metrics["gate_episode_duration_ns_total"], 252000000)
+        self.assertEqual(metrics["gate_episode_duration_ns_mean"], 126000000.0)
+        self.assertEqual(metrics["evicted_pages_during_gate_episode_total"], 42)
+        self.assertEqual(metrics["evicted_pages_during_gate_episode_mean"], 21.0)
+        self.assertEqual(metrics["notify_open_source"], "adaptive_uploaded_clean,adaptive_clean")
+        self.assertAlmostEqual(metrics["mu_evict_observed_mib_per_s"], 666.6666666666666)
 
     def test_build_proxy_env_redirects_s3_endpoint_to_local_proxy(self) -> None:
         env = f4tc.build_proxy_env(
@@ -130,6 +162,17 @@ class F4BackpressureTcRunnerTest(unittest.TestCase):
         self.assertEqual(env["TACHYON_POOL_SIZE"], "268435456")
         self.assertEqual(env["TACHYON_BP_HIGH_PAGES"], "53")
 
+    def test_baseline_env_can_override_full_run_pool_size(self) -> None:
+        env = f4tc.build_baseline_env(
+            {"PATH": "/bin", "TACHYON_POOL_SIZE": "1073741824"},
+            full_overrides=["TACHYON_POOL_SIZE=268435456", "TACHYON_PAGE_SIZE=4194304"],
+            baseline_overrides=["TACHYON_POOL_SIZE=1610612736"],
+        )
+
+        self.assertEqual(env["PATH"], "/bin")
+        self.assertEqual(env["TACHYON_PAGE_SIZE"], "4194304")
+        self.assertEqual(env["TACHYON_POOL_SIZE"], "1610612736")
+
     def test_build_proxy_command_points_to_localstack_upstream(self) -> None:
         command = f4tc.build_proxy_command(
             repo_root=pathlib.Path("/repo"),
@@ -153,17 +196,132 @@ class F4BackpressureTcRunnerTest(unittest.TestCase):
         command = f4tc.build_f4_suite_command(
             repo_root=pathlib.Path("/repo"),
             output_dir=pathlib.Path("/repo/out/f4"),
+            backend="shm_only",
             width=16384,
             height=16384,
         )
 
         rendered = " ".join(command)
         self.assertIn("/repo/tests/benchmarks/run_fits_real_world_suite.py", rendered)
+        self.assertIn("--backends shm_only", rendered)
         self.assertIn("--width 16384", rendered)
         self.assertIn("--height 16384", rendered)
         self.assertIn("--output-dir /repo/out/f4", rendered)
 
-    def test_build_result_row_prefers_proxy_metrics_for_observed_mu_out(self) -> None:
+    def test_load_first_measured_row_selects_requested_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results = pathlib.Path(tmpdir) / "results.csv"
+            results.write_text(
+                "backend,workload,sample_kind,write_p95_latency_us\n"
+                "tachyon,pipeline_transform,measured,200\n"
+                "shm_only,pipeline_transform,measured,150\n",
+                encoding="utf-8",
+            )
+
+            row = f4tc.load_first_measured_row(results, backend="shm_only")
+
+        self.assertEqual(row["backend"], "shm_only")
+        self.assertEqual(row["write_p95_latency_us"], "150")
+
+    def test_load_suite_summary_row_prefers_aggregate_ok_mean_and_marks_failed_subrun(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            (root / "aggregate_summary.json").write_text(
+                """
+                {
+                  "groups": [
+                    {
+                      "backend": "tachyon",
+                      "workload": "pipeline_transform",
+                      "measured_rows": 3,
+                      "measured_ok_rows": 2,
+                      "measured_failed_rows": 1,
+                      "metrics": {
+                        "write_p95_latency_us": {"mean": 31.0, "median": 30.5},
+                        "write_p99_latency_us": {"mean": 301.0},
+                        "elapsed_seconds": {"mean": 4.0},
+                        "foreground_completion_seconds": {"mean": 5.0},
+                        "background_object_store_completion_seconds": {"mean": 12.0},
+                        "backend_drain_after_foreground_seconds": {"mean": 7.0},
+                        "sync_wait_seconds": {"mean": 0.6},
+                        "logical_write_bytes": {"mean": 1073741824},
+                        "worker_network_upload_bytes": {"mean": 536870912},
+                        "backpressure_high_pages": {"mean": 53},
+                        "backpressure_low_pages": {"mean": 44}
+                      }
+                    }
+                  ]
+                }
+                """,
+                encoding="utf-8",
+            )
+
+            row = f4tc.load_suite_summary_row(root, backend="tachyon")
+
+        self.assertEqual(row["status"], "partial_failed")
+        self.assertEqual(row["measured_rows"], "3")
+        self.assertEqual(row["measured_ok_rows"], "2")
+        self.assertEqual(row["measured_failed_rows"], "1")
+        self.assertEqual(row["write_p95_latency_us"], "31.0")
+        self.assertEqual(row["write_p99_latency_us"], "301.0")
+        self.assertEqual(row["elapsed_seconds"], "4.0")
+        self.assertEqual(row["foreground_completion_seconds"], "5.0")
+        self.assertEqual(row["backpressure_high_pages"], "53")
+
+    def test_load_suite_summary_row_falls_back_to_results_for_missing_watermarks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            (root / "aggregate_summary.json").write_text(
+                """
+                {
+                  "groups": [
+                    {
+                      "backend": "tachyon",
+                      "workload": "pipeline_transform",
+                      "measured_rows": 1,
+                      "measured_ok_rows": 1,
+                      "measured_failed_rows": 0,
+                      "metrics": {
+                        "write_p95_latency_us": {"mean": 31.0},
+                        "logical_write_bytes": {"mean": 536870912}
+                      }
+                    }
+                  ]
+                }
+                """,
+                encoding="utf-8",
+            )
+            (root / "results.csv").write_text(
+                "backend,workload,sample_kind,write_p95_latency_us,logical_write_bytes,"
+                "backpressure_high_pages,backpressure_low_pages,status,error\n"
+                "tachyon,pipeline_transform,measured,30.0,536870912,53,44,ok,\n",
+                encoding="utf-8",
+            )
+
+            row = f4tc.load_suite_summary_row(root, backend="tachyon")
+
+        self.assertEqual(row["write_p95_latency_us"], "31.0")
+        self.assertEqual(row["logical_write_bytes"], "536870912")
+        self.assertEqual(row["backpressure_high_pages"], "53")
+        self.assertEqual(row["backpressure_low_pages"], "44")
+
+    def test_lambda_in_prefers_foreground_and_falls_back_to_elapsed(self) -> None:
+        logical_bytes = str(1024 * 1024 * 1024)
+
+        self.assertAlmostEqual(
+            f4tc.derive_lambda_in_mib_per_s(
+                {"logical_write_bytes": logical_bytes, "foreground_completion_seconds": "4.0", "elapsed_seconds": "8.0"}
+            ),
+            256.0,
+        )
+        self.assertAlmostEqual(
+            f4tc.derive_lambda_in_mib_per_s(
+                {"logical_write_bytes": logical_bytes, "foreground_completion_seconds": "", "elapsed_seconds": "8.0"}
+            ),
+            128.0,
+        )
+
+    def test_build_result_row_prefers_proxy_metrics_for_observed_mu_wan(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             metrics_path = pathlib.Path(tmpdir) / "heavy.proxy.metrics.json"
             metrics_path.write_text(
@@ -193,10 +351,109 @@ class F4BackpressureTcRunnerTest(unittest.TestCase):
                 proxy_metrics_path=metrics_path,
             )
 
+        self.assertAlmostEqual(row["mu_wan_observed_mib_per_s"], 44.36106945973445)
         self.assertAlmostEqual(row["mu_out_observed_mib_per_s"], 44.36106945973445)
         self.assertEqual(row["proxy_upload_bytes"], 1200000571)
         self.assertAlmostEqual(row["proxy_elapsed_seconds"], 25.797613496994018)
         self.assertAlmostEqual(row["proxy_throttle_sleep_seconds"], 4.047085344893569)
+
+    def test_build_result_row_uses_mu_evict_for_gate_prediction_when_available(self) -> None:
+        row = f4tc.build_result_row(
+            rate_label="heavy",
+            rate_limit_mib_per_s=50.0,
+            suite_row={
+                "logical_write_bytes": str(1024 * 1024 * 1024),
+                "upload_bytes": str(1024 * 1024 * 1024),
+                "write_p95_latency_us": "220.0",
+                "write_p99_latency_us": "310.0",
+                "foreground_completion_seconds": "4.0",
+                "background_object_store_completion_seconds": "20.48",
+                "backend_drain_after_foreground_seconds": "16.48",
+                "sync_wait_seconds": "0.25",
+                "status": "ok",
+                "error": "",
+            },
+            baseline_row={
+                "write_p95_latency_us": "170.0",
+                "write_p99_latency_us": "260.0",
+                "foreground_completion_seconds": "2.0",
+                "logical_write_bytes": str(1024 * 1024 * 1024),
+            },
+            stderr_text=(
+                "[Shim][Backpressure] event=wait_complete outcome=open "
+                "duration_ns=84000000 wakeups=1 timeouts=0\n"
+                "[Worker][Backpressure] event=notify_open source=adaptive_uploaded_clean "
+                "episode_id=7 used_pages_enter_throttled=90 used_pages_notify_open=69 "
+                "evicted_pages_during_gate_episode=21 gate_episode_duration_ns=84000000 "
+                "mu_evict_observed_mib_per_s=1000.0\n"
+            ),
+            page_size_bytes=4 * 1024 * 1024,
+            high_pages=90,
+            low_pages=70,
+            lambda_in_mib_per_s=1100.0,
+            proxy_metrics_path=None,
+        )
+
+        self.assertEqual(row["gate_episode_count"], 1)
+        self.assertEqual(row["gate_episode_duration_ns_mean"], 84000000.0)
+        self.assertEqual(row["evicted_pages_during_gate_episode_mean"], 21.0)
+        self.assertEqual(row["notify_open_source"], "adaptive_uploaded_clean")
+        self.assertAlmostEqual(row["mu_evict_observed_mib_per_s"], 1000.0)
+        self.assertEqual(row["predicted_rt_p95_source"], "evict_observed")
+        self.assertAlmostEqual(row["t_block_gate_pred_evict_observed"], 0.084)
+        self.assertAlmostEqual(row["predicted_rt_p95_gate_us"], 84000.0)
+        self.assertAlmostEqual(row["wait_mean_vs_t_block_gate_residual_us"], 0.0)
+        self.assertAlmostEqual(row["mu_wan_observed_mib_per_s"], 50.0)
+
+    def test_build_result_row_emits_formal_rt_closure_metrics(self) -> None:
+        row = f4tc.build_result_row(
+            rate_label="heavy",
+            rate_limit_mib_per_s=50.0,
+            suite_row={
+                "logical_write_bytes": str(1024 * 1024 * 1024),
+                "upload_bytes": str(1024 * 1024 * 1024),
+                "write_p95_latency_us": "220.0",
+                "write_p99_latency_us": "310.0",
+                "foreground_completion_seconds": "4.0",
+                "background_object_store_completion_seconds": "20.48",
+                "backend_drain_after_foreground_seconds": "16.48",
+                "sync_wait_seconds": "0.25",
+                "status": "ok",
+                "error": "",
+            },
+            baseline_row={
+                "write_p95_latency_us": "170.0",
+                "write_p99_latency_us": "260.0",
+                "foreground_completion_seconds": "2.0",
+                "logical_write_bytes": str(1024 * 1024 * 1024),
+            },
+            stderr_text=(
+                "[Shim][Backpressure] event=wait_complete outcome=open "
+                "duration_ns=1600000000 wakeups=1 timeouts=0\n"
+            ),
+            page_size_bytes=4 * 1024 * 1024,
+            high_pages=90,
+            low_pages=70,
+            lambda_in_mib_per_s=100.0,
+            proxy_metrics_path=None,
+        )
+
+        self.assertEqual(row["write_p95_us"], 220.0)
+        self.assertEqual(row["write_p99_us"], 310.0)
+        self.assertEqual(row["baseline_write_p95_us"], 170.0)
+        self.assertEqual(row["baseline_write_p99_us"], 260.0)
+        self.assertEqual(row["reliability_tax_p95_us"], 50.0)
+        self.assertEqual(row["reliability_tax_p99_us"], 50.0)
+        self.assertEqual(row["high_pool_bytes"], 90 * 4 * 1024 * 1024)
+        self.assertAlmostEqual(row["pool_penetration_ratio"], 1024 / 360)
+        self.assertEqual(row["insufficient_pool_penetration"], 1)
+        self.assertEqual(row["backpressure_wait_ns_mean"], 1600000000)
+        self.assertEqual(row["backpressure_wait_observed_mean_us"], 1600000.0)
+        self.assertEqual(row["predicted_rt_p95_source"], "observed")
+        self.assertAlmostEqual(row["predicted_rt_p95_fluid_us"], 1600000.0)
+        self.assertAlmostEqual(row["predicted_rt_p95_gate_us"], 1680000.0)
+        self.assertAlmostEqual(row["residual_p95_fluid_us"], -1599950.0)
+        self.assertAlmostEqual(row["residual_p95_gate_us"], -1679950.0)
 
 
 if __name__ == "__main__":

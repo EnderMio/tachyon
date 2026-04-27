@@ -35,6 +35,7 @@ std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_total_ms_max{0};
 std::atomic<uint64_t> g_bench_q3_dispatcher_eviction_pressure_ms_max{0};
 std::atomic<BackgroundTaskPool*> g_bench_q3_read_miss_pool_observer{nullptr};
 BenchQ3BackpressureObserverState g_bench_q3_backpressure_observer_state;
+BenchQ3BackpressureEvictState g_bench_q3_backpressure_evict_state;
 
 std::string sanitize_obs_value(const std::string& raw) {
     return raw;

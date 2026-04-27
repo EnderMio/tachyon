@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <limits>
 
@@ -36,6 +38,14 @@ uint64_t encode_pressure_rescue_failure_signature(
     signature |= (static_cast<uint64_t>(free_pages & 0xFFFFU) << 16);
     signature |= (static_cast<uint64_t>(target_free_pages & 0xFFFFU) << 32);
     return signature;
+}
+
+void copy_notify_open_source(char* destination, std::size_t destination_size, const char* source_tag) {
+    if (!destination || destination_size == 0) {
+        return;
+    }
+    const char* source = source_tag ? source_tag : "unknown";
+    std::snprintf(destination, destination_size, "%s", source);
 }
 
 }  // namespace
@@ -119,6 +129,30 @@ BenchQ3MechanismSnapshot capture_bench_q3_mechanism_snapshot(SharedMemoryManager
         g_bench_q3_backpressure_wait_wakeup_total.load(std::memory_order_acquire);
     snapshot.backpressure_wait_timeout_total =
         g_bench_q3_backpressure_wait_timeout_total.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> guard(g_bench_q3_backpressure_evict_state.mutex);
+        snapshot.gate_episode_count = g_bench_q3_backpressure_evict_state.gate_episode_count;
+        snapshot.gate_episode_duration_ns_total =
+            g_bench_q3_backpressure_evict_state.gate_episode_duration_ns_total;
+        snapshot.gate_episode_duration_ns_max =
+            g_bench_q3_backpressure_evict_state.gate_episode_duration_ns_max;
+        snapshot.gate_episode_duration_ns_mean =
+            snapshot.gate_episode_count == 0
+                ? 0
+                : (snapshot.gate_episode_duration_ns_total / snapshot.gate_episode_count);
+        snapshot.evicted_pages_during_gate_episode_total =
+            g_bench_q3_backpressure_evict_state.evicted_pages_during_gate_episode_total;
+        snapshot.evicted_pages_during_gate_episode_max =
+            g_bench_q3_backpressure_evict_state.evicted_pages_during_gate_episode_max;
+        snapshot.evicted_pages_during_gate_episode_mean =
+            snapshot.gate_episode_count == 0
+                ? 0.0
+                : (static_cast<double>(snapshot.evicted_pages_during_gate_episode_total) /
+                   static_cast<double>(snapshot.gate_episode_count));
+        snapshot.mu_evict_observed_mib_per_s =
+            g_bench_q3_backpressure_evict_state.mu_evict_observed_mib_per_s;
+        snapshot.notify_open_source = g_bench_q3_backpressure_evict_state.notify_open_source;
+    }
     snapshot.event_write_total = g_bench_q3_event_write_total.load(std::memory_order_acquire);
     snapshot.event_read_miss_total = g_bench_q3_event_read_miss_total.load(std::memory_order_acquire);
     snapshot.range_get_requests = g_bench_q3_range_get_requests.load(std::memory_order_acquire);
@@ -190,6 +224,7 @@ void maybe_begin_pressure_authority_throttled_episode(SuperBlock* sb, const char
     }
 
     const PressureAuthoritySnapshot authority = read_pressure_authority_snapshot(sb);
+    const uint32_t used_pages_enter = read_used_pages_with_allocator_lock(sb);
     if (authority.phase == PressureAuthorityPhase::THROTTLED) {
         const uint64_t now_ns = pressure_authority_now_ns();
         if (authority.lease_deadline_ns > now_ns &&
@@ -238,11 +273,21 @@ void maybe_begin_pressure_authority_throttled_episode(SuperBlock* sb, const char
         return;
     }
 
+    {
+        std::lock_guard<std::mutex> guard(g_bench_q3_backpressure_evict_state.mutex);
+        g_bench_q3_backpressure_evict_state.active = true;
+        g_bench_q3_backpressure_evict_state.active_episode_id = transition.episode_id;
+        g_bench_q3_backpressure_evict_state.enter_throttled_ts_ns =
+            transition.lease_deadline_ns - kPressureAuthorityDefaultLeaseNs;
+        g_bench_q3_backpressure_evict_state.used_pages_enter_throttled = used_pages_enter;
+    }
+
     std::cout << "[Worker][PressureAuthority] event=enter_throttled"
               << " source=" << (source_tag ? source_tag : "unknown")
               << " owner=" << pressure_authority_owner_to_cstr(transition.owner)
               << " phase=" << pressure_authority_phase_to_cstr(transition.phase)
               << " episode_id=" << transition.episode_id
+              << " used_pages_enter_throttled=" << used_pages_enter
               << " lease_deadline_ns=" << transition.lease_deadline_ns
               << std::endl;
 }
@@ -312,12 +357,74 @@ void maybe_notify_backpressure_gate_open(SuperBlock* sb,
         return;
     }
 
+    const PressureAuthoritySnapshot authority_before_open = read_pressure_authority_snapshot(sb);
+    const uint64_t notify_open_ts_ns = pressure_authority_now_ns();
+    uint64_t gate_episode_duration_ns = 0;
+    uint32_t used_pages_enter_throttled = used_pages;
+    uint64_t evicted_pages_during_gate_episode = 0;
+    uint64_t gate_episode_id = authority_before_open.episode_id;
+    double mu_evict_observed_mib_per_s = 0.0;
+
+    {
+        std::lock_guard<std::mutex> guard(g_bench_q3_backpressure_evict_state.mutex);
+        if (g_bench_q3_backpressure_evict_state.active) {
+            gate_episode_id = g_bench_q3_backpressure_evict_state.active_episode_id;
+            used_pages_enter_throttled =
+                g_bench_q3_backpressure_evict_state.used_pages_enter_throttled;
+            gate_episode_duration_ns =
+                notify_open_ts_ns > g_bench_q3_backpressure_evict_state.enter_throttled_ts_ns
+                    ? (notify_open_ts_ns -
+                       g_bench_q3_backpressure_evict_state.enter_throttled_ts_ns)
+                    : 0;
+        }
+        evicted_pages_during_gate_episode =
+            used_pages_enter_throttled > used_pages
+                ? static_cast<uint64_t>(used_pages_enter_throttled - used_pages)
+                : 0;
+        if (gate_episode_duration_ns > 0) {
+            const double evicted_mib =
+                (static_cast<double>(evicted_pages_during_gate_episode) *
+                 static_cast<double>(sb->page_size)) /
+                (1024.0 * 1024.0);
+            const double duration_seconds =
+                static_cast<double>(gate_episode_duration_ns) / 1000000000.0;
+            mu_evict_observed_mib_per_s =
+                duration_seconds > 0.0 ? (evicted_mib / duration_seconds) : 0.0;
+        }
+        if (g_bench_q3_backpressure_evict_state.active) {
+            g_bench_q3_backpressure_evict_state.active = false;
+            g_bench_q3_backpressure_evict_state.gate_episode_count += 1;
+            g_bench_q3_backpressure_evict_state.gate_episode_duration_ns_total +=
+                gate_episode_duration_ns;
+            g_bench_q3_backpressure_evict_state.gate_episode_duration_ns_max =
+                std::max(g_bench_q3_backpressure_evict_state.gate_episode_duration_ns_max,
+                         gate_episode_duration_ns);
+            g_bench_q3_backpressure_evict_state.evicted_pages_during_gate_episode_total +=
+                evicted_pages_during_gate_episode;
+            g_bench_q3_backpressure_evict_state.evicted_pages_during_gate_episode_max =
+                std::max(g_bench_q3_backpressure_evict_state.evicted_pages_during_gate_episode_max,
+                         evicted_pages_during_gate_episode);
+            g_bench_q3_backpressure_evict_state.mu_evict_observed_mib_per_s =
+                mu_evict_observed_mib_per_s;
+            copy_notify_open_source(
+                g_bench_q3_backpressure_evict_state.notify_open_source,
+                sizeof(g_bench_q3_backpressure_evict_state.notify_open_source),
+                source_tag);
+        }
+    }
+
     maybe_publish_pressure_authority_open(sb, source_tag);
     const uint32_t wakeup_seq = notify_backpressure_waiters(sb);
     const uint64_t notify_open_total =
         g_bench_q3_backpressure_notify_open_total.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::cout << "[Worker][Backpressure] event=notify_open source="
               << (source_tag ? source_tag : "unknown")
+              << " episode_id=" << gate_episode_id
+              << " used_pages_enter_throttled=" << used_pages_enter_throttled
+              << " used_pages_notify_open=" << used_pages
+              << " evicted_pages_during_gate_episode=" << evicted_pages_during_gate_episode
+              << " gate_episode_duration_ns=" << gate_episode_duration_ns
+              << " mu_evict_observed_mib_per_s=" << mu_evict_observed_mib_per_s
               << " used_pages=" << used_pages
               << " high_pages=" << snapshot.high_watermark_pages
               << " low_pages=" << snapshot.low_watermark_pages

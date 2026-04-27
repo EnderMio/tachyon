@@ -3,6 +3,8 @@
 生成时间: 2026-04-25
 状态: measurement harness
 
+理论背景见 `docs/review/PERFORMANCE_MEASUREMENT_THEORY.md`。本文只记录当前 harness 的执行口径、artifact 字段和正式数据筛选规则。
+
 ## 1. 目标
 
 本微基准用于测量 `PERFORMANCE_API_VECTOR_MODEL.md` 中的经验单位开销向量 $k_b$。第一版只覆盖无缓冲 fd-path POSIX API，不覆盖 `fopen/fopen64` 或 `fread/fwrite` 这类 stdio 缓冲路径。
@@ -37,16 +39,19 @@ python3 tests/benchmarks/run_api_k_vector_microbench.py \
 正式测量时去掉 `--quick`，并显式设置迭代数：
 
 ```bash
+TACHYON_MAX_FILES=32768 \
 python3 tests/benchmarks/run_api_k_vector_microbench.py \
   --backends native_posix,shm_only \
-  --bench-bin build/tests/api_k_vector_microbench \
-  --iterations 1000000 \
+  --bench-bin build-perf-relwithdebinfo/tests/api_k_vector_microbench \
+  --iterations 10000 \
   --bytes-per-op 4096 \
   --alignment 4096 \
-  --warmup-mode cold \
+  --warmup-mode logical_4k \
   --data-root /var/tmp/tachyon-api-k-vector \
-  --run-id api-k-vector-YYYYMMDD
+  --run-id api-k-vector-full-warm-10k-mf32768-YYYYMMDD-HHMMSS
 ```
+
+正式论文口径不传 `--collect-latency-samples`。该选项只用于辅助诊断逐次调用分布；启用后，C++ measured loop 会在每次操作前后执行 `Clock::now()`，因此其结果不能作为 $k$ 向量拟合或论文主图来源。
 
 输出目录默认位于：
 
@@ -61,6 +66,16 @@ tests/benchmarks/runs/<run-id>/
 - `fit_summary.json`: solver、残差、CPU governor 摘要、路径和全量系数。
 - `raw_json/`: C++ 微基准二进制直接输出的单 case JSON。
 - `logs/`: 每个 case 的命令、stdout、stderr；`shm_only` 还包含 worker log。
+- `api_latency_samples.csv`: 只有显式传入 `--collect-latency-samples` 时生成；属于辅助诊断产物，不是正式 $k$ 向量源。
+
+论文 bundle 只接受完整正式 warm-k run：
+
+- 后端必须为 `native_posix,shm_only`。
+- case 集合必须覆盖 17 个默认 case。
+- `iterations >= 10000`、`bytes_per_op=4096`、`alignment_bytes=4096`、`warmup_mode=logical_4k`。
+- `collect_latency_samples=false`。
+- 每个 backend 的拟合 rank 必须达到 16。
+- CPU governor 不得出现 warning。
 
 ## 4. cold-k 与 warm-k 口径
 
@@ -107,6 +122,12 @@ TACHYON_PAGE_SIZE=4194304
 TACHYON_POOL_SIZE=1073741824
 TACHYON_MAX_FILES=1024
 TACHYON_PREFIX=/tachyon/
+```
+
+正式 full run 中，`unlink/unlinkat/remove` 等生命周期 case 会创建大量 Tachyon 文件，建议显式设置：
+
+```text
+TACHYON_MAX_FILES=32768
 ```
 
 Runner 只读检查 CPU governor，并在 `fit_summary.json` 中记录：

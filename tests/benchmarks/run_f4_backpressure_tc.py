@@ -44,6 +44,7 @@ TC_DEFAULT_CLASSID = "1:30"
 WAIT_COMPLETE_RE = re.compile(
     r"\[Shim\]\[Backpressure\] event=wait_complete .* duration_ns=(?P<duration_ns>\d+)"
 )
+WORKER_NOTIFY_OPEN_RE = re.compile(r"\[Worker\]\[Backpressure\] event=notify_open\b")
 DOCKER_PROXY_RE = re.compile(
     r"docker-proxy .*?-proto tcp .*?-host-port (?P<host_port>\d+) "
     r".*?-container-ip (?P<container_ip>\d+\.\d+\.\d+\.\d+) "
@@ -145,26 +146,66 @@ def predict_backpressure(
     lambda_in_mib_per_s: float,
     mu_out_configured_mib_per_s: Optional[float],
     mu_out_observed_mib_per_s: Optional[float],
+    mu_evict_observed_mib_per_s: Optional[float] = None,
     high_pages: int,
     low_pages: int,
     page_size_bytes: int,
 ) -> Dict[str, Optional[float]]:
     delta_pages = max(0, int(high_pages) - int(low_pages))
+    delta_gate_pages = delta_pages + 1 if int(high_pages) >= int(low_pages) else 0
     delta_watermark_bytes = delta_pages * int(page_size_bytes)
-    t_block_pred_configured = None
+    delta_watermark_gate_bytes = delta_gate_pages * int(page_size_bytes)
+    t_block_fluid_pred_configured = None
+    t_block_gate_pred_configured = None
     if mu_out_configured_mib_per_s is not None and mu_out_configured_mib_per_s > 0.0:
-        t_block_pred_configured = float(delta_watermark_bytes) / (mu_out_configured_mib_per_s * float(MIB_BYTES))
-    t_block_pred_observed = None
+        t_block_fluid_pred_configured = float(delta_watermark_bytes) / (
+            mu_out_configured_mib_per_s * float(MIB_BYTES)
+        )
+        t_block_gate_pred_configured = float(delta_watermark_gate_bytes) / (
+            mu_out_configured_mib_per_s * float(MIB_BYTES)
+        )
+    t_block_fluid_pred_observed = None
+    t_block_gate_pred_observed = None
     if mu_out_observed_mib_per_s is not None and mu_out_observed_mib_per_s > 0.0:
-        t_block_pred_observed = float(delta_watermark_bytes) / (mu_out_observed_mib_per_s * float(MIB_BYTES))
-    p_block_pred = None
+        t_block_fluid_pred_observed = float(delta_watermark_bytes) / (
+            mu_out_observed_mib_per_s * float(MIB_BYTES)
+        )
+        t_block_gate_pred_observed = float(delta_watermark_gate_bytes) / (
+            mu_out_observed_mib_per_s * float(MIB_BYTES)
+        )
+    t_block_fluid_pred_evict_observed = None
+    t_block_gate_pred_evict_observed = None
+    if mu_evict_observed_mib_per_s is not None and mu_evict_observed_mib_per_s > 0.0:
+        t_block_fluid_pred_evict_observed = float(delta_watermark_bytes) / (
+            mu_evict_observed_mib_per_s * float(MIB_BYTES)
+        )
+        t_block_gate_pred_evict_observed = float(delta_watermark_gate_bytes) / (
+            mu_evict_observed_mib_per_s * float(MIB_BYTES)
+        )
+    p_block_pred_configured = None
     if mu_out_configured_mib_per_s is not None and lambda_in_mib_per_s > 0.0:
-        p_block_pred = max(0.0, 1.0 - (mu_out_configured_mib_per_s / lambda_in_mib_per_s))
+        p_block_pred_configured = max(0.0, 1.0 - (mu_out_configured_mib_per_s / lambda_in_mib_per_s))
+    p_block_pred_observed = None
+    if mu_out_observed_mib_per_s is not None and lambda_in_mib_per_s > 0.0:
+        p_block_pred_observed = max(0.0, 1.0 - (mu_out_observed_mib_per_s / lambda_in_mib_per_s))
+    p_block_pred_evict_observed = None
+    if mu_evict_observed_mib_per_s is not None and lambda_in_mib_per_s > 0.0:
+        p_block_pred_evict_observed = max(0.0, 1.0 - (mu_evict_observed_mib_per_s / lambda_in_mib_per_s))
     return {
         "delta_watermark_bytes": float(delta_watermark_bytes),
-        "t_block_pred_configured": t_block_pred_configured,
-        "t_block_pred_observed": t_block_pred_observed,
-        "p_block_pred": p_block_pred,
+        "delta_watermark_gate_bytes": float(delta_watermark_gate_bytes),
+        "t_block_fluid_pred_configured": t_block_fluid_pred_configured,
+        "t_block_gate_pred_configured": t_block_gate_pred_configured,
+        "t_block_fluid_pred_observed": t_block_fluid_pred_observed,
+        "t_block_gate_pred_observed": t_block_gate_pred_observed,
+        "t_block_fluid_pred_evict_observed": t_block_fluid_pred_evict_observed,
+        "t_block_gate_pred_evict_observed": t_block_gate_pred_evict_observed,
+        "p_block_pred_configured": p_block_pred_configured,
+        "p_block_pred_observed": p_block_pred_observed,
+        "p_block_pred_evict_observed": p_block_pred_evict_observed,
+        "t_block_pred_configured": t_block_fluid_pred_configured,
+        "t_block_pred_observed": t_block_fluid_pred_observed,
+        "p_block_pred": p_block_pred_configured,
     }
 
 
@@ -308,7 +349,7 @@ def build_tc_cleanup_commands(targets: Sequence[TcTarget]) -> List[List[str]]:
     return commands
 
 
-def parse_backpressure_wait_metrics(stderr_text: str) -> Dict[str, int]:
+def parse_backpressure_wait_metrics(stderr_text: str) -> Dict[str, float]:
     durations: List[int] = []
     for line in stderr_text.splitlines():
         match = WAIT_COMPLETE_RE.search(line)
@@ -319,6 +360,62 @@ def parse_backpressure_wait_metrics(stderr_text: str) -> Dict[str, int]:
         "backpressure_wait_episode_count": len(durations),
         "backpressure_wait_ns_total": sum(durations),
         "backpressure_wait_ns_max": 0 if not durations else max(durations),
+        "backpressure_wait_ns_mean": 0 if not durations else float(sum(durations)) / float(len(durations)),
+    }
+
+
+def parse_log_key_values(line: str) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    for token in line.split():
+        if "=" not in token:
+            continue
+        key, value = token.split("=", 1)
+        parsed[key] = value.rstrip(",")
+    return parsed
+
+
+def parse_evict_metrics(worker_text: str) -> Dict[str, Any]:
+    durations: List[int] = []
+    evicted_pages: List[int] = []
+    sources: List[str] = []
+    total_evicted_bytes = 0
+    total_duration_ns = 0
+    for line in worker_text.splitlines():
+        if not WORKER_NOTIFY_OPEN_RE.search(line):
+            continue
+        parsed = parse_log_key_values(line)
+        duration_ns = optional_int(parsed.get("gate_episode_duration_ns"))
+        evicted = optional_int(parsed.get("evicted_pages_during_gate_episode"))
+        page_size = optional_int(parsed.get("page_size_bytes")) or DEFAULT_PAGE_SIZE_BYTES
+        source = parsed.get("source") or parsed.get("notify_open_source")
+        if source and source not in sources:
+            sources.append(source)
+        if duration_ns is not None:
+            durations.append(duration_ns)
+            if duration_ns > 0:
+                total_duration_ns += duration_ns
+        if evicted is not None:
+            evicted_pages.append(evicted)
+            if duration_ns is not None and duration_ns > 0:
+                total_evicted_bytes += evicted * page_size
+    mu_evict_observed_mib_per_s = None
+    if total_duration_ns > 0:
+        mu_evict_observed_mib_per_s = (
+            float(total_evicted_bytes) / float(MIB_BYTES) /
+            (float(total_duration_ns) / 1_000_000_000.0)
+        )
+    return {
+        "gate_episode_count": len(durations),
+        "gate_episode_duration_ns_total": sum(durations),
+        "gate_episode_duration_ns_max": 0 if not durations else max(durations),
+        "gate_episode_duration_ns_mean": 0 if not durations else float(sum(durations)) / float(len(durations)),
+        "evicted_pages_during_gate_episode_total": sum(evicted_pages),
+        "evicted_pages_during_gate_episode_max": 0 if not evicted_pages else max(evicted_pages),
+        "evicted_pages_during_gate_episode_mean": (
+            0 if not evicted_pages else float(sum(evicted_pages)) / float(len(evicted_pages))
+        ),
+        "mu_evict_observed_mib_per_s": mu_evict_observed_mib_per_s,
+        "notify_open_source": ",".join(sources),
     }
 
 
@@ -379,45 +476,134 @@ def optional_int(value: Any) -> Optional[int]:
     return int(value)
 
 
-def load_first_measured_row(results_csv: pathlib.Path) -> Dict[str, str]:
+def load_first_measured_row(results_csv: pathlib.Path, *, backend: str = DEFAULT_BACKEND) -> Dict[str, str]:
     with results_csv.open("r", encoding="utf-8", newline="") as fp:
         reader = csv.DictReader(fp)
         for row in reader:
-            if row.get("backend") != DEFAULT_BACKEND:
+            if row.get("backend") != backend:
                 continue
             if row.get("workload") != DEFAULT_WORKLOAD:
                 continue
             if row.get("sample_kind") == "warmup":
                 continue
             return dict(row)
-    raise RuntimeError(f"no measured tachyon row found in {results_csv}")
+    raise RuntimeError(f"no measured {backend} row found in {results_csv}")
 
 
-def find_stderr_log(subrun_dir: pathlib.Path) -> pathlib.Path:
-    matches = sorted((subrun_dir / "logs").glob(f"{DEFAULT_BACKEND}_{DEFAULT_WORKLOAD}__*.stderr.log"))
+def _summary_metric(
+    metrics: Mapping[str, Any],
+    name: str,
+    *,
+    stat: str = "mean",
+) -> str:
+    payload = metrics.get(name)
+    if not isinstance(payload, Mapping):
+        return ""
+    value = payload.get(stat)
+    if value is None:
+        return ""
+    if name.endswith("_pages") or name in (
+        "logical_write_bytes",
+        "worker_network_upload_bytes",
+        "upload_bytes",
+    ):
+        return str(int(round(float(value))))
+    return str(float(value))
+
+
+def load_suite_summary_row(subrun_dir: pathlib.Path, *, backend: str = DEFAULT_BACKEND) -> Dict[str, str]:
+    summary_path = subrun_dir / "aggregate_summary.json"
+    if not summary_path.is_file():
+        return load_first_measured_row(subrun_dir / "results.csv", backend=backend)
+    payload = json.loads(summary_path.read_text(encoding="utf-8"))
+    for group in payload.get("groups", []):
+        if group.get("backend") != backend or group.get("workload") != DEFAULT_WORKLOAD:
+            continue
+        metrics = group.get("metrics") or {}
+        measured_rows = int(group.get("measured_rows") or 0)
+        measured_ok_rows = int(group.get("measured_ok_rows") or 0)
+        measured_failed_rows = int(group.get("measured_failed_rows") or 0)
+        row = {
+            "backend": backend,
+            "workload": DEFAULT_WORKLOAD,
+            "sample_kind": "aggregate",
+            "sample_index": "",
+            "temperature_label": "aggregate",
+            "measured_rows": str(measured_rows),
+            "measured_ok_rows": str(measured_ok_rows),
+            "measured_failed_rows": str(measured_failed_rows),
+            "status": "ok" if measured_failed_rows == 0 else "partial_failed",
+            "error": "" if measured_failed_rows == 0 else f"measured_failed_rows={measured_failed_rows}",
+            "elapsed_seconds": _summary_metric(metrics, "elapsed_seconds"),
+            "write_p95_latency_us": _summary_metric(metrics, "write_p95_latency_us"),
+            "write_p99_latency_us": _summary_metric(metrics, "write_p99_latency_us"),
+            "foreground_completion_seconds": _summary_metric(metrics, "foreground_completion_seconds"),
+            "background_object_store_completion_seconds": _summary_metric(
+                metrics,
+                "background_object_store_completion_seconds",
+            ),
+            "backend_drain_after_foreground_seconds": _summary_metric(
+                metrics,
+                "backend_drain_after_foreground_seconds",
+            ),
+            "sync_wait_seconds": _summary_metric(metrics, "sync_wait_seconds"),
+            "logical_write_bytes": _summary_metric(metrics, "logical_write_bytes"),
+            "worker_network_upload_bytes": _summary_metric(metrics, "worker_network_upload_bytes"),
+            "upload_bytes": _summary_metric(metrics, "upload_bytes"),
+            "backpressure_high_pages": _summary_metric(metrics, "backpressure_high_pages"),
+            "backpressure_low_pages": _summary_metric(metrics, "backpressure_low_pages"),
+        }
+        if not row["logical_write_bytes"]:
+            first_row = load_first_measured_row(subrun_dir / "results.csv", backend=backend)
+            row["logical_write_bytes"] = first_row.get("logical_write_bytes", "")
+        if not row["worker_network_upload_bytes"] and not row["upload_bytes"]:
+            first_row = load_first_measured_row(subrun_dir / "results.csv", backend=backend)
+            row["worker_network_upload_bytes"] = first_row.get("worker_network_upload_bytes", "")
+            row["upload_bytes"] = first_row.get("upload_bytes", "")
+        if not row["backpressure_high_pages"] or not row["backpressure_low_pages"]:
+            first_row = load_first_measured_row(subrun_dir / "results.csv", backend=backend)
+            if not row["backpressure_high_pages"]:
+                row["backpressure_high_pages"] = first_row.get("backpressure_high_pages", "")
+            if not row["backpressure_low_pages"]:
+                row["backpressure_low_pages"] = first_row.get("backpressure_low_pages", "")
+        return row
+    return load_first_measured_row(subrun_dir / "results.csv", backend=backend)
+
+
+def find_stderr_log(subrun_dir: pathlib.Path, *, backend: str = DEFAULT_BACKEND) -> pathlib.Path:
+    matches = sorted((subrun_dir / "logs").glob(f"{backend}_{DEFAULT_WORKLOAD}__*.stderr.log"))
     if not matches:
         raise FileNotFoundError(f"no stderr log found under {subrun_dir / 'logs'}")
     return matches[0]
+
+
+def read_worker_evict_log_text(subrun_dir: pathlib.Path, *, backend: str = DEFAULT_BACKEND) -> str:
+    matches = sorted((subrun_dir / "logs").glob(f"{backend}_{DEFAULT_WORKLOAD}__*.worker.log"))
+    if not matches:
+        return ""
+    return "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in matches)
 
 
 def build_f4_suite_command(
     repo_root: pathlib.Path,
     output_dir: pathlib.Path,
     *,
+    backend: str = DEFAULT_BACKEND,
     width: int = DEFAULT_FITS_WIDTH,
     height: int = DEFAULT_FITS_HEIGHT,
+    repeat: int = DEFAULT_REPEAT,
 ) -> List[str]:
     return [
         sys.executable,
         str(repo_root / "tests/benchmarks/run_fits_real_world_suite.py"),
         "--backends",
-        DEFAULT_BACKEND,
+        backend,
         "--workloads",
         DEFAULT_WORKLOAD,
         "--warmup-runs",
         str(DEFAULT_WARMUP_RUNS),
         "--repeat",
-        str(DEFAULT_REPEAT),
+        str(repeat),
         "--cleanup-targets",
         "--output-dir",
         str(output_dir),
@@ -437,10 +623,19 @@ def run_f4_suite_with_env(
     output_dir: pathlib.Path,
     env: Optional[Mapping[str, str]],
     *,
+    backend: str = DEFAULT_BACKEND,
     width: int = DEFAULT_FITS_WIDTH,
     height: int = DEFAULT_FITS_HEIGHT,
+    repeat: int = DEFAULT_REPEAT,
 ) -> subprocess.CompletedProcess[str]:
-    cmd = build_f4_suite_command(repo_root=repo_root, output_dir=output_dir, width=width, height=height)
+    cmd = build_f4_suite_command(
+        repo_root=repo_root,
+        output_dir=output_dir,
+        backend=backend,
+        width=width,
+        height=height,
+        repeat=repeat,
+    )
     return subprocess.run(
         cmd,
         cwd=str(repo_root),
@@ -497,6 +692,16 @@ def apply_raw_env_overrides(
         key, value = parse_env_override(raw)
         env[key] = value
     return env
+
+
+def build_baseline_env(
+    base_env: Mapping[str, str],
+    *,
+    full_overrides: Optional[Sequence[str]] = None,
+    baseline_overrides: Optional[Sequence[str]] = None,
+) -> Dict[str, str]:
+    env = apply_raw_env_overrides(base_env, raw_overrides=full_overrides)
+    return apply_raw_env_overrides(env, raw_overrides=baseline_overrides)
 
 
 def build_proxy_command(
@@ -601,6 +806,15 @@ def mib_per_second(byte_count: Optional[int], seconds: Optional[float]) -> Optio
     return float(byte_count) / float(MIB_BYTES) / seconds
 
 
+def derive_lambda_in_mib_per_s(row: Mapping[str, str]) -> Optional[float]:
+    logical_write_bytes = optional_int(row.get("logical_write_bytes"))
+    foreground_seconds = optional_float(row.get("foreground_completion_seconds"))
+    result = mib_per_second(logical_write_bytes, foreground_seconds)
+    if result is not None and result > 0.0:
+        return result
+    return mib_per_second(logical_write_bytes, optional_float(row.get("elapsed_seconds")))
+
+
 def load_proxy_metrics(path: Optional[pathlib.Path]) -> Dict[str, Optional[float]]:
     if path is None or not path.is_file():
         return {
@@ -618,11 +832,41 @@ def load_proxy_metrics(path: Optional[pathlib.Path]) -> Dict[str, Optional[float
     }
 
 
+def _delta_us(left: Optional[float], right: Optional[float]) -> Optional[float]:
+    if left is None or right is None:
+        return None
+    return left - right
+
+
+def _predicted_rt_us(
+    *,
+    p_block: Optional[float],
+    threshold: float,
+    t_block_seconds: Optional[float],
+) -> Optional[float]:
+    if p_block is None or t_block_seconds is None:
+        return None
+    if p_block < threshold:
+        return 0.0
+    return t_block_seconds * 1_000_000.0
+
+
+def _select_prediction_source(prediction: Mapping[str, Optional[float]]) -> str:
+    if prediction.get("p_block_pred_evict_observed") is not None:
+        return "evict_observed"
+    if prediction.get("p_block_pred_observed") is not None:
+        return "observed"
+    if prediction.get("p_block_pred_configured") is not None:
+        return "configured"
+    return "none"
+
+
 def build_result_row(
     *,
     rate_label: str,
     rate_limit_mib_per_s: Optional[float],
     suite_row: Optional[Mapping[str, str]],
+    baseline_row: Optional[Mapping[str, str]] = None,
     stderr_text: str,
     page_size_bytes: int,
     high_pages: int,
@@ -631,47 +875,162 @@ def build_result_row(
     proxy_metrics_path: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
     wait_metrics = parse_backpressure_wait_metrics(stderr_text)
+    evict_metrics = parse_evict_metrics(stderr_text)
     proxy_metrics = load_proxy_metrics(proxy_metrics_path)
     logical_write_bytes = None if suite_row is None else optional_int(suite_row.get("logical_write_bytes"))
     upload_bytes = None if suite_row is None else optional_int(suite_row.get("worker_network_upload_bytes") or suite_row.get("upload_bytes"))
+    write_p95_us = None if suite_row is None else optional_float(suite_row.get("write_p95_latency_us"))
+    write_p99_us = None if suite_row is None else optional_float(suite_row.get("write_p99_latency_us"))
+    baseline_write_p95_us = None if baseline_row is None else optional_float(baseline_row.get("write_p95_latency_us"))
+    baseline_write_p99_us = None if baseline_row is None else optional_float(baseline_row.get("write_p99_latency_us"))
+    baseline_foreground_completion_seconds = (
+        None if baseline_row is None else optional_float(baseline_row.get("foreground_completion_seconds"))
+    )
     foreground_completion_seconds = None if suite_row is None else optional_float(suite_row.get("foreground_completion_seconds"))
     background_object_store_completion_seconds = (
         None if suite_row is None else optional_float(suite_row.get("background_object_store_completion_seconds"))
     )
-    mu_out_observed_mib_per_s = proxy_metrics["mu_out_observed_mib_per_s"]
-    if mu_out_observed_mib_per_s is None:
-        mu_out_observed_mib_per_s = mib_per_second(
+    backend_drain_after_foreground_seconds = (
+        None if suite_row is None else optional_float(suite_row.get("backend_drain_after_foreground_seconds"))
+    )
+    sync_wait_seconds = None if suite_row is None else optional_float(suite_row.get("sync_wait_seconds"))
+    mu_wan_observed_mib_per_s = proxy_metrics["mu_out_observed_mib_per_s"]
+    if mu_wan_observed_mib_per_s is None:
+        mu_wan_observed_mib_per_s = mib_per_second(
             upload_bytes or logical_write_bytes,
             background_object_store_completion_seconds,
         )
+    if mu_wan_observed_mib_per_s is None:
+        mu_wan_observed_mib_per_s = rate_limit_mib_per_s
+    mu_evict_observed_mib_per_s = evict_metrics["mu_evict_observed_mib_per_s"]
     prediction = predict_backpressure(
         lambda_in_mib_per_s=lambda_in_mib_per_s,
         mu_out_configured_mib_per_s=rate_limit_mib_per_s,
-        mu_out_observed_mib_per_s=mu_out_observed_mib_per_s,
+        mu_out_observed_mib_per_s=mu_wan_observed_mib_per_s,
+        mu_evict_observed_mib_per_s=mu_evict_observed_mib_per_s,
         high_pages=high_pages,
         low_pages=low_pages,
         page_size_bytes=page_size_bytes,
+    )
+    high_pool_bytes = int(page_size_bytes) * int(high_pages)
+    pool_penetration_ratio = None
+    insufficient_pool_penetration = ""
+    if logical_write_bytes is not None and high_pool_bytes > 0:
+        pool_penetration_ratio = float(logical_write_bytes) / float(high_pool_bytes)
+        insufficient_pool_penetration = 1 if logical_write_bytes < (3 * high_pool_bytes) else 0
+
+    reliability_tax_p95_us = _delta_us(write_p95_us, baseline_write_p95_us)
+    reliability_tax_p99_us = _delta_us(write_p99_us, baseline_write_p99_us)
+    prediction_source = _select_prediction_source(prediction)
+    if prediction_source == "evict_observed":
+        p_block_for_rt = prediction["p_block_pred_evict_observed"]
+        t_block_fluid_for_rt = prediction["t_block_fluid_pred_evict_observed"]
+        t_block_gate_for_rt = prediction["t_block_gate_pred_evict_observed"]
+    elif prediction_source == "observed":
+        p_block_for_rt = prediction["p_block_pred_observed"]
+        t_block_fluid_for_rt = prediction["t_block_fluid_pred_observed"]
+        t_block_gate_for_rt = prediction["t_block_gate_pred_observed"]
+    elif prediction_source == "configured":
+        p_block_for_rt = prediction["p_block_pred_configured"]
+        t_block_fluid_for_rt = prediction["t_block_fluid_pred_configured"]
+        t_block_gate_for_rt = prediction["t_block_gate_pred_configured"]
+    else:
+        p_block_for_rt = None
+        t_block_fluid_for_rt = None
+        t_block_gate_for_rt = None
+    predicted_rt_p95_fluid_us = _predicted_rt_us(
+        p_block=p_block_for_rt,
+        threshold=0.05,
+        t_block_seconds=t_block_fluid_for_rt,
+    )
+    predicted_rt_p95_gate_us = _predicted_rt_us(
+        p_block=p_block_for_rt,
+        threshold=0.05,
+        t_block_seconds=t_block_gate_for_rt,
+    )
+    predicted_rt_p99_fluid_us = _predicted_rt_us(
+        p_block=p_block_for_rt,
+        threshold=0.01,
+        t_block_seconds=t_block_fluid_for_rt,
+    )
+    predicted_rt_p99_gate_us = _predicted_rt_us(
+        p_block=p_block_for_rt,
+        threshold=0.01,
+        t_block_seconds=t_block_gate_for_rt,
     )
     return {
         "timestamp_utc": utc_iso(),
         "rate_label": rate_label,
         "rate_limit_mib_per_s": rate_limit_mib_per_s,
+        "write_p95_us": write_p95_us,
+        "write_p99_us": write_p99_us,
+        "baseline_write_p95_us": baseline_write_p95_us,
+        "baseline_write_p99_us": baseline_write_p99_us,
+        "baseline_foreground_completion_seconds": baseline_foreground_completion_seconds,
+        "reliability_tax_p95_us": reliability_tax_p95_us,
+        "reliability_tax_p99_us": reliability_tax_p99_us,
         "foreground_completion_seconds": foreground_completion_seconds,
         "background_object_store_completion_seconds": background_object_store_completion_seconds,
+        "backend_drain_after_foreground_seconds": backend_drain_after_foreground_seconds,
+        "sync_wait_seconds": sync_wait_seconds,
         "backpressure_wait_episode_count": wait_metrics["backpressure_wait_episode_count"],
         "backpressure_wait_ns_total": wait_metrics["backpressure_wait_ns_total"],
         "backpressure_wait_ns_max": wait_metrics["backpressure_wait_ns_max"],
+        "backpressure_wait_ns_mean": wait_metrics["backpressure_wait_ns_mean"],
+        "backpressure_wait_observed_mean_us": (
+            None
+            if wait_metrics["backpressure_wait_episode_count"] == 0
+            else float(wait_metrics["backpressure_wait_ns_mean"]) / 1000.0
+        ),
+        "gate_episode_count": evict_metrics["gate_episode_count"],
+        "gate_episode_duration_ns_total": evict_metrics["gate_episode_duration_ns_total"],
+        "gate_episode_duration_ns_max": evict_metrics["gate_episode_duration_ns_max"],
+        "gate_episode_duration_ns_mean": evict_metrics["gate_episode_duration_ns_mean"],
+        "evicted_pages_during_gate_episode_total": evict_metrics[
+            "evicted_pages_during_gate_episode_total"
+        ],
+        "evicted_pages_during_gate_episode_max": evict_metrics[
+            "evicted_pages_during_gate_episode_max"
+        ],
+        "evicted_pages_during_gate_episode_mean": evict_metrics[
+            "evicted_pages_during_gate_episode_mean"
+        ],
+        "mu_evict_observed_mib_per_s": mu_evict_observed_mib_per_s,
+        "notify_open_source": evict_metrics["notify_open_source"],
         "logical_write_bytes": logical_write_bytes,
         "upload_bytes": upload_bytes,
         "proxy_upload_bytes": proxy_metrics["proxy_upload_bytes"],
         "proxy_elapsed_seconds": proxy_metrics["proxy_elapsed_seconds"],
         "proxy_throttle_sleep_seconds": proxy_metrics["proxy_throttle_sleep_seconds"],
         "lambda_in_mib_per_s": lambda_in_mib_per_s,
-        "mu_out_observed_mib_per_s": mu_out_observed_mib_per_s,
+        "mu_wan_observed_mib_per_s": mu_wan_observed_mib_per_s,
+        "mu_out_observed_mib_per_s": mu_wan_observed_mib_per_s,
         "page_size_bytes": page_size_bytes,
         "high_pages": high_pages,
         "low_pages": low_pages,
+        "high_pool_bytes": high_pool_bytes,
+        "pool_penetration_ratio": pool_penetration_ratio,
+        "insufficient_pool_penetration": insufficient_pool_penetration,
         **prediction,
+        "predicted_rt_p95_source": prediction_source,
+        "predicted_rt_p95_fluid_us": predicted_rt_p95_fluid_us,
+        "predicted_rt_p95_gate_us": predicted_rt_p95_gate_us,
+        "predicted_rt_p99_source": prediction_source,
+        "predicted_rt_p99_fluid_us": predicted_rt_p99_fluid_us,
+        "predicted_rt_p99_gate_us": predicted_rt_p99_gate_us,
+        "residual_p95_fluid_us": _delta_us(reliability_tax_p95_us, predicted_rt_p95_fluid_us),
+        "residual_p95_gate_us": _delta_us(reliability_tax_p95_us, predicted_rt_p95_gate_us),
+        "residual_p99_fluid_us": _delta_us(reliability_tax_p99_us, predicted_rt_p99_fluid_us),
+        "residual_p99_gate_us": _delta_us(reliability_tax_p99_us, predicted_rt_p99_gate_us),
+        "wait_mean_vs_t_block_gate_residual_us": _delta_us(
+            (
+                None
+                if wait_metrics["backpressure_wait_episode_count"] == 0
+                else float(wait_metrics["backpressure_wait_ns_mean"]) / 1000.0
+            ),
+            None if prediction["t_block_gate_pred_evict_observed"] is None
+            else prediction["t_block_gate_pred_evict_observed"] * 1_000_000.0,
+        ),
         "status": "" if suite_row is None else suite_row.get("status", ""),
         "error": "" if suite_row is None else suite_row.get("error", ""),
     }
@@ -682,25 +1041,70 @@ def write_results_csv(path: pathlib.Path, rows: Sequence[Mapping[str, Any]]) -> 
         "timestamp_utc",
         "rate_label",
         "rate_limit_mib_per_s",
+        "write_p95_us",
+        "write_p99_us",
+        "baseline_write_p95_us",
+        "baseline_write_p99_us",
+        "baseline_foreground_completion_seconds",
+        "reliability_tax_p95_us",
+        "reliability_tax_p99_us",
         "foreground_completion_seconds",
         "background_object_store_completion_seconds",
+        "backend_drain_after_foreground_seconds",
+        "sync_wait_seconds",
         "backpressure_wait_episode_count",
         "backpressure_wait_ns_total",
         "backpressure_wait_ns_max",
+        "backpressure_wait_ns_mean",
+        "backpressure_wait_observed_mean_us",
+        "gate_episode_count",
+        "gate_episode_duration_ns_total",
+        "gate_episode_duration_ns_max",
+        "gate_episode_duration_ns_mean",
+        "evicted_pages_during_gate_episode_total",
+        "evicted_pages_during_gate_episode_max",
+        "evicted_pages_during_gate_episode_mean",
+        "mu_evict_observed_mib_per_s",
+        "notify_open_source",
         "logical_write_bytes",
         "upload_bytes",
         "proxy_upload_bytes",
         "proxy_elapsed_seconds",
         "proxy_throttle_sleep_seconds",
         "lambda_in_mib_per_s",
+        "mu_wan_observed_mib_per_s",
         "mu_out_observed_mib_per_s",
         "page_size_bytes",
         "high_pages",
         "low_pages",
+        "high_pool_bytes",
+        "pool_penetration_ratio",
+        "insufficient_pool_penetration",
         "delta_watermark_bytes",
+        "delta_watermark_gate_bytes",
+        "t_block_fluid_pred_configured",
+        "t_block_gate_pred_configured",
+        "t_block_fluid_pred_observed",
+        "t_block_gate_pred_observed",
+        "t_block_fluid_pred_evict_observed",
+        "t_block_gate_pred_evict_observed",
+        "p_block_pred_configured",
+        "p_block_pred_observed",
+        "p_block_pred_evict_observed",
         "t_block_pred_configured",
         "t_block_pred_observed",
         "p_block_pred",
+        "predicted_rt_p95_source",
+        "predicted_rt_p95_fluid_us",
+        "predicted_rt_p95_gate_us",
+        "predicted_rt_p99_source",
+        "predicted_rt_p99_fluid_us",
+        "predicted_rt_p99_gate_us",
+        "residual_p95_fluid_us",
+        "residual_p95_gate_us",
+        "residual_p99_fluid_us",
+        "residual_p99_gate_us",
+        "wait_mean_vs_t_block_gate_residual_us",
         "status",
         "error",
     ]
@@ -714,14 +1118,51 @@ def write_results_csv(path: pathlib.Path, rows: Sequence[Mapping[str, Any]]) -> 
 
 def build_aggregate_summary(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     metric_names = (
+        "write_p95_us",
+        "write_p99_us",
+        "reliability_tax_p95_us",
+        "reliability_tax_p99_us",
         "foreground_completion_seconds",
         "background_object_store_completion_seconds",
+        "backend_drain_after_foreground_seconds",
+        "sync_wait_seconds",
         "backpressure_wait_episode_count",
         "backpressure_wait_ns_total",
         "backpressure_wait_ns_max",
+        "backpressure_wait_ns_mean",
+        "backpressure_wait_observed_mean_us",
+        "gate_episode_count",
+        "gate_episode_duration_ns_total",
+        "gate_episode_duration_ns_max",
+        "gate_episode_duration_ns_mean",
+        "evicted_pages_during_gate_episode_total",
+        "evicted_pages_during_gate_episode_max",
+        "evicted_pages_during_gate_episode_mean",
+        "mu_evict_observed_mib_per_s",
+        "pool_penetration_ratio",
+        "mu_wan_observed_mib_per_s",
+        "mu_out_observed_mib_per_s",
+        "t_block_fluid_pred_configured",
+        "t_block_gate_pred_configured",
+        "t_block_fluid_pred_observed",
+        "t_block_gate_pred_observed",
+        "t_block_fluid_pred_evict_observed",
+        "t_block_gate_pred_evict_observed",
+        "p_block_pred_configured",
+        "p_block_pred_observed",
+        "p_block_pred_evict_observed",
         "t_block_pred_configured",
         "t_block_pred_observed",
         "p_block_pred",
+        "predicted_rt_p95_fluid_us",
+        "predicted_rt_p95_gate_us",
+        "predicted_rt_p99_fluid_us",
+        "predicted_rt_p99_gate_us",
+        "residual_p95_fluid_us",
+        "residual_p95_gate_us",
+        "residual_p99_fluid_us",
+        "residual_p99_gate_us",
+        "wait_mean_vs_t_block_gate_residual_us",
     )
     groups: List[Dict[str, Any]] = []
     for row in rows:
@@ -759,11 +1200,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--low-pages", type=int, default=DEFAULT_DRY_RUN_LOW_PAGES)
     parser.add_argument("--fits-width", type=int, default=DEFAULT_FITS_WIDTH)
     parser.add_argument("--fits-height", type=int, default=DEFAULT_FITS_HEIGHT)
+    parser.add_argument("--repeat", type=int, default=DEFAULT_REPEAT)
     parser.add_argument(
         "--tachyon-env",
         action="append",
         default=[],
         help="Repeatable KEY=VALUE overrides injected into calibration and shaped Tachyon runs.",
+    )
+    parser.add_argument(
+        "--baseline-tachyon-env",
+        action="append",
+        default=[],
+        help=(
+            "Repeatable KEY=VALUE overrides injected only into the shm_only baseline after --tachyon-env. "
+            "Use this to give the baseline a larger pool while keeping shaped full runs constrained."
+        ),
     )
     return parser.parse_args(argv)
 
@@ -796,6 +1247,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     paths.tc_state_before_txt.write_text(state_before, encoding="utf-8")
 
     calibration_row: Optional[Dict[str, Any]] = None
+    baseline_row: Optional[Dict[str, str]] = None
+    baseline_result_row: Optional[Dict[str, Any]] = None
     results: List[Dict[str, Any]] = []
     rate_plan: List[Dict[str, Any]]
     resolved_lambda_in_mib_per_s = float(args.lambda_in_mib_per_s)
@@ -826,14 +1279,60 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     | {"status": "dry_run", "error": "planned_only"}
                 )
         else:
+            baseline_dir = paths.subruns_dir / "baseline_shm_only"
+            baseline_env = build_baseline_env(
+                os.environ,
+                full_overrides=args.tachyon_env,
+                baseline_overrides=args.baseline_tachyon_env,
+            )
+            baseline_proc = run_f4_suite_with_env(
+                repo_root,
+                baseline_dir,
+                env=baseline_env,
+                backend="shm_only",
+                width=int(args.fits_width),
+                height=int(args.fits_height),
+                repeat=int(args.repeat),
+            )
+            (paths.logs_dir / "baseline_shm_only.stdout.log").write_text(baseline_proc.stdout, encoding="utf-8")
+            (paths.logs_dir / "baseline_shm_only.stderr.log").write_text(baseline_proc.stderr, encoding="utf-8")
+            if baseline_proc.returncode != 0:
+                raise RuntimeError(
+                    f"shm_only baseline failed rc={baseline_proc.returncode}: {baseline_proc.stderr.strip()}"
+                )
+            baseline_row = load_suite_summary_row(baseline_dir, backend="shm_only")
+            baseline_stderr = find_stderr_log(baseline_dir, backend="shm_only").read_text(
+                encoding="utf-8",
+                errors="replace",
+            )
+            baseline_worker_text = read_worker_evict_log_text(baseline_dir, backend="shm_only")
+            baseline_lambda_in_mib_per_s = derive_lambda_in_mib_per_s(baseline_row)
+            if baseline_lambda_in_mib_per_s is not None and baseline_lambda_in_mib_per_s > 0.0:
+                resolved_lambda_in_mib_per_s = baseline_lambda_in_mib_per_s
+            baseline_result_row = build_result_row(
+                rate_label="baseline_shm_only",
+                rate_limit_mib_per_s=None,
+                suite_row=baseline_row,
+                baseline_row=baseline_row,
+                stderr_text=baseline_stderr + "\n" + baseline_worker_text,
+                page_size_bytes=int(args.page_size_bytes),
+                high_pages=int(args.high_pages),
+                low_pages=int(args.low_pages),
+                lambda_in_mib_per_s=resolved_lambda_in_mib_per_s,
+                proxy_metrics_path=None,
+            )
+            results.append(baseline_result_row)
+
             calibration_dir = paths.subruns_dir / "calibration"
             calibration_env = apply_raw_env_overrides(os.environ, raw_overrides=args.tachyon_env)
             calibration_proc = run_f4_suite_with_env(
                 repo_root,
                 calibration_dir,
                 env=calibration_env,
+                backend=DEFAULT_BACKEND,
                 width=int(args.fits_width),
                 height=int(args.fits_height),
+                repeat=int(args.repeat),
             )
             (paths.logs_dir / "calibration.stdout.log").write_text(calibration_proc.stdout, encoding="utf-8")
             (paths.logs_dir / "calibration.stderr.log").write_text(calibration_proc.stderr, encoding="utf-8")
@@ -841,12 +1340,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise RuntimeError(
                     f"calibration run failed rc={calibration_proc.returncode}: {calibration_proc.stderr.strip()}"
                 )
-            suite_row = load_first_measured_row(calibration_dir / "results.csv")
+            suite_row = load_suite_summary_row(calibration_dir, backend=DEFAULT_BACKEND)
             calibration_stderr = find_stderr_log(calibration_dir).read_text(encoding="utf-8", errors="replace")
-            lambda_in_mib_per_s = mib_per_second(
-                optional_int(suite_row.get("logical_write_bytes")),
-                optional_float(suite_row.get("foreground_completion_seconds")),
-            )
+            calibration_worker_text = read_worker_evict_log_text(calibration_dir)
+            calibration_lambda_in_mib_per_s = derive_lambda_in_mib_per_s(suite_row)
+            lambda_in_mib_per_s = baseline_lambda_in_mib_per_s or calibration_lambda_in_mib_per_s
             if lambda_in_mib_per_s is None or lambda_in_mib_per_s <= 0.0:
                 raise RuntimeError("failed to derive lambda_in from calibration run")
             resolved_lambda_in_mib_per_s = lambda_in_mib_per_s
@@ -860,7 +1358,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 rate_label="calibration_unshaped",
                 rate_limit_mib_per_s=None,
                 suite_row=suite_row,
-                stderr_text=calibration_stderr,
+                baseline_row=baseline_row,
+                stderr_text=calibration_stderr + "\n" + calibration_worker_text,
                 page_size_bytes=page_size_bytes,
                 high_pages=high_pages,
                 low_pages=low_pages,
@@ -888,20 +1387,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     repo_root,
                     subrun_dir,
                     env=suite_env,
+                    backend=DEFAULT_BACKEND,
                     width=int(args.fits_width),
                     height=int(args.fits_height),
+                    repeat=int(args.repeat),
                 )
                 (paths.logs_dir / f"{rate['rate_label']}.stdout.log").write_text(suite_proc.stdout, encoding="utf-8")
                 (paths.logs_dir / f"{rate['rate_label']}.stderr.log").write_text(suite_proc.stderr, encoding="utf-8")
                 stop_proxy(proxy)
-                suite_row = load_first_measured_row(subrun_dir / "results.csv")
+                suite_row = load_suite_summary_row(subrun_dir, backend=DEFAULT_BACKEND)
                 stderr_text = find_stderr_log(subrun_dir).read_text(encoding="utf-8", errors="replace")
+                worker_text = read_worker_evict_log_text(subrun_dir)
                 results.append(
                     build_result_row(
                         rate_label=str(rate["rate_label"]),
                         rate_limit_mib_per_s=float(rate["rate_limit_mib_per_s"]),
                         suite_row=suite_row,
-                        stderr_text=stderr_text,
+                        baseline_row=baseline_row,
+                        stderr_text=stderr_text + "\n" + worker_text,
                         page_size_bytes=page_size_bytes,
                         high_pages=high_pages,
                         low_pages=low_pages,
@@ -922,8 +1425,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "high_pages": resolved_high_pages,
                 "low_pages": resolved_low_pages,
                 "tachyon_env_overrides": list(args.tachyon_env),
+                "baseline_tachyon_env_overrides": list(args.baseline_tachyon_env),
                 "fits_width": int(args.fits_width),
                 "fits_height": int(args.fits_height),
+                "repeat": int(args.repeat),
                 "plan": rate_plan,
             },
         )
@@ -955,8 +1460,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "tc_state_after_txt": str(paths.tc_state_after_txt),
                 "throttle_backend": "proxy_upload",
                 "tachyon_env_overrides": list(args.tachyon_env),
+                "baseline_tachyon_env_overrides": list(args.baseline_tachyon_env),
                 "fits_width": int(args.fits_width),
                 "fits_height": int(args.fits_height),
+                "repeat": int(args.repeat),
             },
         )
     finally:

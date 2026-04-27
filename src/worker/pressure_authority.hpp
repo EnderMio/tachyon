@@ -50,6 +50,15 @@ struct BenchQ3MechanismSnapshot {
     uint64_t backpressure_exit_throttled_total = 0;
     uint64_t backpressure_wait_wakeup_total = 0;
     uint64_t backpressure_wait_timeout_total = 0;
+    uint64_t gate_episode_count = 0;
+    uint64_t gate_episode_duration_ns_total = 0;
+    uint64_t gate_episode_duration_ns_max = 0;
+    uint64_t gate_episode_duration_ns_mean = 0;
+    uint64_t evicted_pages_during_gate_episode_total = 0;
+    uint64_t evicted_pages_during_gate_episode_max = 0;
+    double evicted_pages_during_gate_episode_mean = 0.0;
+    double mu_evict_observed_mib_per_s = 0.0;
+    const char* notify_open_source = "";
     uint64_t event_write_total = 0;
     uint64_t event_read_miss_total = 0;
     uint64_t range_get_requests = 0;
@@ -78,6 +87,21 @@ struct BenchQ3BackpressureObserverState {
     uint32_t last_wakeup_seq = 0;
 };
 
+struct BenchQ3BackpressureEvictState {
+    std::mutex mutex;
+    bool active = false;
+    uint64_t active_episode_id = 0;
+    uint64_t enter_throttled_ts_ns = 0;
+    uint32_t used_pages_enter_throttled = 0;
+    uint64_t gate_episode_count = 0;
+    uint64_t gate_episode_duration_ns_total = 0;
+    uint64_t gate_episode_duration_ns_max = 0;
+    uint64_t evicted_pages_during_gate_episode_total = 0;
+    uint64_t evicted_pages_during_gate_episode_max = 0;
+    double mu_evict_observed_mib_per_s = 0.0;
+    char notify_open_source[64] = "";
+};
+
 extern std::atomic<uint64_t> g_bench_q3_backpressure_notify_open_total;
 extern std::atomic<uint64_t> g_bench_q3_backpressure_enter_throttled_total;
 extern std::atomic<uint64_t> g_bench_q3_backpressure_exit_throttled_total;
@@ -100,6 +124,7 @@ extern std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_total_ms_max;
 extern std::atomic<uint64_t> g_bench_q3_dispatcher_eviction_pressure_ms_max;
 extern std::atomic<BackgroundTaskPool*> g_bench_q3_read_miss_pool_observer;
 extern BenchQ3BackpressureObserverState g_bench_q3_backpressure_observer_state;
+extern BenchQ3BackpressureEvictState g_bench_q3_backpressure_evict_state;
 
 uint32_t clamp_u64_to_u32(uint64_t value);
 uint64_t pressure_authority_now_ns();

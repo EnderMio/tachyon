@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="926.0" height="605.0" viewBox="11.96 -8.20 926.0 605.0">
+<rect x="11.96" y="-8.20" width="926.0" height="605.0" fill="#ffffff"/>
+<text x="560.0" y="42" text-anchor="middle" font-size="32.20" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">接口单位代价向量</text>
+<text x="560.0" y="72" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#535353">正式 warm-k 拟合结果；单位开销 k (us/op)；全局 log scale</text>
+<line x1="120.0" y1="110.0" x2="680.0" y2="110.0" stroke="#bbbbbb" stroke-width="1"/>
+<line x1="120.0" y1="106.0" x2="120.0" y2="114.0" stroke="#bbbbbb" stroke-width="1"/>
+<text x="120.0" y="102.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#727272">0.01</text>
+<line x1="213.3" y1="106.0" x2="213.3" y2="114.0" stroke="#bbbbbb" stroke-width="1"/>
+<text x="213.3" y="102.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#727272">0.1</text>
+<line x1="306.7" y1="106.0" x2="306.7" y2="114.0" stroke="#bbbbbb" stroke-width="1"/>
+<text x="306.7" y="102.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#727272">1</text>
+<line x1="400.0" y1="106.0" x2="400.0" y2="114.0" stroke="#bbbbbb" stroke-width="1"/>
+<text x="400.0" y="102.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#727272">10</text>
+<line x1="493.3" y1="106.0" x2="493.3" y2="114.0" stroke="#bbbbbb" stroke-width="1"/>
+<text x="493.3" y="102.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#727272">100</text>
+<line x1="586.7" y1="106.0" x2="586.7" y2="114.0" stroke="#bbbbbb" stroke-width="1"/>
+<text x="586.7" y="102.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#727272">1000</text>
+<line x1="680.0" y1="106.0" x2="680.0" y2="114.0" stroke="#bbbbbb" stroke-width="1"/>
+<text x="680.0" y="102.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#727272">10000</text>
+<text x="744.0" y="112.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">k_N(us)</text>
+<text x="836.0" y="112.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">k_T(us)</text>
+<text x="920.0" y="112.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">N/T</text>
+<text x="102.0" y="154.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">open</text>
+<line x1="120.0" y1="150.0" x2="680.0" y2="150.0" stroke="#dddddd" stroke-width="1"/>
+<line x1="302.3" y1="150.0" x2="229.4" y2="150.0" stroke="#999999" stroke-width="1"/>
+<circle cx="302.3" cy="150.0" r="5" fill="#111111" stroke="#111111"/>
+<circle cx="229.4" cy="150.0" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>
+<text x="744.0" y="154.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.898</text>
+<text x="836.0" y="154.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.149</text>
+<text x="920.0" y="154.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">6.0x</text>
+<text x="102.0" y="200.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">read</text>
+<line x1="120.0" y1="196.0" x2="680.0" y2="196.0" stroke="#dddddd" stroke-width="1"/>
+<line x1="296.0" y1="196.0" x2="269.8" y2="196.0" stroke="#999999" stroke-width="1"/>
+<circle cx="296.0" cy="196.0" r="5" fill="#111111" stroke="#111111"/>
+<circle cx="269.8" cy="196.0" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>
+<text x="744.0" y="200.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.769</text>
+<text x="836.0" y="200.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.403</text>
+<text x="920.0" y="200.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.9x</text>
+<text x="102.0" y="246.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">write</text>
+<line x1="120.0" y1="242.0" x2="680.0" y2="242.0" stroke="#dddddd" stroke-width="1"/>
+<line x1="295.9" y1="242.0" x2="270.4" y2="242.0" stroke="#999999" stroke-width="1"/>
+<circle cx="295.9" cy="242.0" r="5" fill="#111111" stroke="#111111"/>
+<circle cx="270.4" cy="242.0" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>
+<text x="744.0" y="246.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.766</text>
+<text x="836.0" y="246.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.409</text>
+<text x="920.0" y="246.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.9x</text>
+<text x="102.0" y="292.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">lseek</text>
+<line x1="120.0" y1="288.0" x2="680.0" y2="288.0" stroke="#dddddd" stroke-width="1"/>
+<line x1="206.7" y1="288.0" x2="120.0" y2="288.0" stroke="#999999" stroke-width="1"/>
+<circle cx="206.7" cy="288.0" r="5" fill="#111111" stroke="#111111"/>
+<circle cx="120.0" cy="288.0" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>
+<text x="744.0" y="292.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.085</text>
+<text x="836.0" y="292.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.000</text>
+<text x="920.0" y="292.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">inf</text>
+<text x="102.0" y="338.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">fstat</text>
+<line x1="120.0" y1="334.0" x2="680.0" y2="334.0" stroke="#dddddd" stroke-width="1"/>
+<line x1="264.4" y1="334.0" x2="203.5" y2="334.0" stroke="#999999" stroke-width="1"/>
+<circle cx="264.4" cy="334.0" r="5" fill="#111111" stroke="#111111"/>
+<circle cx="203.5" cy="334.0" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>
+<text x="744.0" y="338.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.353</text>
+<text x="836.0" y="338.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.078</text>
+<text x="920.0" y="338.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">4.5x</text>
+<text x="102.0" y="384.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">fsync</text>
+<line x1="120.0" y1="380.0" x2="680.0" y2="380.0" stroke="#dddddd" stroke-width="1"/>
+<line x1="667.2" y1="380.0" x2="233.6" y2="380.0" stroke="#999999" stroke-width="1"/>
+<circle cx="667.2" cy="380.0" r="5" fill="#111111" stroke="#111111"/>
+<circle cx="233.6" cy="380.0" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>
+<text x="744.0" y="384.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">7283</text>
+<text x="836.0" y="384.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.165</text>
+<text x="920.0" y="384.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">44220.4x</text>
+<text x="102.0" y="430.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">close</text>
+<line x1="120.0" y1="426.0" x2="680.0" y2="426.0" stroke="#dddddd" stroke-width="1"/>
+<line x1="279.6" y1="426.0" x2="246.3" y2="426.0" stroke="#999999" stroke-width="1"/>
+<circle cx="279.6" cy="426.0" r="5" fill="#111111" stroke="#111111"/>
+<circle cx="246.3" cy="426.0" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>
+<text x="744.0" y="430.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.513</text>
+<text x="836.0" y="430.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.226</text>
+<text x="920.0" y="430.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">2.3x</text>
+<text x="102.0" y="476.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">fdatasync</text>
+<line x1="120.0" y1="472.0" x2="680.0" y2="472.0" stroke="#dddddd" stroke-width="1"/>
+<line x1="615.8" y1="472.0" x2="230.0" y2="472.0" stroke="#999999" stroke-width="1"/>
+<circle cx="615.8" cy="472.0" r="5" fill="#111111" stroke="#111111"/>
+<circle cx="230.0" cy="472.0" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>
+<text x="744.0" y="476.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">2049</text>
+<text x="836.0" y="476.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.151</text>
+<text x="920.0" y="476.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">13598.6x</text>
+<text x="102.0" y="522.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">unlink</text>
+<line x1="120.0" y1="518.0" x2="680.0" y2="518.0" stroke="#dddddd" stroke-width="1"/>
+<line x1="373.8" y1="518.0" x2="372.5" y2="518.0" stroke="#999999" stroke-width="1"/>
+<circle cx="373.8" cy="518.0" r="5" fill="#111111" stroke="#111111"/>
+<circle cx="372.5" cy="518.0" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>
+<text x="744.0" y="522.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">5.234</text>
+<text x="836.0" y="522.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">5.072</text>
+<text x="920.0" y="522.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.0x</text>
+<circle cx="120.0" cy="570.0" r="5" fill="#111111" stroke="#111111"/>
+<text x="134.0" y="574.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">POSIX</text>
+<circle cx="206.0" cy="570.0" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>
+<text x="220.0" y="574.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">SHM</text>
+</svg>

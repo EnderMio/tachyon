@@ -171,6 +171,26 @@ worker 在压力窗口中的动作大致按以下顺序推进：
 5. 推进 active MPU finalize 或 remote closeout，使页面进入可回收状态。
 6. 如果没有安全的回收或 finalize 路径，发布 `EXPLICIT_FAIL`。
 
+这一路径体现的是分层异步释放语义。前台 gate reopen 的直接条件不是
+“远端 S3/WAN 上传已经完成”，而是全局页池重新满足 `used_pages < low`。
+worker 可以通过多种安全路径降低 `used_pages`：clean page reclaim、
+already-uploaded clean release、emergency local durable stage 后的可回收
+转换，或 remote closeout 完成后的释放。因此，proxy 或对象存储观测到的
+远端上传吞吐只描述 $\mu_{WAN}$，不必然等于前台 hard gate 的有效恢复
+速率 $\mu_{evict}$。
+
+这一点对性能解释很重要。若只用 proxy upstream throughput 计算
+`T_block = page_size * (high-low+1) / mu_wan`，得到的是“前台强同步等待
+WAN drain”的反事实上界，而不是当前 Tachyon 代码的 gate reopen 预测。
+当前实现真正需要闭环测量的是每个 pressure episode 内 worker 释放页池的
+有效速率：
+
+$$
+\mu_{evict}
+=\frac{page\_size\cdot evicted\_pages\_during\_gate\_episode}
+{gate\_episode\_duration}.
+$$
+
 当 worker 发现：
 
 $$
@@ -214,8 +234,68 @@ worker telemetry 会记录背压相关字段，供 LT2、论文补充材料或�
 - `backpressure_wait_wakeup_total`
 - `backpressure_wait_timeout_total`
 - `dispatcher_eviction_pressure_ms_max`
+- `gate_episode_count`
+- `gate_episode_duration_ns_total`
+- `gate_episode_duration_ns_max`
+- `gate_episode_duration_ns_mean`
+- `evicted_pages_during_gate_episode_total`
+- `evicted_pages_during_gate_episode_max`
+- `evicted_pages_during_gate_episode_mean`
+- `mu_evict_observed_mib_per_s`
+- `notify_open_source`
 
 这些字段描述的是页池压力控制过程，不等价于远端提交完成时间。
+
+当前 worker telemetry 已能按 pressure episode 重建 $\mu_{evict}$。核心
+字段包括：
+
+- `enter_throttled_ts_ns`
+- `notify_open_ts_ns`
+- `used_pages_enter_throttled`
+- `used_pages_notify_open`
+- `evicted_pages_during_gate_episode`
+- `notify_open_source`
+- `mu_evict_observed_mib_per_s`
+
+这些字段与 shim 侧的 `backpressure_wait_ns_total`、
+`backpressure_wait_episode_count` 共同构成微观证据链：worker 端证明页池
+以多快速度释放，shim 端证明前台实际等了多久。
+
+## 2026-04-26 F4 R_T 微观闭环证据
+
+实测 artifact:
+`tests/benchmarks/runs/rt-closure-mu-evict-20260426T204600Z-h12288-bp53`。
+该 run 使用 `pipeline_transform`，`width=16384`，`height=12288`，
+`repeat=1`。full Tachyon 组使用 256 MiB pool、4 MiB page、
+`high_pages=53`、`low_pages=44`；`shm_only` baseline 使用 1536 MiB
+pool 与 `383/383` 水位以避免 baseline 背压。总写入量为 high watermark
+的 7.245 倍，超过 3 倍池穿透门槛。
+
+核心结果：
+
+| rate label | wait episodes | $\mu_{WAN}$ MiB/s | $\mu_{evict}$ MiB/s | shim wait mean ms | 10-page gate pred ms | observed 12-page pred ms | observed residual ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `control_above_lambda` | 4 | 27.718 | 303.297 | 158.975 | 131.884 | 158.261 | 0.714 |
+| `near_threshold` | 4 | 26.991 | 380.570 | 126.756 | 105.106 | 126.127 | 0.629 |
+| `moderate` | 4 | 28.978 | 281.979 | 170.785 | 141.855 | 170.226 | 0.559 |
+| `heavy` | 3 | 28.884 | 269.205 | 178.833 | 148.586 | 178.303 | 0.530 |
+
+解释：
+
+- $\mu_{WAN}$ 约为 27 到 29 MiB/s，但 $\mu_{evict}$ 为 269 到
+  381 MiB/s。单次 gate wait 与 $\mu_{evict}$ 闭合，而不是与 WAN/proxy
+  上传速率闭合。
+- 严格水位下界为 `high-low+1=10` 页；但 worker 的实际批量释放为
+  `used_pages_enter_throttled=53` 到 `used_pages_notify_open=41`，即
+  12 页。因此 10 页公式是下界，12 页公式才是本次代码路径的观测闭环。
+- 使用
+  `page_size * evicted_pages_during_gate_episode / mu_evict_observed`
+  后，shim 侧 wait mean 与 worker 侧 gate duration 在 0.53 到
+  0.71 ms 残差内闭合。该残差可归入 shim/worker 观测点差异、
+  futex/atomic 唤醒、线程调度和计时噪声。
+- 该 run 证明的是微观 hard-gate 机制，不应用来宣称宏观 p95 性能提升。
+  例如 `heavy` 档位中 `transform_write_ops=12288` 而 wait episode 只有
+  3 次，占比约 0.024%，低于 p95 的 5% 覆盖范围。
 
 ## 当前语义总结
 

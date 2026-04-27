@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -12,6 +14,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import run_api_k_vector_microbench as kbench
+import run_api_k_distribution as kdist
 
 
 class ApiKVectorMicrobenchTest(unittest.TestCase):
@@ -56,6 +59,129 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
         self.assertAlmostEqual(result.coefficients_us["lseek"], 0.5, places=6)
         self.assertGreaterEqual(result.residual_sum_squares, 0.0)
         self.assertIn(result.solver, {"scipy.optimize.nnls", "numpy.linalg.lstsq_clipped", "coordinate_descent_nnls"})
+
+    def test_fit_line_recovers_batch_slope_and_intercept(self) -> None:
+        fit = kdist.fit_line_us_per_op(
+            [
+                {"iterations": 100, "net_us": 70.0},
+                {"iterations": 500, "net_us": 270.0},
+                {"iterations": 1000, "net_us": 520.0},
+            ]
+        )
+
+        self.assertAlmostEqual(fit.slope_us_per_op, 0.5, places=9)
+        self.assertAlmostEqual(fit.intercept_us, 20.0, places=9)
+        self.assertGreater(fit.r2, 0.999)
+
+    def test_derive_k_distribution_rows_uses_per_repeat_nnls_for_dependent_cases(self) -> None:
+        case_fits = {
+            "write": kdist.CaseFit("write", 0.40, 1.0, 0.99),
+            "close_only": kdist.CaseFit("close_only", 0.20, 1.0, 0.99),
+            "open_only": kdist.CaseFit("open_only", 0.90, 1.0, 0.98),
+            "fsync": kdist.CaseFit("fsync", 10.40, 1.0, 0.97),
+        }
+        case_counts = {
+            "write": {"write": 1},
+            "close_only": {"close": 1},
+            "open_only": {"open": 1, "close": 1},
+            "fsync": {"write": 1, "fsync": 1},
+        }
+
+        rows = kdist.derive_api_k_rows(
+            backend="native_posix",
+            repeat_id=3,
+            case_fits=case_fits,
+            case_counts=case_counts,
+            batch_sizes=[100, 500, 1000],
+            run_id="dist-r1",
+            warmup_mode="logical_4k",
+            bytes_per_op=4096,
+            alignment=4096,
+        )
+        by_api = {row["api"]: row for row in rows}
+
+        self.assertAlmostEqual(float(by_api["write"]["k_us"]), 0.40, places=9)
+        self.assertAlmostEqual(float(by_api["close"]["k_us"]), 0.20, places=9)
+        self.assertAlmostEqual(float(by_api["open"]["k_us"]), 0.70, places=9)
+        self.assertAlmostEqual(float(by_api["fsync"]["k_us"]), 10.00, places=9)
+        self.assertEqual(by_api["open"]["source_cases"], "per_repeat_nnls")
+        self.assertEqual(by_api["open"]["estimator"], "per_repeat_nnls")
+
+    def test_derive_k_distribution_rows_allows_chapter5_case_subset(self) -> None:
+        case_fits = {
+            "write": kdist.CaseFit("write", 0.40, 1.0, 0.99),
+            "read": kdist.CaseFit("read", 0.45, 1.0, 0.99),
+            "lseek": kdist.CaseFit("lseek", 0.05, 1.0, 0.99),
+            "fstat": kdist.CaseFit("fstat", 0.08, 1.0, 0.99),
+            "fsync": kdist.CaseFit("fsync", 10.40, 1.0, 0.99),
+            "fdatasync": kdist.CaseFit("fdatasync", 5.40, 1.0, 0.99),
+            "open_only": kdist.CaseFit("open_only", 0.90, 1.0, 0.99),
+            "close_only": kdist.CaseFit("close_only", 0.20, 1.0, 0.99),
+            "unlink": kdist.CaseFit("unlink", 2.00, 1.0, 0.99),
+        }
+        case_counts = {
+            "write": {"write": 1},
+            "read": {"read": 1},
+            "lseek": {"lseek": 1},
+            "fstat": {"fstat": 1},
+            "fsync": {"write": 1, "fsync": 1},
+            "fdatasync": {"write": 1, "fdatasync": 1},
+            "open_only": {"open": 1, "close": 1},
+            "close_only": {"close": 1},
+            "unlink": {"unlink": 1},
+        }
+
+        rows = kdist.derive_api_k_rows(
+            backend="native_posix",
+            repeat_id=1,
+            case_fits=case_fits,
+            case_counts=case_counts,
+            batch_sizes=[100, 500],
+            run_id="dist-r1",
+            warmup_mode="logical_4k",
+            bytes_per_op=4096,
+            alignment=4096,
+        )
+        apis = {row["api"] for row in rows}
+
+        self.assertEqual(apis, {"write", "read", "lseek", "fstat", "fsync", "fdatasync", "open", "close", "unlink"})
+
+    def test_k_distribution_default_repeats_support_stable_ecdf(self) -> None:
+        self.assertGreaterEqual(kdist.DEFAULT_REPEATS, 30)
+
+    def test_k_distribution_default_cases_are_chapter5_lightweight_dimensions(self) -> None:
+        self.assertEqual(
+            tuple(kdist.DEFAULT_CASES),
+            ("write", "read", "lseek", "fstat", "open_only", "close_only", "unlink"),
+        )
+        self.assertNotIn("fsync", kdist.DEFAULT_CASES)
+        self.assertNotIn("fdatasync", kdist.DEFAULT_CASES)
+
+    def test_k_distribution_default_max_files_covers_unlink_batches(self) -> None:
+        self.assertGreaterEqual(kdist.DEFAULT_TACHYON_MAX_FILES, 32768)
+
+    def test_backend_env_accepts_tachyon_max_files_override(self) -> None:
+        env = kbench.backend_env(
+            "shm_only",
+            "run1",
+            "unlink",
+            pathlib.Path("/repo/build"),
+            base_env={},
+            tachyon_max_files=32768,
+        )
+
+        self.assertEqual(env["TACHYON_MAX_FILES"], "32768")
+
+    def test_read_cmake_build_type_reads_cache(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            build_dir = pathlib.Path(tmp_dir) / "build"
+            build_dir.mkdir()
+            (build_dir / "CMakeCache.txt").write_text(
+                "OTHER:STRING=x\nCMAKE_BUILD_TYPE:STRING=RelWithDebInfo\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(kbench.read_cmake_build_type(build_dir), "RelWithDebInfo")
 
     def test_normalize_raw_record_preserves_alignment(self) -> None:
         row = kbench.normalize_raw_record(
@@ -126,10 +252,47 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
 
         self.assertEqual(paths.output_dir, pathlib.Path("/repo/tests/benchmarks/runs/api-k-vector-test"))
         self.assertEqual(paths.raw_samples_csv, paths.output_dir / "raw_samples.csv")
+        self.assertEqual(paths.api_latency_samples_csv, paths.output_dir / "api_latency_samples.csv")
         self.assertEqual(paths.k_vector_csv, paths.output_dir / "k_vector.csv")
         self.assertEqual(paths.fit_summary_json, paths.output_dir / "fit_summary.json")
         self.assertEqual(paths.data_root, pathlib.Path("/var/tmp/tachyon-api-k-vector/api-k-vector-test"))
         self.assertFalse(str(paths.data_root).startswith("/tmp/"))
+
+    def test_normalize_latency_sample_rows_adds_run_metadata(self) -> None:
+        rows = kbench.normalize_latency_sample_rows(
+            backend="native_posix",
+            case_name="write",
+            run_id="hot-r1",
+            warmup_mode="logical_4k",
+            raw_rows=[
+                {"api": "write", "sample_index": "1", "latency_us": "2.5"},
+                {"api": "write", "sample_index": "2", "latency_us": "3.5"},
+            ],
+        )
+
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "backend": "native_posix",
+                    "api": "write",
+                    "case": "write",
+                    "run_id": "hot-r1",
+                    "warmup_mode": "logical_4k",
+                    "sample_index": 1,
+                    "latency_us": 2.5,
+                },
+                {
+                    "backend": "native_posix",
+                    "api": "write",
+                    "case": "write",
+                    "run_id": "hot-r1",
+                    "warmup_mode": "logical_4k",
+                    "sample_index": 2,
+                    "latency_us": 3.5,
+                },
+            ],
+        )
 
     def test_build_command_keeps_shm_only_unwrapped(self) -> None:
         command = kbench.build_command(
@@ -149,6 +312,88 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
         self.assertIn("--case", command)
         self.assertIn("write", command)
         self.assertIn("/tachyon/k-vector-write.dat", command)
+
+    def test_build_command_passes_sample_output_path(self) -> None:
+        command = kbench.build_command(
+            repo_root=pathlib.Path("/repo"),
+            bench_bin=pathlib.Path("/repo/build/tests/api_k_vector_microbench"),
+            backend="native_posix",
+            case_name="write",
+            data_path=pathlib.Path("/var/tmp/k-vector-write.dat"),
+            json_out=pathlib.Path("/repo/out/write.json"),
+            iterations=8,
+            bytes_per_op=4096,
+            alignment=4096,
+            sample_out=pathlib.Path("/repo/out/write.samples.csv"),
+        )
+
+        self.assertIn("--samples-out", command)
+        self.assertEqual(command[command.index("--samples-out") + 1], "/repo/out/write.samples.csv")
+
+    def test_parse_args_disables_latency_samples_by_default(self) -> None:
+        args = kbench.parse_args([])
+
+        self.assertFalse(args.collect_latency_samples)
+
+    def test_parse_args_can_enable_latency_samples_for_auxiliary_runs(self) -> None:
+        args = kbench.parse_args(["--collect-latency-samples"])
+
+        self.assertTrue(args.collect_latency_samples)
+
+    def test_run_case_skips_latency_sample_collection_by_default(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            paths = kbench.build_run_paths(
+                repo_root=root,
+                output_root=root / "runs",
+                data_root=root / "data",
+                run_id="api-k-vector-formal",
+            )
+            artifacts = kbench.BuildArtifacts(
+                build_dir=root / "build-perf-relwithdebinfo",
+                worker_bin=root / "build-perf-relwithdebinfo" / "src" / "tachyon_worker",
+                shim_lib=root / "build-perf-relwithdebinfo" / "src" / "libtachyon_shim.so",
+            )
+
+            def fake_run(command, **_kwargs):
+                self.assertNotIn("--samples-out", command)
+                json_out = pathlib.Path(command[command.index("--json-out") + 1])
+                json_out.parent.mkdir(parents=True, exist_ok=True)
+                json_out.write_text(
+                    json.dumps(
+                        {
+                            "case": "write",
+                            "iterations": 8,
+                            "bytes_per_op": 4096,
+                            "alignment_bytes": 4096,
+                            "warmup_mode": "logical_4k",
+                            "baseline_us": 1.0,
+                            "measured_us": 9.0,
+                            "api_counts": {"write": 8},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return kbench.subprocess.CompletedProcess(command, 0, "", "")
+
+            with mock.patch.object(kbench.subprocess, "run", side_effect=fake_run):
+                row = kbench.run_case(
+                    repo_root=root,
+                    bench_bin=root / "build-perf-relwithdebinfo" / "tests" / "api_k_vector_microbench",
+                    artifacts=artifacts,
+                    paths=paths,
+                    run_id="api-k-vector-formal",
+                    backend="native_posix",
+                    case_name="write",
+                    iterations=8,
+                    bytes_per_op=4096,
+                    alignment=4096,
+                    warmup_mode="logical_4k",
+                    collect_latency_samples=False,
+                )
+
+        self.assertNotIn("_api_latency_samples", row)
+        self.assertAlmostEqual(row["unit_us"], 1.0)
 
     def test_build_command_passes_warmup_mode(self) -> None:
         command = kbench.build_command(
