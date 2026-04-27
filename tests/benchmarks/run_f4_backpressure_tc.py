@@ -59,6 +59,9 @@ class RunPaths:
     results_csv: pathlib.Path
     aggregate_summary_json: pathlib.Path
     prediction_vs_observation_json: pathlib.Path
+    rt_closure_episode_residuals_csv: pathlib.Path
+    rt_closure_statistics_json: pathlib.Path
+    rt_closure_statistics_md: pathlib.Path
     rate_plan_json: pathlib.Path
     tc_state_before_txt: pathlib.Path
     tc_state_after_txt: pathlib.Path
@@ -116,6 +119,9 @@ def build_run_paths(repo_root: pathlib.Path, output_root: pathlib.Path, run_id: 
         results_csv=output_dir / "results.csv",
         aggregate_summary_json=output_dir / "aggregate_summary.json",
         prediction_vs_observation_json=output_dir / "prediction_vs_observation.json",
+        rt_closure_episode_residuals_csv=output_dir / "rt_closure_episode_residuals.csv",
+        rt_closure_statistics_json=output_dir / "rt_closure_statistics.json",
+        rt_closure_statistics_md=output_dir / "rt_closure_statistics.md",
         rate_plan_json=output_dir / "rate_plan.json",
         tc_state_before_txt=output_dir / "tc_state_before.txt",
         tc_state_after_txt=output_dir / "tc_state_after.txt",
@@ -364,6 +370,15 @@ def parse_backpressure_wait_metrics(stderr_text: str) -> Dict[str, float]:
     }
 
 
+def parse_wait_complete_durations(stderr_text: str) -> List[int]:
+    durations: List[int] = []
+    for line in stderr_text.splitlines():
+        match = WAIT_COMPLETE_RE.search(line)
+        if match:
+            durations.append(int(match.group("duration_ns")))
+    return durations
+
+
 def parse_log_key_values(line: str) -> Dict[str, str]:
     parsed: Dict[str, str] = {}
     for token in line.split():
@@ -417,6 +432,35 @@ def parse_evict_metrics(worker_text: str) -> Dict[str, Any]:
         "mu_evict_observed_mib_per_s": mu_evict_observed_mib_per_s,
         "notify_open_source": ",".join(sources),
     }
+
+
+def parse_worker_notify_open_events(worker_text: str) -> List[Dict[str, Any]]:
+    events: List[Dict[str, Any]] = []
+    for line in worker_text.splitlines():
+        if not WORKER_NOTIFY_OPEN_RE.search(line):
+            continue
+        parsed = parse_log_key_values(line)
+        duration_ns = optional_int(parsed.get("gate_episode_duration_ns"))
+        evicted = optional_int(parsed.get("evicted_pages_during_gate_episode"))
+        if duration_ns is None or evicted is None:
+            continue
+        page_size = optional_int(parsed.get("page_size_bytes")) or DEFAULT_PAGE_SIZE_BYTES
+        mu_evict = optional_float(parsed.get("mu_evict_observed_mib_per_s"))
+        predicted_ns = duration_ns
+        events.append(
+            {
+                "episode_id": optional_int(parsed.get("episode_id")),
+                "source": parsed.get("source") or parsed.get("notify_open_source") or "",
+                "used_pages_enter_throttled": optional_int(parsed.get("used_pages_enter_throttled")),
+                "used_pages_notify_open": optional_int(parsed.get("used_pages_notify_open")),
+                "evicted_pages_during_gate_episode": evicted,
+                "page_size_bytes": page_size,
+                "gate_episode_duration_ns": duration_ns,
+                "mu_evict_observed_mib_per_s": mu_evict,
+                "predicted_gate_duration_ns": predicted_ns,
+            }
+        )
+    return events
 
 
 def summarize_numeric(values: Sequence[float]) -> Optional[Dict[str, float]]:
@@ -577,11 +621,88 @@ def find_stderr_log(subrun_dir: pathlib.Path, *, backend: str = DEFAULT_BACKEND)
     return matches[0]
 
 
+def _sample_id_from_log_path(path: pathlib.Path, suffix: str) -> str:
+    prefix = f"{DEFAULT_WORKLOAD}__"
+    stem = path.name
+    if stem.endswith(suffix):
+        stem = stem[: -len(suffix)]
+    marker = "__"
+    if marker in stem:
+        return stem.split(marker, 1)[1]
+    if stem.startswith(prefix):
+        return stem[len(prefix):]
+    return stem
+
+
+def read_stderr_log_text(subrun_dir: pathlib.Path, *, backend: str = DEFAULT_BACKEND) -> str:
+    matches = sorted((subrun_dir / "logs").glob(f"{backend}_{DEFAULT_WORKLOAD}__*.stderr.log"))
+    if not matches:
+        raise FileNotFoundError(f"no stderr log found under {subrun_dir / 'logs'}")
+    return "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in matches)
+
+
 def read_worker_evict_log_text(subrun_dir: pathlib.Path, *, backend: str = DEFAULT_BACKEND) -> str:
     matches = sorted((subrun_dir / "logs").glob(f"{backend}_{DEFAULT_WORKLOAD}__*.worker.log"))
     if not matches:
         return ""
     return "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in matches)
+
+
+def build_rt_closure_episode_rows(
+    *,
+    subrun_dir: pathlib.Path,
+    rate_label: str,
+    rate_limit_mib_per_s: Optional[float],
+    lambda_in_mib_per_s: float,
+    high_pages: int,
+    low_pages: int,
+    page_size_bytes: int,
+    backend: str = DEFAULT_BACKEND,
+) -> List[Dict[str, Any]]:
+    stderr_logs = sorted((subrun_dir / "logs").glob(f"{backend}_{DEFAULT_WORKLOAD}__*.stderr.log"))
+    rows: List[Dict[str, Any]] = []
+    for stderr_log in stderr_logs:
+        sample_id = _sample_id_from_log_path(stderr_log, ".stderr.log")
+        worker_log = stderr_log.with_name(stderr_log.name.replace(".stderr.log", ".worker.log"))
+        if not worker_log.is_file():
+            continue
+        wait_durations = parse_wait_complete_durations(
+            stderr_log.read_text(encoding="utf-8", errors="replace")
+        )
+        worker_events = parse_worker_notify_open_events(
+            worker_log.read_text(encoding="utf-8", errors="replace")
+        )
+        for index, (wait_duration_ns, worker_event) in enumerate(zip(wait_durations, worker_events), start=1):
+            predicted_ns = int(worker_event["predicted_gate_duration_ns"])
+            residual_ns = int(wait_duration_ns) - predicted_ns
+            rows.append(
+                {
+                    "rate_label": rate_label,
+                    "rate_limit_mib_per_s": rate_limit_mib_per_s,
+                    "sample_id": sample_id,
+                    "episode_index": index,
+                    "episode_id": worker_event.get("episode_id"),
+                    "source": worker_event.get("source", ""),
+                    "wait_duration_ns": int(wait_duration_ns),
+                    "gate_episode_duration_ns": int(worker_event["gate_episode_duration_ns"]),
+                    "predicted_gate_duration_ns": predicted_ns,
+                    "residual_ns": residual_ns,
+                    "residual_ms": float(residual_ns) / 1_000_000.0,
+                    "wait_duration_ms": float(wait_duration_ns) / 1_000_000.0,
+                    "predicted_gate_duration_ms": float(predicted_ns) / 1_000_000.0,
+                    "evicted_pages_during_gate_episode": int(
+                        worker_event["evicted_pages_during_gate_episode"]
+                    ),
+                    "used_pages_enter_throttled": worker_event.get("used_pages_enter_throttled"),
+                    "used_pages_notify_open": worker_event.get("used_pages_notify_open"),
+                    "page_size_bytes": int(worker_event.get("page_size_bytes") or page_size_bytes),
+                    "mu_evict_observed_mib_per_s": worker_event.get("mu_evict_observed_mib_per_s"),
+                    "lambda_in_mib_per_s": lambda_in_mib_per_s,
+                    "high_pages": int(high_pages),
+                    "low_pages": int(low_pages),
+                }
+            )
+    return rows
 
 
 def build_f4_suite_command(
@@ -1116,6 +1237,139 @@ def write_results_csv(path: pathlib.Path, rows: Sequence[Mapping[str, Any]]) -> 
             writer.writerow({field: row.get(field, "") for field in fields})
 
 
+def write_rt_closure_episode_residuals_csv(path: pathlib.Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    fields = [
+        "rate_label",
+        "rate_limit_mib_per_s",
+        "sample_id",
+        "episode_index",
+        "episode_id",
+        "source",
+        "wait_duration_ns",
+        "gate_episode_duration_ns",
+        "predicted_gate_duration_ns",
+        "residual_ns",
+        "residual_ms",
+        "wait_duration_ms",
+        "predicted_gate_duration_ms",
+        "evicted_pages_during_gate_episode",
+        "used_pages_enter_throttled",
+        "used_pages_notify_open",
+        "page_size_bytes",
+        "mu_evict_observed_mib_per_s",
+        "lambda_in_mib_per_s",
+        "high_pages",
+        "low_pages",
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as fp:
+        writer = csv.DictWriter(fp, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({field: row.get(field, "") for field in fields})
+
+
+def build_rt_closure_statistics(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    def summarize_rows(selected: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        residual_ms = [float(row["residual_ms"]) for row in selected if row.get("residual_ms") not in (None, "")]
+        wait_ms = [
+            float(row["wait_duration_ms"])
+            for row in selected
+            if row.get("wait_duration_ms") not in (None, "")
+        ]
+        predicted_ms = [
+            float(row["predicted_gate_duration_ms"])
+            for row in selected
+            if row.get("predicted_gate_duration_ms") not in (None, "")
+        ]
+        evicted_pages = [
+            float(row["evicted_pages_during_gate_episode"])
+            for row in selected
+            if row.get("evicted_pages_during_gate_episode") not in (None, "")
+        ]
+        mu_evict = [
+            float(row["mu_evict_observed_mib_per_s"])
+            for row in selected
+            if row.get("mu_evict_observed_mib_per_s") not in (None, "")
+        ]
+        return {
+            "episode_count": len(selected),
+            "residual_ms": summarize_numeric(residual_ms),
+            "wait_duration_ms": summarize_numeric(wait_ms),
+            "predicted_gate_duration_ms": summarize_numeric(predicted_ms),
+            "evicted_pages_during_gate_episode": summarize_numeric(evicted_pages),
+            "mu_evict_observed_mib_per_s": summarize_numeric(mu_evict),
+        }
+
+    by_rate_label: Dict[str, Any] = {}
+    for rate_label in sorted({str(row.get("rate_label")) for row in rows}):
+        by_rate_label[rate_label] = summarize_rows(
+            [row for row in rows if str(row.get("rate_label")) == rate_label]
+        )
+    return {
+        "schema_version": 1,
+        "suite": "f4_backpressure_tc",
+        "metric": "rt_closure_episode_residual",
+        "overall": summarize_rows(rows),
+        "by_rate_label": by_rate_label,
+    }
+
+
+def format_optional_ms(summary: Optional[Mapping[str, float]]) -> str:
+    if not summary:
+        return "N/A"
+    return f"{float(summary['mean']):.3f} +/- {float(summary['stddev']):.3f}"
+
+
+def build_rt_closure_statistics_markdown(
+    *,
+    run_id: str,
+    rows: Sequence[Mapping[str, Any]],
+    statistics_payload: Mapping[str, Any],
+) -> str:
+    lines = [
+        "# R_T Closure Episode Statistics",
+        "",
+        f"- run_id: `{run_id}`",
+        f"- episode_rows: {len(rows)}",
+        "- residual definition: `shim wait duration - worker predicted gate duration`",
+        "",
+        "| rate_label | episodes | residual mean +/- stddev ms | wait mean ms | predicted mean ms | evicted pages mean | mu_evict mean MiB/s |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    by_rate = statistics_payload.get("by_rate_label") or {}
+    for rate_label in sorted(by_rate):
+        item = by_rate[rate_label]
+        residual = item.get("residual_ms")
+        wait_summary = item.get("wait_duration_ms") or {}
+        predicted_summary = item.get("predicted_gate_duration_ms") or {}
+        evicted_summary = item.get("evicted_pages_during_gate_episode") or {}
+        mu_summary = item.get("mu_evict_observed_mib_per_s") or {}
+        lines.append(
+            "| `{}` | {} | {} | {} | {} | {} | {} |".format(
+                rate_label,
+                int(item.get("episode_count") or 0),
+                format_optional_ms(residual),
+                "N/A" if not wait_summary else f"{float(wait_summary['mean']):.3f}",
+                "N/A" if not predicted_summary else f"{float(predicted_summary['mean']):.3f}",
+                "N/A" if not evicted_summary else f"{float(evicted_summary['mean']):.3f}",
+                "N/A" if not mu_summary else f"{float(mu_summary['mean']):.3f}",
+            )
+        )
+    overall = statistics_payload.get("overall") or {}
+    lines.extend(
+        [
+            "",
+            "## Overall",
+            "",
+            f"- episodes: {int(overall.get('episode_count') or 0)}",
+            f"- residual_ms: {format_optional_ms(overall.get('residual_ms'))}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def build_aggregate_summary(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     metric_names = (
         "write_p95_us",
@@ -1231,6 +1485,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             results_csv=output_dir / "results.csv",
             aggregate_summary_json=output_dir / "aggregate_summary.json",
             prediction_vs_observation_json=output_dir / "prediction_vs_observation.json",
+            rt_closure_episode_residuals_csv=output_dir / "rt_closure_episode_residuals.csv",
+            rt_closure_statistics_json=output_dir / "rt_closure_statistics.json",
+            rt_closure_statistics_md=output_dir / "rt_closure_statistics.md",
             rate_plan_json=output_dir / "rate_plan.json",
             tc_state_before_txt=output_dir / "tc_state_before.txt",
             tc_state_after_txt=output_dir / "tc_state_after.txt",
@@ -1250,6 +1507,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     baseline_row: Optional[Dict[str, str]] = None
     baseline_result_row: Optional[Dict[str, Any]] = None
     results: List[Dict[str, Any]] = []
+    rt_episode_rows: List[Dict[str, Any]] = []
     rate_plan: List[Dict[str, Any]]
     resolved_lambda_in_mib_per_s = float(args.lambda_in_mib_per_s)
     resolved_high_pages = int(args.high_pages)
@@ -1301,10 +1559,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"shm_only baseline failed rc={baseline_proc.returncode}: {baseline_proc.stderr.strip()}"
                 )
             baseline_row = load_suite_summary_row(baseline_dir, backend="shm_only")
-            baseline_stderr = find_stderr_log(baseline_dir, backend="shm_only").read_text(
-                encoding="utf-8",
-                errors="replace",
-            )
+            baseline_stderr = read_stderr_log_text(baseline_dir, backend="shm_only")
             baseline_worker_text = read_worker_evict_log_text(baseline_dir, backend="shm_only")
             baseline_lambda_in_mib_per_s = derive_lambda_in_mib_per_s(baseline_row)
             if baseline_lambda_in_mib_per_s is not None and baseline_lambda_in_mib_per_s > 0.0:
@@ -1341,7 +1596,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"calibration run failed rc={calibration_proc.returncode}: {calibration_proc.stderr.strip()}"
                 )
             suite_row = load_suite_summary_row(calibration_dir, backend=DEFAULT_BACKEND)
-            calibration_stderr = find_stderr_log(calibration_dir).read_text(encoding="utf-8", errors="replace")
+            calibration_stderr = read_stderr_log_text(calibration_dir)
             calibration_worker_text = read_worker_evict_log_text(calibration_dir)
             calibration_lambda_in_mib_per_s = derive_lambda_in_mib_per_s(suite_row)
             lambda_in_mib_per_s = baseline_lambda_in_mib_per_s or calibration_lambda_in_mib_per_s
@@ -1396,7 +1651,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 (paths.logs_dir / f"{rate['rate_label']}.stderr.log").write_text(suite_proc.stderr, encoding="utf-8")
                 stop_proxy(proxy)
                 suite_row = load_suite_summary_row(subrun_dir, backend=DEFAULT_BACKEND)
-                stderr_text = find_stderr_log(subrun_dir).read_text(encoding="utf-8", errors="replace")
+                stderr_text = read_stderr_log_text(subrun_dir)
                 worker_text = read_worker_evict_log_text(subrun_dir)
                 results.append(
                     build_result_row(
@@ -1410,6 +1665,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         low_pages=low_pages,
                         lambda_in_mib_per_s=lambda_in_mib_per_s,
                         proxy_metrics_path=proxy.metrics_json,
+                    )
+                )
+                rt_episode_rows.extend(
+                    build_rt_closure_episode_rows(
+                        subrun_dir=subrun_dir,
+                        rate_label=str(rate["rate_label"]),
+                        rate_limit_mib_per_s=float(rate["rate_limit_mib_per_s"]),
+                        lambda_in_mib_per_s=lambda_in_mib_per_s,
+                        high_pages=high_pages,
+                        low_pages=low_pages,
+                        page_size_bytes=page_size_bytes,
                     )
                 )
 
@@ -1434,12 +1700,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         write_results_csv(paths.results_csv, results)
         write_json(paths.aggregate_summary_json, build_aggregate_summary(results))
+        rt_statistics = build_rt_closure_statistics(rt_episode_rows)
+        write_rt_closure_episode_residuals_csv(paths.rt_closure_episode_residuals_csv, rt_episode_rows)
+        write_json(paths.rt_closure_statistics_json, rt_statistics)
+        paths.rt_closure_statistics_md.write_text(
+            build_rt_closure_statistics_markdown(
+                run_id=run_id,
+                rows=rt_episode_rows,
+                statistics_payload=rt_statistics,
+            ),
+            encoding="utf-8",
+        )
         write_json(
             paths.prediction_vs_observation_json,
             {
                 "schema_version": 1,
                 "run_id": run_id,
                 "rows": results,
+                "rt_closure_statistics_json": str(paths.rt_closure_statistics_json),
+                "rt_closure_episode_residuals_csv": str(paths.rt_closure_episode_residuals_csv),
             },
         )
         write_json(
@@ -1455,6 +1734,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "results_csv": str(paths.results_csv),
                 "aggregate_summary_json": str(paths.aggregate_summary_json),
                 "prediction_vs_observation_json": str(paths.prediction_vs_observation_json),
+                "rt_closure_episode_residuals_csv": str(paths.rt_closure_episode_residuals_csv),
+                "rt_closure_statistics_json": str(paths.rt_closure_statistics_json),
+                "rt_closure_statistics_md": str(paths.rt_closure_statistics_md),
                 "rate_plan_json": str(paths.rate_plan_json),
                 "tc_state_before_txt": str(paths.tc_state_before_txt),
                 "tc_state_after_txt": str(paths.tc_state_after_txt),

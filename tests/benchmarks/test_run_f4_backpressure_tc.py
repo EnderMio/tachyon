@@ -99,6 +99,9 @@ class F4BackpressureTcRunnerTest(unittest.TestCase):
         self.assertEqual(paths.tc_state_before_txt, paths.output_dir / "tc_state_before.txt")
         self.assertEqual(paths.tc_state_after_txt, paths.output_dir / "tc_state_after.txt")
         self.assertEqual(paths.manifest_json, paths.output_dir / "manifest.json")
+        self.assertEqual(paths.rt_closure_episode_residuals_csv, paths.output_dir / "rt_closure_episode_residuals.csv")
+        self.assertEqual(paths.rt_closure_statistics_json, paths.output_dir / "rt_closure_statistics.json")
+        self.assertEqual(paths.rt_closure_statistics_md, paths.output_dir / "rt_closure_statistics.md")
 
     def test_parse_backpressure_wait_metrics_summarizes_shim_wait_logs(self) -> None:
         stderr_text = "\n".join(
@@ -138,6 +141,76 @@ class F4BackpressureTcRunnerTest(unittest.TestCase):
         self.assertEqual(metrics["evicted_pages_during_gate_episode_mean"], 21.0)
         self.assertEqual(metrics["notify_open_source"], "adaptive_uploaded_clean,adaptive_clean")
         self.assertAlmostEqual(metrics["mu_evict_observed_mib_per_s"], 666.6666666666666)
+
+    def test_read_stderr_log_text_concatenates_repeat_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            (logs_dir / "tachyon_pipeline_transform__measured01_cold.stderr.log").write_text(
+                "[Shim][Backpressure] event=wait_complete outcome=open duration_ns=1000 wakeups=1 timeouts=0\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "tachyon_pipeline_transform__measured02_cold.stderr.log").write_text(
+                "[Shim][Backpressure] event=wait_complete outcome=open duration_ns=2500 wakeups=1 timeouts=0\n",
+                encoding="utf-8",
+            )
+
+            text = f4tc.read_stderr_log_text(root)
+            metrics = f4tc.parse_backpressure_wait_metrics(text)
+
+        self.assertIn("duration_ns=1000", text)
+        self.assertIn("duration_ns=2500", text)
+        self.assertEqual(metrics["backpressure_wait_episode_count"], 2)
+        self.assertEqual(metrics["backpressure_wait_ns_total"], 3500)
+
+    def test_build_rt_closure_episode_rows_pairs_repeats_by_sample_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            (logs_dir / "tachyon_pipeline_transform__measured01_cold.stderr.log").write_text(
+                "[Shim][Backpressure] event=wait_complete outcome=open duration_ns=105000000 wakeups=1 timeouts=0\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "tachyon_pipeline_transform__measured01_cold.worker.log").write_text(
+                "[Worker][Backpressure] event=notify_open source=adaptive_uploaded_clean "
+                "episode_id=7 used_pages_enter_throttled=53 used_pages_notify_open=41 "
+                "evicted_pages_during_gate_episode=12 gate_episode_duration_ns=104400000 "
+                "mu_evict_observed_mib_per_s=459.77\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "tachyon_pipeline_transform__measured02_cold.stderr.log").write_text(
+                "[Shim][Backpressure] event=wait_complete outcome=open duration_ns=99500000 wakeups=1 timeouts=0\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "tachyon_pipeline_transform__measured02_cold.worker.log").write_text(
+                "[Worker][Backpressure] event=notify_open source=adaptive_uploaded_clean "
+                "episode_id=8 used_pages_enter_throttled=53 used_pages_notify_open=41 "
+                "evicted_pages_during_gate_episode=12 gate_episode_duration_ns=98800000 "
+                "mu_evict_observed_mib_per_s=485.83\n",
+                encoding="utf-8",
+            )
+
+            rows = f4tc.build_rt_closure_episode_rows(
+                subrun_dir=root,
+                rate_label="heavy",
+                rate_limit_mib_per_s=50.0,
+                lambda_in_mib_per_s=100.0,
+                high_pages=53,
+                low_pages=44,
+                page_size_bytes=4 * 1024 * 1024,
+            )
+            summary = f4tc.build_rt_closure_statistics(rows)
+
+        self.assertEqual([row["sample_id"] for row in rows], ["measured01_cold", "measured02_cold"])
+        self.assertEqual([row["episode_index"] for row in rows], [1, 1])
+        self.assertEqual([row["wait_duration_ns"] for row in rows], [105000000, 99500000])
+        self.assertEqual([row["predicted_gate_duration_ns"] for row in rows], [104400000, 98800000])
+        self.assertEqual([row["residual_ns"] for row in rows], [600000, 700000])
+        self.assertAlmostEqual(summary["overall"]["residual_ms"]["mean"], 0.65)
+        self.assertAlmostEqual(summary["overall"]["residual_ms"]["stddev"], 0.07071067811865475)
+        self.assertAlmostEqual(summary["by_rate_label"]["heavy"]["residual_ms"]["mean"], 0.65)
 
     def test_build_proxy_env_redirects_s3_endpoint_to_local_proxy(self) -> None:
         env = f4tc.build_proxy_env(
