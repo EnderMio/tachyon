@@ -297,6 +297,33 @@ pool 与 `383/383` 水位以避免 baseline 背压。总写入量为 high waterm
   例如 `heavy` 档位中 `transform_write_ops=12288` 而 wait episode 只有
   3 次，占比约 0.024%，低于 p95 的 5% 覆盖范围。
 
+## 2026-04-27 F4 R_T 10 次重复统计
+
+实测 artifact:
+`tests/benchmarks/runs/rt-closure-mu-evict-clean-var-10x-20260427`。
+该聚合复用上节的水位、pool 与 `pipeline_transform` 参数，包含 `s01`
+到 `s10` 共 10 个成功样本。一次 `s08-failed-close110` 校准失败目录作为
+审计证据保留，但不进入正式统计。
+
+样本级 residual 口径是：每个 repeat 内先对 episode residual 求均值，再
+统计 10 个 repeat。它用于判断机制闭环是否具有 repeat 间稳定性：
+
+| rate label | samples | episode rows | residual mean across samples ms | stddev ms | shim wait mean ms | predicted mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `control_above_lambda` | 10 | 47 | 0.630 | 0.228 | 137.195 | 136.565 |
+| `near_threshold` | 10 | 71 | 0.714 | 0.119 | 116.703 | 115.990 |
+| `moderate` | 10 | 51 | 0.589 | 0.069 | 125.566 | 124.977 |
+| `heavy` | 10 | 67 | 0.659 | 0.190 | 115.777 | 115.118 |
+
+Overall 样本级 residual 为 `0.651 +/- 0.088 ms`。若把所有 236 条
+episode row 直接合并，原始 episode 级 residual 分布为
+`0.645 +/- 0.332 ms`。前者说明 10 次重复的平均预测偏差稳定，后者保留
+单个 gate episode 内 futex/atomic 唤醒、线程调度和计时边界差异。
+
+这个 10 次重复实验加强了上节结论：当前背压 gate 的 reopening 由 worker
+实际释放页数和 $\mu_{evict}$ 解释，而不是由 proxy/S3 侧的
+$\mu_{WAN}$ 直接解释。
+
 ## 当前语义总结
 
 当前背压机制可以压缩为：

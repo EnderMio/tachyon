@@ -27,7 +27,9 @@
 - `docs/review/BACKPRESSURE_MECHANISM_CURRENT.md`: 当前背压实现与
   worker telemetry 口径。
 - `tests/benchmarks/runs/rt-closure-mu-evict-20260426T204600Z-h12288-bp53`:
-  当前 $R_T$ hard-gate 微观闭环 run。
+  当前 $R_T$ hard-gate 微观闭环机制 run。
+- `tests/benchmarks/runs/rt-closure-mu-evict-clean-var-10x-20260427`:
+  当前 $R_T$ hard-gate 微观闭环 10 次重复统计 run。
 
 ## 3. 总体模型
 
@@ -117,6 +119,16 @@ $$
 tests/benchmarks/runs/rt-closure-mu-evict-20260426T204600Z-h12288-bp53
 ```
 
+该 run 是机制发现与表格解释的单次证据。统计置信度使用后续 10 次独立
+重复聚合：
+
+```text
+tests/benchmarks/runs/rt-closure-mu-evict-clean-var-10x-20260427
+```
+
+该聚合只包含 `s01` 到 `s10` 的成功样本；一次 `s08-failed-close110`
+校准失败被保留为审计证据，但不进入统计。
+
 实验配置：
 
 - workload: `pipeline_transform`
@@ -156,6 +168,27 @@ tests/benchmarks/runs/rt-closure-mu-evict-20260426T204600Z-h12288-bp53
 
 > 当模型使用 Worker 实际观测到的批量释放页数后，$R_T$ 单次门控等待
 > 预测与 Shim 实测等待在亚毫秒量级闭合。
+
+10 次重复实验给出统计置信度：
+
+| rate label | samples | episode rows | residual mean across samples ms | stddev ms | wait mean across samples ms | predicted mean across samples ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `control_above_lambda` | 10 | 47 | 0.630 | 0.228 | 137.195 | 136.565 |
+| `near_threshold` | 10 | 71 | 0.714 | 0.119 | 116.703 | 115.990 |
+| `moderate` | 10 | 51 | 0.589 | 0.069 | 125.566 | 124.977 |
+| `heavy` | 10 | 67 | 0.659 | 0.190 | 115.777 | 115.118 |
+
+Overall: 10 个样本、236 个 episode rows，按“每个样本先求 residual mean，
+再统计 10 个样本”的口径，残差为 `0.651 +/- 0.088 ms`。按 episode row
+逐行统计的原始分布为 `0.645 +/- 0.332 ms`。论文主句使用前者表达 repeat
+间稳定性，后者作为原始 episode 级分布。
+
+推荐论文表述：
+
+> Across ten independent repeats, the gate-level prediction error remains
+> stable at 0.651 +/- 0.088 ms when each repeat is summarized by its mean
+> residual. The raw 236-episode distribution is 0.645 +/- 0.332 ms, which
+> captures intra-run scheduling and wakeup jitter.
 
 ## 6. WAN-Foreground Decoupling
 
@@ -216,8 +249,9 @@ episode 过于稀疏。
 
 1. Tachyon 的前台 API 路径收益应由 $k_N^TM_N-k_T^TM_T$ 解释。
 2. full Tachyon 的可靠性残余成本 $R_T$ 应从前台 $k$ 向量中剥离。
-3. 本次 F4 $R_T$ run 证明 microphysical hard-gate 模型能用
-   $\mu_{evict}$ 和实际释放页数闭合。
+3. F4 $R_T$ 机制 run 证明 microphysical hard-gate 模型能用
+   $\mu_{evict}$ 和实际释放页数闭合；10 次重复 run 进一步给出
+   `0.651 +/- 0.088 ms` 的样本级残差稳定性。
 4. $\mu_{WAN}$ 与 $\mu_{evict}$ 不可混用；前者解释远端 drain，后者解释
    前台 gate reopen。
 5. p95 可能错过稀疏 gate episode，需要内部 telemetry 补充。
@@ -232,8 +266,8 @@ episode 过于稀疏。
 
 ## 9. 后续实验整理优先级
 
-1. 将 `rt-closure-mu-evict-20260426T204600Z-h12288-bp53` 的 CSV/JSON 摘要
-   纳入 paper supplement 的 data index。
+1. 将 `rt-closure-mu-evict-clean-var-10x-20260427` 的 CSV/JSON 摘要纳入
+   paper supplement 的 data index。
 2. 为 $R_T$ 闭环生成一张机制表或小图：横轴 rate label，纵轴 wait mean
    与 12-page prediction。
 3. 对主性能图继续使用多 repeat macro suite，不混入本次单 repeat

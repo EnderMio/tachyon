@@ -892,6 +892,43 @@ $$
 在 0.53 到 0.71 ms 残差内闭合。该残差量级主要包含 shim/worker 观测点
 差异、futex/atomic 唤醒、线程调度和计时噪声。
 
+### 17.1.1 重复实验统计置信度
+
+2026-04-27 的
+`tests/benchmarks/runs/rt-closure-mu-evict-clean-var-10x-20260427`
+在同一 `width=16384`、`height=12288`、256 MiB pool、
+`high_pages=53`、`low_pages=44` 口径下执行 10 次独立重复。正式聚合
+只包含 `s01` 到 `s10` 的成功样本；一次 `s08-failed-close110` 校准失败
+保留为审计证据，不进入统计。
+
+统计有两种互补口径：
+
+1. 样本级口径：先对每个 repeat 内的 episode residual 求均值，再统计
+   10 个 repeat。这是论文中表达 repeat 间稳定性的主口径。
+2. episode 级口径：把所有 episode row 直接合并后统计。这展示原始
+   wakeup、调度和计时抖动分布。
+
+样本级结果如下：
+
+| rate label | samples | episode rows | residual mean across samples ms | stddev ms | wait mean across samples ms | predicted mean across samples ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `control_above_lambda` | 10 | 47 | 0.630 | 0.228 | 137.195 | 136.565 |
+| `near_threshold` | 10 | 71 | 0.714 | 0.119 | 116.703 | 115.990 |
+| `moderate` | 10 | 51 | 0.589 | 0.069 | 125.566 | 124.977 |
+| `heavy` | 10 | 67 | 0.659 | 0.190 | 115.777 | 115.118 |
+
+Overall 样本级残差为 `0.651 +/- 0.088 ms`。对应的 236 条 episode
+row 原始分布为 `0.645 +/- 0.332 ms`。两者共同说明：repeat 间的平均
+预测偏差稳定在约 0.65 ms，而单个 episode 内仍保留操作系统唤醒、
+调度和计时边界带来的亚毫秒级抖动。
+
+论文中可写：
+
+> Across ten independent repeats, the gate-level prediction error remains
+> stable at 0.651 +/- 0.088 ms when each repeat is summarized by its mean
+> residual. The raw 236-episode distribution is 0.645 +/- 0.332 ms, reflecting
+> intra-run wakeup and scheduling jitter.
+
 ### 17.2 F4 p95 blindspot
 
 同一 `rt-closure-mu-evict-20260426T204600Z-h12288-bp53` run 不应用来宣称
