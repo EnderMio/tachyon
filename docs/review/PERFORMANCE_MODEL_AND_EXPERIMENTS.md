@@ -266,12 +266,12 @@ episode 过于稀疏。
 
 ## 9. 后续实验整理优先级
 
-1. 将 `rt-closure-mu-evict-clean-var-10x-20260427` 的 CSV/JSON 摘要纳入
-   paper supplement 的 data index。
-2. 为 $R_T$ 闭环生成一张机制表或小图：横轴 rate label，纵轴 wait mean
-   与 12-page prediction。
-3. 对主性能图继续使用多 repeat macro suite，不混入本次单 repeat
+1. `rt-closure-mu-evict-clean-var-10x-20260427` 已纳入 paper supplement：
+   `data/F4_rt_gate_closure.csv`、`figures/f4_rt_gate_closure.svg`、
+   `data/F4_rt_wan_evict_decoupling.csv` 与
+   `figures/f4_rt_wan_evict_decoupling.svg`。
+2. 对主性能图继续使用多 repeat macro suite，不混入本次单 repeat
    mechanism run。
-4. 若需要在主文中报告宏观 ReliabilityTax，使用 full Tachyon 与
+3. 若需要在主文中报告宏观 ReliabilityTax，使用 full Tachyon 与
    `shm_only` 的同口径多 repeat 分位数差；若需要解释微观 gate wait，
    使用本次 $R_T$ telemetry run。

@@ -16,14 +16,10 @@
 - T4 现在除产品相关故障矩阵外，额外给出跨多轮 KE6 run 的 scenario 级可靠性摘要；如果本机缺少 KE6 本地证据，则该部分会自然缺席。
 - CFITSIO 参数矩阵现在拆成 Tachyon 主图和 backend 对照图；RAMFS 的 1GiB 越界点用“-”标示，不再误标成 Tachyon 失败。
 - 运行过程图已接入结构化 runtime telemetry 子流水线；本次额外生成 13 张 runtime figure。
+- F4 `$R_T$` 微观闭环已接入 10 次重复统计图：`f4_rt_gate_closure.svg` 展示 Shim wait 与 gate prediction 贴合，`f4_rt_wan_evict_decoupling.svg` 展示 WAN/proxy upload 与本地 `mu_evict` 解耦。
 - F5 当前覆盖 working-set 规模、sync-frequency、backend fluctuation、LT2 阶段长度 4 条真实轴。
 - 收益边界相关主张已有四条单轴趋势和 X8 联合 sweep 共同支撑。
 - 当前已经覆盖补图清单中的全部图项。
-- 性能模型和实验口径的统一入口见 `docs/review/PERFORMANCE_MODEL_AND_EXPERIMENTS.md`。
-- F4 `$R_T$` 微观背压闭环的当前有效产物为
-  `tests/benchmarks/runs/rt-closure-mu-evict-20260426T204600Z-h12288-bp53`；
-  该 run 用于解释 hard-gate 机制和 WAN/foreground decoupling，不作为
-  宏观 p95 性能提升主结果。
 
 已生成图：
 - `figures/f10_state_transition.svg`
@@ -54,6 +50,8 @@
 - `figures/f4_realworld_throughput.svg`
 - `figures/f4_realworld_write_p95.svg`
 - `figures/f4_residual_breakdown.svg`
+- `figures/f4_rt_gate_closure.svg`
+- `figures/f4_rt_wan_evict_decoupling.svg`
 - `figures/f4_thesis_elapsed.svg`
 - `figures/f5_backend_fluctuation_sync_wait.svg`
 - `figures/f5_backend_fluctuation_throughput.svg`
@@ -80,3 +78,4 @@
 - `figures/x7_dirty_ratio_throughput_correlation.svg`
 - `figures/x8_workingset_sync_heatmap.svg`
 - `figures/x9_backend_fluctuation_sync_wait.svg`
+

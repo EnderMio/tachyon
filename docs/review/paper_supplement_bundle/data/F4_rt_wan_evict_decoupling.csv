@@ -1,0 +1,5 @@
+rate_label,mu_evict_episode_count,mu_wan_sample_count,mu_wan_mean_mib_per_s,mu_wan_stddev_mib_per_s,mu_evict_mean_mib_per_s,mu_evict_stddev_mib_per_s,mu_evict_effective_sample_count,mu_evict_effective_mib_per_s,mu_evict_effective_stddev_mib_per_s,lambda_in_mean_mib_per_s
+control_above_lambda,47,10,28.527,0.821,1145.714,3344.432,10,372.417,103.185,250.891
+near_threshold,71,10,28.240,0.618,43252.334,253457.268,10,488.545,233.766,250.891
+moderate,51,10,27.970,0.719,26090.114,178816.072,10,407.372,125.348,250.891
+heavy,67,10,27.798,0.770,20910.264,158642.390,10,477.413,211.125,250.891

@@ -38,6 +38,8 @@
     "figures/f4_realworld_throughput.svg",
     "figures/f4_realworld_write_p95.svg",
     "figures/f4_residual_breakdown.svg",
+    "figures/f4_rt_gate_closure.svg",
+    "figures/f4_rt_wan_evict_decoupling.svg",
     "figures/f4_thesis_elapsed.svg",
     "figures/f5_backend_fluctuation_sync_wait.svg",
     "figures/f5_backend_fluctuation_throughput.svg",
@@ -86,6 +88,8 @@
     "data/F4_api_k_vector.csv",
     "data/F4_realworld_write_p95.csv",
     "data/F4_residual_breakdown.csv",
+    "data/F4_rt_gate_closure.csv",
+    "data/F4_rt_wan_evict_decoupling.csv",
     "data/F5_backend_fluctuation_summary.csv",
     "data/F5_stage_length_summary.csv",
     "data/F5_sync_frequency_summary.csv",
@@ -165,6 +169,7 @@
       "runtime_recovery_dir": ".tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1",
       "runtime_ke6_dir": ".tachyon-validation/ke6_smokes/paper_d2_t4_ke6_20260422_r13"
     },
+    "f4_rt_closure": "tests/benchmarks/runs/rt-closure-mu-evict-clean-var-10x-20260427",
     "supplement_archives": [
       "docs/review/tachyon_paper_supplement_20260422_030048.tar.gz",
       "docs/review/tachyon_paper_supplement_20260418_234301.tar.gz",

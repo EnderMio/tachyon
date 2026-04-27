@@ -56,6 +56,7 @@ DEFAULT_F5_SYNC_FREQUENCY_RUNS: Sequence[Tuple[str, int, pathlib.Path]] = (
     ("f32", 32, REPO_ROOT / "tests/benchmarks/runs/paper_f5_syncfreq_v3_f32_20260416"),
 )
 DEFAULT_F5_BACKEND_FLUCTUATION_DIR = REPO_ROOT / ".tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416"
+DEFAULT_F4_RT_CLOSURE_RUN_DIR = REPO_ROOT / "tests/benchmarks/runs/rt-closure-mu-evict-clean-var-10x-20260427"
 DEFAULT_X8_JOINT_SWEEP_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_x8_joint_sweep_v1"
 X8_EXPECTED_WORKING_SET_MIB: Sequence[int] = (8, 16, 24, 32)
 X8_EXPECTED_FSYNC_INTERVAL_OPS: Sequence[int] = (0, 1, 8, 32)
@@ -2156,6 +2157,387 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
             x += w
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
+
+
+F4_RT_RATE_ORDER = ("control_above_lambda", "near_threshold", "moderate", "heavy")
+
+
+def sort_f4_rt_rate_labels(labels: Iterable[str]) -> List[str]:
+    order = {label: index for index, label in enumerate(F4_RT_RATE_ORDER)}
+    return sorted(set(labels), key=lambda label: (order.get(label, len(order)), label))
+
+
+def summarize_float_series(values: Sequence[float]) -> Dict[str, float]:
+    if not values:
+        return {"count": 0.0, "mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0}
+    return {
+        "count": float(len(values)),
+        "mean": fmean(values),
+        "stddev": stdev(values) if len(values) > 1 else 0.0,
+        "min": min(values),
+        "max": max(values),
+    }
+
+
+def sample_run_dirs_for_rt_closure(rt_run_dir: pathlib.Path) -> List[pathlib.Path]:
+    parent = rt_run_dir.parent
+    prefix = f"{rt_run_dir.name}-s"
+    if not parent.is_dir():
+        return []
+    return [
+        path
+        for path in sorted(parent.glob(f"{prefix}[0-9][0-9]"))
+        if path.is_dir() and (path / "results.csv").is_file()
+    ]
+
+
+def build_f4_rt_gate_closure_rows(rt_run_dir: pathlib.Path) -> List[Tuple[Any, ...]]:
+    residual_path = rt_run_dir / "rt_closure_episode_residuals.csv"
+    if not residual_path.is_file():
+        return []
+    rows = read_csv_rows(residual_path)
+    grouped: Dict[str, Dict[str, List[float]]] = {}
+    for row in rows:
+        rate_label = str(row.get("rate_label") or "").strip()
+        if not rate_label:
+            continue
+        wait_ms = optional_float(row.get("wait_duration_ms"))
+        predicted_ms = optional_float(row.get("predicted_gate_duration_ms"))
+        residual_ms = optional_float(row.get("residual_ms"))
+        evicted_pages = optional_float(row.get("evicted_pages_during_gate_episode"))
+        if wait_ms is None or predicted_ms is None:
+            continue
+        bucket = grouped.setdefault(
+            rate_label,
+            {
+                "wait_ms": [],
+                "predicted_ms": [],
+                "residual_ms": [],
+                "evicted_pages": [],
+            },
+        )
+        bucket["wait_ms"].append(wait_ms)
+        bucket["predicted_ms"].append(predicted_ms)
+        if residual_ms is not None:
+            bucket["residual_ms"].append(residual_ms)
+        if evicted_pages is not None:
+            bucket["evicted_pages"].append(evicted_pages)
+
+    result: List[Tuple[Any, ...]] = []
+    for rate_label in sort_f4_rt_rate_labels(grouped):
+        bucket = grouped[rate_label]
+        wait_summary = summarize_float_series(bucket["wait_ms"])
+        predicted_summary = summarize_float_series(bucket["predicted_ms"])
+        residual_summary = summarize_float_series(bucket["residual_ms"])
+        evicted_summary = summarize_float_series(bucket["evicted_pages"])
+        result.append(
+            (
+                rate_label,
+                int(wait_summary["count"]),
+                format_num(wait_summary["mean"], 3),
+                format_num(wait_summary["stddev"], 3),
+                format_num(predicted_summary["mean"], 3),
+                format_num(predicted_summary["stddev"], 3),
+                format_num(residual_summary["mean"], 3),
+                format_num(residual_summary["stddev"], 3),
+                format_num(evicted_summary["mean"], 3),
+            )
+        )
+    return result
+
+
+def build_f4_rt_decoupling_rows(rt_run_dir: pathlib.Path) -> List[Tuple[Any, ...]]:
+    residual_path = rt_run_dir / "rt_closure_episode_residuals.csv"
+    if not residual_path.is_file():
+        return []
+    episode_rows = read_csv_rows(residual_path)
+    mu_evict_by_rate: Dict[str, List[float]] = defaultdict(list)
+    evicted_mib_by_sample: Dict[Tuple[str, str], float] = defaultdict(float)
+    gate_seconds_by_sample: Dict[Tuple[str, str], float] = defaultdict(float)
+    for row in episode_rows:
+        rate_label = str(row.get("rate_label") or "").strip()
+        if rate_label not in F4_RT_RATE_ORDER:
+            continue
+        value = optional_float(row.get("mu_evict_observed_mib_per_s"))
+        if rate_label and value is not None:
+            mu_evict_by_rate[rate_label].append(value)
+        evicted_pages = optional_float(row.get("evicted_pages_during_gate_episode"))
+        page_size_bytes = optional_float(row.get("page_size_bytes"))
+        gate_ns = optional_float(row.get("gate_episode_duration_ns"))
+        sample_id = str(row.get("sample_id") or "").strip()
+        if (
+            sample_id
+            and evicted_pages is not None
+            and page_size_bytes is not None
+            and gate_ns is not None
+            and gate_ns > 0.0
+        ):
+            evicted_mib_by_sample[(rate_label, sample_id)] += evicted_pages * page_size_bytes / float(1024 * 1024)
+            gate_seconds_by_sample[(rate_label, sample_id)] += gate_ns / 1_000_000_000.0
+
+    mu_wan_by_rate: Dict[str, List[float]] = defaultdict(list)
+    lambda_by_rate: Dict[str, List[float]] = defaultdict(list)
+    sample_dirs = sample_run_dirs_for_rt_closure(rt_run_dir)
+    candidate_results_paths = [sample_dir / "results.csv" for sample_dir in sample_dirs]
+    if not candidate_results_paths and (rt_run_dir / "results.csv").is_file():
+        candidate_results_paths = [rt_run_dir / "results.csv"]
+    for results_path in candidate_results_paths:
+        for row in read_csv_rows(results_path):
+            if row.get("status") not in ("ok", "SUCCESS", "PASS", None, ""):
+                continue
+            rate_label = str(row.get("rate_label") or "").strip()
+            if rate_label not in F4_RT_RATE_ORDER:
+                continue
+            mu_wan = optional_float(row.get("mu_wan_observed_mib_per_s"))
+            lambda_in = optional_float(row.get("lambda_in_mib_per_s"))
+            if mu_wan is not None:
+                mu_wan_by_rate[rate_label].append(mu_wan)
+            if lambda_in is not None:
+                lambda_by_rate[rate_label].append(lambda_in)
+
+    result: List[Tuple[Any, ...]] = []
+    for rate_label in sort_f4_rt_rate_labels(set(mu_evict_by_rate) | set(mu_wan_by_rate)):
+        evict_summary = summarize_float_series(mu_evict_by_rate.get(rate_label, []))
+        wan_summary = summarize_float_series(mu_wan_by_rate.get(rate_label, []))
+        lambda_summary = summarize_float_series(lambda_by_rate.get(rate_label, []))
+        evict_effective_samples = [
+            evicted_mib / gate_seconds_by_sample[(sample_rate_label, sample_id)]
+            for (sample_rate_label, sample_id), evicted_mib in evicted_mib_by_sample.items()
+            if sample_rate_label == rate_label and gate_seconds_by_sample[(sample_rate_label, sample_id)] > 0.0
+        ]
+        evict_effective_summary = summarize_float_series(evict_effective_samples)
+        result.append(
+            (
+                rate_label,
+                int(evict_summary["count"]),
+                int(wan_summary["count"]),
+                format_num(wan_summary["mean"], 3),
+                format_num(wan_summary["stddev"], 3),
+                format_num(evict_summary["mean"], 3),
+                format_num(evict_summary["stddev"], 3),
+                int(evict_effective_summary["count"]),
+                format_num(evict_effective_summary["mean"], 3),
+                format_num(evict_effective_summary["stddev"], 3),
+                format_num(lambda_summary["mean"], 3),
+            )
+        )
+    return result
+
+
+def svg_f4_rt_gate_closure_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
+    if not rows:
+        return concept_canvas("R_T gate 闭环拟合", "缺少 rt_closure_episode_residuals.csv。", [])
+    width = 1120
+    height = 640
+    margin_l = 112.0
+    margin_r = 64.0
+    margin_t = 112.0
+    margin_b = 122.0
+    plot_w = width - margin_l - margin_r
+    plot_h = height - margin_t - margin_b
+    max_y = max(max(float(row[2]), float(row[4])) for row in rows)
+    max_y = max(1.0, math.ceil(max_y * 1.18 / 25.0) * 25.0)
+    group_w = plot_w / max(1, len(rows))
+
+    def y_for(value: float) -> float:
+        return margin_t + plot_h - (value / max_y) * plot_h
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+    ]
+    append_svg_title_block(
+        lines,
+        width,
+        "R_T gate 闭环拟合",
+        subtitle="10 次重复实验；点为 rate label 聚合均值，误差条为 episode stddev",
+    )
+    lines.append(f'<text x="36" y="{margin_t + plot_h/2:.1f}" transform="rotate(-90 36 {margin_t + plot_h/2:.1f})" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">单次阻塞时间 T_gate (ms)</text>')
+    lines.append(f'<text x="{margin_l + plot_w/2:.1f}" y="{height - 30:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">限速档位</text>')
+    for tick in range(6):
+        value = max_y * tick / 5.0
+        y = y_for(value)
+        lines.append(f'<line x1="{margin_l:.1f}" y1="{y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{y:.1f}" stroke="#dddddd" stroke-width="1"/>')
+        lines.append(f'<text x="{margin_l - 10:.1f}" y="{y + 4:.1f}" text-anchor="end" font-size="11" font-family="{BODY_FONT_FAMILY}">{value:.0f}</text>')
+    lines.append(f'<line x1="{margin_l:.1f}" y1="{margin_t + plot_h:.1f}" x2="{margin_l + plot_w:.1f}" y2="{margin_t + plot_h:.1f}" stroke="#111111" stroke-width="1.2"/>')
+    lines.append(f'<line x1="{margin_l:.1f}" y1="{margin_t:.1f}" x2="{margin_l:.1f}" y2="{margin_t + plot_h:.1f}" stroke="#111111" stroke-width="1.2"/>')
+
+    observed_points: List[Tuple[float, float]] = []
+    predicted_points: List[Tuple[float, float]] = []
+    for index, row in enumerate(rows):
+        rate_label = str(row[0])
+        wait_mean = float(row[2])
+        wait_std = float(row[3])
+        predicted_mean = float(row[4])
+        predicted_std = float(row[5])
+        residual_mean = float(row[6])
+        center_x = margin_l + group_w * (index + 0.5)
+        observed_x = center_x - 20.0
+        predicted_x = center_x + 20.0
+        observed_y = y_for(wait_mean)
+        predicted_y = y_for(predicted_mean)
+        observed_points.append((observed_x, observed_y))
+        predicted_points.append((predicted_x, predicted_y))
+        for x, mean_value, std_value in (
+            (observed_x, wait_mean, wait_std),
+            (predicted_x, predicted_mean, predicted_std),
+        ):
+            y_low = y_for(max(0.0, mean_value - std_value))
+            y_high = y_for(mean_value + std_value)
+            lines.append(f'<line x1="{x:.1f}" y1="{y_high:.1f}" x2="{x:.1f}" y2="{y_low:.1f}" stroke="#555555" stroke-width="1"/>')
+            lines.append(f'<line x1="{x - 5:.1f}" y1="{y_high:.1f}" x2="{x + 5:.1f}" y2="{y_high:.1f}" stroke="#555555" stroke-width="1"/>')
+            lines.append(f'<line x1="{x - 5:.1f}" y1="{y_low:.1f}" x2="{x + 5:.1f}" y2="{y_low:.1f}" stroke="#555555" stroke-width="1"/>')
+        lines.append(f'<circle cx="{observed_x:.1f}" cy="{observed_y:.1f}" r="5.5" fill="#111111" stroke="#111111"/>')
+        lines.append(f'<rect x="{predicted_x - 5.0:.1f}" y="{predicted_y - 5.0:.1f}" width="10" height="10" fill="#ffffff" stroke="#111111" stroke-width="2"/>')
+        lines.append(f'<line x1="{observed_x:.1f}" y1="{observed_y:.1f}" x2="{predicted_x:.1f}" y2="{predicted_y:.1f}" stroke="#777777" stroke-width="1" stroke-dasharray="4 4"/>')
+        label_y = margin_t + plot_h + 28.0
+        lines.append(f'<text x="{center_x:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(rate_label)}</text>')
+        lines.append(f'<text x="{center_x:.1f}" y="{label_y + 21.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#475569">res={residual_mean:.3f} ms</text>')
+    if len(observed_points) > 1:
+        lines.append(f'<path d="{smooth_line_svg_path(observed_points)}" fill="none" stroke="#111111" stroke-width="2.2"/>')
+        lines.append(f'<path d="{smooth_line_svg_path(predicted_points)}" fill="none" stroke="#111111" stroke-width="2.2" stroke-dasharray="7 5"/>')
+    legend_y = margin_t + 16.0
+    legend_x = margin_l + plot_w - 300.0
+    lines.append(f'<circle cx="{legend_x:.1f}" cy="{legend_y:.1f}" r="5.5" fill="#111111" stroke="#111111"/>')
+    lines.append(f'<text x="{legend_x + 18.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">Shim 实测等待</text>')
+    lines.append(f'<rect x="{legend_x + 132.0:.1f}" y="{legend_y - 5.0:.1f}" width="10" height="10" fill="#ffffff" stroke="#111111" stroke-width="2"/>')
+    lines.append(f'<text x="{legend_x + 150.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">模型预测</text>')
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def svg_f4_rt_wan_evict_decoupling_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
+    if not rows:
+        return concept_canvas("WAN 与前台 gate 解耦", "缺少 R_T 10x 速率聚合数据。", [])
+    width = 1120
+    height = 640
+    margin_l = 112.0
+    margin_r = 64.0
+    margin_t = 112.0
+    margin_b = 122.0
+    plot_w = width - margin_l - margin_r
+    plot_h = height - margin_t - margin_b
+    max_y = max(max(float(row[3]), float(row[8])) for row in rows)
+    max_y = max(1.0, math.ceil(max_y * 1.12 / 100.0) * 100.0)
+    group_w = plot_w / max(1, len(rows))
+
+    def y_for(value: float) -> float:
+        return margin_t + plot_h - (value / max_y) * plot_h
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+    ]
+    append_svg_title_block(
+        lines,
+        width,
+        "WAN 与前台 gate 解耦",
+        subtitle="同一 10 次重复实验；WAN 为 proxy 上传速率，mu_evict 为 worker 页池有效释放速率",
+    )
+    lines.append(f'<text x="36" y="{margin_t + plot_h/2:.1f}" transform="rotate(-90 36 {margin_t + plot_h/2:.1f})" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">速率 (MiB/s)</text>')
+    lines.append(f'<text x="{margin_l + plot_w/2:.1f}" y="{height - 30:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">限速档位</text>')
+    for tick in range(6):
+        value = max_y * tick / 5.0
+        y = y_for(value)
+        lines.append(f'<line x1="{margin_l:.1f}" y1="{y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{y:.1f}" stroke="#dddddd" stroke-width="1"/>')
+        lines.append(f'<text x="{margin_l - 10:.1f}" y="{y + 4:.1f}" text-anchor="end" font-size="11" font-family="{BODY_FONT_FAMILY}">{value:.0f}</text>')
+    lines.append(f'<line x1="{margin_l:.1f}" y1="{margin_t + plot_h:.1f}" x2="{margin_l + plot_w:.1f}" y2="{margin_t + plot_h:.1f}" stroke="#111111" stroke-width="1.2"/>')
+    lines.append(f'<line x1="{margin_l:.1f}" y1="{margin_t:.1f}" x2="{margin_l:.1f}" y2="{margin_t + plot_h:.1f}" stroke="#111111" stroke-width="1.2"/>')
+
+    wan_points: List[Tuple[float, float]] = []
+    evict_points: List[Tuple[float, float]] = []
+    for index, row in enumerate(rows):
+        rate_label = str(row[0])
+        mu_wan = float(row[3])
+        mu_wan_std = float(row[4])
+        mu_evict = float(row[8])
+        mu_evict_std = float(row[9])
+        center_x = margin_l + group_w * (index + 0.5)
+        wan_x = center_x - 20.0
+        evict_x = center_x + 20.0
+        wan_y = y_for(mu_wan)
+        evict_y = y_for(mu_evict)
+        wan_points.append((wan_x, wan_y))
+        evict_points.append((evict_x, evict_y))
+        for x, mean_value, std_value in (
+            (wan_x, mu_wan, mu_wan_std),
+            (evict_x, mu_evict, mu_evict_std),
+        ):
+            y_low = y_for(max(0.0, mean_value - std_value))
+            y_high = y_for(mean_value + std_value)
+            lines.append(f'<line x1="{x:.1f}" y1="{y_high:.1f}" x2="{x:.1f}" y2="{y_low:.1f}" stroke="#555555" stroke-width="1"/>')
+            lines.append(f'<line x1="{x - 5:.1f}" y1="{y_high:.1f}" x2="{x + 5:.1f}" y2="{y_high:.1f}" stroke="#555555" stroke-width="1"/>')
+            lines.append(f'<line x1="{x - 5:.1f}" y1="{y_low:.1f}" x2="{x + 5:.1f}" y2="{y_low:.1f}" stroke="#555555" stroke-width="1"/>')
+        lines.append(f'<circle cx="{wan_x:.1f}" cy="{wan_y:.1f}" r="5.5" fill="#ffffff" stroke="#111111" stroke-width="2"/>')
+        lines.append(f'<rect x="{evict_x - 5.0:.1f}" y="{evict_y - 5.0:.1f}" width="10" height="10" fill="#111111" stroke="#111111"/>')
+        lines.append(f'<line x1="{wan_x:.1f}" y1="{wan_y:.1f}" x2="{evict_x:.1f}" y2="{evict_y:.1f}" stroke="#777777" stroke-width="1" stroke-dasharray="4 4"/>')
+        label_y = margin_t + plot_h + 28.0
+        lines.append(f'<text x="{center_x:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(rate_label)}</text>')
+        ratio = mu_evict / mu_wan if mu_wan > 0.0 else 0.0
+        lines.append(f'<text x="{center_x:.1f}" y="{label_y + 21.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#475569">mu_evict/WAN={ratio:.1f}x</text>')
+    if len(wan_points) > 1:
+        lines.append(f'<path d="{smooth_line_svg_path(wan_points)}" fill="none" stroke="#111111" stroke-width="2.2" stroke-dasharray="7 5"/>')
+        lines.append(f'<path d="{smooth_line_svg_path(evict_points)}" fill="none" stroke="#111111" stroke-width="2.2"/>')
+    legend_y = margin_t + 16.0
+    legend_x = margin_l + plot_w - 330.0
+    lines.append(f'<circle cx="{legend_x:.1f}" cy="{legend_y:.1f}" r="5.5" fill="#ffffff" stroke="#111111" stroke-width="2"/>')
+    lines.append(f'<text x="{legend_x + 18.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">WAN / proxy upload</text>')
+    lines.append(f'<rect x="{legend_x + 162.0:.1f}" y="{legend_y - 5.0:.1f}" width="10" height="10" fill="#111111" stroke="#111111"/>')
+    lines.append(f'<text x="{legend_x + 180.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">mu_evict</text>')
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def generate_f4_rt_closure_figures(output_dir: pathlib.Path,
+                                   rt_run_dir: pathlib.Path = DEFAULT_F4_RT_CLOSURE_RUN_DIR) -> List[str]:
+    if not rt_run_dir.is_dir():
+        return []
+    data_dir = output_dir / "data"
+    figures_dir = output_dir / "figures"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+
+    gate_rows = build_f4_rt_gate_closure_rows(rt_run_dir)
+    decoupling_rows = build_f4_rt_decoupling_rows(rt_run_dir)
+    if not gate_rows or not decoupling_rows:
+        return []
+    write_csv(
+        data_dir / "F4_rt_gate_closure.csv",
+        (
+            "rate_label",
+            "episode_count",
+            "wait_mean_ms",
+            "wait_stddev_ms",
+            "predicted_gate_mean_ms",
+            "predicted_gate_stddev_ms",
+            "residual_mean_ms",
+            "residual_stddev_ms",
+            "evicted_pages_mean",
+        ),
+        gate_rows,
+    )
+    write_csv(
+        data_dir / "F4_rt_wan_evict_decoupling.csv",
+        (
+            "rate_label",
+            "mu_evict_episode_count",
+            "mu_wan_sample_count",
+            "mu_wan_mean_mib_per_s",
+            "mu_wan_stddev_mib_per_s",
+            "mu_evict_mean_mib_per_s",
+            "mu_evict_stddev_mib_per_s",
+            "mu_evict_effective_sample_count",
+            "mu_evict_effective_mib_per_s",
+            "mu_evict_effective_stddev_mib_per_s",
+            "lambda_in_mean_mib_per_s",
+        ),
+        decoupling_rows,
+    )
+    gate_path = figures_dir / "f4_rt_gate_closure.svg"
+    decoupling_path = figures_dir / "f4_rt_wan_evict_decoupling.svg"
+    write_text(gate_path, svg_f4_rt_gate_closure_figure(gate_rows))
+    write_text(decoupling_path, svg_f4_rt_wan_evict_decoupling_figure(decoupling_rows))
+    return [str(gate_path), str(decoupling_path)]
 
 
 def generate_chapter5_materials(output_dir: pathlib.Path,
@@ -8678,6 +9060,7 @@ def build_readme(output_dir: pathlib.Path,
             "- T4 现在除产品相关故障矩阵外，额外给出跨多轮 KE6 run 的 scenario 级可靠性摘要；如果本机缺少 KE6 本地证据，则该部分会自然缺席。",
             "- CFITSIO 参数矩阵现在拆成 Tachyon 主图和 backend 对照图；RAMFS 的 1GiB 越界点用“-”标示，不再误标成 Tachyon 失败。",
             runtime_line,
+            "- F4 `$R_T$` 微观闭环已接入 10 次重复统计图：`f4_rt_gate_closure.svg` 展示 Shim wait 与 gate prediction 贴合，`f4_rt_wan_evict_decoupling.svg` 展示 WAN/proxy upload 与本地 `mu_evict` 解耦。",
             f"- F5 当前覆盖 {'、'.join(f5_axes)} {len(f5_axes)} 条真实轴。",
             "- 收益边界相关主张已有四条单轴趋势和 X8 联合 sweep 共同支撑。",
         ]
@@ -9010,6 +9393,7 @@ def main() -> int:
     figure_paths.extend(generate_f6_f13_sources(output_dir))
     figure_paths.extend(generate_f4_figures(output_dir, thesis_dir, realworld_dir))
     figure_paths.extend(generate_chapter5_materials(output_dir, thesis_dir, realworld_dir, w4_dir))
+    figure_paths.extend(generate_f4_rt_closure_figures(output_dir, DEFAULT_F4_RT_CLOSURE_RUN_DIR))
     figure_paths.extend(generate_f4_write_p95_from_current_data(output_dir))
     stage_summary_csv = write_f5_stage_length_summary(output_dir, DEFAULT_F5_STAGE_LENGTH_RUNS)
     fluctuation_summary_csv = write_f5_backend_fluctuation_summary(output_dir, fluctuation_dir)
@@ -9127,6 +9511,7 @@ def main() -> int:
             "t5_cfitsio_runs": (t5_metadata.get("group_paths") or {}).get("t5_cfitsio", {}),
             "t5_workloads": t5_metadata.get("workloads") or [],
             "runtime_context": runtime_context.get("sources") or {},
+            "f4_rt_closure": relpath(DEFAULT_F4_RT_CLOSURE_RUN_DIR),
         },
     }
     archive_paths = archived_supplement_bundle_candidates()

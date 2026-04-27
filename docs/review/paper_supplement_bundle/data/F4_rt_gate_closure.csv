@@ -1,0 +1,5 @@
+rate_label,episode_count,wait_mean_ms,wait_stddev_ms,predicted_gate_mean_ms,predicted_gate_stddev_ms,residual_mean_ms,residual_stddev_ms,evicted_pages_mean
+control_above_lambda,47,130.949,59.074,130.320,58.993,0.629,0.383,12.000
+near_threshold,71,93.607,72.034,92.928,72.022,0.680,0.329,12.000
+moderate,51,114.522,59.763,113.930,59.795,0.592,0.312,12.000
+heavy,67,95.712,65.458,95.053,65.424,0.659,0.314,12.000
