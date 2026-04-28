@@ -333,7 +333,7 @@ def run_distribution(args: argparse.Namespace) -> pathlib.Path:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build batch-fitted k distribution data without per-call timing.")
-    parser.add_argument("--bench-bin", default="build/tests/api_k_vector_microbench")
+    parser.add_argument("--bench-bin", default="build-perf-relwithdebinfo/tests/api_k_vector_microbench")
     parser.add_argument("--backends", type=kbench.parse_backends, default=list(kbench.DEFAULT_BACKENDS))
     parser.add_argument("--cases", type=kbench.parse_cases, default=list(DEFAULT_CASES))
     parser.add_argument("--batch-sizes", type=parse_int_list, default=list(DEFAULT_BATCH_SIZES))

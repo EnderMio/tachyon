@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
+import benchmark_provenance
+
 
 API_NAMES: Sequence[str] = (
     "open",
@@ -236,14 +238,7 @@ def build_artifacts_from_bench_bin(bench_bin: pathlib.Path) -> BuildArtifacts:
 
 
 def read_cmake_build_type(build_dir: pathlib.Path) -> str:
-    cache_path = build_dir / "CMakeCache.txt"
-    if not cache_path.exists():
-        return ""
-    for line in cache_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.startswith("CMAKE_BUILD_TYPE:"):
-            _key, _sep, value = line.partition("=")
-            return value.strip()
-    return ""
+    return benchmark_provenance.read_cmake_build_type(build_dir)
 
 
 def build_run_paths(
@@ -727,7 +722,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Measure and fit fd-path POSIX API k-vector coefficients for native_posix and Tachyon shm_only."
     )
-    parser.add_argument("--bench-bin", default="build/tests/api_k_vector_microbench")
+    parser.add_argument("--bench-bin", default="build-perf-relwithdebinfo/tests/api_k_vector_microbench")
     parser.add_argument("--backends", type=parse_backends, default=list(DEFAULT_BACKENDS))
     parser.add_argument("--cases", type=parse_cases, default=list(DEFAULT_CASES))
     parser.add_argument("--iterations", type=int, default=DEFAULT_ITERATIONS)

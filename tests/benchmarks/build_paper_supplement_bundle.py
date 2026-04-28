@@ -15,6 +15,8 @@ from itertools import combinations
 from statistics import fmean, stdev
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import benchmark_provenance
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BENCH_RUNS_ROOT = REPO_ROOT / "tests/benchmarks/runs"
@@ -1529,6 +1531,9 @@ def _formal_api_k_vector_reason(run_dir: pathlib.Path) -> str:
         return "warmup_mode must be logical_4k"
     if bool(summary.get("collect_latency_samples")):
         return "per-operation latency sampling was enabled"
+    build_type_reason = benchmark_provenance.paper_build_type_reason(str(summary.get("build_type") or ""))
+    if build_type_reason:
+        return build_type_reason
     if set(summary.get("backends") or []) != {"native_posix", "shm_only"}:
         return "backends must be native_posix and shm_only"
     if set(summary.get("cases") or []) != set(API_K_VECTOR_FORMAL_CASES):
@@ -1593,8 +1598,9 @@ def _formal_api_k_distribution_reason(run_dir: pathlib.Path) -> str:
         return "repeats below formal threshold"
     if int(summary.get("tachyon_max_files") or 0) < 32768:
         return "tachyon_max_files below formal threshold"
-    if str(summary.get("build_type") or "") not in ("Release", "RelWithDebInfo"):
-        return "build_type must be Release or RelWithDebInfo"
+    build_type_reason = benchmark_provenance.paper_build_type_reason(str(summary.get("build_type") or ""))
+    if build_type_reason:
+        return build_type_reason
     if str(summary.get("warmup_mode") or "") != "logical_4k":
         return "warmup_mode must be logical_4k"
     if bool(summary.get("collect_latency_samples")):
@@ -9819,6 +9825,55 @@ def build_f5_index(output_dir: pathlib.Path,
     return rows
 
 
+def _run_build_metadata(run_dir: pathlib.Path) -> Tuple[str, str]:
+    for filename in ("env_summary.json", "manifest.json", "fit_summary.json"):
+        payload = safe_load_json(run_dir / filename)
+        if not payload:
+            continue
+        build_type = str(payload.get("bench_build_type") or payload.get("build_type") or "")
+        bench_entry = str(payload.get("bench_entry") or payload.get("bench_bin") or "")
+        return build_type, bench_entry
+    return "", ""
+
+
+def _paper_source_status(build_type: str) -> str:
+    return "ok" if not benchmark_provenance.paper_build_type_reason(build_type) else "unoptimized_or_unknown_build"
+
+
+def paper_figure_source_provenance_rows(
+    *,
+    thesis_dir: pathlib.Path = DEFAULT_THESIS_DIR,
+    x8_dir: pathlib.Path = DEFAULT_X8_JOINT_SWEEP_DIR,
+    api_k_dir: Optional[pathlib.Path] = None,
+) -> List[Tuple[str, str, str, str, str]]:
+    rows: List[Tuple[str, str, str, str, str]] = []
+    thesis_build_type, thesis_bench = _run_build_metadata(thesis_dir)
+    for figure in ("figures/f4_thesis_elapsed.svg", "figures/f4_residual_breakdown.svg"):
+        rows.append((figure, relpath(thesis_dir), thesis_bench, thesis_build_type, _paper_source_status(thesis_build_type)))
+    if api_k_dir is None:
+        api_runs = discover_api_k_vector_runs()
+        api_k_dir = api_runs[0] if api_runs else None
+    if api_k_dir is not None:
+        api_build_type, api_bench = _run_build_metadata(api_k_dir)
+        rows.append(("figures/f4_api_k_vector.svg", relpath(api_k_dir), api_bench, api_build_type, _paper_source_status(api_build_type)))
+    x8_manifests = sorted((x8_dir / "runs").glob("*/manifest.json"))
+    if x8_manifests:
+        build_types = []
+        benches = []
+        for manifest_path in x8_manifests:
+            build_type, bench = _run_build_metadata(manifest_path.parent)
+            build_types.append(build_type)
+            if bench:
+                benches.append(bench)
+        build_type_label = ";".join(sorted(set(build_types)))
+        status = "ok" if build_types and all(not benchmark_provenance.paper_build_type_reason(item) for item in build_types) else "unoptimized_or_unknown_build"
+        rows.append(("figures/f6_boundary_decoupling.svg", relpath(x8_dir), ";".join(sorted(set(benches))), build_type_label, status))
+    else:
+        x8_build_type, x8_bench = _run_build_metadata(x8_dir)
+        rows.append(("figures/f6_boundary_decoupling.svg", relpath(x8_dir), x8_bench, x8_build_type, _paper_source_status(x8_build_type)))
+    return rows
+
+
 def build_data_indexes(output_dir: pathlib.Path,
                        thesis_dir: pathlib.Path,
                        realworld_dir: pathlib.Path,
@@ -9899,6 +9954,11 @@ def build_data_indexes(output_dir: pathlib.Path,
         for data_path in runtime_context.get("data_paths") or []:
             rows.append((f"runtime_data_{pathlib.Path(str(data_path)).stem}", str(data_path)))
     write_csv(output_dir / "indexes/data_index.csv", ("artifact", "path"), rows)
+    write_csv(
+        output_dir / "indexes/paper_figure_source_provenance.csv",
+        ("figure", "source_run", "bench_entry", "build_type", "status"),
+        paper_figure_source_provenance_rows(thesis_dir=thesis_dir),
+    )
     d1_rows = [
         ("thesis", relpath(thesis_dir), "results.csv; aggregate_summary.json; logs/"),
         ("realworld", relpath(realworld_dir), "results.csv; aggregate_summary.json; logs/"),

@@ -180,6 +180,16 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
 
         self.assertEqual(args.tachyon_max_files, 65536)
 
+    def test_api_k_vector_default_bench_bin_uses_perf_build(self) -> None:
+        args = kbench.parse_args([])
+
+        self.assertEqual(args.bench_bin, "build-perf-relwithdebinfo/tests/api_k_vector_microbench")
+
+    def test_api_k_distribution_default_bench_bin_uses_perf_build(self) -> None:
+        args = kdist.parse_args([])
+
+        self.assertEqual(args.bench_bin, "build-perf-relwithdebinfo/tests/api_k_vector_microbench")
+
     def test_read_cmake_build_type_reads_cache(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
             build_dir = pathlib.Path(tmp_dir) / "build"

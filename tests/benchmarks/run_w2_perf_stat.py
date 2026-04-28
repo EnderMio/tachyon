@@ -511,7 +511,7 @@ def run_sample(
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run W2 end-to-end perf stat validation for native_posix vs shm_only.")
-    parser.add_argument("--bench-bin", default="build/tests/thesis_io_workload")
+    parser.add_argument("--bench-bin", default="build-perf-relwithdebinfo/tests/thesis_io_workload")
     parser.add_argument("--backends", type=parse_backends, default=list(DEFAULT_BACKENDS))
     parser.add_argument("--repeat", type=int, default=DEFAULT_REPEAT)
     parser.add_argument("--normalizations", type=parse_normalizations, default=list(SUPPORTED_NORMALIZATIONS))

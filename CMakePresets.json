@@ -1,0 +1,62 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "dev-debug",
+      "displayName": "Developer Debug",
+      "description": "Default developer build with debug flags and sanitizer settings from CMakeLists.txt.",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "perf-relwithdebinfo",
+      "displayName": "Benchmark RelWithDebInfo",
+      "description": "Optimized benchmark build for paper and performance runs.",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build-perf-relwithdebinfo",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev-debug",
+      "configurePreset": "dev-debug"
+    },
+    {
+      "name": "perf-api-k-vector",
+      "configurePreset": "perf-relwithdebinfo",
+      "targets": [
+        "tachyon_worker",
+        "tachyon_shim",
+        "api_k_vector_microbench"
+      ],
+      "jobs": 2
+    },
+    {
+      "name": "perf-thesis-workload",
+      "configurePreset": "perf-relwithdebinfo",
+      "targets": [
+        "tachyon_worker",
+        "tachyon_shim",
+        "thesis_io_workload"
+      ],
+      "jobs": 2
+    },
+    {
+      "name": "runtime-final",
+      "configurePreset": "perf-relwithdebinfo",
+      "targets": [
+        "tachyon_worker",
+        "tachyon_shim",
+        "tachyon_recover",
+        "tachyon_crc_tamper"
+      ],
+      "jobs": 2
+    }
+  ]
+}

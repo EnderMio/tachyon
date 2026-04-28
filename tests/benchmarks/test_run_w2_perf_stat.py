@@ -34,6 +34,11 @@ class W2PerfStatRunnerTest(unittest.TestCase):
         self.assertIn("--output", command)
         self.assertIn("LLC-load-misses", command[command.index("-e") + 1])
 
+    def test_default_bench_bin_uses_perf_build(self) -> None:
+        args = w2perf.parse_args([])
+
+        self.assertEqual(args.bench_bin, "build-perf-relwithdebinfo/tests/thesis_io_workload")
+
     def test_build_run_paths_includes_required_artifacts(self) -> None:
         paths = w2perf.build_run_paths(
             repo_root=pathlib.Path("/repo"),

@@ -21,6 +21,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import benchmark_provenance
+
 from runtime_telemetry import (
     RecoverStatsSampler,
     RuntimeTelemetryPaths,
@@ -721,6 +723,7 @@ def write_env_summary(
         "python_executable": sys.executable,
         "python_version": sys.version,
         "bench_entry": str(resolve_path(repo_root, args.bench_bin)),
+        "bench_build_type": benchmark_provenance.read_cmake_build_type(resolve_path(repo_root, args.bench_bin).parents[1]),
         "result_csv": str(artifacts.result_csv),
         "output_dir": str(artifacts.output_dir),
         "trace_replay": trace_replay,
@@ -2844,6 +2847,7 @@ def write_manifest(
         "drop_caches_before_sample": args.drop_caches_before_sample,
         "bench_bin": str(bench_bin),
         "bench_bin_exists": bench_bin.exists(),
+        "bench_build_type": benchmark_provenance.read_cmake_build_type(bench_bin.parents[1]),
         "backends": list(backends),
         "workloads": list(workloads),
         "result_columns": result_columns(),
@@ -2885,7 +2889,7 @@ def write_decision(
     path.write_text("\n".join(lines) + "\n")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run thesis final benchmark matrix and emit run-level artifacts "
@@ -2997,7 +3001,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--bench-bin",
-        default="build/tests/thesis_io_workload",
+        default="build-perf-relwithdebinfo/tests/thesis_io_workload",
         help="Path to thesis workload benchmark binary.",
     )
     parser.add_argument(
@@ -3013,7 +3017,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Create the run artifact contract without executing the benchmark binary or tachyon_worker.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> int:

@@ -142,6 +142,23 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             ],
         )
 
+    def test_paper_figure_source_provenance_flags_unoptimized_benchmark_runs(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = root / "thesis"
+            run_dir.mkdir()
+            (run_dir / "env_summary.json").write_text(
+                '{"bench_entry":"/repo/build/tests/thesis_io_workload","bench_build_type":""}\n',
+                encoding="utf-8",
+            )
+
+            rows = bundle.paper_figure_source_provenance_rows(thesis_dir=run_dir)
+            by_figure = {row[0]: row for row in rows}
+
+        self.assertEqual(by_figure["figures/f4_thesis_elapsed.svg"][3], "")
+        self.assertEqual(by_figure["figures/f4_thesis_elapsed.svg"][4], "unoptimized_or_unknown_build")
+        self.assertEqual(by_figure["figures/f4_residual_breakdown.svg"][4], "unoptimized_or_unknown_build")
+
     def test_chapter5_residual_figure_uses_only_fresh_thesis_representatives(self) -> None:
         rows = [
             ("thesis:sequential", "tachyon", "10", "1", "1", "1", "1", "2", "3", "4", "1", "1", "1"),
@@ -160,6 +177,36 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         self.assertIn("CFITSIO 轨迹重放", rendered)
         self.assertNotIn("图像转换流水线", rendered)
         self.assertNotIn("CFITSIO 创建", rendered)
+
+    def test_formal_api_k_vector_rejects_unoptimized_build_type(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            run_dir = pathlib.Path(tmp)
+            (run_dir / "fit_summary.json").write_text(
+                '{"schema_version":1,'
+                '"run_id":"api-k-vector-debug",'
+                '"iterations":10000,'
+                '"build_type":"",'
+                '"bytes_per_op":4096,'
+                '"alignment_bytes":4096,'
+                '"warmup_mode":"logical_4k",'
+                '"collect_latency_samples":false,'
+                '"backends":["native_posix","shm_only"],'
+                '"cases":["write","read","lseek","lseek64","fstat","fstat64","fsync","fdatasync","open_only","open64_only","close_only","stat","access","unlink","unlinkat","remove","write_lseek_alternating"],'
+                '"cpu_governors":{"governor_warning":""},'
+                '"fits":{'
+                '"native_posix":{"rank":16,"columns":16},'
+                '"shm_only":{"rank":16,"columns":16}}}\n',
+                encoding="utf-8",
+            )
+            rows = ["backend,api,k_us"]
+            for backend in ("native_posix", "shm_only"):
+                for api in bundle.API_K_VECTOR_APIS:
+                    rows.append(f"{backend},{api},1.0")
+            (run_dir / "k_vector.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            reason = bundle._formal_api_k_vector_reason(run_dir)
+
+        self.assertEqual(reason, "build_type must be Release or RelWithDebInfo")
 
     def test_generate_f2_write_confirmation_lifecycle_merges_contract_sources(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:

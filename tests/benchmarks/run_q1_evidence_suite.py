@@ -55,7 +55,7 @@ def parse_backends(raw: str) -> List[str]:
     return selected
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run a Q1-focused evidence suite across thesis W2-like/W3 and W4-b update, "
@@ -69,11 +69,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-id", help="Stable run identifier.")
     parser.add_argument("--thesis-runner", default="tests/benchmarks/run_thesis_final_suite.py", help="Path to thesis runner.")
     parser.add_argument("--w4-runner", default="tests/benchmarks/run_cfitsio_suite.py", help="Path to W4 runner.")
-    parser.add_argument("--thesis-bench-bin", default="build/tests/thesis_io_workload", help="Path to thesis benchmark binary.")
+    parser.add_argument("--thesis-bench-bin", default="build-perf-relwithdebinfo/tests/thesis_io_workload", help="Path to thesis benchmark binary.")
     parser.add_argument("--w4-bench-bin", default="build/tests/demo_cfitsio", help="Path to W4 benchmark binary.")
     parser.add_argument("--thesis-total-bytes", type=int, default=512 * 1024 * 1024, help="Logical bytes for thesis runner.")
     parser.add_argument("--dry-run", action="store_true", help="Create artifact contract without executing workloads.")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def ensure_dir(path: pathlib.Path) -> None:

@@ -20,6 +20,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import runtime_telemetry
 import run_cfitsio_suite
 import run_fits_real_world_suite
+import run_q1_evidence_suite
 import run_thesis_final_suite
 import build_paper_supplement_bundle
 import render_f4_realworld_write_p95
@@ -730,6 +731,7 @@ class RuntimeCompletionContractTest(unittest.TestCase):
                     {
                         "run_id": "api-k-vector-r1",
                         "iterations": 10000,
+                        "build_type": "RelWithDebInfo",
                         "bytes_per_op": 4096,
                         "alignment_bytes": 4096,
                         "warmup_mode": "logical_4k",
@@ -1130,6 +1132,50 @@ class RuntimeCompletionContractTest(unittest.TestCase):
 
         self.assertTrue(manifest["drop_caches_before_sample"])
         self.assertIn("THESIS_SUITE_DROP_CACHES_BEFORE_SAMPLE=1", decision)
+
+    def test_thesis_default_bench_bin_uses_perf_build(self) -> None:
+        args = run_thesis_final_suite.parse_args([])
+
+        self.assertEqual(args.bench_bin, "build-perf-relwithdebinfo/tests/thesis_io_workload")
+
+    def test_q1_evidence_default_thesis_bench_bin_uses_perf_build(self) -> None:
+        args = run_q1_evidence_suite.parse_args([])
+
+        self.assertEqual(args.thesis_bench_bin, "build-perf-relwithdebinfo/tests/thesis_io_workload")
+
+    def test_thesis_env_summary_records_bench_build_type(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            build_dir = root / "build-perf-relwithdebinfo"
+            bench_bin = build_dir / "tests/thesis_io_workload"
+            bench_bin.parent.mkdir(parents=True)
+            (build_dir / "CMakeCache.txt").write_text(
+                "CMAKE_BUILD_TYPE:STRING=RelWithDebInfo\n",
+                encoding="utf-8",
+            )
+            artifacts = run_thesis_final_suite.RunArtifacts(
+                run_id="manifest-test",
+                output_dir=root,
+                result_csv=root / "results.csv",
+                aggregate_summary_path=root / "aggregate_summary.json",
+                manifest_path=root / "manifest.json",
+                decision_path=root / "decision.out",
+                env_summary_path=root / "env_summary.json",
+                logs_dir=root / "logs",
+                runtime_telemetry_manifest_path=root / "runtime_telemetry_manifest.json",
+            )
+            args = run_thesis_final_suite.parse_args(["--bench-bin", str(bench_bin)])
+
+            run_thesis_final_suite.write_env_summary(
+                artifacts.env_summary_path,
+                args,
+                root,
+                artifacts,
+                "DRY_RUN",
+            )
+            payload = json.loads(artifacts.env_summary_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(payload["bench_build_type"], "RelWithDebInfo")
 
     def test_cleanup_case_isolation_removes_manifest_journal_and_payload(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
