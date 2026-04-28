@@ -463,7 +463,11 @@ def ensure_run_layout(artifacts: RunArtifacts) -> None:
     artifacts.logs_dir.mkdir(parents=True, exist_ok=True)
 
 
-def build_protocol_samples(warmup_runs: int, repeat: int) -> List[ProtocolSample]:
+def build_protocol_samples(
+    warmup_runs: int,
+    repeat: int,
+    drop_caches_before_sample: bool = False,
+) -> List[ProtocolSample]:
     if warmup_runs < 0:
         raise ValueError("warmup_runs must be >= 0")
     if repeat <= 0:
@@ -484,7 +488,7 @@ def build_protocol_samples(warmup_runs: int, repeat: int) -> List[ProtocolSample
                 sample_kind=sample_kind,
                 sample_index=sample_index,
                 sample_sequence=sample_sequence,
-                temperature_label="cold" if zero_based_sequence == 0 else "hot",
+                temperature_label="cold" if drop_caches_before_sample or zero_based_sequence == 0 else "hot",
             )
         )
     return samples
@@ -774,11 +778,21 @@ def manifest_journal_path_for_shm_name(shm_name: str) -> pathlib.Path:
     return pathlib.Path("/var/tmp") / f"tachyon_manifest_journal_{sanitize_scope_token(shm_name)}.bin"
 
 
+def local_wal_path_for_shm_name(shm_name: str) -> pathlib.Path:
+    return pathlib.Path("/var/tmp") / f"tachyon_local_wal_{sanitize_scope_token(shm_name)}.bin"
+
+
 def cleanup_manifest_journal(repo_root: pathlib.Path, journal_path: Optional[str]) -> None:
     if not journal_path:
         return
     path = pathlib.Path(journal_path)
     run_cmd(["rm", "-f", str(path), f"{path}.payload"], cwd=repo_root)
+
+
+def cleanup_local_wal(repo_root: pathlib.Path, wal_path: Optional[str]) -> None:
+    if not wal_path:
+        return
+    run_cmd(["rm", "-f", str(pathlib.Path(wal_path))], cwd=repo_root)
 
 
 def cleanup_shm_segment(repo_root: pathlib.Path, shm_name: str) -> None:
@@ -881,6 +895,7 @@ def cleanup_environment(
     cleanup_shm_segment(repo_root, resolved_shm_name)
     if env is not None:
         cleanup_manifest_journal(repo_root, env.get("TACHYON_MANIFEST_JOURNAL_PATH"))
+        cleanup_local_wal(repo_root, env.get("TACHYON_LOCAL_WAL_PATH"))
 
 
 def run_cmd(
@@ -903,6 +918,35 @@ def run_cmd(
             f"stderr:\n{proc.stderr}"
         )
     return proc
+
+
+def drop_kernel_caches(repo_root: pathlib.Path) -> None:
+    sync_proc = subprocess.run(
+        ["sync"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+    )
+    if sync_proc.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({sync_proc.returncode}): sync\n"
+            f"stdout:\n{sync_proc.stdout}\n"
+            f"stderr:\n{sync_proc.stderr}"
+        )
+    drop_proc = subprocess.run(
+        ["sudo", "-n", "tee", "/proc/sys/vm/drop_caches"],
+        cwd=str(repo_root),
+        input="3\n",
+        capture_output=True,
+        text=True,
+    )
+    if drop_proc.returncode != 0:
+        raise RuntimeError(
+            "Command failed "
+            f"({drop_proc.returncode}): sudo -n tee /proc/sys/vm/drop_caches\n"
+            f"stdout:\n{drop_proc.stdout}\n"
+            f"stderr:\n{drop_proc.stderr}"
+        )
 
 
 def start_worker(
@@ -2029,6 +2073,10 @@ def backend_env(
             "TACHYON_MANIFEST_JOURNAL_PATH",
             str(manifest_journal_path_for_shm_name(resolved_shm_name)),
         )
+        env["TACHYON_LOCAL_WAL_PATH"] = env.get(
+            "TACHYON_LOCAL_WAL_PATH",
+            str(local_wal_path_for_shm_name(resolved_shm_name)),
+        )
     return env
 
 
@@ -2793,6 +2841,7 @@ def write_manifest(
         "seed": args.seed,
         "warmup_runs": args.warmup_runs,
         "repeat": args.repeat,
+        "drop_caches_before_sample": args.drop_caches_before_sample,
         "bench_bin": str(bench_bin),
         "bench_bin_exists": bench_bin.exists(),
         "backends": list(backends),
@@ -2818,6 +2867,7 @@ def write_decision(
     status: str,
     warmup_runs: int,
     repeat: int,
+    drop_caches_before_sample: bool,
 ) -> None:
     lines = [
         f"THESIS_SUITE_RUN_ID={artifacts.run_id}",
@@ -2828,6 +2878,7 @@ def write_decision(
         f"THESIS_SUITE_FAILED_CASES={failed_cases}",
         f"THESIS_SUITE_WARMUP_RUNS={warmup_runs}",
         f"THESIS_SUITE_REPEAT={repeat}",
+        f"THESIS_SUITE_DROP_CACHES_BEFORE_SAMPLE={int(drop_caches_before_sample)}",
         f"THESIS_SUITE_MODE={mode}",
         f"THESIS_SUITE_STATUS={status}",
     ]
@@ -2917,6 +2968,14 @@ def parse_args() -> argparse.Namespace:
         help="Delete each case target file after the case completes to avoid accumulating files in /var/tmp or /dev/shm.",
     )
     parser.add_argument(
+        "--drop-caches-before-sample",
+        action="store_true",
+        help=(
+            "Run sync and non-interactive `sudo -n tee /proc/sys/vm/drop_caches` before every sample. "
+            "The suite fails immediately if kernel cache dropping is unavailable."
+        ),
+    )
+    parser.add_argument(
         "--trace-path",
         help=(
             "Optional W3 trace replay input path. When omitted and `w3_cfitsio_trace` is selected, "
@@ -2976,7 +3035,11 @@ def main() -> int:
         return 1
     try:
         resolved_fsync_interval_ops = effective_fsync_interval_ops(args)
-        protocol_samples = build_protocol_samples(args.warmup_runs, args.repeat)
+        protocol_samples = build_protocol_samples(
+            args.warmup_runs,
+            args.repeat,
+            drop_caches_before_sample=args.drop_caches_before_sample,
+        )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -3028,6 +3091,7 @@ def main() -> int:
                 f"skip_final_fsync={int(args.skip_final_fsync)}",
                 f"capture_strace_summary={int(args.capture_strace_summary)}",
                 f"capture_strace_detail={int(args.capture_strace_detail)}",
+                f"drop_caches_before_sample={int(args.drop_caches_before_sample)}",
                 (
                     "capture_strace_workloads="
                     f"{','.join(selected_strace_workloads) if selected_strace_workloads else 'NONE'}"
@@ -3083,6 +3147,8 @@ def main() -> int:
                                 f"[run] backend={backend} workload={workload} total_bytes={args.total_bytes} "
                                 f"sample={sample.label}"
                             )
+                            if args.drop_caches_before_sample:
+                                drop_kernel_caches(repo_root)
                             row = run_single(
                                 repo_root=repo_root,
                                 bench_bin=bench_bin,
@@ -3205,6 +3271,7 @@ def main() -> int:
             status=status,
             warmup_runs=args.warmup_runs,
             repeat=args.repeat,
+            drop_caches_before_sample=args.drop_caches_before_sample,
         )
 
     print(f"Results written to: {artifacts.result_csv}")

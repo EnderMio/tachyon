@@ -18,6 +18,265 @@ import build_paper_supplement_bundle as bundle
 
 
 class PaperSupplementBundleFigureTest(unittest.TestCase):
+    def test_default_thesis_dir_uses_repeat30_w2_dropcache_macro_suite(self) -> None:
+        self.assertEqual(bundle.DEFAULT_THESIS_DIR.name, "paper_t3_thesis_r30_w2_dropcache_20260427")
+
+    def test_d2_thesis_statistics_do_not_merge_legacy_extra_runs(self) -> None:
+        self.assertEqual(bundle.DEFAULT_D2_THESIS_BASE_DIRS, (bundle.DEFAULT_THESIS_DIR,))
+        self.assertEqual(bundle.DEFAULT_D2_THESIS_EXTRA_PREFIXES, ())
+
+    def test_discover_benchmark_run_dirs_empty_prefixes_disable_discovery(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = root / "paper_d2_thesis_legacy"
+            run_dir.mkdir()
+            (run_dir / "results.csv").write_text("status\nok\n", encoding="utf-8")
+
+            self.assertEqual(bundle.discover_benchmark_run_dirs(root, ()), [])
+
+    def test_t6_performance_evidence_uses_repeat30_w2_dropcache_thesis_suite(self) -> None:
+        rows = bundle.build_t6_rows(pathlib.Path("/missing-ke6"), pathlib.Path("/missing-fluctuation"))
+        evidence_by_claim = {claim: evidence for claim, _, _, _, _, evidence in rows}
+
+        self.assertIn("thesis_r30_w2_dropcache", evidence_by_claim["性能收益区间"])
+        self.assertNotIn("thesis_r4", evidence_by_claim["性能收益区间"])
+
+    def test_final_figure_filter_excludes_low_signal_or_rhetorical_figures(self) -> None:
+        paths = [
+            "figures/f1_system_architecture.svg",
+            "figures/f2_write_confirmation_lifecycle.svg",
+            "figures/f2_write_path_sequence.svg",
+            "figures/f3_recovery_flow.svg",
+            "figures/f4_realworld_throughput.svg",
+            "figures/f5_sync_frequency_throughput.svg",
+            "figures/f6_research_problem_scope.svg",
+            "figures/f8_stage_synchronous_timeline.svg",
+            "figures/f9_minimal_contract_layers.svg",
+            "figures/f10_state_transition.svg",
+            "figures/f11_confirmation_boundary.svg",
+            "figures/f12_module_observability_map.svg",
+            "figures/f24_object_request_mix.svg",
+            "figures/f4_rt_gate_closure.svg",
+        ]
+
+        filtered = bundle.filter_paper_figure_paths(paths)
+
+        self.assertEqual(
+            filtered,
+            [
+                "figures/f1_system_architecture.svg",
+                "figures/f2_write_confirmation_lifecycle.svg",
+                "figures/f4_rt_gate_closure.svg",
+            ],
+        )
+
+    def test_generate_f2_write_confirmation_lifecycle_merges_contract_sources(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+
+            produced = bundle.generate_f2_write_confirmation_lifecycle(root)
+            rendered = (root / "figures/f2_write_confirmation_lifecycle.svg").read_text(encoding="utf-8")
+
+        self.assertEqual([pathlib.Path(path).name for path in produced], ["f2_write_confirmation_lifecycle.svg"])
+        self.assertIn("写入与确认生命周期", rendered)
+        self.assertIn("前台接纳", rendered)
+        self.assertIn("本地受管状态", rendered)
+        self.assertIn("后台上传", rendered)
+        self.assertIn("阶段同步或关闭", rendered)
+        self.assertIn("确认边界推进", rendered)
+        self.assertIn("最近确认版本", rendered)
+        self.assertIn("故障恢复", rendered)
+        for source_title in ("写路径时序图", "阶段同步型工作负载时间线图", "确认边界推进图", "恢复流程图", "最小语义契约层级图", "状态转移图"):
+            self.assertNotIn(source_title, rendered)
+
+    def test_write_figure_curation_decision_records_lifecycle_merge(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+
+            path = bundle.write_figure_curation_decision(root)
+            with path.open(encoding="utf-8") as fp:
+                rows = list(csv.DictReader(fp))
+
+        self.assertEqual(path.name, "figure_curation_decision.csv")
+        by_asset = {row["asset"]: row for row in rows}
+        self.assertEqual(by_asset["figures/f2_write_confirmation_lifecycle.svg"]["decision"], "main")
+        self.assertEqual(by_asset["figures/f2_write_path_sequence.svg"]["decision"], "absorbed_source")
+        self.assertIn("Fig.2", by_asset["figures/f2_write_confirmation_lifecycle.svg"]["slot"])
+        self.assertIn("fsync", by_asset["figures/f4_api_k_vector.svg"]["next_action"])
+
+    def test_postprocess_bundle_svgs_for_print_only_touches_requested_figures(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            figures_dir = root / "figures"
+            figures_dir.mkdir()
+            figure_path = figures_dir / "example.svg"
+            untouched_path = figures_dir / "archived.svg"
+            figure_path.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">'
+                '<text x="10" y="20" font-size="10">abc</text></svg>',
+                encoding="utf-8",
+            )
+            figure_original = figure_path.read_text(encoding="utf-8")
+            untouched_path.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">'
+                '<text x="10" y="20" font-size="10">archived</text></svg>',
+                encoding="utf-8",
+            )
+            untouched_original = untouched_path.read_text(encoding="utf-8")
+
+            bundle.postprocess_bundle_svgs_for_print(root, ["figures/example.svg"])
+
+            self.assertNotEqual(figure_path.read_text(encoding="utf-8"), figure_original)
+            self.assertEqual(untouched_path.read_text(encoding="utf-8"), untouched_original)
+
+    def test_generate_w4_parameter_matrix_returns_legacy_alias_for_postprocess(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            (data_dir / "W4_parameter_matrix.csv").write_text(
+                "\n".join(
+                    [
+                        "profile,workload,backend,case_label,image_bytes,block_bytes,header_update_interval_bytes,flush_interval_ops,update_bytes,update_count,status,failure_class,elapsed_seconds,throughput_mib_per_s,sync_wait_seconds,write_p95_us,write_p99_us,source_result_csv",
+                        "default,create,native_posix,create | image=256MiB | block=64KiB | header=16MiB | flush=0 | update=4KiB x 1024,268435456,65536,16777216,0,4096,1024,ok,,1.0,256.0,0.0,1.0,2.0,results.csv",
+                        "default,create,shm_only,create | image=256MiB | block=64KiB | header=16MiB | flush=0 | update=4KiB x 1024,268435456,65536,16777216,0,4096,1024,ok,,1.1,230.0,0.0,1.0,2.0,results.csv",
+                        "default,create,tachyon,create | image=256MiB | block=64KiB | header=16MiB | flush=0 | update=4KiB x 1024,268435456,65536,16777216,0,4096,1024,ok,,1.2,210.0,0.0,1.0,2.0,results.csv",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            produced = [pathlib.Path(path).name for path in bundle.generate_w4_parameter_matrix_figures(root)]
+
+            self.assertIn("w4_backend_comparison_matrix.svg", produced)
+            self.assertIn("w4_parameter_matrix.svg", produced)
+
+    def test_backend_fluctuation_sample_rows_compute_dirty_ratio_from_file_dirty_pages(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = root / "bf0/thesis_run"
+            run_dir.mkdir(parents=True)
+            (root / "sweep_summary.csv").write_text(
+                "\n".join(
+                    [
+                        "label,delay_ms,jitter_ms,throughput_mib_per_s,elapsed_seconds,avg_latency_us,p95_us,p99_us,sync_wait_seconds,suite_status,failed_cases,run_dir,result_csv,aggregate_summary_json,decision_out,manifest_json,runner_stdout,runner_stderr",
+                        f"bf0,0,0,184.5,5.5,0,0,0,2.3,SUCCESS,0,{run_dir},{run_dir / 'results.csv'},,,,,",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (root / "decision.out").write_text("F5_BACKEND_FLUCTUATION_STATUS=SUCCESS\n", encoding="utf-8")
+            (root / "manifest.json").write_text("{}\n", encoding="utf-8")
+            (run_dir / "results.csv").write_text(
+                "\n".join(
+                    [
+                        "backend,sample_kind,status,sample_index,sample_sequence,temperature_label,mpu_queue_depth_peak,mpu_queue_depth_sum,mpu_queue_depth_samples,barrier_seconds,throughput_mib_per_s,file_dirty_pages,pool_total_pages",
+                        "tachyon,measured,ok,1,1,cold,7,21,3,2.3,184.5,15,255",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            rows = bundle.collect_f5_backend_fluctuation_sample_rows(root)
+
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["dirty_pages"], 15.0)
+            self.assertAlmostEqual(rows[0]["dirty_ratio"], 15.0 / 255.0)
+            self.assertEqual(rows[0]["point_label"], "0ms #1")
+
+    def test_backend_fluctuation_point_label_uses_delay_jitter_and_sample(self) -> None:
+        self.assertEqual(bundle.format_backend_fluctuation_point_label(40, 15, 3), "40ms±15ms #3")
+        self.assertEqual(bundle.format_backend_fluctuation_point_label(5, 1, 2), "5ms±1ms #2")
+        self.assertEqual(bundle.format_backend_fluctuation_point_label(0, 0, 1), "0ms #1")
+
+    def test_backend_fluctuation_aggregate_points_label_groups_not_each_sample(self) -> None:
+        rows = [
+            {"delay_ms": 40.0, "jitter_ms": 15.0, "dirty_ratio": 0.30, "throughput_mib_per_s": 100.0},
+            {"delay_ms": 40.0, "jitter_ms": 15.0, "dirty_ratio": 0.50, "throughput_mib_per_s": 120.0},
+            {"delay_ms": 5.0, "jitter_ms": 1.0, "dirty_ratio": 0.10, "throughput_mib_per_s": 180.0},
+        ]
+
+        points = bundle.aggregate_backend_fluctuation_sample_points(
+            rows,
+            x_key="dirty_ratio",
+            y_key="throughput_mib_per_s",
+        )
+
+        self.assertEqual(len(points), 2)
+        self.assertEqual(points[0]["point_label"], "5ms±1ms")
+        self.assertEqual(points[1]["point_label"], "40ms±15ms")
+        self.assertAlmostEqual(points[1]["dirty_ratio"], 0.40)
+        self.assertAlmostEqual(points[1]["throughput_mib_per_s"], 110.0)
+        self.assertNotIn("#", points[1]["point_label"])
+
+    def test_backend_fluctuation_figures_remove_stale_x7_when_dirty_ratio_missing(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            fluctuation_dir = root / "fluctuation"
+            run_dir = fluctuation_dir / "bf0/thesis_run"
+            run_dir.mkdir(parents=True)
+            (fluctuation_dir / "sweep_summary.csv").write_text(
+                "\n".join(
+                    [
+                        "label,delay_ms,jitter_ms,throughput_mib_per_s,elapsed_seconds,avg_latency_us,p95_us,p99_us,sync_wait_seconds,suite_status,failed_cases,run_dir,result_csv,aggregate_summary_json,decision_out,manifest_json,runner_stdout,runner_stderr",
+                        f"bf0,0,0,184.5,5.5,0,0,0,2.3,SUCCESS,0,{run_dir},{run_dir / 'results.csv'},,,,,",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (fluctuation_dir / "decision.out").write_text("F5_BACKEND_FLUCTUATION_STATUS=SUCCESS\n", encoding="utf-8")
+            (fluctuation_dir / "manifest.json").write_text("{}\n", encoding="utf-8")
+            (run_dir / "results.csv").write_text(
+                "\n".join(
+                    [
+                        "backend,sample_kind,status,sample_index,sample_sequence,temperature_label,mpu_queue_depth_peak,mpu_queue_depth_sum,mpu_queue_depth_samples,barrier_seconds,throughput_mib_per_s,pool_total_pages",
+                        "tachyon,measured,ok,1,1,cold,7,21,3,2.3,184.5,255",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            output_dir = root / "bundle"
+            stale_svg = output_dir / "figures/x7_dirty_ratio_throughput_correlation.svg"
+            stale_svg.parent.mkdir(parents=True)
+            stale_svg.write_text("<svg>stale</svg>\n", encoding="utf-8")
+
+            bundle.generate_f5_backend_fluctuation_figures(output_dir, fluctuation_dir)
+
+            self.assertFalse(stale_svg.exists())
+
+    def test_readme_describes_curated_paper_figures_not_full_legacy_number_range(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+
+            bundle.build_readme(
+                root,
+                [
+                    "figures/f1_system_architecture.svg",
+                    "figures/f4_rt_gate_closure.svg",
+                    "figures/x8_workingset_sync_heatmap.svg",
+                ],
+                {"completed": True, "workloads": ["thesis:w3_cfitsio_trace", "realworld:pipeline_transform"]},
+                None,
+            )
+            readme = (root / "README.md").read_text(encoding="utf-8")
+
+        self.assertIn("论文主图候选", readme)
+        self.assertIn("CFITSIO 轨迹重放", readme)
+        self.assertIn("图像转换流水线", readme)
+        self.assertIn("已剔除竖向柱状图", readme)
+        self.assertNotIn("F6-F26", readme)
+        self.assertNotIn("thesis:", readme)
+        self.assertNotIn("realworld:", readme)
+        self.assertNotIn("当前已经覆盖补图清单中的全部图项", readme)
+        self.assertNotIn("Shim wait", readme)
+        self.assertNotIn("WAN/proxy", readme)
+        self.assertNotIn("mu_evict", readme)
+
     def test_generate_f4_rt_closure_figures_writes_prediction_and_decoupling_artifacts(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
             root = pathlib.Path(tmp)
@@ -93,11 +352,11 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
 
             closure_svg = (output_dir / "figures/f4_rt_gate_closure.svg").read_text(encoding="utf-8")
             decoupling_svg = (output_dir / "figures/f4_rt_wan_evict_decoupling.svg").read_text(encoding="utf-8")
-            self.assertIn("Shim 实测等待", closure_svg)
-            self.assertIn("模型预测", closure_svg)
-            self.assertIn("0.650 ms", closure_svg)
-            self.assertIn("WAN", decoupling_svg)
-            self.assertIn("mu_evict", decoupling_svg)
+            self.assertIn("实测等待", closure_svg)
+            self.assertIn("理论预测", closure_svg)
+            self.assertIn("差值=0.650 ms", closure_svg)
+            self.assertIn("远端上传速率", decoupling_svg)
+            self.assertIn("本地释放速率", decoupling_svg)
             self.assertIsNone(re.search(r">[1-9][0-9]{4,}<", decoupling_svg))
 
 
