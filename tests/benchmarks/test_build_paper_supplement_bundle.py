@@ -136,6 +136,12 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         self.assertEqual(by_asset["figures/f6_boundary_decoupling.svg"]["decision"], "main")
         self.assertEqual(by_asset["figures/x6_queue_depth_sync_wait_correlation.svg"]["decision"], "table_only")
         self.assertEqual(by_asset["figures/x7_dirty_ratio_throughput_correlation.svg"]["decision"], "table_only")
+        pending_prefixes = ("Keep but", "Keep as", "Redraw", "Move to", "Appendix only", "Prefer", "Convert to")
+        for row in rows:
+            self.assertFalse(
+                row["next_action"].startswith(pending_prefixes),
+                f"{row['asset']} still records a pending action: {row['next_action']}",
+            )
 
     def test_x8_heatmap_marks_effective_and_ineffective_regions(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:

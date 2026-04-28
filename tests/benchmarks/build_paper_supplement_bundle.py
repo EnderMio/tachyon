@@ -212,7 +212,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.1",
         "front_admission_and_gateway_positioning",
         "Only architecture figure directly establishes the standard file API to object storage gateway position",
-        "Keep and rewrite caption around semantics rather than speed",
+        "Completed: caption scope is semantics and gateway positioning rather than speed-only framing",
     ),
     (
         "figures/f2_write_confirmation_lifecycle.svg",
@@ -220,7 +220,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.2",
         "front_admission_local_visibility_stage_confirmation_confirmed_version_safety",
         "Merged lifecycle figure replacing the separate write path stage sync confirmation recovery contract and state diagrams",
-        "Use as the only main-text Fig.2 lifecycle figure",
+        "Completed: use as the only main-text Fig.2 lifecycle figure",
     ),
     (
         "figures/f2_write_path_sequence.svg",
@@ -228,7 +228,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.2",
         "front_admission_and_local_visibility",
         "Overlaps with stage sync and confirmation boundary figures",
-        "Do not publish separately in main text",
+        "Absorbed into Fig.2 lifecycle figure; SVG excluded from curated bundle",
     ),
     (
         "figures/f8_stage_synchronous_timeline.svg",
@@ -236,7 +236,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.2",
         "stage_confirmation",
         "Overlaps with write path and confirmation boundary figures",
-        "Do not publish separately in main text",
+        "Absorbed into Fig.2 lifecycle figure; SVG excluded from curated bundle",
     ),
     (
         "figures/f11_confirmation_boundary.svg",
@@ -244,7 +244,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.2",
         "stage_confirmation",
         "Confirmation boundary belongs in the lifecycle figure",
-        "Do not publish separately in main text",
+        "Absorbed into Fig.2 lifecycle figure; SVG excluded from curated bundle",
     ),
     (
         "figures/f3_recovery_flow.svg",
@@ -252,7 +252,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.2",
         "confirmed_version_safety",
         "Recovery is now explained by the confirmed-version boundary in the lifecycle figure",
-        "Do not publish separately in main text",
+        "Absorbed into Fig.2 lifecycle figure; SVG excluded from curated bundle",
     ),
     (
         "figures/f9_minimal_contract_layers.svg",
@@ -260,7 +260,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.2",
         "contract_definition",
         "Contract layers are now carried by the lifecycle figure and prose",
-        "Do not publish separately in main text",
+        "Absorbed into Fig.2 lifecycle figure; SVG excluded from curated bundle",
     ),
     (
         "figures/f10_state_transition.svg",
@@ -268,7 +268,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.2",
         "confirmed_version_safety",
         "State-machine detail is too fine-grained for a standalone main figure",
-        "Do not publish separately in main text",
+        "Absorbed into Fig.2 lifecycle figure; SVG excluded from curated bundle",
     ),
     (
         "figures/f4_thesis_elapsed.svg",
@@ -276,7 +276,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.3",
         "performance_benefit_range",
         "Shows end-to-end capability cost across storage modes",
-        "Keep but retitle as end-to-end completion time and state capability-cost tradeoff",
+        "Completed: retitled as end-to-end completion time and framed as capability-cost tradeoff",
     ),
     (
         "figures/f4_api_k_vector.svg",
@@ -284,7 +284,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.4",
         "performance_benefit_range",
         "Shows foreground admission cost reduction",
-        "Keep but clarify fsync and fdatasync are foreground return costs not remote object durability",
+        "Completed: fsync and fdatasync are foreground return costs, not remote object durability",
     ),
     (
         "figures/f4_residual_breakdown.svg",
@@ -292,7 +292,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.5",
         "performance_benefit_range",
         "Explains where the foreground savings are paid back",
-        "Redraw with 3-4 representative workloads and rename residual to time decomposition",
+        "Completed: redrawn with thesis-only representative workloads and renamed to time decomposition",
     ),
     (
         "figures/f6_boundary_decoupling.svg",
@@ -300,7 +300,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.6",
         "boundary_and_decoupling",
         "Combines remote-upload/local-release decoupling with the working-set and sync-frequency benefit boundary",
-        "Use as the only main-text boundary figure",
+        "Completed: use as the only main-text boundary figure",
     ),
     (
         "figures/f4_rt_wan_evict_decoupling.svg",
@@ -308,7 +308,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.6",
         "boundary_and_decoupling",
         "Directly proves remote upload and local release are decoupled",
-        "Use as panel A in boundary/decoupling figure",
+        "Completed: used as panel A in boundary/decoupling figure",
     ),
     (
         "figures/x8_workingset_sync_heatmap.svg",
@@ -316,7 +316,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "Fig.6",
         "benefit_boundary",
         "Directly supports the T6 benefit-boundary claim",
-        "Use as panel B and mark effective/ineffective regions",
+        "Completed: used as panel B with effective and ineffective regions marked",
     ),
     (
         "figures/f4_rt_gate_closure.svg",
@@ -324,7 +324,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "reliability_wait_model",
         "Model validation is useful but only main-text-worthy if RT theory is a primary contribution",
-        "Move to appendix unless paper foregrounds RT model",
+        "Retained as appendix support because RT theory is not the primary main-text contribution",
     ),
     (
         "figures/f4_api_k_ecdf.svg",
@@ -332,7 +332,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "api_cost_distribution",
         "Statistical support for the API k vector but too large for main text",
-        "Keep as appendix support",
+        "Retained as appendix support",
     ),
     (
         "figures/f4_api_k_distribution_density.svg",
@@ -340,7 +340,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "api_cost_distribution",
         "Supplemental visualization with lower self-contained value than ECDF",
-        "Appendix only if space allows",
+        "Retained as low-priority appendix support",
     ),
     (
         "figures/f4_api_call_vector.svg",
@@ -348,7 +348,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "api_vector_source",
         "Too many labels for main text but useful for auditability",
-        "Prefer table or appendix",
+        "Retained as appendix or table source for auditability",
     ),
     (
         "figures/f22_ablation_contribution.svg",
@@ -356,7 +356,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "ablation_support",
         "Ablation evidence is useful but not part of the minimal T6 main claim chain",
-        "Appendix unless the paper adds a focused ablation paragraph",
+        "Demoted to data/table evidence; SVG excluded from curated bundle",
     ),
     (
         "figures/f23_workingset_offset_heatmap.svg",
@@ -364,7 +364,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "w4_access_locality",
         "Large evidence base but weak self-explanation",
-        "Appendix only if W4 access locality is discussed",
+        "Demoted to data/table evidence; SVG excluded from curated bundle",
     ),
     (
         "figures/w4_tachyon_matrix.svg",
@@ -372,7 +372,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "cfitsio_coverage",
         "Shows CFITSIO coverage but is too tall and dense for main text",
-        "Use appendix or convert to table",
+        "Demoted to table evidence; SVG excluded from curated bundle",
     ),
     (
         "figures/w4_backend_comparison_matrix.svg",
@@ -380,7 +380,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "cfitsio_backend_comparison",
         "Too tall and dense for main text",
-        "Use appendix comparison or table",
+        "Demoted to table evidence; SVG excluded from curated bundle",
     ),
     (
         "figures/w4_parameter_matrix.svg",
@@ -388,7 +388,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "cfitsio_parameter_matrix",
         "Overlaps with backend comparison matrix",
-        "Keep only if not redundant with other W4 appendix material",
+        "Demoted to table evidence; SVG excluded from curated bundle",
     ),
     (
         "figures/x5_ke6_fault_heatmap.svg",
@@ -396,7 +396,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "recovery_fault_matrix",
         "Functionality evidence is important but T4 table is clearer",
-        "Prefer T4 table and keep heatmap as appendix",
+        "Demoted to T4 table evidence; SVG excluded from curated bundle",
     ),
     (
         "figures/x6_queue_depth_sync_wait_correlation.svg",
@@ -404,7 +404,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "boundary_support",
         "Only 12 data rows and weak visual advantage",
-        "Convert to small table or prose",
+        "Demoted to small table or prose evidence; SVG excluded from curated bundle",
     ),
     (
         "figures/x7_dirty_ratio_throughput_correlation.svg",
@@ -412,7 +412,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "boundary_support",
         "Only 12 data rows and weak visual advantage",
-        "Convert to small table or prose",
+        "Demoted to small table or prose evidence; SVG excluded from curated bundle",
     ),
 )
 KE6_DISPLAY_LABEL = {
