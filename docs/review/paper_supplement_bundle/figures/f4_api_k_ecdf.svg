@@ -1,180 +1,168 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="912.0" height="1271.0" viewBox="16.00 -8.20 912.0 1271.0">
-<rect x="16.00" y="-8.20" width="912.0" height="1271.0" fill="#ffffff"/>
-<text x="490.0" y="42" text-anchor="middle" font-size="32.20" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">接口单位代价分布</text>
-<text x="490.0" y="72" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#535353">批量拟合样本的经验 ECDF；按组剔除 IQR 离群点；横轴为单位开销 k (us/op)</text>
-<text x="34.0" y="177.0" font-size="16.10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">open</text>
-<text x="112.0" y="118.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">累计概率 F(k)</text>
-<line x1="112.0" y1="218.0" x2="672.0" y2="218.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="222.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0</text>
-<line x1="112.0" y1="173.0" x2="672.0" y2="173.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="177.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.50</text>
-<line x1="112.0" y1="128.0" x2="672.0" y2="128.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="132.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.00</text>
-<line x1="112.0" y1="128.0" x2="112.0" y2="218.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="112.0" y="235.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.0326</text>
-<line x1="392.0" y1="128.0" x2="392.0" y2="218.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="392.0" y="235.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.55</text>
-<line x1="672.0" y1="128.0" x2="672.0" y2="218.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="672.0" y="235.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.07</text>
-<line x1="112.0" y1="218.0" x2="672.0" y2="218.0" stroke="#111111" stroke-width="1"/>
-<line x1="112.0" y1="128.0" x2="112.0" y2="218.0" stroke="#111111" stroke-width="1"/>
-<path d="M 477.9 218.0 L 477.9 218.0 L 477.9 215.0 L 487.6 215.0 L 487.6 212.0 L 489.2 212.0 L 489.2 209.0 L 490.5 209.0 L 490.5 206.0 L 491.0 206.0 L 491.0 203.0 L 495.0 203.0 L 495.0 200.0 L 496.3 200.0 L 496.3 197.0 L 499.5 197.0 L 499.5 194.0 L 500.9 194.0 L 500.9 191.0 L 502.0 191.0 L 502.0 188.0 L 504.4 188.0 L 504.4 185.0 L 506.0 185.0 L 506.0 182.0 L 508.2 182.0 L 508.2 179.0 L 510.7 179.0 L 510.7 176.0 L 557.3 176.0 L 557.3 173.0 L 563.1 173.0 L 563.1 170.0 L 563.7 170.0 L 563.7 167.0 L 566.7 167.0 L 566.7 164.0 L 585.4 164.0 L 585.4 161.0 L 594.1 161.0 L 594.1 158.0 L 611.9 158.0 L 611.9 155.0 L 623.4 155.0 L 623.4 152.0 L 629.5 152.0 L 629.5 149.0 L 637.5 149.0 L 637.5 146.0 L 648.6 146.0 L 648.6 143.0 L 652.5 143.0 L 652.5 140.0 L 652.5 140.0 L 652.5 137.0 L 652.9 137.0 L 652.9 134.0 L 668.6 134.0 L 668.6 131.0 L 672.0 131.0 L 672.0 128.0 L 672.0 128.0" fill="none" stroke="#111111" stroke-width="2"/>
-<line x1="714.0" y1="150.0" x2="738.0" y2="150.0" stroke="#111111" stroke-width="2"/>
-<text x="746.0" y="154.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">N: k<tspan baseline-shift="sub" font-size="12.00">open,N</tspan></text>
-<text x="830.0" y="154.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.87</text>
-<path d="M 112.0 218.0 L 112.0 218.0 L 112.0 214.9 L 114.1 214.9 L 114.1 211.8 L 116.3 211.8 L 116.3 208.7 L 119.2 208.7 L 119.2 205.6 L 120.6 205.6 L 120.6 202.5 L 121.6 202.5 L 121.6 199.4 L 122.6 199.4 L 122.6 196.3 L 122.7 196.3 L 122.7 193.2 L 122.9 193.2 L 122.9 190.1 L 123.2 190.1 L 123.2 187.0 L 124.0 187.0 L 124.0 183.9 L 124.8 183.9 L 124.8 180.8 L 125.8 180.8 L 125.8 177.7 L 127.1 177.7 L 127.1 174.6 L 127.5 174.6 L 127.5 171.4 L 128.1 171.4 L 128.1 168.3 L 128.3 168.3 L 128.3 165.2 L 129.6 165.2 L 129.6 162.1 L 130.2 162.1 L 130.2 159.0 L 131.2 159.0 L 131.2 155.9 L 132.5 155.9 L 132.5 152.8 L 133.0 152.8 L 133.0 149.7 L 133.6 149.7 L 133.6 146.6 L 133.7 146.6 L 133.7 143.5 L 134.2 143.5 L 134.2 140.4 L 134.8 140.4 L 134.8 137.3 L 136.5 137.3 L 136.5 134.2 L 138.2 134.2 L 138.2 131.1 L 139.0 131.1 L 139.0 128.0 L 139.0 128.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<line x1="714.0" y1="180.0" x2="738.0" y2="180.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="746.0" y="184.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">T: k<tspan baseline-shift="sub" font-size="12.00">open,T</tspan></text>
-<text x="830.0" y="184.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.0614</text>
-<text x="392.0" y="256.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">单位开销 k (us/op)</text>
-<text x="34.0" y="341.0" font-size="16.10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">read</text>
-<text x="112.0" y="282.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">累计概率 F(k)</text>
-<line x1="112.0" y1="382.0" x2="672.0" y2="382.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="386.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0</text>
-<line x1="112.0" y1="337.0" x2="672.0" y2="337.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="341.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.50</text>
-<line x1="112.0" y1="292.0" x2="672.0" y2="292.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="296.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.00</text>
-<line x1="112.0" y1="292.0" x2="112.0" y2="382.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="112.0" y="399.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.41</text>
-<line x1="392.0" y1="292.0" x2="392.0" y2="382.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="392.0" y="399.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.57</text>
-<line x1="672.0" y1="292.0" x2="672.0" y2="382.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="672.0" y="399.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.73</text>
-<line x1="112.0" y1="382.0" x2="672.0" y2="382.0" stroke="#111111" stroke-width="1"/>
-<line x1="112.0" y1="292.0" x2="112.0" y2="382.0" stroke="#111111" stroke-width="1"/>
-<path d="M 512.8 382.0 L 512.8 382.0 L 512.8 379.0 L 526.0 379.0 L 526.0 376.0 L 526.6 376.0 L 526.6 373.0 L 529.1 373.0 L 529.1 370.0 L 532.3 370.0 L 532.3 367.0 L 536.6 367.0 L 536.6 364.0 L 541.7 364.0 L 541.7 361.0 L 545.6 361.0 L 545.6 358.0 L 548.8 358.0 L 548.8 355.0 L 548.9 355.0 L 548.9 352.0 L 550.0 352.0 L 550.0 349.0 L 551.6 349.0 L 551.6 346.0 L 553.8 346.0 L 553.8 343.0 L 555.0 343.0 L 555.0 340.0 L 555.7 340.0 L 555.7 337.0 L 556.4 337.0 L 556.4 334.0 L 557.1 334.0 L 557.1 331.0 L 558.6 331.0 L 558.6 328.0 L 568.9 328.0 L 568.9 325.0 L 573.6 325.0 L 573.6 322.0 L 574.0 322.0 L 574.0 319.0 L 590.2 319.0 L 590.2 316.0 L 605.0 316.0 L 605.0 313.0 L 609.7 313.0 L 609.7 310.0 L 617.6 310.0 L 617.6 307.0 L 620.0 307.0 L 620.0 304.0 L 627.9 304.0 L 627.9 301.0 L 660.1 301.0 L 660.1 298.0 L 668.8 298.0 L 668.8 295.0 L 672.0 295.0 L 672.0 292.0 L 672.0 292.0" fill="none" stroke="#111111" stroke-width="2"/>
-<line x1="714.0" y1="314.0" x2="738.0" y2="314.0" stroke="#111111" stroke-width="2"/>
-<text x="746.0" y="318.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">N: k<tspan baseline-shift="sub" font-size="12.00">read,N</tspan></text>
-<text x="830.0" y="318.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.67</text>
-<path d="M 112.0 382.0 L 112.0 382.0 L 112.0 378.5 L 117.2 378.5 L 117.2 375.1 L 119.2 375.1 L 119.2 371.6 L 119.6 371.6 L 119.6 368.2 L 119.9 368.2 L 119.9 364.7 L 120.5 364.7 L 120.5 361.2 L 120.5 361.2 L 120.5 357.8 L 121.0 357.8 L 121.0 354.3 L 123.0 354.3 L 123.0 350.8 L 123.3 350.8 L 123.3 347.4 L 123.3 347.4 L 123.3 343.9 L 123.4 343.9 L 123.4 340.5 L 123.4 340.5 L 123.4 337.0 L 124.0 337.0 L 124.0 333.5 L 124.3 333.5 L 124.3 330.1 L 124.6 330.1 L 124.6 326.6 L 125.5 326.6 L 125.5 323.2 L 126.4 323.2 L 126.4 319.7 L 126.6 319.7 L 126.6 316.2 L 127.5 316.2 L 127.5 312.8 L 127.6 312.8 L 127.6 309.3 L 128.0 309.3 L 128.0 305.8 L 129.7 305.8 L 129.7 302.4 L 129.7 302.4 L 129.7 298.9 L 131.3 298.9 L 131.3 295.5 L 133.3 295.5 L 133.3 292.0 L 133.3 292.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<line x1="714.0" y1="344.0" x2="738.0" y2="344.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="746.0" y="348.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">T: k<tspan baseline-shift="sub" font-size="12.00">read,T</tspan></text>
-<text x="830.0" y="348.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.42</text>
-<text x="392.0" y="420.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">单位开销 k (us/op)</text>
-<text x="34.0" y="505.0" font-size="16.10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">write</text>
-<text x="112.0" y="446.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">累计概率 F(k)</text>
-<line x1="112.0" y1="546.0" x2="672.0" y2="546.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="550.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0</text>
-<line x1="112.0" y1="501.0" x2="672.0" y2="501.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="505.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.50</text>
-<line x1="112.0" y1="456.0" x2="672.0" y2="456.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="460.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.00</text>
-<line x1="112.0" y1="456.0" x2="112.0" y2="546.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="112.0" y="563.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.52</text>
-<line x1="392.0" y1="456.0" x2="392.0" y2="546.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="392.0" y="563.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.72</text>
-<line x1="672.0" y1="456.0" x2="672.0" y2="546.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="672.0" y="563.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.92</text>
-<line x1="112.0" y1="546.0" x2="672.0" y2="546.0" stroke="#111111" stroke-width="1"/>
-<line x1="112.0" y1="456.0" x2="112.0" y2="546.0" stroke="#111111" stroke-width="1"/>
-<path d="M 584.4 546.0 L 584.4 546.0 L 584.4 542.9 L 587.1 542.9 L 587.1 539.8 L 589.9 539.8 L 589.9 536.7 L 596.4 536.7 L 596.4 533.6 L 602.2 533.6 L 602.2 530.5 L 603.6 530.5 L 603.6 527.4 L 605.2 527.4 L 605.2 524.3 L 614.7 524.3 L 614.7 521.2 L 616.8 521.2 L 616.8 518.1 L 617.0 518.1 L 617.0 515.0 L 618.7 515.0 L 618.7 511.9 L 619.4 511.9 L 619.4 508.8 L 621.0 508.8 L 621.0 505.7 L 624.1 505.7 L 624.1 502.6 L 627.8 502.6 L 627.8 499.4 L 629.7 499.4 L 629.7 496.3 L 632.5 496.3 L 632.5 493.2 L 632.6 493.2 L 632.6 490.1 L 632.6 490.1 L 632.6 487.0 L 634.4 487.0 L 634.4 483.9 L 635.9 483.9 L 635.9 480.8 L 637.6 480.8 L 637.6 477.7 L 644.3 477.7 L 644.3 474.6 L 644.6 474.6 L 644.6 471.5 L 647.1 471.5 L 647.1 468.4 L 647.7 468.4 L 647.7 465.3 L 656.6 465.3 L 656.6 462.2 L 659.7 462.2 L 659.7 459.1 L 672.0 459.1 L 672.0 456.0 L 672.0 456.0" fill="none" stroke="#111111" stroke-width="2"/>
-<line x1="714.0" y1="478.0" x2="738.0" y2="478.0" stroke="#111111" stroke-width="2"/>
-<text x="746.0" y="482.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">N: k<tspan baseline-shift="sub" font-size="12.00">write,N</tspan></text>
-<text x="830.0" y="482.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.89</text>
-<path d="M 112.0 546.0 L 112.0 546.0 L 112.0 542.9 L 112.7 542.9 L 112.7 539.8 L 115.7 539.8 L 115.7 536.7 L 116.0 536.7 L 116.0 533.6 L 116.9 533.6 L 116.9 530.5 L 117.0 530.5 L 117.0 527.4 L 117.5 527.4 L 117.5 524.3 L 118.2 524.3 L 118.2 521.2 L 118.8 521.2 L 118.8 518.1 L 119.1 518.1 L 119.1 515.0 L 119.4 515.0 L 119.4 511.9 L 120.4 511.9 L 120.4 508.8 L 120.9 508.8 L 120.9 505.7 L 121.3 505.7 L 121.3 502.6 L 121.4 502.6 L 121.4 499.4 L 121.9 499.4 L 121.9 496.3 L 121.9 496.3 L 121.9 493.2 L 121.9 493.2 L 121.9 490.1 L 122.0 490.1 L 122.0 487.0 L 122.5 487.0 L 122.5 483.9 L 124.5 483.9 L 124.5 480.8 L 125.0 480.8 L 125.0 477.7 L 125.7 477.7 L 125.7 474.6 L 126.5 474.6 L 126.5 471.5 L 128.9 471.5 L 128.9 468.4 L 130.0 468.4 L 130.0 465.3 L 132.5 465.3 L 132.5 462.2 L 133.2 462.2 L 133.2 459.1 L 134.1 459.1 L 134.1 456.0 L 134.1 456.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<line x1="714.0" y1="508.0" x2="738.0" y2="508.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="746.0" y="512.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">T: k<tspan baseline-shift="sub" font-size="12.00">write,T</tspan></text>
-<text x="830.0" y="512.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.52</text>
-<text x="392.0" y="584.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">单位开销 k (us/op)</text>
-<text x="34.0" y="669.0" font-size="16.10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">lseek</text>
-<text x="112.0" y="610.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">累计概率 F(k)</text>
-<line x1="112.0" y1="710.0" x2="672.0" y2="710.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="714.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0</text>
-<line x1="112.0" y1="665.0" x2="672.0" y2="665.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="669.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.50</text>
-<line x1="112.0" y1="620.0" x2="672.0" y2="620.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="624.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.00</text>
-<line x1="112.0" y1="620.0" x2="112.0" y2="710.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="112.0" y="727.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.0429</text>
-<line x1="392.0" y1="620.0" x2="392.0" y2="710.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="392.0" y="727.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.12</text>
-<line x1="672.0" y1="620.0" x2="672.0" y2="710.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="672.0" y="727.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.20</text>
-<line x1="112.0" y1="710.0" x2="672.0" y2="710.0" stroke="#111111" stroke-width="1"/>
-<line x1="112.0" y1="620.0" x2="112.0" y2="710.0" stroke="#111111" stroke-width="1"/>
-<path d="M 656.7 710.0 L 656.7 710.0 L 656.7 706.8 L 659.3 706.8 L 659.3 703.6 L 659.9 703.6 L 659.9 700.4 L 660.5 700.4 L 660.5 697.1 L 661.0 697.1 L 661.0 693.9 L 661.2 693.9 L 661.2 690.7 L 661.9 690.7 L 661.9 687.5 L 662.5 687.5 L 662.5 684.3 L 662.7 684.3 L 662.7 681.1 L 662.7 681.1 L 662.7 677.9 L 663.0 677.9 L 663.0 674.6 L 663.1 674.6 L 663.1 671.4 L 663.3 671.4 L 663.3 668.2 L 663.5 668.2 L 663.5 665.0 L 663.6 665.0 L 663.6 661.8 L 664.2 661.8 L 664.2 658.6 L 664.3 658.6 L 664.3 655.4 L 664.5 655.4 L 664.5 652.1 L 665.1 652.1 L 665.1 648.9 L 665.1 648.9 L 665.1 645.7 L 665.9 645.7 L 665.9 642.5 L 667.0 642.5 L 667.0 639.3 L 667.4 639.3 L 667.4 636.1 L 667.6 636.1 L 667.6 632.9 L 668.8 632.9 L 668.8 629.6 L 669.7 629.6 L 669.7 626.4 L 670.1 626.4 L 670.1 623.2 L 672.0 623.2 L 672.0 620.0 L 672.0 620.0" fill="none" stroke="#111111" stroke-width="2"/>
-<line x1="714.0" y1="642.0" x2="738.0" y2="642.0" stroke="#111111" stroke-width="2"/>
-<text x="746.0" y="646.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">N: k<tspan baseline-shift="sub" font-size="12.00">lseek,N</tspan></text>
-<text x="830.0" y="646.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.20</text>
-<path d="M 112.0 710.0 L 112.0 710.0 L 112.0 706.5 L 112.0 706.5 L 112.0 703.1 L 112.6 703.1 L 112.6 699.6 L 113.2 699.6 L 113.2 696.2 L 113.7 696.2 L 113.7 692.7 L 113.8 692.7 L 113.8 689.2 L 114.1 689.2 L 114.1 685.8 L 114.5 685.8 L 114.5 682.3 L 114.5 682.3 L 114.5 678.8 L 114.8 678.8 L 114.8 675.4 L 114.8 675.4 L 114.8 671.9 L 114.9 671.9 L 114.9 668.5 L 115.3 668.5 L 115.3 665.0 L 115.7 665.0 L 115.7 661.5 L 115.9 661.5 L 115.9 658.1 L 116.0 658.1 L 116.0 654.6 L 116.1 654.6 L 116.1 651.2 L 116.7 651.2 L 116.7 647.7 L 116.7 647.7 L 116.7 644.2 L 116.7 644.2 L 116.7 640.8 L 117.0 640.8 L 117.0 637.3 L 117.2 637.3 L 117.2 633.8 L 118.1 633.8 L 118.1 630.4 L 118.4 630.4 L 118.4 626.9 L 119.1 626.9 L 119.1 623.5 L 120.4 623.5 L 120.4 620.0 L 120.4 620.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<line x1="714.0" y1="672.0" x2="738.0" y2="672.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="746.0" y="676.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">T: k<tspan baseline-shift="sub" font-size="12.00">lseek,T</tspan></text>
-<text x="830.0" y="676.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.0439</text>
-<text x="392.0" y="748.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">单位开销 k (us/op)</text>
-<text x="34.0" y="833.0" font-size="16.10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">fstat</text>
-<text x="112.0" y="774.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">累计概率 F(k)</text>
-<line x1="112.0" y1="874.0" x2="672.0" y2="874.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="878.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0</text>
-<line x1="112.0" y1="829.0" x2="672.0" y2="829.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="833.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.50</text>
-<line x1="112.0" y1="784.0" x2="672.0" y2="784.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="788.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.00</text>
-<line x1="112.0" y1="784.0" x2="112.0" y2="874.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="112.0" y="891.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.0763</text>
-<line x1="392.0" y1="784.0" x2="392.0" y2="874.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="392.0" y="891.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.22</text>
-<line x1="672.0" y1="784.0" x2="672.0" y2="874.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="672.0" y="891.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.36</text>
-<line x1="112.0" y1="874.0" x2="672.0" y2="874.0" stroke="#111111" stroke-width="1"/>
-<line x1="112.0" y1="784.0" x2="112.0" y2="874.0" stroke="#111111" stroke-width="1"/>
-<path d="M 650.6 874.0 L 650.6 874.0 L 650.6 871.0 L 651.6 871.0 L 651.6 868.0 L 652.0 868.0 L 652.0 865.0 L 653.4 865.0 L 653.4 862.0 L 653.6 862.0 L 653.6 859.0 L 654.5 859.0 L 654.5 856.0 L 657.2 856.0 L 657.2 853.0 L 659.3 853.0 L 659.3 850.0 L 660.3 850.0 L 660.3 847.0 L 661.9 847.0 L 661.9 844.0 L 662.2 844.0 L 662.2 841.0 L 662.3 841.0 L 662.3 838.0 L 664.0 838.0 L 664.0 835.0 L 664.2 835.0 L 664.2 832.0 L 664.8 832.0 L 664.8 829.0 L 665.3 829.0 L 665.3 826.0 L 665.3 826.0 L 665.3 823.0 L 665.9 823.0 L 665.9 820.0 L 666.0 820.0 L 666.0 817.0 L 666.1 817.0 L 666.1 814.0 L 666.5 814.0 L 666.5 811.0 L 667.1 811.0 L 667.1 808.0 L 667.3 808.0 L 667.3 805.0 L 667.3 805.0 L 667.3 802.0 L 667.5 802.0 L 667.5 799.0 L 667.7 799.0 L 667.7 796.0 L 667.7 796.0 L 667.7 793.0 L 669.7 793.0 L 669.7 790.0 L 671.2 790.0 L 671.2 787.0 L 672.0 787.0 L 672.0 784.0 L 672.0 784.0" fill="none" stroke="#111111" stroke-width="2"/>
-<line x1="714.0" y1="806.0" x2="738.0" y2="806.0" stroke="#111111" stroke-width="2"/>
-<text x="746.0" y="810.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">N: k<tspan baseline-shift="sub" font-size="12.00">fstat,N</tspan></text>
-<text x="830.0" y="810.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.36</text>
-<path d="M 112.0 874.0 L 112.0 874.0 L 112.0 870.4 L 112.0 870.4 L 112.0 866.8 L 112.1 866.8 L 112.1 863.2 L 112.2 863.2 L 112.2 859.6 L 113.1 859.6 L 113.1 856.0 L 113.2 856.0 L 113.2 852.4 L 113.7 852.4 L 113.7 848.8 L 113.7 848.8 L 113.7 845.2 L 113.8 845.2 L 113.8 841.6 L 113.9 841.6 L 113.9 838.0 L 113.9 838.0 L 113.9 834.4 L 114.0 834.4 L 114.0 830.8 L 114.0 830.8 L 114.0 827.2 L 114.0 827.2 L 114.0 823.6 L 114.2 823.6 L 114.2 820.0 L 114.2 820.0 L 114.2 816.4 L 114.4 816.4 L 114.4 812.8 L 114.5 812.8 L 114.5 809.2 L 114.5 809.2 L 114.5 805.6 L 114.6 805.6 L 114.6 802.0 L 114.8 802.0 L 114.8 798.4 L 116.1 798.4 L 116.1 794.8 L 116.2 794.8 L 116.2 791.2 L 116.4 791.2 L 116.4 787.6 L 117.3 787.6 L 117.3 784.0 L 117.3 784.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<line x1="714.0" y1="836.0" x2="738.0" y2="836.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="746.0" y="840.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">T: k<tspan baseline-shift="sub" font-size="12.00">fstat,T</tspan></text>
-<text x="830.0" y="840.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.0773</text>
-<text x="392.0" y="912.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">单位开销 k (us/op)</text>
-<text x="34.0" y="997.0" font-size="16.10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">close</text>
-<text x="112.0" y="938.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">累计概率 F(k)</text>
-<line x1="112.0" y1="1038.0" x2="672.0" y2="1038.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="1042.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0</text>
-<line x1="112.0" y1="993.0" x2="672.0" y2="993.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="997.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.50</text>
-<line x1="112.0" y1="948.0" x2="672.0" y2="948.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="952.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.00</text>
-<line x1="112.0" y1="948.0" x2="112.0" y2="1038.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="112.0" y="1055.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.21</text>
-<line x1="392.0" y1="948.0" x2="392.0" y2="1038.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="392.0" y="1055.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.38</text>
-<line x1="672.0" y1="948.0" x2="672.0" y2="1038.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="672.0" y="1055.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.54</text>
-<line x1="112.0" y1="1038.0" x2="672.0" y2="1038.0" stroke="#111111" stroke-width="1"/>
-<line x1="112.0" y1="948.0" x2="112.0" y2="1038.0" stroke="#111111" stroke-width="1"/>
-<path d="M 597.8 1038.0 L 597.8 1038.0 L 597.8 1034.9 L 598.6 1034.9 L 598.6 1031.8 L 605.4 1031.8 L 605.4 1028.7 L 615.9 1028.7 L 615.9 1025.6 L 617.3 1025.6 L 617.3 1022.5 L 621.5 1022.5 L 621.5 1019.4 L 627.5 1019.4 L 627.5 1016.3 L 636.4 1016.3 L 636.4 1013.2 L 640.4 1013.2 L 640.4 1010.1 L 641.0 1010.1 L 641.0 1007.0 L 641.3 1007.0 L 641.3 1003.9 L 642.6 1003.9 L 642.6 1000.8 L 644.5 1000.8 L 644.5 997.7 L 646.5 997.7 L 646.5 994.6 L 646.7 994.6 L 646.7 991.4 L 646.9 991.4 L 646.9 988.3 L 647.4 988.3 L 647.4 985.2 L 650.1 985.2 L 650.1 982.1 L 651.1 982.1 L 651.1 979.0 L 651.8 979.0 L 651.8 975.9 L 655.8 975.9 L 655.8 972.8 L 656.5 972.8 L 656.5 969.7 L 657.4 969.7 L 657.4 966.6 L 657.8 966.6 L 657.8 963.5 L 660.0 963.5 L 660.0 960.4 L 660.8 960.4 L 660.8 957.3 L 664.0 957.3 L 664.0 954.2 L 668.6 954.2 L 668.6 951.1 L 672.0 951.1 L 672.0 948.0 L 672.0 948.0" fill="none" stroke="#111111" stroke-width="2"/>
-<line x1="714.0" y1="970.0" x2="738.0" y2="970.0" stroke="#111111" stroke-width="2"/>
-<text x="746.0" y="974.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">N: k<tspan baseline-shift="sub" font-size="12.00">close,N</tspan></text>
-<text x="830.0" y="974.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.53</text>
-<path d="M 112.0 1038.0 L 112.0 1038.0 L 112.0 1035.0 L 115.2 1035.0 L 115.2 1032.0 L 116.6 1032.0 L 116.6 1029.0 L 116.7 1029.0 L 116.7 1026.0 L 119.3 1026.0 L 119.3 1023.0 L 123.4 1023.0 L 123.4 1020.0 L 125.8 1020.0 L 125.8 1017.0 L 127.9 1017.0 L 127.9 1014.0 L 129.4 1014.0 L 129.4 1011.0 L 129.5 1011.0 L 129.5 1008.0 L 129.7 1008.0 L 129.7 1005.0 L 133.4 1005.0 L 133.4 1002.0 L 133.6 1002.0 L 133.6 999.0 L 134.8 999.0 L 134.8 996.0 L 134.9 996.0 L 134.9 993.0 L 136.5 993.0 L 136.5 990.0 L 136.7 990.0 L 136.7 987.0 L 138.5 987.0 L 138.5 984.0 L 141.1 984.0 L 141.1 981.0 L 141.8 981.0 L 141.8 978.0 L 142.1 978.0 L 142.1 975.0 L 142.4 975.0 L 142.4 972.0 L 143.1 972.0 L 143.1 969.0 L 143.1 969.0 L 143.1 966.0 L 143.7 966.0 L 143.7 963.0 L 144.3 963.0 L 144.3 960.0 L 147.1 960.0 L 147.1 957.0 L 151.4 957.0 L 151.4 954.0 L 154.2 954.0 L 154.2 951.0 L 155.8 951.0 L 155.8 948.0 L 155.8 948.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<line x1="714.0" y1="1000.0" x2="738.0" y2="1000.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="746.0" y="1004.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">T: k<tspan baseline-shift="sub" font-size="12.00">close,T</tspan></text>
-<text x="830.0" y="1004.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=0.22</text>
-<text x="392.0" y="1076.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">单位开销 k (us/op)</text>
-<text x="34.0" y="1161.0" font-size="16.10" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" font-weight="600">unlink</text>
-<text x="112.0" y="1102.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">累计概率 F(k)</text>
-<line x1="112.0" y1="1202.0" x2="672.0" y2="1202.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="1206.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0</text>
-<line x1="112.0" y1="1157.0" x2="672.0" y2="1157.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="1161.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">0.50</text>
-<line x1="112.0" y1="1112.0" x2="672.0" y2="1112.0" stroke="#dddddd" stroke-width="1"/>
-<text x="104.0" y="1116.0" text-anchor="end" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">1.00</text>
-<line x1="112.0" y1="1112.0" x2="112.0" y2="1202.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="112.0" y="1219.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">5.23</text>
-<line x1="392.0" y1="1112.0" x2="392.0" y2="1202.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="392.0" y="1219.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">5.43</text>
-<line x1="672.0" y1="1112.0" x2="672.0" y2="1202.0" stroke="#eeeeee" stroke-width="1"/>
-<text x="672.0" y="1219.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">5.63</text>
-<line x1="112.0" y1="1202.0" x2="672.0" y2="1202.0" stroke="#111111" stroke-width="1"/>
-<line x1="112.0" y1="1112.0" x2="112.0" y2="1202.0" stroke="#111111" stroke-width="1"/>
-<path d="M 112.0 1202.0 L 112.0 1202.0 L 112.0 1198.8 L 117.1 1198.8 L 117.1 1195.6 L 126.5 1195.6 L 126.5 1192.4 L 131.7 1192.4 L 131.7 1189.1 L 139.0 1189.1 L 139.0 1185.9 L 143.0 1185.9 L 143.0 1182.7 L 146.5 1182.7 L 146.5 1179.5 L 171.6 1179.5 L 171.6 1176.3 L 176.2 1176.3 L 176.2 1173.1 L 179.8 1173.1 L 179.8 1169.9 L 182.0 1169.9 L 182.0 1166.6 L 186.3 1166.6 L 186.3 1163.4 L 201.3 1163.4 L 201.3 1160.2 L 209.1 1160.2 L 209.1 1157.0 L 210.5 1157.0 L 210.5 1153.8 L 234.7 1153.8 L 234.7 1150.6 L 237.1 1150.6 L 237.1 1147.4 L 255.0 1147.4 L 255.0 1144.1 L 257.2 1144.1 L 257.2 1140.9 L 262.0 1140.9 L 262.0 1137.7 L 263.3 1137.7 L 263.3 1134.5 L 269.2 1134.5 L 269.2 1131.3 L 275.2 1131.3 L 275.2 1128.1 L 276.4 1128.1 L 276.4 1124.9 L 303.3 1124.9 L 303.3 1121.6 L 304.1 1121.6 L 304.1 1118.4 L 323.5 1118.4 L 323.5 1115.2 L 353.0 1115.2 L 353.0 1112.0 L 353.0 1112.0" fill="none" stroke="#111111" stroke-width="2"/>
-<line x1="714.0" y1="1134.0" x2="738.0" y2="1134.0" stroke="#111111" stroke-width="2"/>
-<text x="746.0" y="1138.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">N: k<tspan baseline-shift="sub" font-size="12.00">unlink,N</tspan></text>
-<text x="830.0" y="1138.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=5.30</text>
-<path d="M 629.4 1202.0 L 629.4 1202.0 L 629.4 1198.2 L 632.2 1198.2 L 632.2 1194.5 L 636.8 1194.5 L 636.8 1190.8 L 645.2 1190.8 L 645.2 1187.0 L 646.4 1187.0 L 646.4 1183.2 L 646.8 1183.2 L 646.8 1179.5 L 647.2 1179.5 L 647.2 1175.8 L 648.1 1175.8 L 648.1 1172.0 L 648.7 1172.0 L 648.7 1168.2 L 649.0 1168.2 L 649.0 1164.5 L 650.4 1164.5 L 650.4 1160.8 L 654.3 1160.8 L 654.3 1157.0 L 654.9 1157.0 L 654.9 1153.2 L 656.6 1153.2 L 656.6 1149.5 L 657.7 1149.5 L 657.7 1145.8 L 658.4 1145.8 L 658.4 1142.0 L 658.6 1142.0 L 658.6 1138.2 L 659.0 1138.2 L 659.0 1134.5 L 661.1 1134.5 L 661.1 1130.8 L 662.0 1130.8 L 662.0 1127.0 L 667.4 1127.0 L 667.4 1123.2 L 668.1 1123.2 L 668.1 1119.5 L 671.3 1119.5 L 671.3 1115.8 L 672.0 1115.8 L 672.0 1112.0 L 672.0 1112.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<line x1="714.0" y1="1164.0" x2="738.0" y2="1164.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="746.0" y="1168.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">T: k<tspan baseline-shift="sub" font-size="12.00">unlink,T</tspan></text>
-<text x="830.0" y="1168.0" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">p50=5.62</text>
-<text x="392.0" y="1240.0" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">单位开销 k (us/op)</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="984.9" height="1274.2" viewBox="10.00 -11.00 984.9 1274.2">
+<rect x="10.00" y="-11.00" width="984.9" height="1274.2" fill="#ffffff"/>
+<text x="560.0" y="42" text-anchor="middle" font-size="35.00" font-family="Noto Serif CJK SC, KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif" fill="#000000">接口单位代价分布</text>
+<text x="560.0" y="72" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">批量拟合样本的经验 ECDF；按组剔除 IQR 离群点；前六个接口使用共同横轴且从 0 开始；unlink 使用对数横轴</text>
+<text x="28.0" y="177.0" font-size="17.50" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" font-weight="600" fill="#000000">open</text>
+<text x="140.0" y="118.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">累计概率 F(k)</text>
+<line x1="140.0" y1="218.0" x2="740.0" y2="218.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="222.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="140.0" y1="173.0" x2="740.0" y2="173.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="177.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.50</text>
+<line x1="140.0" y1="128.0" x2="740.0" y2="128.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="132.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.00</text>
+<line x1="140.0" y1="128.0" x2="140.0" y2="218.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="140.0" y="235.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="440.0" y1="128.0" x2="440.0" y2="218.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="440.0" y="235.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.54</text>
+<line x1="740.0" y1="128.0" x2="740.0" y2="218.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="740.0" y="235.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.07</text>
+<line x1="140.0" y1="218.0" x2="740.0" y2="218.0" stroke="#111111" stroke-width="1"/>
+<line x1="140.0" y1="128.0" x2="140.0" y2="218.0" stroke="#111111" stroke-width="1"/>
+<path d="M 538.4 218.0 L 538.4 218.0 L 538.4 215.0 L 548.4 215.0 L 548.4 212.0 L 550.1 212.0 L 550.1 209.0 L 551.4 209.0 L 551.4 206.0 L 551.9 206.0 L 551.9 203.0 L 556.1 203.0 L 556.1 200.0 L 557.5 200.0 L 557.5 197.0 L 560.8 197.0 L 560.8 194.0 L 562.2 194.0 L 562.2 191.0 L 563.4 191.0 L 563.4 188.0 L 565.9 188.0 L 565.9 185.0 L 567.5 185.0 L 567.5 182.0 L 569.9 182.0 L 569.9 179.0 L 572.4 179.0 L 572.4 176.0 L 620.8 176.0 L 620.8 173.0 L 626.8 173.0 L 626.8 170.0 L 627.5 170.0 L 627.5 167.0 L 630.6 167.0 L 630.6 164.0 L 650.0 164.0 L 650.0 161.0 L 659.1 161.0 L 659.1 158.0 L 677.6 158.0 L 677.6 155.0 L 689.5 155.0 L 689.5 152.0 L 695.9 152.0 L 695.9 149.0 L 704.2 149.0 L 704.2 146.0 L 715.7 146.0 L 715.7 143.0 L 719.7 143.0 L 719.7 140.0 L 719.8 140.0 L 719.8 137.0 L 720.2 137.0 L 720.2 134.0 L 736.5 134.0 L 736.5 131.0 L 740.0 131.0 L 740.0 128.0 L 740.0 128.0" fill="none" stroke="#111111" stroke-width="2"/>
+<line x1="794.0" y1="150.0" x2="818.0" y2="150.0" stroke="#111111" stroke-width="2"/>
+<text x="826.0" y="154.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">本地文件 p50=0.87</text>
+<path d="M 158.2 218.0 L 158.2 218.0 L 158.2 214.9 L 160.4 214.9 L 160.4 211.8 L 162.7 211.8 L 162.7 208.7 L 165.7 208.7 L 165.7 205.6 L 167.2 205.6 L 167.2 202.5 L 168.1 202.5 L 168.1 199.4 L 169.2 199.4 L 169.2 196.3 L 169.4 196.3 L 169.4 193.2 L 169.6 193.2 L 169.6 190.1 L 169.8 190.1 L 169.8 187.0 L 170.7 187.0 L 170.7 183.9 L 171.5 183.9 L 171.5 180.8 L 172.5 180.8 L 172.5 177.7 L 173.9 177.7 L 173.9 174.6 L 174.3 174.6 L 174.3 171.4 L 174.9 171.4 L 174.9 168.3 L 175.1 168.3 L 175.1 165.2 L 176.5 165.2 L 176.5 162.1 L 177.1 162.1 L 177.1 159.0 L 178.2 159.0 L 178.2 155.9 L 179.5 155.9 L 179.5 152.8 L 180.0 152.8 L 180.0 149.7 L 180.6 149.7 L 180.6 146.6 L 180.8 146.6 L 180.8 143.5 L 181.3 143.5 L 181.3 140.4 L 181.9 140.4 L 181.9 137.3 L 183.6 137.3 L 183.6 134.2 L 185.4 134.2 L 185.4 131.1 L 186.2 131.1 L 186.2 128.0 L 186.2 128.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<line x1="794.0" y1="180.0" x2="818.0" y2="180.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="826.0" y="184.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">前台页池 p50=0.0614</text>
+<text x="440.0" y="256.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">单位接口耗时 k (us/次)</text>
+<text x="28.0" y="341.0" font-size="17.50" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" font-weight="600" fill="#000000">read</text>
+<text x="140.0" y="282.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">累计概率 F(k)</text>
+<line x1="140.0" y1="382.0" x2="740.0" y2="382.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="386.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="140.0" y1="337.0" x2="740.0" y2="337.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="341.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.50</text>
+<line x1="140.0" y1="292.0" x2="740.0" y2="292.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="296.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.00</text>
+<line x1="140.0" y1="292.0" x2="140.0" y2="382.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="140.0" y="399.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="440.0" y1="292.0" x2="440.0" y2="382.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="440.0" y="399.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.54</text>
+<line x1="740.0" y1="292.0" x2="740.0" y2="382.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="740.0" y="399.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.07</text>
+<line x1="140.0" y1="382.0" x2="740.0" y2="382.0" stroke="#111111" stroke-width="1"/>
+<line x1="140.0" y1="292.0" x2="140.0" y2="382.0" stroke="#111111" stroke-width="1"/>
+<path d="M 498.6 382.0 L 498.6 382.0 L 498.6 379.0 L 502.8 379.0 L 502.8 376.0 L 503.0 376.0 L 503.0 373.0 L 503.8 373.0 L 503.8 370.0 L 504.9 370.0 L 504.9 367.0 L 506.2 367.0 L 506.2 364.0 L 507.9 364.0 L 507.9 361.0 L 509.1 361.0 L 509.1 358.0 L 510.2 358.0 L 510.2 355.0 L 510.2 355.0 L 510.2 352.0 L 510.5 352.0 L 510.5 349.0 L 511.0 349.0 L 511.0 346.0 L 511.8 346.0 L 511.8 343.0 L 512.2 343.0 L 512.2 340.0 L 512.4 340.0 L 512.4 337.0 L 512.6 337.0 L 512.6 334.0 L 512.8 334.0 L 512.8 331.0 L 513.3 331.0 L 513.3 328.0 L 516.6 328.0 L 516.6 325.0 L 518.1 325.0 L 518.1 322.0 L 518.2 322.0 L 518.2 319.0 L 523.5 319.0 L 523.5 316.0 L 528.2 316.0 L 528.2 313.0 L 529.7 313.0 L 529.7 310.0 L 532.3 310.0 L 532.3 307.0 L 533.0 307.0 L 533.0 304.0 L 535.6 304.0 L 535.6 301.0 L 545.9 301.0 L 545.9 298.0 L 548.7 298.0 L 548.7 295.0 L 549.8 295.0 L 549.8 292.0 L 549.8 292.0" fill="none" stroke="#111111" stroke-width="2"/>
+<line x1="794.0" y1="314.0" x2="818.0" y2="314.0" stroke="#111111" stroke-width="2"/>
+<text x="826.0" y="318.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">本地文件 p50=0.67</text>
+<path d="M 369.8 382.0 L 369.8 382.0 L 369.8 378.5 L 371.4 378.5 L 371.4 375.1 L 372.1 375.1 L 372.1 371.6 L 372.2 371.6 L 372.2 368.2 L 372.3 368.2 L 372.3 364.7 L 372.5 364.7 L 372.5 361.2 L 372.5 361.2 L 372.5 357.8 L 372.7 357.8 L 372.7 354.3 L 373.3 354.3 L 373.3 350.8 L 373.4 350.8 L 373.4 347.4 L 373.4 347.4 L 373.4 343.9 L 373.4 343.9 L 373.4 340.5 L 373.4 340.5 L 373.4 337.0 L 373.6 337.0 L 373.6 333.5 L 373.7 333.5 L 373.7 330.1 L 373.8 330.1 L 373.8 326.6 L 374.1 326.6 L 374.1 323.2 L 374.4 323.2 L 374.4 319.7 L 374.5 319.7 L 374.5 316.2 L 374.7 316.2 L 374.7 312.8 L 374.8 312.8 L 374.8 309.3 L 374.9 309.3 L 374.9 305.8 L 375.4 305.8 L 375.4 302.4 L 375.4 302.4 L 375.4 298.9 L 376.0 298.9 L 376.0 295.5 L 376.6 295.5 L 376.6 292.0 L 376.6 292.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<line x1="794.0" y1="344.0" x2="818.0" y2="344.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="826.0" y="348.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">前台页池 p50=0.42</text>
+<text x="440.0" y="420.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">单位接口耗时 k (us/次)</text>
+<text x="28.0" y="505.0" font-size="17.50" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" font-weight="600" fill="#000000">write</text>
+<text x="140.0" y="446.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">累计概率 F(k)</text>
+<line x1="140.0" y1="546.0" x2="740.0" y2="546.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="550.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="140.0" y1="501.0" x2="740.0" y2="501.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="505.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.50</text>
+<line x1="140.0" y1="456.0" x2="740.0" y2="456.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="460.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.00</text>
+<line x1="140.0" y1="456.0" x2="140.0" y2="546.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="140.0" y="563.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="440.0" y1="456.0" x2="440.0" y2="546.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="440.0" y="563.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.54</text>
+<line x1="740.0" y1="456.0" x2="740.0" y2="546.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="740.0" y="563.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.07</text>
+<line x1="140.0" y1="546.0" x2="740.0" y2="546.0" stroke="#111111" stroke-width="1"/>
+<line x1="140.0" y1="456.0" x2="140.0" y2="546.0" stroke="#111111" stroke-width="1"/>
+<path d="M 619.5 546.0 L 619.5 546.0 L 619.5 542.9 L 620.6 542.9 L 620.6 539.8 L 621.7 539.8 L 621.7 536.7 L 624.3 536.7 L 624.3 533.6 L 626.7 533.6 L 626.7 530.5 L 627.2 530.5 L 627.2 527.4 L 627.9 527.4 L 627.9 524.3 L 631.7 524.3 L 631.7 521.2 L 632.6 521.2 L 632.6 518.1 L 632.6 518.1 L 632.6 515.0 L 633.3 515.0 L 633.3 511.9 L 633.6 511.9 L 633.6 508.8 L 634.3 508.8 L 634.3 505.7 L 635.5 505.7 L 635.5 502.6 L 637.0 502.6 L 637.0 499.4 L 637.8 499.4 L 637.8 496.3 L 638.9 496.3 L 638.9 493.2 L 638.9 493.2 L 638.9 490.1 L 639.0 490.1 L 639.0 487.0 L 639.6 487.0 L 639.6 483.9 L 640.3 483.9 L 640.3 480.8 L 640.9 480.8 L 640.9 477.7 L 643.7 477.7 L 643.7 474.6 L 643.8 474.6 L 643.8 471.5 L 644.8 471.5 L 644.8 468.4 L 645.0 468.4 L 645.0 465.3 L 648.6 465.3 L 648.6 462.2 L 649.9 462.2 L 649.9 459.1 L 654.8 459.1 L 654.8 456.0 L 654.8 456.0" fill="none" stroke="#111111" stroke-width="2"/>
+<line x1="794.0" y1="478.0" x2="818.0" y2="478.0" stroke="#111111" stroke-width="2"/>
+<text x="826.0" y="482.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">本地文件 p50=0.89</text>
+<path d="M 428.8 546.0 L 428.8 546.0 L 428.8 542.9 L 429.1 542.9 L 429.1 539.8 L 430.3 539.8 L 430.3 536.7 L 430.4 536.7 L 430.4 533.6 L 430.8 533.6 L 430.8 530.5 L 430.8 530.5 L 430.8 527.4 L 431.0 527.4 L 431.0 524.3 L 431.3 524.3 L 431.3 521.2 L 431.5 521.2 L 431.5 518.1 L 431.7 518.1 L 431.7 515.0 L 431.8 515.0 L 431.8 511.9 L 432.2 511.9 L 432.2 508.8 L 432.4 508.8 L 432.4 505.7 L 432.6 505.7 L 432.6 502.6 L 432.6 502.6 L 432.6 499.4 L 432.8 499.4 L 432.8 496.3 L 432.8 496.3 L 432.8 493.2 L 432.8 493.2 L 432.8 490.1 L 432.9 490.1 L 432.9 487.0 L 433.1 487.0 L 433.1 483.9 L 433.8 483.9 L 433.8 480.8 L 434.0 480.8 L 434.0 477.7 L 434.4 477.7 L 434.4 474.6 L 434.7 474.6 L 434.7 471.5 L 435.6 471.5 L 435.6 468.4 L 436.1 468.4 L 436.1 465.3 L 437.1 465.3 L 437.1 462.2 L 437.4 462.2 L 437.4 459.1 L 437.7 459.1 L 437.7 456.0 L 437.7 456.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<line x1="794.0" y1="508.0" x2="818.0" y2="508.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="826.0" y="512.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">前台页池 p50=0.52</text>
+<text x="440.0" y="584.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">单位接口耗时 k (us/次)</text>
+<text x="28.0" y="669.0" font-size="17.50" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" font-weight="600" fill="#000000">lseek</text>
+<text x="140.0" y="610.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">累计概率 F(k)</text>
+<line x1="140.0" y1="710.0" x2="740.0" y2="710.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="714.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="140.0" y1="665.0" x2="740.0" y2="665.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="669.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.50</text>
+<line x1="140.0" y1="620.0" x2="740.0" y2="620.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="624.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.00</text>
+<line x1="140.0" y1="620.0" x2="140.0" y2="710.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="140.0" y="727.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="440.0" y1="620.0" x2="440.0" y2="710.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="440.0" y="727.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.54</text>
+<line x1="740.0" y1="620.0" x2="740.0" y2="710.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="740.0" y="727.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.07</text>
+<line x1="140.0" y1="710.0" x2="740.0" y2="710.0" stroke="#111111" stroke-width="1"/>
+<line x1="140.0" y1="620.0" x2="140.0" y2="710.0" stroke="#111111" stroke-width="1"/>
+<path d="M 248.1 710.0 L 248.1 710.0 L 248.1 706.8 L 248.5 706.8 L 248.5 703.6 L 248.6 703.6 L 248.6 700.4 L 248.7 700.4 L 248.7 697.1 L 248.8 697.1 L 248.8 693.9 L 248.8 693.9 L 248.8 690.7 L 248.9 690.7 L 248.9 687.5 L 249.0 687.5 L 249.0 684.3 L 249.0 684.3 L 249.0 681.1 L 249.0 681.1 L 249.0 677.9 L 249.1 677.9 L 249.1 674.6 L 249.1 674.6 L 249.1 671.4 L 249.1 671.4 L 249.1 668.2 L 249.2 668.2 L 249.2 665.0 L 249.2 665.0 L 249.2 661.8 L 249.3 661.8 L 249.3 658.6 L 249.3 658.6 L 249.3 655.4 L 249.3 655.4 L 249.3 652.1 L 249.4 652.1 L 249.4 648.9 L 249.4 648.9 L 249.4 645.7 L 249.5 645.7 L 249.5 642.5 L 249.7 642.5 L 249.7 639.3 L 249.8 639.3 L 249.8 636.1 L 249.8 636.1 L 249.8 632.9 L 250.0 632.9 L 250.0 629.6 L 250.1 629.6 L 250.1 626.4 L 250.2 626.4 L 250.2 623.2 L 250.5 623.2 L 250.5 620.0 L 250.5 620.0" fill="none" stroke="#111111" stroke-width="2"/>
+<line x1="794.0" y1="642.0" x2="818.0" y2="642.0" stroke="#111111" stroke-width="2"/>
+<text x="826.0" y="646.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">本地文件 p50=0.20</text>
+<path d="M 163.9 710.0 L 163.9 710.0 L 163.9 706.5 L 164.0 706.5 L 164.0 703.1 L 164.0 703.1 L 164.0 699.6 L 164.1 699.6 L 164.1 696.2 L 164.2 696.2 L 164.2 692.7 L 164.2 692.7 L 164.2 689.2 L 164.3 689.2 L 164.3 685.8 L 164.3 685.8 L 164.3 682.3 L 164.3 682.3 L 164.3 678.8 L 164.4 678.8 L 164.4 675.4 L 164.4 675.4 L 164.4 671.9 L 164.4 671.9 L 164.4 668.5 L 164.5 668.5 L 164.5 665.0 L 164.5 665.0 L 164.5 661.5 L 164.6 661.5 L 164.6 658.1 L 164.6 658.1 L 164.6 654.6 L 164.6 654.6 L 164.6 651.2 L 164.7 651.2 L 164.7 647.7 L 164.7 647.7 L 164.7 644.2 L 164.7 644.2 L 164.7 640.8 L 164.7 640.8 L 164.7 637.3 L 164.8 637.3 L 164.8 633.8 L 164.9 633.8 L 164.9 630.4 L 164.9 630.4 L 164.9 626.9 L 165.0 626.9 L 165.0 623.5 L 165.2 623.5 L 165.2 620.0 L 165.2 620.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<line x1="794.0" y1="672.0" x2="818.0" y2="672.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="826.0" y="676.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">前台页池 p50=0.0439</text>
+<text x="440.0" y="748.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">单位接口耗时 k (us/次)</text>
+<text x="28.0" y="833.0" font-size="17.50" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" font-weight="600" fill="#000000">fstat</text>
+<text x="140.0" y="774.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">累计概率 F(k)</text>
+<line x1="140.0" y1="874.0" x2="740.0" y2="874.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="878.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="140.0" y1="829.0" x2="740.0" y2="829.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="833.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.50</text>
+<line x1="140.0" y1="784.0" x2="740.0" y2="784.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="788.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.00</text>
+<line x1="140.0" y1="784.0" x2="140.0" y2="874.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="140.0" y="891.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="440.0" y1="784.0" x2="440.0" y2="874.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="440.0" y="891.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.54</text>
+<line x1="740.0" y1="784.0" x2="740.0" y2="874.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="740.0" y="891.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.07</text>
+<line x1="140.0" y1="874.0" x2="740.0" y2="874.0" stroke="#111111" stroke-width="1"/>
+<line x1="140.0" y1="784.0" x2="140.0" y2="874.0" stroke="#111111" stroke-width="1"/>
+<path d="M 334.3 874.0 L 334.3 874.0 L 334.3 871.0 L 334.6 871.0 L 334.6 868.0 L 334.7 868.0 L 334.7 865.0 L 335.1 865.0 L 335.1 862.0 L 335.2 862.0 L 335.2 859.0 L 335.4 859.0 L 335.4 856.0 L 336.2 856.0 L 336.2 853.0 L 336.8 853.0 L 336.8 850.0 L 337.1 850.0 L 337.1 847.0 L 337.5 847.0 L 337.5 844.0 L 337.6 844.0 L 337.6 841.0 L 337.6 841.0 L 337.6 838.0 L 338.1 838.0 L 338.1 835.0 L 338.2 835.0 L 338.2 832.0 L 338.3 832.0 L 338.3 829.0 L 338.5 829.0 L 338.5 826.0 L 338.5 826.0 L 338.5 823.0 L 338.6 823.0 L 338.6 820.0 L 338.7 820.0 L 338.7 817.0 L 338.7 817.0 L 338.7 814.0 L 338.8 814.0 L 338.8 811.0 L 339.0 811.0 L 339.0 808.0 L 339.0 808.0 L 339.0 805.0 L 339.0 805.0 L 339.0 802.0 L 339.1 802.0 L 339.1 799.0 L 339.1 799.0 L 339.1 796.0 L 339.2 796.0 L 339.2 793.0 L 339.7 793.0 L 339.7 790.0 L 340.1 790.0 L 340.1 787.0 L 340.4 787.0 L 340.4 784.0 L 340.4 784.0" fill="none" stroke="#111111" stroke-width="2"/>
+<line x1="794.0" y1="806.0" x2="818.0" y2="806.0" stroke="#111111" stroke-width="2"/>
+<text x="826.0" y="810.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">本地文件 p50=0.36</text>
+<path d="M 182.6 874.0 L 182.6 874.0 L 182.6 870.4 L 182.6 870.4 L 182.6 866.8 L 182.6 866.8 L 182.6 863.2 L 182.6 863.2 L 182.6 859.6 L 182.9 859.6 L 182.9 856.0 L 182.9 856.0 L 182.9 852.4 L 183.1 852.4 L 183.1 848.8 L 183.1 848.8 L 183.1 845.2 L 183.1 845.2 L 183.1 841.6 L 183.1 841.6 L 183.1 838.0 L 183.1 838.0 L 183.1 834.4 L 183.1 834.4 L 183.1 830.8 L 183.1 830.8 L 183.1 827.2 L 183.1 827.2 L 183.1 823.6 L 183.2 823.6 L 183.2 820.0 L 183.2 820.0 L 183.2 816.4 L 183.3 816.4 L 183.3 812.8 L 183.3 812.8 L 183.3 809.2 L 183.3 809.2 L 183.3 805.6 L 183.3 805.6 L 183.3 802.0 L 183.4 802.0 L 183.4 798.4 L 183.7 798.4 L 183.7 794.8 L 183.8 794.8 L 183.8 791.2 L 183.8 791.2 L 183.8 787.6 L 184.1 787.6 L 184.1 784.0 L 184.1 784.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<line x1="794.0" y1="836.0" x2="818.0" y2="836.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="826.0" y="840.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">前台页池 p50=0.0773</text>
+<text x="440.0" y="912.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">单位接口耗时 k (us/次)</text>
+<text x="28.0" y="997.0" font-size="17.50" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" font-weight="600" fill="#000000">close</text>
+<text x="140.0" y="938.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">累计概率 F(k)</text>
+<line x1="140.0" y1="1038.0" x2="740.0" y2="1038.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="1042.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="140.0" y1="993.0" x2="740.0" y2="993.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="997.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.50</text>
+<line x1="140.0" y1="948.0" x2="740.0" y2="948.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="952.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.00</text>
+<line x1="140.0" y1="948.0" x2="140.0" y2="1038.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="140.0" y="1055.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="440.0" y1="948.0" x2="440.0" y2="1038.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="440.0" y="1055.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.54</text>
+<line x1="740.0" y1="948.0" x2="740.0" y2="1038.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="740.0" y="1055.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.07</text>
+<line x1="140.0" y1="1038.0" x2="740.0" y2="1038.0" stroke="#111111" stroke-width="1"/>
+<line x1="140.0" y1="948.0" x2="140.0" y2="1038.0" stroke="#111111" stroke-width="1"/>
+<path d="M 417.9 1038.0 L 417.9 1038.0 L 417.9 1034.9 L 418.2 1034.9 L 418.2 1031.8 L 420.4 1031.8 L 420.4 1028.7 L 423.9 1028.7 L 423.9 1025.6 L 424.4 1025.6 L 424.4 1022.5 L 425.8 1022.5 L 425.8 1019.4 L 427.7 1019.4 L 427.7 1016.3 L 430.7 1016.3 L 430.7 1013.2 L 432.0 1013.2 L 432.0 1010.1 L 432.2 1010.1 L 432.2 1007.0 L 432.3 1007.0 L 432.3 1003.9 L 432.7 1003.9 L 432.7 1000.8 L 433.4 1000.8 L 433.4 997.7 L 434.0 997.7 L 434.0 994.6 L 434.1 994.6 L 434.1 991.4 L 434.2 991.4 L 434.2 988.3 L 434.3 988.3 L 434.3 985.2 L 435.2 985.2 L 435.2 982.1 L 435.6 982.1 L 435.6 979.0 L 435.8 979.0 L 435.8 975.9 L 437.1 975.9 L 437.1 972.8 L 437.3 972.8 L 437.3 969.7 L 437.6 969.7 L 437.6 966.6 L 437.8 966.6 L 437.8 963.5 L 438.5 963.5 L 438.5 960.4 L 438.7 960.4 L 438.7 957.3 L 439.8 957.3 L 439.8 954.2 L 441.3 954.2 L 441.3 951.1 L 442.5 951.1 L 442.5 948.0 L 442.5 948.0" fill="none" stroke="#111111" stroke-width="2"/>
+<line x1="794.0" y1="970.0" x2="818.0" y2="970.0" stroke="#111111" stroke-width="2"/>
+<text x="826.0" y="974.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">本地文件 p50=0.53</text>
+<path d="M 257.1 1038.0 L 257.1 1038.0 L 257.1 1035.0 L 258.2 1035.0 L 258.2 1032.0 L 258.6 1032.0 L 258.6 1029.0 L 258.7 1029.0 L 258.7 1026.0 L 259.5 1026.0 L 259.5 1023.0 L 260.9 1023.0 L 260.9 1020.0 L 261.7 1020.0 L 261.7 1017.0 L 262.4 1017.0 L 262.4 1014.0 L 262.9 1014.0 L 262.9 1011.0 L 262.9 1011.0 L 262.9 1008.0 L 263.0 1008.0 L 263.0 1005.0 L 264.2 1005.0 L 264.2 1002.0 L 264.3 1002.0 L 264.3 999.0 L 264.7 999.0 L 264.7 996.0 L 264.7 996.0 L 264.7 993.0 L 265.2 993.0 L 265.2 990.0 L 265.3 990.0 L 265.3 987.0 L 265.9 987.0 L 265.9 984.0 L 266.7 984.0 L 266.7 981.0 L 267.0 981.0 L 267.0 978.0 L 267.1 978.0 L 267.1 975.0 L 267.2 975.0 L 267.2 972.0 L 267.4 972.0 L 267.4 969.0 L 267.4 969.0 L 267.4 966.0 L 267.6 966.0 L 267.6 963.0 L 267.8 963.0 L 267.8 960.0 L 268.7 960.0 L 268.7 957.0 L 270.1 957.0 L 270.1 954.0 L 271.1 954.0 L 271.1 951.0 L 271.6 951.0 L 271.6 948.0 L 271.6 948.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<line x1="794.0" y1="1000.0" x2="818.0" y2="1000.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="826.0" y="1004.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">前台页池 p50=0.22</text>
+<text x="440.0" y="1076.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">单位接口耗时 k (us/次)</text>
+<text x="28.0" y="1161.0" font-size="17.50" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" font-weight="600" fill="#000000">unlink</text>
+<text x="140.0" y="1102.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">累计概率 F(k)</text>
+<line x1="140.0" y1="1202.0" x2="740.0" y2="1202.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="1206.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="140.0" y1="1157.0" x2="740.0" y2="1157.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="1161.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.50</text>
+<line x1="140.0" y1="1112.0" x2="740.0" y2="1112.0" stroke="#dddddd" stroke-width="1"/>
+<text x="132.0" y="1116.0" text-anchor="end" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.00</text>
+<line x1="140.0" y1="1112.0" x2="140.0" y2="1202.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="140.0" y="1219.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0</text>
+<line x1="176.0" y1="1112.0" x2="176.0" y2="1202.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="176.0" y="1219.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">5.23</text>
+<line x1="458.0" y1="1112.0" x2="458.0" y2="1202.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="458.0" y="1219.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">5.43</text>
+<line x1="740.0" y1="1112.0" x2="740.0" y2="1202.0" stroke="#eeeeee" stroke-width="1"/>
+<text x="740.0" y="1219.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">5.63</text>
+<line x1="140.0" y1="1202.0" x2="740.0" y2="1202.0" stroke="#111111" stroke-width="1"/>
+<line x1="140.0" y1="1112.0" x2="140.0" y2="1202.0" stroke="#111111" stroke-width="1"/>
+<path d="M 176.0 1202.0 L 176.0 1202.0 L 176.0 1198.8 L 181.3 1198.8 L 181.3 1195.6 L 191.1 1195.6 L 191.1 1192.4 L 196.5 1192.4 L 196.5 1189.1 L 204.2 1189.1 L 204.2 1185.9 L 208.4 1185.9 L 208.4 1182.7 L 211.9 1182.7 L 211.9 1179.5 L 238.0 1179.5 L 238.0 1176.3 L 242.8 1176.3 L 242.8 1173.1 L 246.5 1173.1 L 246.5 1169.9 L 248.9 1169.9 L 248.9 1166.6 L 253.2 1166.6 L 253.2 1163.4 L 268.8 1163.4 L 268.8 1160.2 L 276.8 1160.2 L 276.8 1157.0 L 278.2 1157.0 L 278.2 1153.8 L 303.1 1153.8 L 303.1 1150.6 L 305.6 1150.6 L 305.6 1147.4 L 324.0 1147.4 L 324.0 1144.1 L 326.3 1144.1 L 326.3 1140.9 L 331.2 1140.9 L 331.2 1137.7 L 332.5 1137.7 L 332.5 1134.5 L 338.6 1134.5 L 338.6 1131.3 L 344.7 1131.3 L 344.7 1128.1 L 346.0 1128.1 L 346.0 1124.9 L 373.3 1124.9 L 373.3 1121.6 L 374.2 1121.6 L 374.2 1118.4 L 393.9 1118.4 L 393.9 1115.2 L 423.9 1115.2 L 423.9 1112.0 L 423.9 1112.0" fill="none" stroke="#111111" stroke-width="2"/>
+<line x1="794.0" y1="1134.0" x2="818.0" y2="1134.0" stroke="#111111" stroke-width="2"/>
+<text x="826.0" y="1138.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">本地文件 p50=5.30</text>
+<path d="M 698.6 1202.0 L 698.6 1202.0 L 698.6 1198.2 L 701.3 1198.2 L 701.3 1194.5 L 705.8 1194.5 L 705.8 1190.8 L 714.0 1190.8 L 714.0 1187.0 L 715.1 1187.0 L 715.1 1183.2 L 715.5 1183.2 L 715.5 1179.5 L 715.9 1179.5 L 715.9 1175.8 L 716.8 1175.8 L 716.8 1172.0 L 717.4 1172.0 L 717.4 1168.2 L 717.6 1168.2 L 717.6 1164.5 L 719.0 1164.5 L 719.0 1160.8 L 722.8 1160.8 L 722.8 1157.0 L 723.4 1157.0 L 723.4 1153.2 L 725.0 1153.2 L 725.0 1149.5 L 726.1 1149.5 L 726.1 1145.8 L 726.8 1145.8 L 726.8 1142.0 L 727.0 1142.0 L 727.0 1138.2 L 727.4 1138.2 L 727.4 1134.5 L 729.4 1134.5 L 729.4 1130.8 L 730.2 1130.8 L 730.2 1127.0 L 735.6 1127.0 L 735.6 1123.2 L 736.2 1123.2 L 736.2 1119.5 L 739.3 1119.5 L 739.3 1115.8 L 740.0 1115.8 L 740.0 1112.0 L 740.0 1112.0" fill="none" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<line x1="794.0" y1="1164.0" x2="818.0" y2="1164.0" stroke="#777777" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="826.0" y="1168.0" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">前台页池 p50=5.62</text>
+<text x="440.0" y="1240.0" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">单位接口耗时 k (us/次，对数横轴)</text>
 </svg>

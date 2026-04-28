@@ -1,88 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="874.1" height="718.2" viewBox="-36.13 -8.20 874.1 718.2">
-<rect x="-36.13" y="-8.20" width="874.1" height="718.2" fill="#ffffff"/>
-<text x="490.0" y="42" text-anchor="middle" font-size="32.20" font-family="KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif">对象侧残余分解</text>
-<text x="490.0" y="72" text-anchor="middle" font-size="13.80" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#535353">按阶段汇总平均耗时，单位为秒</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="760.4" height="457.0" viewBox="77.64 -11.00 760.4 457.0">
+<rect x="77.64" y="-11.00" width="760.4" height="457.0" fill="#ffffff"/>
+<text x="490.0" y="42" text-anchor="middle" font-size="35.00" font-family="Noto Serif CJK SC, KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif" fill="#000000">端到端耗时分解</text>
+<text x="490.0" y="72" text-anchor="middle" font-size="15.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">前台收益被哪些同步和后台成本吸收；按阶段汇总平均耗时，单位为秒</text>
 <rect x="260.0" y="76" width="18" height="12" fill="#111111" stroke="#555555"/>
-<text x="286.0" y="87" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">前台读写</text>
+<text x="286.0" y="87" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">前台读写</text>
 <rect x="388.0" y="76" width="18" height="12" fill="#777777" stroke="#555555"/>
-<text x="414.0" y="87" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">阶段等待</text>
+<text x="414.0" y="87" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">阶段等待</text>
 <rect x="516.0" y="76" width="18" height="12" fill="#bbbbbb" stroke="#555555"/>
-<text x="542.0" y="87" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">对象完成</text>
+<text x="542.0" y="87" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">对象完成</text>
 <rect x="644.0" y="76" width="18" height="12" fill="#e5e5e5" stroke="#555555"/>
-<text x="670.0" y="87" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">后台排空</text>
-<text x="246.0" y="112.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">thesis:mixed RAMFS</text>
-<rect x="260.0" y="96.0" width="3.9" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="263.9" y="96.0" width="0.2" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="264.0" y="96.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="264.0" y="96.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="156.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">thesis:mixed Tachyon</text>
-<rect x="260.0" y="140.0" width="4.1" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="264.1" y="140.0" width="542.4" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<text x="535.3" y="156.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#ffffff">6.08</text>
-<rect x="806.5" y="140.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="806.5" y="140.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="200.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">thesis:random64k RAMFS</text>
-<rect x="260.0" y="184.0" width="4.6" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="264.6" y="184.0" width="0.2" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="264.8" y="184.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="264.8" y="184.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="244.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">thesis:random64k Tachyon</text>
-<rect x="260.0" y="228.0" width="4.9" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="264.9" y="228.0" width="555.1" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<text x="542.4" y="244.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#ffffff">6.22</text>
-<rect x="820.0" y="228.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="820.0" y="228.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="288.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">thesis:sequential RAMFS</text>
-<rect x="260.0" y="272.0" width="29.3" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="289.3" y="272.0" width="0.1" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="289.5" y="272.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="289.5" y="272.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="332.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">thesis:sequential Tachyon</text>
-<rect x="260.0" y="316.0" width="28.4" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="288.4" y="316.0" width="227.7" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<text x="402.2" y="332.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#ffffff">2.55</text>
-<rect x="516.1" y="316.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="516.1" y="316.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="376.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">thesis:w3_cfitsio_trace RAMFS</text>
-<rect x="260.0" y="360.0" width="0.2" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.2" y="360.0" width="0.2" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.4" y="360.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.4" y="360.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="420.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">thesis:w3_cfitsio_trace Tachyon</text>
-<rect x="260.0" y="404.0" width="0.2" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.2" y="404.0" width="1.1" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="261.3" y="404.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="261.3" y="404.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="464.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">realworld:pipeline_transform RAMFS</text>
-<rect x="260.0" y="448.0" width="191.8" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<text x="355.9" y="464.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#ffffff">2.15</text>
-<rect x="451.8" y="448.0" width="0.0" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="451.9" y="448.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="451.9" y="448.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="508.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">realworld:pipeline_transform Tachyon</text>
-<rect x="260.0" y="492.0" width="213.6" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<text x="366.8" y="508.0" text-anchor="middle" font-size="12.00" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif" fill="#ffffff">2.39</text>
-<rect x="473.6" y="492.0" width="0.1" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="473.7" y="492.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="473.7" y="492.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="552.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">w4:create RAMFS</text>
-<rect x="260.0" y="536.0" width="0.0" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="536.0" width="0.0" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="536.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="536.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="596.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">w4:create Tachyon</text>
-<rect x="260.0" y="580.0" width="0.0" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="580.0" width="0.0" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="580.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="580.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="640.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">w4:update RAMFS</text>
-<rect x="260.0" y="624.0" width="0.0" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="624.0" width="0.0" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="624.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="624.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
-<text x="246.0" y="684.0" text-anchor="end" font-size="12.65" font-family="STSong, Songti SC, SimSun, Noto Serif CJK SC, serif">w4:update Tachyon</text>
-<rect x="260.0" y="668.0" width="0.0" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="668.0" width="0.0" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="668.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
-<rect x="260.0" y="668.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
+<text x="670.0" y="87" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">后台排空</text>
+<text x="246.0" y="112.0" text-anchor="end" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">混合 I/O 前台页池</text>
+<rect x="260.0" y="96.0" width="10.6" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
+<rect x="270.6" y="96.0" width="0.0" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
+<rect x="270.6" y="96.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
+<rect x="270.6" y="96.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
+<text x="246.0" y="156.0" text-anchor="end" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">混合 I/O 对象网关</text>
+<rect x="260.0" y="140.0" width="12.0" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
+<rect x="272.0" y="140.0" width="124.9" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
+<text x="334.4" y="156.0" text-anchor="middle" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.53</text>
+<rect x="396.8" y="140.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
+<rect x="396.8" y="140.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
+<text x="246.0" y="200.0" text-anchor="end" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">顺序大文件 前台页池</text>
+<rect x="260.0" y="184.0" width="76.8" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
+<text x="298.4" y="200.0" text-anchor="middle" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.33</text>
+<rect x="336.8" y="184.0" width="0.0" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
+<rect x="336.8" y="184.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
+<rect x="336.8" y="184.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
+<text x="246.0" y="244.0" text-anchor="end" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">顺序大文件 对象网关</text>
+<rect x="260.0" y="228.0" width="78.1" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
+<text x="299.1" y="244.0" text-anchor="middle" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">0.33</text>
+<rect x="338.1" y="228.0" width="403.5" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
+<text x="539.9" y="244.0" text-anchor="middle" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">1.73</text>
+<rect x="741.6" y="228.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
+<rect x="741.6" y="228.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
+<text x="246.0" y="288.0" text-anchor="end" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">图像转换流水线 前台页池</text>
+<rect x="260.0" y="272.0" width="502.7" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
+<text x="511.4" y="288.0" text-anchor="middle" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">2.15</text>
+<rect x="762.7" y="272.0" width="0.1" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
+<rect x="762.8" y="272.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
+<rect x="762.8" y="272.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
+<text x="246.0" y="332.0" text-anchor="end" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">图像转换流水线 对象网关</text>
+<rect x="260.0" y="316.0" width="559.9" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
+<text x="539.9" y="332.0" text-anchor="middle" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">2.39</text>
+<rect x="819.9" y="316.0" width="0.1" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
+<rect x="820.0" y="316.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
+<rect x="820.0" y="316.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
+<text x="246.0" y="376.0" text-anchor="end" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">CFITSIO 创建 前台页池</text>
+<rect x="260.0" y="360.0" width="0.0" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
+<rect x="260.0" y="360.0" width="0.0" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
+<rect x="260.0" y="360.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
+<rect x="260.0" y="360.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
+<text x="246.0" y="420.0" text-anchor="end" font-size="14.00" font-family="Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif" fill="#000000">CFITSIO 创建 对象网关</text>
+<rect x="260.0" y="404.0" width="0.0" height="24" fill="#111111" stroke="#555555" stroke-width="0.5"/>
+<rect x="260.0" y="404.0" width="0.0" height="24" fill="#777777" stroke="#555555" stroke-width="0.5"/>
+<rect x="260.0" y="404.0" width="0.0" height="24" fill="#bbbbbb" stroke="#555555" stroke-width="0.5"/>
+<rect x="260.0" y="404.0" width="0.0" height="24" fill="#e5e5e5" stroke="#555555" stroke-width="0.5"/>
 </svg>

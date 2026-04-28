@@ -243,7 +243,85 @@ episode 过于稀疏。
 > 报告内部 `backpressure_wait_*`、`gate_episode_*` 和
 > `mu_evict_observed_*` 探针。
 
-## 8. 写作边界
+## 8. 2026-04-27 宏观主实验收拢
+
+正式 thesis 主实验已切换到：
+
+```text
+tests/benchmarks/runs/paper_t3_thesis_r30_w2_dropcache_20260427
+```
+
+执行口径：
+
+- backends: `native_posix,shm_only,tachyon`
+- workloads: `sequential,random64k,w2_small_random_seek,mixed,w3_cfitsio_trace`
+- total bytes: `536870912`
+- warmup runs: `0`
+- repeat: `30`
+- cache discipline: 每个 sample 前执行 `sync` 和
+  `sudo -n tee /proc/sys/vm/drop_caches`
+- result: `THESIS_SUITE_TOTAL_CASES=450`, `THESIS_SUITE_FAILED_CASES=0`,
+  `THESIS_SUITE_STATUS=SUCCESS`
+
+该 run 已通过同一 `tmux` TTY 内的 sudo ticket 执行内核级
+`drop_caches`。`manifest.json` 记录
+`drop_caches_before_sample=true`，`decision.out` 记录
+`THESIS_SUITE_DROP_CACHES_BEFORE_SAMPLE=1`，`results.csv` 中 450 行
+`temperature_label` 全部为 `cold`。因此这组数据可以作为强制冷缓存
+repeat=30 主评测基线。
+
+核心宏观数据如下：
+
+| workload | backend | elapsed s | throughput MiB/s | write p95 us | sync wait s | samples |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `sequential` | native | 3.377 | 307.166 | 14.258 | 0.161026 | 30 cold |
+| `sequential` | shm_only | 4.087 | 251.748 | 6.515 | 0.000038 | 30 cold |
+| `sequential` | Tachyon | 5.709 | 179.615 | 7.566 | 1.725234 | 30 cold |
+| `random64k` | native | 1.683 | 309.267 | 15.112 | 0.064685 | 30 cold |
+| `random64k` | shm_only | 1.920 | 268.489 | 8.076 | 0.000032 | 30 cold |
+| `random64k` | Tachyon | 2.378 | 215.510 | 8.972 | 0.690469 | 30 cold |
+| `w2_small_random_seek` | native | 4.341 | 118.123 | 6.657 | 1.782500 | 30 cold |
+| `w2_small_random_seek` | shm_only | 4.643 | 110.502 | 2.487 | 0.000125 | 30 cold |
+| `w2_small_random_seek` | Tachyon | 5.700 | 89.937 | 3.385 | 2.245642 | 30 cold |
+| `mixed` | native | 2.073 | 251.455 | 14.855 | 0.055873 | 30 cold |
+| `mixed` | shm_only | 2.354 | 221.801 | 7.797 | 0.000032 | 30 cold |
+| `mixed` | Tachyon | 2.534 | 202.224 | 8.606 | 0.533882 | 30 cold |
+| `w3_cfitsio_trace` | native | 0.014 | 0.853 | 7.243 | 0.013248 | 30 cold |
+| `w3_cfitsio_trace` | shm_only | 0.002 | 5.025 | 2.985 | 0.000023 | 30 cold |
+| `w3_cfitsio_trace` | Tachyon | 0.017 | 0.681 | 8.819 | 0.015006 | 30 cold |
+
+这轮主实验给出的叙事边界很重要：
+
+1. W2 的 write p95 仍支持前台 API 路径优势：native 为 `6.657 us`，
+   `shm_only` 为 `2.487 us`，full Tachyon 为 `3.385 us`。这应解释为
+   $k^TM$ 前台路径收益，而不是 full Tachyon 端到端吞吐提升。
+2. W2 的端到端吞吐并未提升。full Tachyon 为 `89.937 MiB/s`，低于
+   native 的 `118.123 MiB/s` 和 `shm_only` 的 `110.502 MiB/s`。主要
+   可观测差异是同步等待：full Tachyon `2.245642 s`，native
+   `1.782500 s`，`shm_only` 近似为零。这说明可靠性/同步边界成本已经
+   进入宏观总时间。
+3. sequential、random64k 和 mixed 中，full Tachyon 也低于 native 与
+   `shm_only`。这应写成大块内存移动、local durable/WAL、后台清账与同步
+   边界成本压过前台 API 收益，而不是写成全局加速。
+4. 这轮宏观主实验不再依赖页缓存热态，因此可以作为主文强制冷缓存
+   端到端数据；但它仍不是 $R_T$ hard-gate 机制实验。稀疏背压和
+   WAN-foreground decoupling 的证据仍来自第 5 到第 7 节的 F4
+   $R_T$ closure run。
+5. `w3_cfitsio_trace` 的 trace replay 极短，吞吐数值主要反映固定同步与
+   harness 开销，不宜单独作为宏观吞吐结论。
+
+补充包已同步切到该 run：
+
+- `tables/T3_main_results.csv`
+- `tables/T3_main_results_wide.csv`
+- `data/D2_summary_statistics.csv`
+- `data/D2_effect_size_statistics.csv`
+- `figures/f4_thesis_elapsed.svg`
+
+D2 thesis 统计不再混入旧 `paper_d2_thesis_*` 小样本 run；当前 thesis
+统计每个 workload/backend/metric 的 `count` 均为 30。
+
+## 9. 写作边界
 
 可以直接使用的结论：
 
@@ -264,14 +342,14 @@ episode 过于稀疏。
    本次 batch reclaim 的实际释放体积。
 4. 不应把 $R_T$ 作为某个 API 的固定单位成本塞入 $k_T$。
 
-## 9. 后续实验整理优先级
+## 10. 后续实验整理优先级
 
 1. `rt-closure-mu-evict-clean-var-10x-20260427` 已纳入 paper supplement：
    `data/F4_rt_gate_closure.csv`、`figures/f4_rt_gate_closure.svg`、
    `data/F4_rt_wan_evict_decoupling.csv` 与
    `figures/f4_rt_wan_evict_decoupling.svg`。
-2. 对主性能图继续使用多 repeat macro suite，不混入本次单 repeat
-   mechanism run。
+2. 主性能图使用 `paper_t3_thesis_r30_w2_dropcache_20260427` 等多
+   repeat macro suite，不混入单 repeat mechanism run。
 3. 若需要在主文中报告宏观 ReliabilityTax，使用 full Tachyon 与
    `shm_only` 的同口径多 repeat 分位数差；若需要解释微观 gate wait，
    使用本次 $R_T$ telemetry run。
