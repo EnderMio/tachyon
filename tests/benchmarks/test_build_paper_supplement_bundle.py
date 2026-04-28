@@ -19,10 +19,10 @@ import build_paper_supplement_bundle as bundle
 
 class PaperSupplementBundleFigureTest(unittest.TestCase):
     def test_default_thesis_dir_uses_repeat30_w2_dropcache_macro_suite(self) -> None:
-        self.assertEqual(bundle.DEFAULT_THESIS_DIR.name, "paper_t3_thesis_r30_w2_dropcache_20260427")
+        self.assertEqual(bundle.DEFAULT_THESIS_DIR.name, "paper_t3_thesis_r30_w2_dropcache_20260429_perf_r2")
 
-    def test_default_x8_dir_uses_20260428_regenerated_sweep(self) -> None:
-        self.assertEqual(bundle.DEFAULT_X8_JOINT_SWEEP_DIR.name, "paper_x8_joint_sweep_20260428")
+    def test_default_x8_dir_uses_20260429_perf_sweep(self) -> None:
+        self.assertEqual(bundle.DEFAULT_X8_JOINT_SWEEP_DIR.name, "paper_x8_joint_sweep_20260429_perf")
 
     def test_d2_thesis_statistics_do_not_merge_legacy_extra_runs(self) -> None:
         self.assertEqual(bundle.DEFAULT_D2_THESIS_BASE_DIRS, (bundle.DEFAULT_THESIS_DIR,))

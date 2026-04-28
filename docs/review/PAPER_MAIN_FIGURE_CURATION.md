@@ -1,6 +1,6 @@
 # 论文正文图取舍记录
 
-更新时间: 2026-04-28
+更新时间: 2026-04-29
 
 ## 0. 结论
 
@@ -68,6 +68,7 @@
 ## 5. 数据新鲜度与封板状态
 
 1. 所有 curated bundle 中仍作为 SVG 使用的图，数据源日期均不早于 2026-04-27；早于该日期且未重跑的数据图已从 SVG bundle 删除或降级为表格/审计证据。
-2. Fig. 6 的 X8 面板使用 `tests/benchmarks/runs/paper_x8_joint_sweep_20260428`，不是旧扫描数据。
-3. API K-vector 相关图使用 `api-k-vector-formal-20260428-r2`；分布图继续使用不早于 2026-04-27 的正式分布 run。
-4. 归档包 `docs/review/tachyon_paper_supplement_dropcache_20260427.tar.gz` 已重新生成并更新 sha256，包含合并后的 Fig. 2、Fig. 6 和本取舍记录。
+2. Fig. 3 和 Fig. 5 使用 `tests/benchmarks/runs/paper_t3_thesis_r30_w2_dropcache_20260429_perf_r2`，使用 `RelWithDebInfo` thesis workload、`repeat=30`、`drop_caches_before_sample=1`，450 个 measured 样本全部成功。
+3. Fig. 6 的 X8 面板使用 `tests/benchmarks/runs/paper_x8_joint_sweep_20260429_perf`，使用 `RelWithDebInfo` thesis workload 和同 build tree worker/shim。
+4. API K-vector 相关图使用 `api-k-vector-full-warm-10k-mf32768-20260429-003406`；分布图继续使用不早于 2026-04-27 的正式分布 run。
+5. 历史归档包 `docs/review/tachyon_paper_supplement_dropcache_20260427.tar.gz` 仅作为旧快照保留；当前封板状态以 `docs/review/paper_supplement_bundle/` 和 `indexes/paper_figure_source_provenance.csv` 为准。

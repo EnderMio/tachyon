@@ -22,7 +22,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BENCH_RUNS_ROOT = REPO_ROOT / "tests/benchmarks/runs"
 V2_PROTOCOL_RUNS_ROOT = BENCH_RUNS_ROOT / "v2_protocol"
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "docs/review/paper_supplement_bundle"
-DEFAULT_THESIS_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_t3_thesis_r30_w2_dropcache_20260427"
+DEFAULT_THESIS_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_t3_thesis_r30_w2_dropcache_20260429_perf_r2"
 DEFAULT_REALWORLD_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_t3_realworld_r4_20260416_homefs"
 DEFAULT_W4_DIR = REPO_ROOT / "tests/benchmarks/runs/v2_protocol/paper_t3_w4_r1_20260416"
 DEFAULT_W4_MATRIX_CREATE_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_w4_create_matrix_v1_20260420"
@@ -59,7 +59,7 @@ DEFAULT_F5_SYNC_FREQUENCY_RUNS: Sequence[Tuple[str, int, pathlib.Path]] = (
 )
 DEFAULT_F5_BACKEND_FLUCTUATION_DIR = REPO_ROOT / ".tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416"
 DEFAULT_F4_RT_CLOSURE_RUN_DIR = REPO_ROOT / "tests/benchmarks/runs/rt-closure-mu-evict-clean-var-10x-20260427"
-DEFAULT_X8_JOINT_SWEEP_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_x8_joint_sweep_20260428"
+DEFAULT_X8_JOINT_SWEEP_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_x8_joint_sweep_20260429_perf"
 X8_EXPECTED_WORKING_SET_MIB: Sequence[int] = (8, 16, 24, 32)
 X8_EXPECTED_FSYNC_INTERVAL_OPS: Sequence[int] = (0, 1, 8, 32)
 DEFAULT_D2_THESIS_BASE_DIRS: Sequence[pathlib.Path] = (DEFAULT_THESIS_DIR,)
@@ -939,8 +939,26 @@ def _hex_to_monochrome(match: re.Match[str]) -> str:
     return f"#{gray:02x}{gray:02x}{gray:02x}"
 
 
+def _hex_to_print_black_white(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    if raw.startswith("#") and len(raw) == 4:
+        r = int(raw[1] * 2, 16)
+        g = int(raw[2] * 2, 16)
+        b = int(raw[3] * 2, 16)
+    else:
+        r = int(raw[1:3], 16)
+        g = int(raw[3:5], 16)
+        b = int(raw[5:7], 16)
+    gray = round(0.2126 * r + 0.7152 * g + 0.0722 * b)
+    return "#ffffff" if gray >= 250 else "#000000"
+
+
 def monochrome_svg(svg_text: str) -> str:
     return re.sub(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?\b", _hex_to_monochrome, svg_text)
+
+
+def black_white_svg(svg_text: str) -> str:
+    return re.sub(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?\b", _hex_to_print_black_white, svg_text)
 
 
 def svg_uses_only_monochrome_palette(svg_text: str) -> bool:
@@ -975,6 +993,35 @@ def force_svg_text_black(svg_text: str) -> str:
         return tag[:-1] + ' fill="#000000">'
 
     return re.sub(r'<text\b[^>]*>', replace, svg_text)
+
+
+def remove_svg_opacity(svg_text: str) -> str:
+    return re.sub(r'\s(?:opacity|fill-opacity|stroke-opacity)="[^"]*"', "", svg_text)
+
+
+def enforce_svg_min_stroke_width(svg_text: str, *, min_width: float = 2.0) -> str:
+    min_text = format_svg_number(min_width)
+
+    def replace_width(match: re.Match[str]) -> str:
+        value = float(match.group(1))
+        return f'stroke-width="{format_svg_number(max(value, min_width))}"'
+
+    svg_text = re.sub(r'stroke-width="([0-9]+(?:\.[0-9]+)?)"', replace_width, svg_text)
+
+    def add_width(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        if re.search(r'\bstroke-width="[^"]+"', tag):
+            return tag
+        insertion = f' stroke-width="{min_text}"'
+        if tag.endswith("/>"):
+            return tag[:-2] + insertion + "/>"
+        return tag[:-1] + insertion + ">"
+
+    return re.sub(
+        r'<(?:line|path|rect|circle|ellipse|polyline|polygon)\b(?=[^>]*\bstroke="(?!none\b)[^"]+")[^>]*>',
+        add_width,
+        svg_text,
+    )
 
 
 def _append_bbox(bboxes: List[Tuple[float, float, float, float]],
@@ -1167,9 +1214,11 @@ def compact_svg_canvas(svg_text: str, *, padding: float = 18.0) -> str:
 
 
 def postprocess_svg_for_print(svg_text: str) -> str:
-    svg_text = monochrome_svg(svg_text)
+    svg_text = black_white_svg(svg_text)
     svg_text = enlarge_svg_fonts(svg_text)
     svg_text = force_svg_text_black(svg_text)
+    svg_text = remove_svg_opacity(svg_text)
+    svg_text = enforce_svg_min_stroke_width(svg_text)
     svg_text = compact_svg_canvas(svg_text)
     return svg_text
 

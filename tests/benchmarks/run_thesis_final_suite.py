@@ -2054,6 +2054,7 @@ def backend_env(
     case_id: Optional[str] = None,
     shm_name: Optional[str] = None,
     unique_suffix: Optional[str] = None,
+    build_dir: Optional[pathlib.Path] = None,
     base_env: Optional[Dict[str, str]] = None,
 ) -> Optional[Dict[str, str]]:
     env: Optional[Dict[str, str]] = None
@@ -2080,6 +2081,8 @@ def backend_env(
             "TACHYON_LOCAL_WAL_PATH",
             str(local_wal_path_for_shm_name(resolved_shm_name)),
         )
+        if build_dir is not None:
+            env["TACHYON_BUILD_DIR"] = str(build_dir)
     return env
 
 
@@ -2141,6 +2144,7 @@ def run_single(
         run_id=run_id,
         case_id=log_stem,
         unique_suffix=str(os.getpid()),
+        build_dir=bench_bin.parents[1],
     )
     worker_shm_name = None if extra_env is None else extra_env.get("TACHYON_SHM_NAME")
     sample_kind = "measured" if sample is None else sample.sample_kind

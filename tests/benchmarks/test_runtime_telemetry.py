@@ -79,6 +79,26 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertTrue(font_sizes)
         self.assertGreaterEqual(min(font_sizes), 14.0)
 
+    def test_svg_postprocess_for_print_uses_only_black_white_and_visible_strokes(self) -> None:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">'
+            '<rect width="100%" height="100%" fill="#f8fafc"/>'
+            '<line x1="10" y1="10" x2="90" y2="10" stroke="#94a3b8" stroke-width="0.5"/>'
+            '<rect x="20" y="30" width="60" height="30" fill="#777777" stroke="#555555" fill-opacity="0.40"/>'
+            '<path d="M 20 90 L 90 90" fill="none" stroke="#111111"/>'
+            '<text x="20" y="120" font-size="11" fill="#64748b">label</text>'
+            '</svg>'
+        )
+
+        rendered = build_paper_supplement_bundle.postprocess_svg_for_print(svg)
+
+        colors = {color.lower() for color in re.findall(r"#[0-9a-fA-F]{6}\b", rendered)}
+        self.assertLessEqual(colors, {"#000000", "#ffffff"})
+        stroke_widths = [float(value) for value in re.findall(r'stroke-width="([0-9]+(?:\.[0-9]+)?)"', rendered)]
+        self.assertTrue(stroke_widths)
+        self.assertGreaterEqual(min(stroke_widths), 2.0)
+        self.assertNotRegex(rendered, r'(?:^|[-\s])opacity="(?:0(?:\.[0-9]+)?|[.][0-9]+)"')
+
     def test_svg_font_family_prefers_installed_cjk_font_for_print_rendering(self) -> None:
         self.assertTrue(build_paper_supplement_bundle.BODY_FONT_FAMILY.startswith("Noto Serif CJK SC"))
         self.assertTrue(build_paper_supplement_bundle.TITLE_FONT_FAMILY.startswith("Noto Serif CJK SC"))
@@ -1176,6 +1196,86 @@ class RuntimeCompletionContractTest(unittest.TestCase):
             payload = json.loads(artifacts.env_summary_path.read_text(encoding="utf-8"))
 
         self.assertEqual(payload["bench_build_type"], "RelWithDebInfo")
+
+    def test_thesis_run_single_passes_bench_build_dir_to_worker_and_shim(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            build_dir = root / "build-perf-relwithdebinfo"
+            bench_bin = build_dir / "tests/thesis_io_workload"
+            bench_bin.parent.mkdir(parents=True)
+            bench_bin.write_text("", encoding="utf-8")
+            (build_dir / "CMakeCache.txt").write_text(
+                "CMAKE_BUILD_TYPE:STRING=RelWithDebInfo\n",
+                encoding="utf-8",
+            )
+            logs_dir = root / "logs"
+            captured_worker_env = {}
+            captured_app_env = {}
+
+            class _WorkerProc:
+                returncode = None
+
+                def poll(self):
+                    return None
+
+            def fake_start_worker(repo_root, log_path, env=None, shm_name=None, worker_capture=None):
+                captured_worker_env.update(env or {})
+                return _WorkerProc()
+
+            def fake_run_cmd_with_rusage(cmd, cwd, stdout_log, stderr_log, env=None):
+                captured_app_env.update(env or {})
+                stdout_log.parent.mkdir(parents=True, exist_ok=True)
+                stderr_log.parent.mkdir(parents=True, exist_ok=True)
+                stdout_log.write_text(
+                    "RESULT elapsed_seconds=1 transfer_bytes=1 throughput_mib_per_s=1 checksum=1\n",
+                    encoding="utf-8",
+                )
+                stderr_log.write_text("", encoding="utf-8")
+                return (
+                    subprocess.CompletedProcess(
+                        args=list(cmd),
+                        returncode=0,
+                        stdout=stdout_log.read_text(encoding="utf-8"),
+                        stderr="",
+                    ),
+                    None,
+                )
+
+            with mock.patch.object(run_thesis_final_suite, "start_worker", side_effect=fake_start_worker), \
+                mock.patch.object(run_thesis_final_suite, "cleanup_environment"), \
+                mock.patch.object(run_thesis_final_suite, "stop_worker"), \
+                mock.patch.object(run_thesis_final_suite, "stop_worker_with_rusage", return_value=None), \
+                mock.patch.object(run_thesis_final_suite, "parse_worker_log_summary", return_value={}), \
+                mock.patch.object(run_thesis_final_suite, "run_cmd_with_rusage", side_effect=fake_run_cmd_with_rusage), \
+                mock.patch.object(run_thesis_final_suite, "wait_for_background_object_store_completion", return_value=None):
+                row = run_thesis_final_suite.run_single(
+                    repo_root=root,
+                    bench_bin=bench_bin,
+                    output_dir=root,
+                    run_id="build-dir-test",
+                    backend="shm_only",
+                    workload="sequential",
+                    total_bytes=4096,
+                    seed=1,
+                    fsync_interval_ops=0,
+                    skip_final_fsync=False,
+                    capture_strace_summary=False,
+                    capture_strace_detail=False,
+                    cleanup_targets=False,
+                    logs_dir=logs_dir,
+                )
+
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(captured_worker_env["TACHYON_BUILD_DIR"], str(build_dir))
+        self.assertEqual(captured_app_env["TACHYON_BUILD_DIR"], str(build_dir))
+
+    def test_worker_and_shim_scripts_preserve_external_build_dir_override(self) -> None:
+        worker_script = pathlib.Path("run_worker.sh").read_text(encoding="utf-8")
+        shim_script = pathlib.Path("run_shim.sh").read_text(encoding="utf-8")
+
+        for script in (worker_script, shim_script):
+            self.assertIn("__tachyon_build_dir_override", script)
+            self.assertIn('export TACHYON_BUILD_DIR="${__tachyon_build_dir_override}"', script)
 
     def test_cleanup_case_isolation_removes_manifest_journal_and_payload(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
