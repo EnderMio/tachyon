@@ -12,16 +12,10 @@
   "figures": [
     "figures/f1_system_architecture.svg",
     "figures/f2_write_confirmation_lifecycle.svg",
-    "figures/f4_api_call_vector.svg",
-    "figures/f4_api_k_distribution_density.svg",
-    "figures/f4_api_k_ecdf.svg",
     "figures/f4_api_k_vector.svg",
     "figures/f4_residual_breakdown.svg",
-    "figures/f4_rt_gate_closure.svg",
-    "figures/f4_rt_wan_evict_decoupling.svg",
     "figures/f4_thesis_elapsed.svg",
-    "figures/f6_boundary_decoupling.svg",
-    "figures/x8_workingset_sync_heatmap.svg"
+    "figures/f6_boundary_decoupling.svg"
   ],
   "data": [
     "data/D2_effect_size_statistics.csv",

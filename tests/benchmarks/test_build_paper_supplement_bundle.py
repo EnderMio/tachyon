@@ -48,6 +48,10 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         paths = [
             "figures/f1_system_architecture.svg",
             "figures/f2_write_confirmation_lifecycle.svg",
+            "figures/f4_thesis_elapsed.svg",
+            "figures/f4_api_k_vector.svg",
+            "figures/f4_residual_breakdown.svg",
+            "figures/f6_boundary_decoupling.svg",
             "figures/f2_write_path_sequence.svg",
             "figures/f3_recovery_flow.svg",
             "figures/f4_realworld_throughput.svg",
@@ -60,6 +64,11 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             "figures/f12_module_observability_map.svg",
             "figures/f24_object_request_mix.svg",
             "figures/f4_rt_gate_closure.svg",
+            "figures/f4_rt_wan_evict_decoupling.svg",
+            "figures/x8_workingset_sync_heatmap.svg",
+            "figures/f4_api_call_vector.svg",
+            "figures/f4_api_k_ecdf.svg",
+            "figures/f4_api_k_distribution_density.svg",
             "figures/x6_queue_depth_sync_wait_correlation.svg",
             "figures/x7_dirty_ratio_throughput_correlation.svg",
             "figures/f22_ablation_contribution.svg",
@@ -77,7 +86,59 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             [
                 "figures/f1_system_architecture.svg",
                 "figures/f2_write_confirmation_lifecycle.svg",
+                "figures/f4_thesis_elapsed.svg",
+                "figures/f4_api_k_vector.svg",
+                "figures/f4_residual_breakdown.svg",
+                "figures/f6_boundary_decoupling.svg",
+            ],
+        )
+
+    def test_final_figure_directory_is_main_slot_only(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            figures_dir = root / "figures"
+            figures_dir.mkdir()
+            for relative_path in [
+                *bundle.MAIN_PAPER_FIGURES,
                 "figures/f4_rt_gate_closure.svg",
+                "figures/f4_rt_wan_evict_decoupling.svg",
+                "figures/x8_workingset_sync_heatmap.svg",
+                "figures/f4_api_k_ecdf.svg",
+            ]:
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("<svg/>\n", encoding="utf-8")
+
+            bundle.remove_non_main_paper_figures(root)
+
+            remaining = sorted(path.name for path in figures_dir.glob("*.svg"))
+
+        self.assertEqual(
+            remaining,
+            sorted(pathlib.Path(relative_path).name for relative_path in bundle.MAIN_PAPER_FIGURES),
+        )
+
+    def test_final_figure_filter_accepts_generated_absolute_paths(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            paths = []
+            for relative_path in [
+                "figures/f1_system_architecture.svg",
+                "figures/f4_rt_gate_closure.svg",
+                "figures/f6_boundary_decoupling.svg",
+            ]:
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("<svg/>\n", encoding="utf-8")
+                paths.append(str(path))
+
+            filtered = bundle.filter_paper_figure_paths(paths, root)
+
+        self.assertEqual(
+            filtered,
+            [
+                "figures/f1_system_architecture.svg",
+                "figures/f6_boundary_decoupling.svg",
             ],
         )
 
@@ -396,8 +457,13 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         self.assertIn("论文主图候选", readme)
         self.assertIn("CFITSIO 轨迹重放", readme)
         self.assertIn("图像转换流水线", readme)
-        self.assertIn("已剔除竖向柱状图", readme)
+        self.assertIn("只保留论文正文 Figure Slots 的 6 张 SVG", readme)
+        self.assertIn("附录、面板源和低信息图只保留数据表与索引", readme)
+        self.assertIn("figures/f1_system_architecture.svg", readme)
+        self.assertNotIn("figures/f4_rt_gate_closure.svg", readme)
+        self.assertNotIn("figures/x8_workingset_sync_heatmap.svg", readme)
         self.assertNotIn("F6-F26", readme)
+        self.assertNotIn("X8 仍未纳入主包", readme)
         self.assertNotIn("thesis:", readme)
         self.assertNotIn("realworld:", readme)
         self.assertNotIn("当前已经覆盖补图清单中的全部图项", readme)

@@ -156,6 +156,15 @@ WORKLOAD_DISPLAY_NAME = {
     "w4:update": "CFITSIO 更新",
 }
 F4_ECDF_COMMON_APIS: Sequence[str] = ("open", "read", "write", "lseek", "fstat", "close")
+MAIN_PAPER_FIGURES: Sequence[str] = (
+    "figures/f1_system_architecture.svg",
+    "figures/f2_write_confirmation_lifecycle.svg",
+    "figures/f4_thesis_elapsed.svg",
+    "figures/f4_api_k_vector.svg",
+    "figures/f4_residual_breakdown.svg",
+    "figures/f6_boundary_decoupling.svg",
+)
+MAIN_PAPER_FIGURE_SET = set(MAIN_PAPER_FIGURES)
 EXCLUDED_PAPER_FIGURES: Sequence[str] = (
     "figures/f2_write_path_sequence.svg",
     "figures/f3_recovery_flow.svg",
@@ -324,7 +333,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "reliability_wait_model",
         "Model validation is useful but only main-text-worthy if RT theory is a primary contribution",
-        "Retained as appendix support because RT theory is not the primary main-text contribution",
+        "Retained as data/index support; SVG excluded from figures because only main slots remain",
     ),
     (
         "figures/f4_api_k_ecdf.svg",
@@ -332,7 +341,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "api_cost_distribution",
         "Statistical support for the API k vector but too large for main text",
-        "Retained as appendix support",
+        "Retained as data/index support; SVG excluded from figures because only main slots remain",
     ),
     (
         "figures/f4_api_k_distribution_density.svg",
@@ -340,7 +349,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "api_cost_distribution",
         "Supplemental visualization with lower self-contained value than ECDF",
-        "Retained as low-priority appendix support",
+        "Retained as low-priority data/index support; SVG excluded from figures",
     ),
     (
         "figures/f4_api_call_vector.svg",
@@ -348,7 +357,7 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "N/A",
         "api_vector_source",
         "Too many labels for main text but useful for auditability",
-        "Retained as appendix or table source for auditability",
+        "Retained as table/data source for auditability; SVG excluded from figures",
     ),
     (
         "figures/f22_ablation_contribution.svg",
@@ -754,8 +763,31 @@ def display_workload_label(label: str) -> str:
     return raw.replace("_", " ")
 
 
-def filter_paper_figure_paths(paths: Sequence[str]) -> List[str]:
-    return [str(path) for path in paths if str(path) not in EXCLUDED_PAPER_FIGURE_SET]
+def main_paper_figure_reference(reference: Any, output_dir: pathlib.Path = DEFAULT_OUTPUT_DIR) -> str:
+    relative_path = output_relative_reference(output_dir, reference)
+    return relative_path if relative_path in MAIN_PAPER_FIGURE_SET else ""
+
+
+def filter_paper_figure_paths(paths: Sequence[Any], output_dir: pathlib.Path = DEFAULT_OUTPUT_DIR) -> List[str]:
+    filtered: List[str] = []
+    seen: set[str] = set()
+    for path in paths:
+        relative_path = main_paper_figure_reference(path, output_dir)
+        if not relative_path or relative_path in seen:
+            continue
+        filtered.append(relative_path)
+        seen.add(relative_path)
+    return filtered
+
+
+def remove_non_main_paper_figures(output_dir: pathlib.Path) -> None:
+    figures_dir = output_dir / "figures"
+    if not figures_dir.is_dir():
+        return
+    for path in figures_dir.glob("*.svg"):
+        relative_path = bundle_relpath(output_dir, path)
+        if relative_path not in MAIN_PAPER_FIGURE_SET:
+            path.unlink()
 
 
 def remove_excluded_paper_figures(output_dir: pathlib.Path) -> None:
@@ -763,6 +795,7 @@ def remove_excluded_paper_figures(output_dir: pathlib.Path) -> None:
         path = output_dir / relative_path
         if path.is_file():
             path.unlink()
+    remove_non_main_paper_figures(output_dir)
 
 
 def write_figure_curation_decision(output_dir: pathlib.Path) -> pathlib.Path:
@@ -10055,15 +10088,6 @@ def build_readme(output_dir: pathlib.Path,
         f5_axes.append("后端波动")
     if (output_dir / "data/F5_stage_length_summary.csv").is_file():
         f5_axes.append("阶段长度")
-    x10_generated = any(str(path).endswith("x10_abnormal_sample_snapshots.svg") for path in figure_paths)
-    f23_generated = any(str(path).endswith("f23_workingset_offset_heatmap.svg") for path in figure_paths)
-    x8_generated = any(str(path).endswith("x8_workingset_sync_heatmap.svg") for path in figure_paths)
-    pending_runtime_items: List[str] = []
-    if not f23_generated:
-        pending_runtime_items.append("F23")
-    if not x8_generated:
-        pending_runtime_items.append("X8")
-    _ = x10_generated
     limit_lines.extend(
         [
             t5_limit,
@@ -10071,19 +10095,14 @@ def build_readme(output_dir: pathlib.Path,
             "- T4 现在除产品相关故障矩阵外，额外给出跨多轮 KE6 run 的 scenario 级可靠性摘要；如果本机缺少 KE6 本地证据，则该部分会自然缺席。",
             "- CFITSIO 参数矩阵现在拆成对象网关主图和实现对照图；前台页池的 1GiB 越界点用“-”标示，不再误标成对象网关失败。",
             runtime_line,
-            "- F4 `$R_T$` 重复实验已接入 10 次统计图：`f4_rt_gate_closure.svg` 对比可靠性等待时间的实测值与理论预测值，`f4_rt_wan_evict_decoupling.svg` 对比远端上传速率与本地释放速率。",
+            "- F4 `$R_T$` 重复实验数据仍保留在 `data/`，其中远端上传与本地释放解耦结果已吸收进 Fig. 6。",
             f"- F5 扫描数据仍覆盖 {'、'.join(f5_axes)} {len(f5_axes)} 条真实轴；对应低信息趋势图暂不放入论文主图。",
-            "- 收益边界相关主张由筛选后的核心图与二维扫描数据共同支撑。",
-            "- 已剔除竖向柱状图、流程遥测快照、论文口径示意图、低信息散点/柱图；保留数据表与索引以便审计。",
+            "- X8 联合扫描仍保留在 `data/`，工作集与同步频率边界已吸收进 Fig. 6。",
+            "- `figures/` 只保留正文 Figure Slots 的 6 张 SVG；附录、面板源和低信息图只保留数据表与索引以便审计。",
         ]
     )
-    if pending_runtime_items:
-        limit_lines.append(
-            f"- {'、'.join(pending_runtime_items)} 仍未纳入主包：现阶段要么证据口径不干净，要么缺少足够直接的原始导出，不做硬图。"
-        )
-    else:
-        limit_lines.append("- 现有图项按论文可读性与证据密度筛选，不再追求旧编号清单的逐项覆盖。")
-    display_figure_paths = [normalize_bundle_reference(output_dir, path) for path in figure_paths]
+    limit_lines.append("- 现有图项按论文可读性与证据密度筛选，不再追求旧编号清单的逐项覆盖。")
+    display_figure_paths = [normalize_bundle_reference(output_dir, path) for path in filter_paper_figure_paths(figure_paths, output_dir)]
     text = "\n".join(
         [
             "# Tachyon 论文补件主包",
@@ -10092,7 +10111,7 @@ def build_readme(output_dir: pathlib.Path,
             "",
             "子目录：",
             table_line,
-            "- `figures/`：论文主图候选与必要附录图；已剔除竖向柱状图、过程遥测快照、论文口径示意图和低信息图",
+            "- `figures/`：只保留论文正文 Figure Slots 的 6 张 SVG",
             "- `data/`：D2/D4 等直接可引用表",
             "- `indexes/`：原始产物与证据路径索引",
             "",
