@@ -21,6 +21,9 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
     def test_default_thesis_dir_uses_repeat30_w2_dropcache_macro_suite(self) -> None:
         self.assertEqual(bundle.DEFAULT_THESIS_DIR.name, "paper_t3_thesis_r30_w2_dropcache_20260427")
 
+    def test_default_x8_dir_uses_20260428_regenerated_sweep(self) -> None:
+        self.assertEqual(bundle.DEFAULT_X8_JOINT_SWEEP_DIR.name, "paper_x8_joint_sweep_20260428")
+
     def test_d2_thesis_statistics_do_not_merge_legacy_extra_runs(self) -> None:
         self.assertEqual(bundle.DEFAULT_D2_THESIS_BASE_DIRS, (bundle.DEFAULT_THESIS_DIR,))
         self.assertEqual(bundle.DEFAULT_D2_THESIS_EXTRA_PREFIXES, ())
@@ -57,6 +60,14 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             "figures/f12_module_observability_map.svg",
             "figures/f24_object_request_mix.svg",
             "figures/f4_rt_gate_closure.svg",
+            "figures/x6_queue_depth_sync_wait_correlation.svg",
+            "figures/x7_dirty_ratio_throughput_correlation.svg",
+            "figures/f22_ablation_contribution.svg",
+            "figures/f23_workingset_offset_heatmap.svg",
+            "figures/w4_tachyon_matrix.svg",
+            "figures/w4_backend_comparison_matrix.svg",
+            "figures/w4_parameter_matrix.svg",
+            "figures/x5_ke6_fault_heatmap.svg",
         ]
 
         filtered = bundle.filter_paper_figure_paths(paths)
@@ -69,6 +80,25 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
                 "figures/f4_rt_gate_closure.svg",
             ],
         )
+
+    def test_chapter5_residual_figure_uses_only_fresh_thesis_representatives(self) -> None:
+        rows = [
+            ("thesis:sequential", "tachyon", "10", "1", "1", "1", "1", "2", "3", "4", "1", "1", "1"),
+            ("thesis:random64k", "tachyon", "10", "1", "1", "1", "1", "2", "3", "4", "1", "1", "1"),
+            ("thesis:mixed", "tachyon", "10", "1", "1", "1", "1", "2", "3", "4", "1", "1", "1"),
+            ("thesis:w3_cfitsio_trace", "tachyon", "10", "1", "1", "1", "1", "2", "3", "4", "1", "1", "1"),
+            ("realworld:pipeline_transform", "tachyon", "10", "1", "1", "1", "1", "2", "3", "4", "1", "1", "1"),
+            ("w4:create", "tachyon", "10", "1", "1", "1", "1", "2", "3", "4", "1", "1", "1"),
+        ]
+
+        rendered = bundle.svg_residual_breakdown_figure(rows)
+
+        self.assertIn("顺序大文件", rendered)
+        self.assertIn("随机 64KiB", rendered)
+        self.assertIn("混合 I/O", rendered)
+        self.assertIn("CFITSIO 轨迹重放", rendered)
+        self.assertNotIn("图像转换流水线", rendered)
+        self.assertNotIn("CFITSIO 创建", rendered)
 
     def test_generate_f2_write_confirmation_lifecycle_merges_contract_sources(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
@@ -103,6 +133,98 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         self.assertEqual(by_asset["figures/f2_write_path_sequence.svg"]["decision"], "absorbed_source")
         self.assertIn("Fig.2", by_asset["figures/f2_write_confirmation_lifecycle.svg"]["slot"])
         self.assertIn("fsync", by_asset["figures/f4_api_k_vector.svg"]["next_action"])
+        self.assertEqual(by_asset["figures/f6_boundary_decoupling.svg"]["decision"], "main")
+        self.assertEqual(by_asset["figures/x6_queue_depth_sync_wait_correlation.svg"]["decision"], "table_only")
+        self.assertEqual(by_asset["figures/x7_dirty_ratio_throughput_correlation.svg"]["decision"], "table_only")
+
+    def test_x8_heatmap_marks_effective_and_ineffective_regions(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            summary_rows = [
+                "status,working_set_mib,total_bytes,fsync_interval_ops,throughput_mib_per_s,sync_wait_seconds,avg_latency_us,p99_us,elapsed_seconds,run_dir,result_csv,aggregate_summary_json,decision_out,manifest_json"
+            ]
+            plan_rows = ["working_set_mib,fsync_interval_ops"]
+            for ws in bundle.X8_EXPECTED_WORKING_SET_MIB:
+                for fsync in bundle.X8_EXPECTED_FSYNC_INTERVAL_OPS:
+                    throughput = 100.0 if fsync in (0, 32) else 2.0
+                    sync_wait = 0.1 if fsync in (0, 32) else 20.0
+                    summary_rows.append(
+                        f"SUCCESS,{ws},{ws * 1048576},{fsync},{throughput},{sync_wait},10.0,20.0,1.0,,,,,"
+                    )
+                    plan_rows.append(f"{ws},{fsync}")
+            (root / "sweep_summary.csv").write_text("\n".join(summary_rows) + "\n", encoding="utf-8")
+            (root / "plan.csv").write_text("\n".join(plan_rows) + "\n", encoding="utf-8")
+            (root / "decision.out").write_text("X8_JOINT_SWEEP_STATUS=SUCCESS\n", encoding="utf-8")
+            (root / "sweep_summary.json").write_text(
+                '{"status":"SUCCESS","point_count":16,"successful_point_count":16,'
+                '"working_set_mib":[8,16,24,32],"fsync_interval_ops":[0,1,8,32]}\n',
+                encoding="utf-8",
+            )
+
+            bundle.generate_x8_joint_sweep_heatmap(root / "bundle", root)
+            rendered = (root / "bundle/figures/x8_workingset_sync_heatmap.svg").read_text(encoding="utf-8")
+
+        self.assertIn("有效区", rendered)
+        self.assertIn("失效区", rendered)
+        self.assertIn("有效: 高吞吐且低同步等待", rendered)
+        self.assertIn("失效: 低吞吐且高同步等待", rendered)
+
+    def test_generate_boundary_decoupling_figure_combines_rt_and_x8_panels(self) -> None:
+        decoupling_rows = [
+            ("moderate", 3, 3, 28.0, 1.0, 300.0, 5.0, 3, 280.0, 4.0, 250.0),
+            ("heavy", 3, 3, 27.0, 1.0, 310.0, 5.0, 3, 290.0, 4.0, 250.0),
+        ]
+        x8_rows = [
+            {"working_set_mib": "8", "fsync_interval_ops": "0", "throughput_mib_per_s": "100", "sync_wait_seconds": "0.1"},
+            {"working_set_mib": "8", "fsync_interval_ops": "1", "throughput_mib_per_s": "2", "sync_wait_seconds": "20"},
+            {"working_set_mib": "16", "fsync_interval_ops": "0", "throughput_mib_per_s": "90", "sync_wait_seconds": "0.2"},
+            {"working_set_mib": "16", "fsync_interval_ops": "1", "throughput_mib_per_s": "1", "sync_wait_seconds": "30"},
+        ]
+
+        rendered = bundle.svg_f6_boundary_decoupling_figure(decoupling_rows, x8_rows)
+
+        self.assertIn("收益边界与解耦", rendered)
+        self.assertIn("A. 远端上传与本地释放", rendered)
+        self.assertIn("B. 工作集 × 同步频率边界", rendered)
+        self.assertIn("有效区", rendered)
+        self.assertIn("失效区", rendered)
+
+    def test_generate_boundary_decoupling_figure_writes_combined_main_slot(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            (data_dir / "F4_rt_wan_evict_decoupling.csv").write_text(
+                "\n".join(
+                    [
+                        "rate_label,mu_evict_episode_count,mu_wan_sample_count,mu_wan_mean_mib_per_s,mu_wan_stddev_mib_per_s,mu_evict_mean_mib_per_s,mu_evict_stddev_mib_per_s,mu_evict_effective_sample_count,mu_evict_effective_mib_per_s,mu_evict_effective_stddev_mib_per_s,lambda_in_mean_mib_per_s",
+                        "moderate,3,3,28.0,1.0,300.0,5.0,3,280.0,4.0,250.0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (data_dir / "X8_workingset_sync_heatmap.csv").write_text(
+                "\n".join(
+                    [
+                        "working_set_mib,fsync_interval_ops,throughput_mib_per_s,sync_wait_seconds",
+                        "8,0,100,0.1",
+                        "8,1,2,20",
+                        "16,0,90,0.2",
+                        "16,1,1,30",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            produced = bundle.generate_f6_boundary_decoupling_figure(root)
+            rendered = (root / "figures/f6_boundary_decoupling.svg").read_text(encoding="utf-8")
+
+        self.assertEqual([pathlib.Path(path).name for path in produced], ["f6_boundary_decoupling.svg"])
+        self.assertIn("收益边界与解耦", rendered)
+        self.assertIn("有效区", rendered)
+        self.assertIn("失效区", rendered)
 
     def test_postprocess_bundle_svgs_for_print_only_touches_requested_figures(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:

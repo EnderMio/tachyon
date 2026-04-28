@@ -57,7 +57,7 @@ DEFAULT_F5_SYNC_FREQUENCY_RUNS: Sequence[Tuple[str, int, pathlib.Path]] = (
 )
 DEFAULT_F5_BACKEND_FLUCTUATION_DIR = REPO_ROOT / ".tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416"
 DEFAULT_F4_RT_CLOSURE_RUN_DIR = REPO_ROOT / "tests/benchmarks/runs/rt-closure-mu-evict-clean-var-10x-20260427"
-DEFAULT_X8_JOINT_SWEEP_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_x8_joint_sweep_v1"
+DEFAULT_X8_JOINT_SWEEP_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_x8_joint_sweep_20260428"
 X8_EXPECTED_WORKING_SET_MIB: Sequence[int] = (8, 16, 24, 32)
 X8_EXPECTED_FSYNC_INTERVAL_OPS: Sequence[int] = (0, 1, 8, 32)
 DEFAULT_D2_THESIS_BASE_DIRS: Sequence[pathlib.Path] = (DEFAULT_THESIS_DIR,)
@@ -195,6 +195,14 @@ EXCLUDED_PAPER_FIGURES: Sequence[str] = (
     "figures/x4_pipeline_transform_single_run.svg",
     "figures/x9_backend_fluctuation_sync_wait.svg",
     "figures/x10_abnormal_sample_snapshots.svg",
+    "figures/x6_queue_depth_sync_wait_correlation.svg",
+    "figures/x7_dirty_ratio_throughput_correlation.svg",
+    "figures/f22_ablation_contribution.svg",
+    "figures/f23_workingset_offset_heatmap.svg",
+    "figures/w4_tachyon_matrix.svg",
+    "figures/w4_backend_comparison_matrix.svg",
+    "figures/w4_parameter_matrix.svg",
+    "figures/x5_ke6_fault_heatmap.svg",
 )
 EXCLUDED_PAPER_FIGURE_SET = set(EXCLUDED_PAPER_FIGURES)
 FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
@@ -285,6 +293,14 @@ FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
         "performance_benefit_range",
         "Explains where the foreground savings are paid back",
         "Redraw with 3-4 representative workloads and rename residual to time decomposition",
+    ),
+    (
+        "figures/f6_boundary_decoupling.svg",
+        "main",
+        "Fig.6",
+        "boundary_and_decoupling",
+        "Combines remote-upload/local-release decoupling with the working-set and sync-frequency benefit boundary",
+        "Use as the only main-text boundary figure",
     ),
     (
         "figures/f4_rt_wan_evict_decoupling.svg",
@@ -1695,7 +1711,7 @@ def build_chapter5_api_call_vector_rows(
     w4_dir: pathlib.Path,
 ) -> List[Tuple[Any, ...]]:
     grouped: Dict[Tuple[str, str], List[List[int]]] = {}
-    for suite, run_dir in (("thesis", thesis_dir), ("realworld", realworld_dir), ("w4", w4_dir)):
+    for suite, run_dir in (("thesis", thesis_dir),):
         for row in _chapter5_result_rows_from_run(run_dir, suite=suite):
             if not _status_ok(row) or not _sample_kind_ok(row):
                 continue
@@ -1770,7 +1786,7 @@ def build_chapter5_residual_breakdown_rows(
         "object_complete_multipart_calls",
     )
     rows: List[Tuple[Any, ...]] = []
-    for suite, run_dir in (("thesis", thesis_dir), ("realworld", realworld_dir), ("w4", w4_dir)):
+    for suite, run_dir in (("thesis", thesis_dir),):
         source_rows = _chapter5_result_rows_from_run(run_dir, suite=suite)
         for (workload, backend), metrics in _mean_rows_by_key(source_rows, ("workload", "backend"), numeric_fields):
             rows.append(
@@ -2526,10 +2542,10 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     if not rows:
         return concept_canvas("端到端耗时分解", "缺少可汇总的 completion / object request 字段。", [])
     representative_workloads = (
-        "thesis:mixed",
         "thesis:sequential",
-        "realworld:pipeline_transform",
-        "w4:create",
+        "thesis:random64k",
+        "thesis:mixed",
+        "thesis:w3_cfitsio_trace",
     )
     workload_rank = {workload: index for index, workload in enumerate(representative_workloads)}
     selected = [
@@ -2976,6 +2992,145 @@ def generate_f4_rt_closure_figures(output_dir: pathlib.Path,
     write_text(gate_path, svg_f4_rt_gate_closure_figure(gate_rows))
     write_text(decoupling_path, svg_f4_rt_wan_evict_decoupling_figure(decoupling_rows))
     return [str(gate_path), str(decoupling_path)]
+
+
+def svg_f6_boundary_decoupling_figure(
+    decoupling_rows: Sequence[Tuple[Any, ...]],
+    x8_rows: Sequence[Mapping[str, str]],
+) -> str:
+    if not decoupling_rows or not x8_rows:
+        return concept_canvas("收益边界与解耦", "缺少远端上传/本地释放或 X8 二维扫描数据。", [])
+
+    width = 1280
+    height = 620
+    panel_y = 126.0
+    panel_h = 330.0
+    panel_gap = 82.0
+    left_x = 92.0
+    left_w = 480.0
+    right_x = left_x + left_w + panel_gap
+    right_w = 560.0
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+    ]
+    append_svg_title_block(
+        lines,
+        width,
+        "收益边界与解耦",
+        subtitle="左侧验证远端对象上传不在本地释放关键路径；右侧标出工作集和同步频率的有效/失效区",
+    )
+    lines.append(f'<text x="{left_x:.1f}" y="{panel_y - 24.0:.1f}" font-size="16" font-family="{BODY_FONT_FAMILY}" font-weight="600">A. 远端上传与本地释放</text>')
+    lines.append(f'<text x="{right_x:.1f}" y="{panel_y - 24.0:.1f}" font-size="16" font-family="{BODY_FONT_FAMILY}" font-weight="600">B. 工作集 × 同步频率边界</text>')
+
+    labels = [display_f4_rt_rate_label(str(row[0])) for row in decoupling_rows]
+    mu_wan = [float(row[3]) for row in decoupling_rows]
+    mu_release = [float(row[8]) for row in decoupling_rows]
+    lambda_in = [float(row[10]) for row in decoupling_rows]
+    max_rate = max([*mu_wan, *mu_release, *lambda_in, 1.0])
+    bar_group_h = panel_h / max(1, len(labels))
+    bar_h = min(22.0, bar_group_h / 4.0)
+    axis_x = left_x + 120.0
+    plot_w = left_w - 150.0
+    lines.append(f'<line x1="{axis_x:.1f}" y1="{panel_y + panel_h:.1f}" x2="{axis_x + plot_w:.1f}" y2="{panel_y + panel_h:.1f}" stroke="#111111" stroke-width="1"/>')
+    for idx, label in enumerate(labels):
+        center_y = panel_y + idx * bar_group_h + bar_group_h / 2.0
+        lines.append(f'<text x="{axis_x - 12.0:.1f}" y="{center_y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{svg_escape(label)}</text>')
+        for series_idx, (value, fill, name) in enumerate(
+            (
+                (mu_wan[idx], "#9ca3af", "远端上传"),
+                (mu_release[idx], "#111111", "本地释放"),
+                (lambda_in[idx], "#d1d5db", "前台写入"),
+            )
+        ):
+            y = center_y - bar_h * 1.8 + series_idx * (bar_h + 3.0)
+            w = (value / max_rate) * plot_w
+            lines.append(f'<rect x="{axis_x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{bar_h:.1f}" fill="{fill}" stroke="#555555" stroke-width="0.4"/>')
+            if w > 44.0:
+                text_fill = "#ffffff" if fill == "#111111" else "#111111"
+                lines.append(f'<text x="{axis_x + w - 5.0:.1f}" y="{y + bar_h - 5.0:.1f}" text-anchor="end" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="{text_fill}">{format_svg_number(value)}</text>')
+    legend_y = panel_y + panel_h + 36.0
+    for idx, (fill, name) in enumerate((("#9ca3af", "远端上传"), ("#111111", "本地释放"), ("#d1d5db", "前台写入"))):
+        x = left_x + idx * 126.0
+        lines.append(f'<rect x="{x:.1f}" y="{legend_y - 12.0:.1f}" width="20" height="12" fill="{fill}" stroke="#555555"/>')
+        lines.append(f'<text x="{x + 28.0:.1f}" y="{legend_y - 2.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{name}</text>')
+    lines.append(f'<text x="{axis_x + plot_w / 2.0:.1f}" y="{legend_y + 26.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">速率 (MiB/s)</text>')
+
+    grid_rows: Dict[Tuple[int, int], Dict[str, float]] = {}
+    for row in x8_rows:
+        ws = int(str(row.get("working_set_mib") or "0"))
+        fsync = int(str(row.get("fsync_interval_ops") or "0"))
+        grid_rows[(ws, fsync)] = {
+            "throughput": float(row.get("throughput_mib_per_s") or 0.0),
+            "sync_wait": float(row.get("sync_wait_seconds") or 0.0),
+        }
+    ws_values = sorted({key[0] for key in grid_rows})
+    fsync_values = sorted({key[1] for key in grid_rows})
+    regions = classify_x8_boundary_regions(grid_rows)
+    cell_w = right_w / max(1, len(fsync_values))
+    cell_h = panel_h / max(1, len(ws_values))
+    max_throughput = max((value["throughput"] for value in grid_rows.values()), default=1.0)
+
+    def cell_fill(throughput: float) -> str:
+        ratio = 0.0 if max_throughput <= 0.0 else min(1.0, throughput / max_throughput)
+        start = (239, 246, 255)
+        end = (3, 105, 161)
+        rgb = tuple(int(start[idx] + (end[idx] - start[idx]) * ratio) for idx in range(3))
+        return f"rgb({rgb[0]},{rgb[1]},{rgb[2]})"
+
+    lines.append(f'<rect x="{right_x:.1f}" y="{panel_y:.1f}" width="{right_w:.1f}" height="{panel_h:.1f}" fill="#fffefb" stroke="#d1d5db"/>')
+    for row_idx, ws in enumerate(reversed(ws_values)):
+        y = panel_y + row_idx * cell_h
+        lines.append(f'<text x="{right_x - 12.0:.1f}" y="{y + cell_h / 2.0 + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{ws} MiB</text>')
+        for col_idx, fsync in enumerate(fsync_values):
+            x = right_x + col_idx * cell_w
+            value = grid_rows[(ws, fsync)]
+            lines.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{cell_w:.1f}" height="{cell_h:.1f}" fill="{cell_fill(value["throughput"])}" stroke="#eef2f7"/>')
+            lines.append(f'<text x="{x + cell_w/2:.1f}" y="{y + cell_h/2 - 2.0:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}" fill="#111111">{format_svg_number(value["throughput"])}</text>')
+            region = regions.get((ws, fsync), "")
+            if region:
+                stroke = "#111111" if region == "effective" else "#991b1b"
+                dash = "" if region == "effective" else ' stroke-dasharray="6 4"'
+                label = "有效区" if region == "effective" else "失效区"
+                lines.append(f'<rect x="{x + 5.0:.1f}" y="{y + 5.0:.1f}" width="{cell_w - 10.0:.1f}" height="{cell_h - 10.0:.1f}" fill="none" stroke="{stroke}" stroke-width="2"{dash}/>')
+                lines.append(f'<text x="{x + cell_w/2:.1f}" y="{y + cell_h - 12.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="{stroke}" font-weight="600">{label}</text>')
+    for col_idx, fsync in enumerate(fsync_values):
+        x = right_x + col_idx * cell_w + cell_w / 2.0
+        lines.append(f'<text x="{x:.1f}" y="{panel_y + panel_h + 24.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{fsync}</text>')
+    lines.append(f'<text x="{right_x + right_w/2:.1f}" y="{panel_y + panel_h + 50.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">同步间隔 (每 N 次操作)</text>')
+    lines.append(f'<text x="{right_x - 66.0:.1f}" y="{panel_y + panel_h/2:.1f}" transform="rotate(-90 {right_x - 66.0:.1f} {panel_y + panel_h/2:.1f})" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">工作集大小</text>')
+    lines.append(f'<text x="{right_x:.1f}" y="{height - 46.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}" fill="#475569">有效区=高吞吐且低同步等待；失效区=低吞吐且高同步等待。</text>')
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def generate_f6_boundary_decoupling_figure(output_dir: pathlib.Path) -> List[str]:
+    data_dir = output_dir / "data"
+    figures_dir = output_dir / "figures"
+    decoupling_path = data_dir / "F4_rt_wan_evict_decoupling.csv"
+    x8_path = data_dir / "X8_workingset_sync_heatmap.csv"
+    if not decoupling_path.is_file() or not x8_path.is_file():
+        return []
+    decoupling_rows: List[Tuple[Any, ...]] = []
+    for row in read_csv_rows(decoupling_path):
+        decoupling_rows.append(
+            (
+                row.get("rate_label", ""),
+                row.get("mu_evict_episode_count", ""),
+                row.get("mu_wan_sample_count", ""),
+                row.get("mu_wan_mean_mib_per_s", "0"),
+                row.get("mu_wan_stddev_mib_per_s", "0"),
+                row.get("mu_evict_mean_mib_per_s", "0"),
+                row.get("mu_evict_stddev_mib_per_s", "0"),
+                row.get("mu_evict_effective_sample_count", ""),
+                row.get("mu_evict_effective_mib_per_s", "0"),
+                row.get("mu_evict_effective_stddev_mib_per_s", "0"),
+                row.get("lambda_in_mean_mib_per_s", "0"),
+            )
+        )
+    figure_path = figures_dir / "f6_boundary_decoupling.svg"
+    write_text(figure_path, svg_f6_boundary_decoupling_figure(decoupling_rows, read_csv_rows(x8_path)))
+    return [relpath(figure_path)]
 
 
 def generate_chapter5_materials(output_dir: pathlib.Path,
@@ -8215,6 +8370,7 @@ def generate_x8_joint_sweep_heatmap(output_dir: pathlib.Path, sweep_dir: pathlib
 
     max_throughput = max(value["throughput"] for value in metric_values.values())
     max_sync_wait = max(value["sync_wait"] for value in metric_values.values())
+    boundary = classify_x8_boundary_regions(metric_values)
 
     def metric_color(value: float, max_value: float, palette: str) -> str:
         ratio = 0.0 if max_value <= 0 else min(1.0, value / max_value)
@@ -8275,6 +8431,21 @@ def generate_x8_joint_sweep_heatmap(output_dir: pathlib.Path, sweep_dir: pathlib
                 text_color = "#ffffff" if value > max_value * 0.55 else "#111827"
                 value_text = f"{value:.1f}" if metric_key == "throughput" else f"{value:.2f}"
                 lines.append(f'<text x="{x + cell_w/2:.1f}" y="{y + cell_h/2 + 4:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}" fill="{text_color}">{value_text}</text>')
+                if metric_key == "throughput":
+                    region = boundary.get((ws, fsync), "")
+                    if region:
+                        stroke = "#111111" if region == "effective" else "#991b1b"
+                        dash = "" if region == "effective" else ' stroke-dasharray="6 4"'
+                        lines.append(
+                            f'<rect x="{x + 5.0:.1f}" y="{y + 5.0:.1f}" width="{cell_w - 10.0:.1f}" height="{cell_h - 10.0:.1f}" '
+                            f'fill="none" stroke="{stroke}" stroke-width="2"{dash}/>'
+                        )
+                        label = "有效区" if region == "effective" else "失效区"
+                        label_fill = "#ffffff" if value > max_value * 0.55 else stroke
+                        lines.append(
+                            f'<text x="{x + cell_w/2:.1f}" y="{y + cell_h - 12.0:.1f}" text-anchor="middle" '
+                            f'font-size="10" font-family="{BODY_FONT_FAMILY}" fill="{label_fill}" font-weight="600">{label}</text>'
+                        )
         for col_idx, fsync in enumerate(fsync_values):
             x = panel_x + col_idx * cell_w + cell_w / 2.0
             lines.append(f'<text x="{x:.1f}" y="{panel_y + panel_h + 24:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{fsync}</text>')
@@ -8314,11 +8485,40 @@ def generate_x8_joint_sweep_heatmap(output_dir: pathlib.Path, sweep_dir: pathlib
         font_family=BODY_FONT_FAMILY,
         fill="#475569",
     )
+    legend_y = height - 86.0
+    lines.append(f'<rect x="{margin_l:.1f}" y="{legend_y - 12.0:.1f}" width="24" height="14" fill="none" stroke="#111111" stroke-width="2"/>')
+    lines.append(f'<text x="{margin_l + 34.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">有效: 高吞吐且低同步等待</text>')
+    lines.append(f'<rect x="{margin_l + 250.0:.1f}" y="{legend_y - 12.0:.1f}" width="24" height="14" fill="none" stroke="#991b1b" stroke-width="2" stroke-dasharray="6 4"/>')
+    lines.append(f'<text x="{margin_l + 284.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">失效: 低吞吐且高同步等待</text>')
     lines.append("</svg>")
 
     figure_path = figures_dir / "x8_workingset_sync_heatmap.svg"
     write_text(figure_path, "\n".join(lines) + "\n")
     return [relpath(figure_path)]
+
+
+def classify_x8_boundary_regions(metric_values: Mapping[Tuple[int, int], Mapping[str, float]]) -> Dict[Tuple[int, int], str]:
+    if not metric_values:
+        return {}
+    throughputs = [float(value.get("throughput", 0.0)) for value in metric_values.values()]
+    waits = [float(value.get("sync_wait", 0.0)) for value in metric_values.values()]
+    max_throughput = max(throughputs) if throughputs else 0.0
+    max_wait = max(waits) if waits else 0.0
+    if max_throughput <= 0.0:
+        return {}
+    effective_tp = max_throughput * 0.60
+    effective_wait = max_wait * 0.25 if max_wait > 0.0 else 0.0
+    ineffective_tp = max_throughput * 0.25
+    ineffective_wait = max_wait * 0.50 if max_wait > 0.0 else float("inf")
+    regions: Dict[Tuple[int, int], str] = {}
+    for key, value in metric_values.items():
+        throughput = float(value.get("throughput", 0.0))
+        wait = float(value.get("sync_wait", 0.0))
+        if throughput >= effective_tp and wait <= effective_wait:
+            regions[key] = "effective"
+        elif throughput <= ineffective_tp and wait >= ineffective_wait:
+            regions[key] = "ineffective"
+    return regions
 
 
 def generate_x5_ke6_fault_heatmap(output_dir: pathlib.Path, ke6_dir: pathlib.Path) -> List[str]:
@@ -10121,6 +10321,7 @@ def main() -> int:
     figure_paths.extend(generate_f5_sync_frequency_figures(output_dir, DEFAULT_F5_SYNC_FREQUENCY_RUNS))
     figure_paths.extend(generate_f23_workingset_offset_heatmap(output_dir, w4_dir))
     figure_paths.extend(generate_x8_joint_sweep_heatmap(output_dir, DEFAULT_X8_JOINT_SWEEP_DIR))
+    figure_paths.extend(generate_f6_boundary_decoupling_figure(output_dir))
     figure_paths.extend(generate_f15_frontend_resource_figure(output_dir, DEFAULT_LT2_RUN_DIR))
     figure_paths.extend(generate_f16_backend_writeback_figure(output_dir, DEFAULT_LT2_RUN_DIR))
     figure_paths.extend(generate_f22_ablation_contribution_figure(output_dir))

@@ -66,7 +66,7 @@ DEFAULT_QUICK_ITERATIONS = 16
 DEFAULT_BYTES_PER_OP = 4096
 DEFAULT_ALIGNMENT = 4096
 DEFAULT_WARMUP_MODE = "cold"
-DEFAULT_TACHYON_MAX_FILES = 1024
+DEFAULT_TACHYON_MAX_FILES = 32768
 SUPPORTED_WARMUP_MODES: Sequence[str] = ("cold", "logical_4k")
 
 
@@ -734,6 +734,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--quick", action="store_true", help="Use a tiny iteration count for smoke validation.")
     parser.add_argument("--bytes-per-op", type=int, default=DEFAULT_BYTES_PER_OP)
     parser.add_argument("--alignment", type=int, default=DEFAULT_ALIGNMENT)
+    parser.add_argument("--tachyon-max-files", type=int, default=DEFAULT_TACHYON_MAX_FILES)
     parser.add_argument("--warmup-mode", choices=SUPPORTED_WARMUP_MODES, default=DEFAULT_WARMUP_MODE)
     parser.add_argument("--analysis", type=parse_analysis, default=DEFAULT_ANALYSIS)
     parser.add_argument("--data-root", type=pathlib.Path, default=DEFAULT_DATA_ROOT)
@@ -757,6 +758,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise ValueError("iterations must be positive")
     if args.bytes_per_op <= 0 or args.alignment <= 0:
         raise ValueError("bytes-per-op and alignment must be positive")
+    if args.tachyon_max_files <= 0:
+        raise ValueError("tachyon-max-files must be positive")
 
     paths = build_run_paths(
         repo_root=repo_root,
@@ -806,6 +809,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 bytes_per_op=args.bytes_per_op,
                 alignment=args.alignment,
                 warmup_mode=args.warmup_mode,
+                tachyon_max_files=args.tachyon_max_files,
                 collect_latency_samples=args.collect_latency_samples,
             )
             latency_rows.extend(row.pop("_api_latency_samples", []))
@@ -826,6 +830,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "build_type": read_cmake_build_type(artifacts.build_dir),
             "bytes_per_op": args.bytes_per_op,
             "alignment_bytes": args.alignment,
+            "tachyon_max_files": args.tachyon_max_files,
             "warmup_mode": args.warmup_mode,
             "collect_latency_samples": bool(args.collect_latency_samples),
             "backends": list(args.backends),

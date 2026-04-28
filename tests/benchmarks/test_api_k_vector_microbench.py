@@ -172,6 +172,14 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
 
         self.assertEqual(env["TACHYON_MAX_FILES"], "32768")
 
+    def test_k_vector_default_max_files_covers_unlink_iterations(self) -> None:
+        self.assertGreaterEqual(kbench.DEFAULT_TACHYON_MAX_FILES, kbench.DEFAULT_ITERATIONS)
+
+    def test_parse_args_accepts_tachyon_max_files(self) -> None:
+        args = kbench.parse_args(["--tachyon-max-files", "65536"])
+
+        self.assertEqual(args.tachyon_max_files, 65536)
+
     def test_read_cmake_build_type_reads_cache(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
             build_dir = pathlib.Path(tmp_dir) / "build"
@@ -459,7 +467,7 @@ class ApiKVectorMicrobenchTest(unittest.TestCase):
         self.assertEqual(env["TACHYON_SHM_NAME"], "tachyon_api_k_vector_run_a_case_b")
         self.assertEqual(env["TACHYON_PAGE_SIZE"], str(4 * 1024 * 1024))
         self.assertEqual(env["TACHYON_POOL_SIZE"], str(1024 * 1024 * 1024))
-        self.assertEqual(env["TACHYON_MAX_FILES"], "1024")
+        self.assertEqual(env["TACHYON_MAX_FILES"], str(kbench.DEFAULT_TACHYON_MAX_FILES))
         self.assertEqual(env["TACHYON_PREFIX"], "/tachyon/")
         self.assertEqual(
             env["TACHYON_MANIFEST_JOURNAL_PATH"],

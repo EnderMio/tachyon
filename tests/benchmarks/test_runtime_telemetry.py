@@ -284,7 +284,10 @@ class RuntimeCompletionContractTest(unittest.TestCase):
 
     def test_residual_breakdown_uses_readable_case_labels(self) -> None:
         rows = [
+            ("thesis:sequential", "shm_only", "1.0", "0.1", "0.2", "0.3", "0.4", "0.0", "0.0", "0.0", "", "", ""),
+            ("thesis:random64k", "tachyon", "1.0", "0.1", "0.2", "0.3", "0.4", "0.0", "0.5", "0.6", "", "", ""),
             ("thesis:mixed", "shm_only", "1.0", "0.1", "0.2", "0.3", "0.4", "0.0", "0.0", "0.0", "", "", ""),
+            ("thesis:w3_cfitsio_trace", "tachyon", "1.0", "0.1", "0.2", "0.3", "0.4", "0.0", "0.5", "0.6", "", "", ""),
             ("w4:create", "tachyon", "1.0", "0.1", "0.2", "0.3", "0.4", "0.0", "0.5", "0.6", "", "", ""),
         ]
 
@@ -292,8 +295,11 @@ class RuntimeCompletionContractTest(unittest.TestCase):
 
         self.assertIn("端到端耗时分解", rendered)
         self.assertIn("前台收益被哪些同步和后台成本吸收", rendered)
+        self.assertIn("顺序大文件", rendered)
+        self.assertIn("随机 64KiB", rendered)
         self.assertIn("混合 I/O", rendered)
-        self.assertIn("CFITSIO 创建", rendered)
+        self.assertIn("CFITSIO 轨迹重放", rendered)
+        self.assertNotIn("CFITSIO 创建", rendered)
         self.assertNotIn("thesis:mixed", rendered)
         self.assertNotIn("w4:create", rendered)
         self.assertNotIn("RAMFS", rendered)
@@ -318,9 +324,9 @@ class RuntimeCompletionContractTest(unittest.TestCase):
 
         self.assertIn("混合 I/O", rendered)
         self.assertIn("顺序大文件", rendered)
-        self.assertIn("图像转换流水线", rendered)
-        self.assertIn("CFITSIO 创建", rendered)
-        self.assertNotIn("随机 64KiB", rendered)
+        self.assertIn("随机 64KiB", rendered)
+        self.assertNotIn("图像转换流水线", rendered)
+        self.assertNotIn("CFITSIO 创建", rendered)
         self.assertNotIn("小随机读写", rendered)
         self.assertNotIn("CFITSIO 更新", rendered)
 
@@ -812,7 +818,7 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertGreaterEqual(len(api_k_distribution_rows), 2)
         self.assertIn(("sequential", "native_posix", 1, 3, 2, 4, 0, 1, 1, 0, 0, 12), call_rows)
         self.assertIn(("sequential", "tachyon", 1, 3, 2, 4, 0, 1, 1, 0, 0, 12), call_rows)
-        self.assertIn(("create", "tachyon", 0, 2, 5, 0, 0, 1, 1, 0, 0, 9), call_rows)
+        self.assertNotIn(("create", "tachyon", 0, 2, 5, 0, 0, 1, 1, 0, 0, 9), call_rows)
         self.assertTrue(any(row[0] == "thesis:sequential" and row[1] == "tachyon" for row in residual_rows))
 
     def test_chapter5_api_k_source_rejects_incomplete_sample_run(self) -> None:
