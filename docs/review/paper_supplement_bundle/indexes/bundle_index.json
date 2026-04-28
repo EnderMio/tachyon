@@ -11,8 +11,6 @@
   ],
   "figures": [
     "figures/f1_system_architecture.svg",
-    "figures/f22_ablation_contribution.svg",
-    "figures/f23_workingset_offset_heatmap.svg",
     "figures/f2_write_confirmation_lifecycle.svg",
     "figures/f4_api_call_vector.svg",
     "figures/f4_api_k_distribution_density.svg",
@@ -22,12 +20,7 @@
     "figures/f4_rt_gate_closure.svg",
     "figures/f4_rt_wan_evict_decoupling.svg",
     "figures/f4_thesis_elapsed.svg",
-    "figures/w4_backend_comparison_matrix.svg",
-    "figures/w4_parameter_matrix.svg",
-    "figures/w4_tachyon_matrix.svg",
-    "figures/x5_ke6_fault_heatmap.svg",
-    "figures/x6_queue_depth_sync_wait_correlation.svg",
-    "figures/x7_dirty_ratio_throughput_correlation.svg",
+    "figures/f6_boundary_decoupling.svg",
     "figures/x8_workingset_sync_heatmap.svg"
   ],
   "data": [
@@ -87,7 +80,7 @@
       "f8": "tests/benchmarks/runs/paper_f5_syncfreq_v3_f8_20260416",
       "f32": "tests/benchmarks/runs/paper_f5_syncfreq_v3_f32_20260416"
     },
-    "x8_joint_sweep": "tests/benchmarks/runs/paper_x8_joint_sweep_v1",
+    "x8_joint_sweep": "tests/benchmarks/runs/paper_x8_joint_sweep_20260428",
     "t5_thesis_runs": {
       "baseline": "tests/benchmarks/runs/paper_t5_thesis_baseline_20260416",
       "sync_persist": "tests/benchmarks/runs/paper_t5_thesis_sync_persist_20260416",

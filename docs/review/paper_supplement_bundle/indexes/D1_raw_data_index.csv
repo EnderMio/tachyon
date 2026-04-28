@@ -8,7 +8,7 @@ w4_parameter_matrix_update,tests/benchmarks/runs/paper_w4_update_matrix_v1_20260
 f5_working_set,.tachyon-validation/experiments/bpv1_full_after_off_fix_20260415,sweep_summary.tsv; per-run dirs
 f5_backend_fluctuation,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416,decision.out; manifest.json; sweep_summary.csv; sweep_summary.json; per-profile thesis runs
 f5_sync_frequency,tests/benchmarks/runs/paper_f5_syncfreq_v2_f0_20260416; tests/benchmarks/runs/paper_f5_syncfreq_v2_f1_20260416; tests/benchmarks/runs/paper_f5_syncfreq_v3_f8_20260416; tests/benchmarks/runs/paper_f5_syncfreq_v3_f32_20260416,results.csv; aggregate_summary.json; manifest.json; decision.out; logs/
-x8_joint_sweep,tests/benchmarks/runs/paper_x8_joint_sweep_v1,plan.csv; sweep_summary.csv; sweep_summary.json; decision.out; runs/*
+x8_joint_sweep,tests/benchmarks/runs/paper_x8_joint_sweep_20260428,plan.csv; sweep_summary.csv; sweep_summary.json; decision.out; runs/*
 supplement_archives,docs/review/tachyon_paper_supplement_dropcache_20260427.tar.gz; docs/review/tachyon_paper_supplement_20260422_030048.tar.gz; docs/review/tachyon_paper_supplement_20260418_234301.tar.gz; .tachyon-validation/packages/paper_supplement_bundle_full_20260416.tar.gz,archived paper_supplement_bundle outputs and raw evidence fallback
 recovery,.tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1,decision.out; result.json; phase_snapshots/
 ke6,.tachyon-validation/ke6_smokes/paper_d2_t4_ke6_20260422_r13,result.tsv; result.json; scenario subdirs

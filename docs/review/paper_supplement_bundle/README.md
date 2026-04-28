@@ -20,12 +20,10 @@
 - F5 扫描数据仍覆盖 工作集规模、同步频率、后端波动、阶段长度 4 条真实轴；对应低信息趋势图暂不放入论文主图。
 - 收益边界相关主张由筛选后的核心图与二维扫描数据共同支撑。
 - 已剔除竖向柱状图、流程遥测快照、论文口径示意图、低信息散点/柱图；保留数据表与索引以便审计。
-- 现有图项按论文可读性与证据密度筛选，不再追求旧编号清单的逐项覆盖。
+- F23 仍未纳入主包：现阶段要么证据口径不干净，要么缺少足够直接的原始导出，不做硬图。
 
 已生成图：
 - `figures/f1_system_architecture.svg`
-- `figures/f22_ablation_contribution.svg`
-- `figures/f23_workingset_offset_heatmap.svg`
 - `figures/f2_write_confirmation_lifecycle.svg`
 - `figures/f4_api_call_vector.svg`
 - `figures/f4_api_k_distribution_density.svg`
@@ -35,11 +33,6 @@
 - `figures/f4_rt_gate_closure.svg`
 - `figures/f4_rt_wan_evict_decoupling.svg`
 - `figures/f4_thesis_elapsed.svg`
-- `figures/w4_backend_comparison_matrix.svg`
-- `figures/w4_parameter_matrix.svg`
-- `figures/w4_tachyon_matrix.svg`
-- `figures/x5_ke6_fault_heatmap.svg`
-- `figures/x6_queue_depth_sync_wait_correlation.svg`
-- `figures/x7_dirty_ratio_throughput_correlation.svg`
+- `figures/f6_boundary_decoupling.svg`
 - `figures/x8_workingset_sync_heatmap.svg`
 

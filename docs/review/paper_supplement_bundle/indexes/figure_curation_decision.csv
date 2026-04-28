@@ -10,6 +10,7 @@ figures/f10_state_transition.svg,absorbed_source,Fig.2,confirmed_version_safety,
 figures/f4_thesis_elapsed.svg,main,Fig.3,performance_benefit_range,Shows end-to-end capability cost across storage modes,Keep but retitle as end-to-end completion time and state capability-cost tradeoff
 figures/f4_api_k_vector.svg,main,Fig.4,performance_benefit_range,Shows foreground admission cost reduction,Keep but clarify fsync and fdatasync are foreground return costs not remote object durability
 figures/f4_residual_breakdown.svg,main,Fig.5,performance_benefit_range,Explains where the foreground savings are paid back,Redraw with 3-4 representative workloads and rename residual to time decomposition
+figures/f6_boundary_decoupling.svg,main,Fig.6,boundary_and_decoupling,Combines remote-upload/local-release decoupling with the working-set and sync-frequency benefit boundary,Use as the only main-text boundary figure
 figures/f4_rt_wan_evict_decoupling.svg,main_panel,Fig.6,boundary_and_decoupling,Directly proves remote upload and local release are decoupled,Use as panel A in boundary/decoupling figure
 figures/x8_workingset_sync_heatmap.svg,main_panel,Fig.6,benefit_boundary,Directly supports the T6 benefit-boundary claim,Use as panel B and mark effective/ineffective regions
 figures/f4_rt_gate_closure.svg,appendix,N/A,reliability_wait_model,Model validation is useful but only main-text-worthy if RT theory is a primary contribution,Move to appendix unless paper foregrounds RT model

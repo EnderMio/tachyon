@@ -14,12 +14,3 @@ thesis:w2_small_random_seek,tachyon,5.699992,0.381186,0.000000,2.245602,0.000040
 thesis:w3_cfitsio_trace,native_posix,0.013761,0.000017,0.000003,0.013247,0.000001,0.013248,,,,,
 thesis:w3_cfitsio_trace,shm_only,0.002335,0.001852,0.000007,0.000004,0.000019,0.000023,,,,,
 thesis:w3_cfitsio_trace,tachyon,0.017259,0.001449,0.000005,0.014986,0.000020,0.015006,,,,,
-realworld:pipeline_transform,native_posix,8.107348,2.964571,,,0.000789,0.000789,,,,,
-realworld:pipeline_transform,shm_only,5.822654,2.149496,,,0.000519,0.000519,,,0,0,0
-realworld:pipeline_transform,tachyon,6.259962,2.393821,,,0.000619,0.000619,,,0,0,0
-w4:create,native_posix,0.121928,,,,0.000023,0.000023,,,,,
-w4:create,shm_only,0.120439,,,,0.000024,0.000024,,,0,0,0
-w4:create,tachyon,0.122511,,,,0.000024,0.000024,,,0,0,0
-w4:update,native_posix,0.165010,,,,0.000065,0.000065,,,,,
-w4:update,shm_only,0.168187,,,,0.000068,0.000068,,,0,0,0
-w4:update,tachyon,0.166061,,,,0.000068,0.000068,,,0,0,0
