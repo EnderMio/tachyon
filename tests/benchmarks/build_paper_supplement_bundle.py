@@ -4337,6 +4337,8 @@ CONCEPT_NODE_FILL = "#fffefb"
 CONCEPT_NODE_STROKE = "#d8d1c7"
 CONCEPT_TEXT_FILL = "#0f172a"
 CONCEPT_ARROW = "#64748b"
+PAPER_BW_BLACK = "#000000"
+PAPER_BW_WHITE = "#ffffff"
 
 
 def append_svg_title_block(lines: List[str],
@@ -4355,10 +4357,15 @@ def append_svg_title_block(lines: List[str],
         )
 
 
-def concept_canvas(title: str, width: int, height: int, subtitle: str = "") -> List[str]:
+def concept_canvas(title: str,
+                   width: int,
+                   height: int,
+                   subtitle: str = "",
+                   *,
+                   background_fill: str = "#fffdf8") -> List[str]:
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
-        '<rect width="100%" height="100%" fill="#fffdf8"/>',
+        f'<rect width="100%" height="100%" fill="{background_fill}"/>',
     ]
     append_svg_title_block(lines, width, strip_figure_prefix(title), subtitle=subtitle)
     return lines
@@ -4387,16 +4394,18 @@ def add_card(lines: List[str],
              node: Dict[str, Any],
              *,
              default_fill: str = CONCEPT_NODE_FILL,
-             default_stroke: str = CONCEPT_NODE_STROKE) -> None:
+             default_stroke: str = CONCEPT_NODE_STROKE,
+             default_text_fill: str = CONCEPT_TEXT_FILL) -> None:
     x = float(node["x"])
     y = float(node["y"])
     w = float(node["w"])
     h = float(node["h"])
     fill = str(node.get("fill") or default_fill)
     stroke = str(node.get("stroke") or default_stroke)
+    stroke_width = float(node.get("stroke_width", 1.4))
     rx = float(node.get("rx", 12))
     lines.append(
-        f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="{rx:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="1.4"/>'
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="{rx:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_width:.1f}"/>'
     )
     add_multiline_text(
         lines,
@@ -4405,7 +4414,7 @@ def add_card(lines: List[str],
         str(node.get("label") or node.get("id") or ""),
         font_size=int(node.get("font_size", 13)),
         line_gap=float(node.get("line_gap", 19.0)),
-        fill=str(node.get("text_fill") or CONCEPT_TEXT_FILL),
+        fill=str(node.get("text_fill") or default_text_fill),
         weight=str(node.get("weight") or ""),
     )
 
@@ -4459,10 +4468,11 @@ def add_arrow(lines: List[str],
               *,
               label: str = "",
               color: str = CONCEPT_ARROW,
+              stroke_width: float = 1.8,
               dashed: bool = False) -> None:
     dash = ' stroke-dasharray="6 4"' if dashed else ""
     lines.append(
-        f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{color}" stroke-width="1.8"{dash}/>'
+        f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{color}" stroke-width="{stroke_width:.1f}"{dash}/>'
     )
     add_arrow_head(lines, x1, y1, x2, y2, color)
     if label:
@@ -4482,12 +4492,13 @@ def add_polyline_arrow(lines: List[str],
                        *,
                        label: str = "",
                        color: str = CONCEPT_ARROW,
+                       stroke_width: float = 1.8,
                        dashed: bool = False) -> None:
     if len(points) < 2:
         return
     dash = ' stroke-dasharray="6 4"' if dashed else ""
     path = " ".join(f"{'M' if idx == 0 else 'L'} {x:.1f} {y:.1f}" for idx, (x, y) in enumerate(points))
-    lines.append(f'<path d="{path}" fill="none" stroke="{color}" stroke-width="1.8"{dash}/>')
+    lines.append(f'<path d="{path}" fill="none" stroke="{color}" stroke-width="{stroke_width:.1f}"{dash}/>')
     add_arrow_head(lines, points[-2][0], points[-2][1], points[-1][0], points[-1][1], color)
     if label:
         mid = points[len(points) // 2]
@@ -4501,8 +4512,13 @@ def svg_flow_figure(title: str,
                     width: int = 1180,
                     height: int = 520,
                     subtitle: str = "",
-                    groups: Sequence[Dict[str, Any]] = ()) -> str:
-    lines = concept_canvas(title, width, height, subtitle)
+                    groups: Sequence[Dict[str, Any]] = (),
+                    background_fill: str = "#fffdf8",
+                    default_node_fill: str = CONCEPT_NODE_FILL,
+                    default_node_stroke: str = CONCEPT_NODE_STROKE,
+                    default_text_fill: str = CONCEPT_TEXT_FILL,
+                    default_arrow_color: str = CONCEPT_ARROW) -> str:
+    lines = concept_canvas(title, width, height, subtitle, background_fill=background_fill)
     node_map = {str(node["id"]): node for node in nodes}
     for group in groups:
         x = float(group["x"])
@@ -4528,7 +4544,8 @@ def svg_flow_figure(title: str,
                 lines,
                 [(float(x), float(y)) for x, y in edge["points"]],
                 label=str(edge.get("label") or ""),
-                color=str(edge.get("color") or CONCEPT_ARROW),
+                color=str(edge.get("color") or default_arrow_color),
+                stroke_width=float(edge.get("stroke_width", 1.8)),
                 dashed=bool(edge.get("dashed", False)),
             )
             continue
@@ -4546,11 +4563,18 @@ def svg_flow_figure(title: str,
             end[0],
             end[1],
             label=str(edge.get("label") or ""),
-            color=str(edge.get("color") or CONCEPT_ARROW),
+            color=str(edge.get("color") or default_arrow_color),
+            stroke_width=float(edge.get("stroke_width", 1.8)),
             dashed=bool(edge.get("dashed", False)),
         )
     for node in nodes:
-        add_card(lines, node)
+        add_card(
+            lines,
+            node,
+            default_fill=default_node_fill,
+            default_stroke=default_node_stroke,
+            default_text_fill=default_text_fill,
+        )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
@@ -4773,23 +4797,95 @@ def generate_f123_sources(output_dir: pathlib.Path) -> List[str]:
     f1 = svg_flow_figure(
         "F1 系统总体架构图",
         [
-            {"id": "app", "label": "文件型科学应用\nCFITSIO 等", "x": 70, "y": 210, "w": 185, "h": 72, "fill": "#eff6ff"},
-            {"id": "gateway", "label": "文件接口网关\nTachyon", "x": 330, "y": 210, "w": 180, "h": 72, "fill": "#fff7ed", "weight": "600"},
-            {"id": "pool", "label": "前台共享页池\n快速接纳写入", "x": 590, "y": 138, "w": 190, "h": 76, "fill": "#ecfdf5"},
-            {"id": "worker", "label": "后台写回服务\n异步整理与提交", "x": 850, "y": 138, "w": 190, "h": 76, "fill": "#fef3c7"},
-            {"id": "store", "label": "S3 对象存储\n低成本与可扩展容量", "x": 590, "y": 308, "w": 220, "h": 78, "fill": "#ede9fe"},
-            {"id": "recover", "label": "恢复与校验工具\n回到最近确认版本", "x": 880, "y": 308, "w": 220, "h": 78, "fill": "#fee2e2"},
+            {
+                "id": "app",
+                "label": "文件型科学应用\nCFITSIO 等",
+                "x": 70,
+                "y": 210,
+                "w": 185,
+                "h": 72,
+                "fill": PAPER_BW_WHITE,
+                "stroke": PAPER_BW_BLACK,
+                "stroke_width": 2.4,
+                "rx": 4,
+            },
+            {
+                "id": "gateway",
+                "label": "文件接口网关\nTachyon",
+                "x": 330,
+                "y": 210,
+                "w": 180,
+                "h": 72,
+                "fill": PAPER_BW_WHITE,
+                "stroke": PAPER_BW_BLACK,
+                "stroke_width": 3.0,
+                "rx": 4,
+                "weight": "700",
+            },
+            {
+                "id": "pool",
+                "label": "前台共享页池\n快速接纳写入",
+                "x": 590,
+                "y": 138,
+                "w": 190,
+                "h": 76,
+                "fill": PAPER_BW_WHITE,
+                "stroke": PAPER_BW_BLACK,
+                "stroke_width": 2.4,
+                "rx": 4,
+            },
+            {
+                "id": "worker",
+                "label": "后台写回服务\n异步整理与提交",
+                "x": 850,
+                "y": 138,
+                "w": 190,
+                "h": 76,
+                "fill": PAPER_BW_WHITE,
+                "stroke": PAPER_BW_BLACK,
+                "stroke_width": 2.4,
+                "rx": 4,
+            },
+            {
+                "id": "store",
+                "label": "S3 对象存储\n低成本与可扩展容量",
+                "x": 590,
+                "y": 308,
+                "w": 220,
+                "h": 78,
+                "fill": PAPER_BW_WHITE,
+                "stroke": PAPER_BW_BLACK,
+                "stroke_width": 2.4,
+                "rx": 4,
+            },
+            {
+                "id": "recover",
+                "label": "恢复与校验工具\n回到最近确认版本",
+                "x": 880,
+                "y": 308,
+                "w": 220,
+                "h": 78,
+                "fill": PAPER_BW_WHITE,
+                "stroke": PAPER_BW_BLACK,
+                "stroke_width": 2.4,
+                "rx": 4,
+            },
         ],
         [
-            {"from": "app", "to": "gateway", "label": "文件读写请求"},
-            {"from": "gateway", "to": "pool", "label": "前台接纳"},
-            {"from": "pool", "to": "worker", "label": "后台事件"},
-            {"from": "worker", "to": "store"},
-            {"from": "gateway", "to": "store", "label": "对象访问", "dashed": True},
-            {"from": "recover", "to": "pool"},
-            {"from": "recover", "to": "store"},
+            {"from": "app", "to": "gateway", "label": "文件读写请求", "color": PAPER_BW_BLACK, "stroke_width": 2.6},
+            {"from": "gateway", "to": "pool", "label": "前台接纳", "color": PAPER_BW_BLACK, "stroke_width": 2.6},
+            {"from": "pool", "to": "worker", "label": "后台事件", "color": PAPER_BW_BLACK, "stroke_width": 2.6},
+            {"from": "worker", "to": "store", "color": PAPER_BW_BLACK, "stroke_width": 2.6},
+            {"from": "gateway", "to": "store", "label": "对象访问", "dashed": True, "color": PAPER_BW_BLACK, "stroke_width": 2.4},
+            {"from": "recover", "to": "pool", "color": PAPER_BW_BLACK, "stroke_width": 2.4},
+            {"from": "recover", "to": "store", "color": PAPER_BW_BLACK, "stroke_width": 2.4},
         ],
         height=500,
+        background_fill=PAPER_BW_WHITE,
+        default_node_fill=PAPER_BW_WHITE,
+        default_node_stroke=PAPER_BW_BLACK,
+        default_text_fill=PAPER_BW_BLACK,
+        default_arrow_color=PAPER_BW_BLACK,
     )
     f2 = svg_sequence_figure(
         "F2 写路径时序图",

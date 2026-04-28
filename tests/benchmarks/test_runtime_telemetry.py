@@ -265,6 +265,18 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         for banned in ("owner", "session", "orphan", "READY"):
             self.assertNotIn(banned, f3)
 
+    def test_core_architecture_figure_is_black_and_white_without_thin_lines(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            output_dir = pathlib.Path(tmp_dir)
+            build_paper_supplement_bundle.generate_f123_sources(output_dir)
+            f1 = (output_dir / "figures/f1_system_architecture.svg").read_text(encoding="utf-8")
+
+        colors = {color.lower() for color in re.findall(r"#[0-9a-fA-F]{6}\b", f1)}
+        self.assertLessEqual(colors, {"#000000", "#ffffff"})
+        stroke_widths = [float(value) for value in re.findall(r'stroke-width="([0-9]+(?:\.[0-9]+)?)"', f1)]
+        self.assertTrue(stroke_widths)
+        self.assertGreaterEqual(min(stroke_widths), 2.0)
+
     def test_api_call_vector_uses_readable_workload_labels_and_layout(self) -> None:
         rows = [
             ("w2_small_random_seek", "native_posix", 1, 2, 3, 4, 5, 6, 7, 0, 0, 28),
