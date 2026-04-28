@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -57,7 +59,28 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertNotIn("#5b8ff9", rendered.lower())
         self.assertNotIn("#61ddaa", rendered.lower())
         self.assertNotIn("#f6bd16", rendered.lower())
-        self.assertRegex(rendered, r'font-size="12(?:\.0+)?"')
+        self.assertRegex(rendered, r'font-size="14(?:\.0+)?"')
+
+    def test_svg_postprocess_forces_text_to_black_and_a4_readable_size(self) -> None:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">'
+            '<rect width="100%" height="100%" fill="#ffffff"/>'
+            '<text x="10" y="20" font-size="10" fill="#64748b">small grey</text>'
+            '<text x="10" y="45" font-size="12">default</text>'
+            '</svg>'
+        )
+
+        rendered = build_paper_supplement_bundle.postprocess_svg_for_print(svg)
+
+        self.assertNotIn('fill="#64748b"', rendered)
+        self.assertEqual(rendered.count('fill="#000000"'), 2)
+        font_sizes = [float(value) for value in re.findall(r'font-size="([0-9.]+)"', rendered)]
+        self.assertTrue(font_sizes)
+        self.assertGreaterEqual(min(font_sizes), 14.0)
+
+    def test_svg_font_family_prefers_installed_cjk_font_for_print_rendering(self) -> None:
+        self.assertTrue(build_paper_supplement_bundle.BODY_FONT_FAMILY.startswith("Noto Serif CJK SC"))
+        self.assertTrue(build_paper_supplement_bundle.TITLE_FONT_FAMILY.startswith("Noto Serif CJK SC"))
 
     def test_bundle_postprocess_preserves_ppt_overlay_color(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
@@ -178,9 +201,9 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertNotIn(">p50<", rendered)
         self.assertNotIn(">p95<", rendered)
         self.assertNotIn(">p99<", rendered)
-        self.assertIn(">k_N(us)<", rendered)
-        self.assertIn(">k_T(us)<", rendered)
-        self.assertIn(">N/T<", rendered)
+        self.assertIn(">本地(us)<", rendered)
+        self.assertIn(">页池(us)<", rendered)
+        self.assertIn(">倍数<", rendered)
 
     def test_api_k_vector_figure_uses_global_log_scale(self) -> None:
         rows = [
@@ -192,9 +215,17 @@ class RuntimeCompletionContractTest(unittest.TestCase):
 
         rendered = build_paper_supplement_bundle.svg_api_k_vector_figure(rows)
 
-        self.assertIn("全局 log scale", rendered)
+        self.assertIn("前台接口返回成本", rendered)
+        self.assertIn("全局对数坐标", rendered)
+        self.assertIn("不表示远端对象持久化完成", rendered)
+        self.assertIn("耗时分解图", rendered)
         self.assertNotIn("每个测试项独立线性刻度", rendered)
-        self.assertIn("单位开销 k (us/op)", rendered)
+        self.assertIn("单位接口耗时 k (us/次)", rendered)
+        self.assertNotIn("warm-k", rendered)
+        self.assertNotIn("log scale", rendered)
+        self.assertNotIn("残余分解图", rendered)
+        self.assertNotIn(">POSIX<", rendered)
+        self.assertNotIn(">SHM<", rendered)
         self.assertIn(">1<", rendered)
         self.assertIn(">1000<", rendered)
         self.assertIn(">10000<", rendered)
@@ -218,6 +249,264 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertIn(">1.9x<", rendered)
         self.assertIn(">44220.4x<", rendered)
 
+    def test_core_architecture_figure_uses_gateway_language_not_legacy_or_posix(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            output_dir = pathlib.Path(tmp_dir)
+            build_paper_supplement_bundle.generate_f123_sources(output_dir)
+            f1 = (output_dir / "figures/f1_system_architecture.svg").read_text(encoding="utf-8")
+            f3 = (output_dir / "figures/f3_recovery_flow.svg").read_text(encoding="utf-8")
+
+        self.assertIn("文件接口网关", f1)
+        self.assertIn("对象存储", f1)
+        self.assertNotIn("Legacy", f1)
+        self.assertNotIn("POSIX", f1)
+        self.assertNotIn("受管路径", f1)
+        self.assertNotIn("非受管路径", f1)
+        for banned in ("owner", "session", "orphan", "READY"):
+            self.assertNotIn(banned, f3)
+
+    def test_api_call_vector_uses_readable_workload_labels_and_layout(self) -> None:
+        rows = [
+            ("w2_small_random_seek", "native_posix", 1, 2, 3, 4, 5, 6, 7, 0, 0, 28),
+            ("pipeline_transform", "tachyon", 1, 2, 3, 4, 5, 6, 7, 0, 0, 28),
+            ("w3_cfitsio_trace", "shm_only", 1, 2, 3, 4, 5, 6, 7, 0, 0, 28),
+        ]
+
+        rendered = build_paper_supplement_bundle.svg_api_call_vector_figure(rows)
+
+        self.assertIn("小随机读写", rendered)
+        self.assertIn("图像转换流水线", rendered)
+        self.assertIn("CFITSIO 轨迹重放", rendered)
+        self.assertNotIn("w2_small_random_seek", rendered)
+        self.assertNotIn("w3_cfitsio_trace", rendered)
+        self.assertNotIn("POSIX 调用", rendered)
+        self.assertNotIn(">POSIX<", rendered)
+
+    def test_residual_breakdown_uses_readable_case_labels(self) -> None:
+        rows = [
+            ("thesis:mixed", "shm_only", "1.0", "0.1", "0.2", "0.3", "0.4", "0.0", "0.0", "0.0", "", "", ""),
+            ("w4:create", "tachyon", "1.0", "0.1", "0.2", "0.3", "0.4", "0.0", "0.5", "0.6", "", "", ""),
+        ]
+
+        rendered = build_paper_supplement_bundle.svg_residual_breakdown_figure(rows)
+
+        self.assertIn("端到端耗时分解", rendered)
+        self.assertIn("前台收益被哪些同步和后台成本吸收", rendered)
+        self.assertIn("混合 I/O", rendered)
+        self.assertIn("CFITSIO 创建", rendered)
+        self.assertNotIn("thesis:mixed", rendered)
+        self.assertNotIn("w4:create", rendered)
+        self.assertNotIn("RAMFS", rendered)
+        self.assertNotIn("残余", rendered)
+
+    def test_residual_breakdown_limits_main_figure_to_representative_workloads(self) -> None:
+        workloads = [
+            "thesis:mixed",
+            "thesis:random64k",
+            "thesis:sequential",
+            "thesis:w2_small_random_seek",
+            "realworld:pipeline_transform",
+            "w4:create",
+            "w4:update",
+        ]
+        rows = []
+        for workload in workloads:
+            rows.append((workload, "shm_only", "1.0", "0.1", "0.2", "0.3", "0.4", "0.0", "0.0", "0.0", "", "", ""))
+            rows.append((workload, "tachyon", "1.0", "0.1", "0.2", "0.3", "0.4", "0.0", "0.5", "0.6", "", "", ""))
+
+        rendered = build_paper_supplement_bundle.svg_residual_breakdown_figure(rows)
+
+        self.assertIn("混合 I/O", rendered)
+        self.assertIn("顺序大文件", rendered)
+        self.assertIn("图像转换流水线", rendered)
+        self.assertIn("CFITSIO 创建", rendered)
+        self.assertNotIn("随机 64KiB", rendered)
+        self.assertNotIn("小随机读写", rendered)
+        self.assertNotIn("CFITSIO 更新", rendered)
+
+    def test_thesis_elapsed_figure_uses_readable_workload_names_and_per_row_scale(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            thesis = root / "thesis"
+            realworld = root / "realworld"
+            thesis.mkdir()
+            realworld.mkdir()
+            groups = []
+            for workload, values in (
+                ("sequential", (9.0, 7.0, 6.0)),
+                ("w2_small_random_seek", (120.0, 150.0, 41.0)),
+                ("w3_cfitsio_trace", (0.55, 0.60, 0.42)),
+            ):
+                for backend, value in zip(("native_posix", "shm_only", "tachyon"), values):
+                    groups.append(
+                        {
+                            "workload": workload,
+                            "backend": backend,
+                            "metrics": {"elapsed_seconds": {"mean": value}},
+                        }
+                    )
+            (thesis / "aggregate_summary.json").write_text(json.dumps({"groups": groups}), encoding="utf-8")
+            (realworld / "aggregate_summary.json").write_text(json.dumps({"groups": []}), encoding="utf-8")
+
+            build_paper_supplement_bundle.generate_f4_figures(root / "bundle", thesis, realworld)
+            rendered = (root / "bundle/figures/f4_thesis_elapsed.svg").read_text(encoding="utf-8")
+
+        self.assertIn("端到端能力代价", rendered)
+        self.assertIn("对象网关可能增加总耗时", rendered)
+        self.assertIn("每行单独缩放", rendered)
+        self.assertIn("小随机读写", rendered)
+        self.assertIn("CFITSIO 轨迹重放", rendered)
+        self.assertIn(">本地文件<", rendered)
+        self.assertIn(">前台页池<", rendered)
+        self.assertIn(">对象网关<", rendered)
+        self.assertIn("<circle", rendered)
+        self.assertNotIn("w2_small_random_seek", rendered)
+        self.assertNotIn("w3_cfitsio_trace", rendered)
+        self.assertNotIn("主实验完成时间", rendered)
+        self.assertNotIn(">POSIX<", rendered)
+        self.assertNotIn(">RAMFS<", rendered)
+        self.assertNotIn("rotate(35", rendered)
+
+    def test_ablation_contribution_figure_uses_plain_workload_and_mechanism_labels(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            tables = root / "tables"
+            tables.mkdir()
+            (tables / "T5_ablation_results.csv").write_text(
+                "\n".join(
+                    [
+                        "workload,ablation_item,throughput_delta_pct,sync_wait_delta_pct",
+                        "thesis:sequential,去掉前端受管状态,-12.0,5.0",
+                        "thesis:sequential,去掉异步写回,-8.0,11.0",
+                        "realworld:pipeline_transform,改变阶段确认策略,-4.0,-2.0",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            build_paper_supplement_bundle.generate_f22_ablation_contribution_figure(root)
+            rendered = (root / "figures/f22_ablation_contribution.svg").read_text(encoding="utf-8")
+
+        self.assertIn("顺序大文件-前台状态", rendered)
+        self.assertIn("顺序大文件-后台写回", rendered)
+        self.assertIn("图像转换流水线-确认时机", rendered)
+        for banned in ("thesis:", "real:", "受管", "realworld:pipeline_transform"):
+            self.assertNotIn(banned, rendered)
+
+    def test_workingset_offset_heatmap_explains_how_to_read_without_source_text(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            event_dir = root / "w4/suite_runs/w4/measured01/logs"
+            event_dir.mkdir(parents=True)
+            (event_dir / "tachyon_single_update_measured01.events.jsonl").write_text(
+                "\n".join(
+                    [
+                        '{"event":"data_write","phase":"prepare","ts_us":1000,"offset_bytes":0,"length_bytes":4096}',
+                        '{"event":"data_write","phase":"update","ts_us":2000,"offset_bytes":1048576,"length_bytes":4096}',
+                        '{"event":"data_write","phase":"update","ts_us":3000,"offset_bytes":2097152,"length_bytes":4096}',
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            build_paper_supplement_bundle.generate_f23_workingset_offset_heatmap(root / "bundle", root / "w4")
+            rendered = (root / "bundle/figures/f23_workingset_offset_heatmap.svg").read_text(encoding="utf-8")
+
+        self.assertIn("横轴为执行进度", rendered)
+        self.assertIn("纵轴为文件位置", rendered)
+        self.assertIn("颜色越深表示访问越集中", rendered)
+        self.assertNotIn("来源", rendered)
+
+    def test_w4_parameter_matrix_uses_plain_backend_labels(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            (data_dir / "W4_parameter_matrix.csv").write_text(
+                "\n".join(
+                    [
+                        "profile,workload,backend,case_label,image_bytes,block_bytes,header_update_interval_bytes,flush_interval_ops,update_bytes,update_count,status,failure_class,elapsed_seconds,throughput_mib_per_s,sync_wait_seconds,write_p95_us,write_p99_us,source_result_csv",
+                        "default,create,native_posix,create | image=256MiB | block=64KiB | header=16MiB | flush=0 | update=4KiB x 1024,268435456,65536,16777216,0,4096,1024,ok,,1.0,256.0,0.0,1.0,2.0,results.csv",
+                        "default,create,shm_only,create | image=1024MiB | block=64KiB | header=16MiB | flush=0 | update=4KiB x 1024,1073741824,65536,16777216,0,4096,1024,ok,,1.1,230.0,0.0,1.0,2.0,results.csv",
+                        "default,create,tachyon,create | image=256MiB | block=64KiB | header=16MiB | flush=0 | update=4KiB x 1024,268435456,65536,16777216,0,4096,1024,ok,,1.2,210.0,0.0,1.0,2.0,results.csv",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            build_paper_supplement_bundle.generate_w4_parameter_matrix_figures(root)
+            comparison = (root / "figures/w4_backend_comparison_matrix.svg").read_text(encoding="utf-8")
+            tachyon = (root / "figures/w4_tachyon_matrix.svg").read_text(encoding="utf-8")
+
+        self.assertIn("前台页池越界", comparison)
+        self.assertIn("对象网关", tachyon)
+        self.assertNotIn("RAMFS", comparison + tachyon)
+        self.assertNotIn("POSIX", comparison + tachyon)
+        self.assertNotIn("backend", comparison + tachyon)
+
+    def test_x8_heatmap_explains_axes_without_source_text(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            summary_rows = [
+                "status,working_set_mib,total_bytes,fsync_interval_ops,throughput_mib_per_s,sync_wait_seconds,avg_latency_us,p99_us,elapsed_seconds,run_dir,result_csv,aggregate_summary_json,decision_out,manifest_json"
+            ]
+            plan_rows = ["working_set_mib,fsync_interval_ops"]
+            for ws in build_paper_supplement_bundle.X8_EXPECTED_WORKING_SET_MIB:
+                for fsync in build_paper_supplement_bundle.X8_EXPECTED_FSYNC_INTERVAL_OPS:
+                    summary_rows.append(
+                        f"SUCCESS,{ws},{ws * 1048576},{fsync},{100.0 + ws + fsync},0.{fsync + 1},10.0,20.0,1.0,,,,,"
+                    )
+                    plan_rows.append(f"{ws},{fsync}")
+            (root / "sweep_summary.csv").write_text("\n".join(summary_rows) + "\n", encoding="utf-8")
+            (root / "plan.csv").write_text("\n".join(plan_rows) + "\n", encoding="utf-8")
+            (root / "decision.out").write_text("X8_JOINT_SWEEP_STATUS=SUCCESS\n", encoding="utf-8")
+            (root / "sweep_summary.json").write_text(
+                json.dumps(
+                    {
+                        "status": "SUCCESS",
+                        "point_count": 16,
+                        "successful_point_count": 16,
+                        "working_set_mib": list(build_paper_supplement_bundle.X8_EXPECTED_WORKING_SET_MIB),
+                        "fsync_interval_ops": list(build_paper_supplement_bundle.X8_EXPECTED_FSYNC_INTERVAL_OPS),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            build_paper_supplement_bundle.generate_x8_joint_sweep_heatmap(root / "bundle", root)
+            rendered = (root / "bundle/figures/x8_workingset_sync_heatmap.svg").read_text(encoding="utf-8")
+
+        self.assertIn("横轴为同步间隔", rendered)
+        self.assertIn("纵轴为工作集规模", rendered)
+        self.assertIn("颜色越深数值越大", rendered)
+        self.assertNotIn("来源", rendered)
+        self.assertNotIn("Tachyon sequential", rendered)
+
+    def test_rt_figures_use_plain_chinese_terms_without_gate_jargon(self) -> None:
+        closure_rows = [
+            ("moderate", 3, 80.0, 1.0, 79.4, 1.2, 0.6, 0.1, 12.0),
+            ("heavy", 3, 82.0, 1.0, 81.4, 1.2, 0.6, 0.1, 12.0),
+        ]
+        decoupling_rows = [
+            ("moderate", 3, 10.0, 28.0, 2.0, 80.0, 1.0, 1.0, 280.0, 10.0),
+            ("heavy", 3, 10.0, 27.0, 2.0, 82.0, 1.0, 1.0, 300.0, 10.0),
+        ]
+
+        closure_svg = build_paper_supplement_bundle.svg_f4_rt_gate_closure_figure(closure_rows)
+        decoupling_svg = build_paper_supplement_bundle.svg_f4_rt_wan_evict_decoupling_figure(decoupling_rows)
+
+        self.assertIn("<tspan", closure_svg)
+        self.assertIn("可靠性等待时间", closure_svg)
+        self.assertIn("实测等待", closure_svg)
+        self.assertIn("理论预测", closure_svg)
+        self.assertIn("远端上传速率", decoupling_svg)
+        self.assertIn("本地释放速率", decoupling_svg)
+        for banned in ("gate", "闭环", "拟合", "rate label", "episode", "stddev", "Shim", "proxy", "mu_evict", "WAN"):
+            self.assertNotIn(banned, closure_svg + decoupling_svg)
+
     def test_api_k_distribution_ecdf_uses_empirical_samples_for_paper(self) -> None:
         rows = []
         for backend, base in (("native_posix", 0.8), ("shm_only", 0.4)):
@@ -229,16 +518,17 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertIn("批量拟合", rendered)
         self.assertIn("经验 ECDF", rendered)
         self.assertIn("累计概率", rendered)
-        self.assertIn(">N: k", rendered)
-        self.assertIn(">T: k", rendered)
-        self.assertIn('baseline-shift="sub"', rendered)
-        self.assertIn(">write,N<", rendered)
-        self.assertIn(">write,T<", rendered)
+        self.assertIn("本地文件 p50=", rendered)
+        self.assertIn("前台页池 p50=", rendered)
+        self.assertNotIn('baseline-shift="sub"', rendered)
+        self.assertNotIn(">write,N<", rendered)
+        self.assertNotIn(">write,T<", rendered)
+        self.assertNotIn("kopen", rendered)
         self.assertNotIn(">a,N<", rendered)
         self.assertNotIn(">a,T<", rendered)
         self.assertNotIn("k_N", rendered)
         self.assertNotIn("k_T", rendered)
-        self.assertIn(">p50=", rendered)
+        self.assertIn("p50=", rendered)
         self.assertIn(" L ", rendered)
         self.assertNotIn(" C ", rendered)
         self.assertNotIn("拟合 CDF", rendered)
@@ -290,7 +580,25 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         rendered = build_paper_supplement_bundle.svg_api_k_distribution_ecdf_figure(rows)
 
         self.assertNotIn("log scale", rendered)
-        self.assertIn(">3.50<", rendered)
+        self.assertIn(">3.00<", rendered)
+
+    def test_api_k_distribution_ecdf_uses_shared_zero_origin_for_common_interfaces_and_log_unlink(self) -> None:
+        rows = []
+        for api, values in (
+            ("open", [1.0, 2.0, 3.0]),
+            ("read", [4.0, 5.0, 6.0]),
+            ("unlink", [100.0, 1000.0, 10000.0]),
+        ):
+            for backend in ("native_posix", "shm_only"):
+                for repeat_id, value in enumerate(values, start=1):
+                    rows.append((backend, api, repeat_id, value, "dist-r1", "logical_4k"))
+
+        rendered = build_paper_supplement_bundle.svg_api_k_distribution_ecdf_figure(rows)
+
+        self.assertIn("前六个接口使用共同横轴", rendered)
+        self.assertIn("unlink 使用对数横轴", rendered)
+        self.assertIn(">0<", rendered)
+        self.assertNotIn("log scale", rendered)
 
     def test_api_k_distribution_density_plot_uses_density_curves_for_ppt(self) -> None:
         rows = []
@@ -307,8 +615,9 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertIn("write,N", rendered)
         self.assertIn("read,T", rendered)
         self.assertIn("p50", rendered)
-        self.assertIn("log scale", rendered)
-        self.assertIn("单位开销 k (us/op, log scale)", rendered)
+        self.assertIn("对数坐标", rendered)
+        self.assertIn("单位开销 k (us/次，对数坐标)", rendered)
+        self.assertNotIn("log scale", rendered)
         self.assertIn("fill-opacity", rendered)
         self.assertIn(" C ", rendered)
         self.assertIn(" Z", rendered)
@@ -678,6 +987,131 @@ class RuntimeCompletionContractTest(unittest.TestCase):
             "/var/tmp/tachyon_manifest_journal_tachyon_shm_pool_thesis_case_run_random64k_sample01.bin",
         )
         self.assertFalse(env["TACHYON_MANIFEST_JOURNAL_PATH"].startswith("/tmp/"))
+
+    def test_thesis_backend_env_uses_var_tmp_local_wal_by_default(self) -> None:
+        with mock.patch.dict(run_thesis_final_suite.os.environ, {}, clear=True):
+            env = run_thesis_final_suite.backend_env(
+                "tachyon",
+                run_id="thesis_case_run",
+                case_id="random64k",
+                unique_suffix="sample01",
+            )
+
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertEqual(
+            env["TACHYON_LOCAL_WAL_PATH"],
+            "/var/tmp/tachyon_local_wal_tachyon_shm_pool_thesis_case_run_random64k_sample01.bin",
+        )
+        self.assertFalse(env["TACHYON_LOCAL_WAL_PATH"].startswith("/tmp/"))
+
+    def test_thesis_cleanup_environment_removes_local_wal(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            local_wal_path = root / "local_wal.bin"
+            shm_name = "tachyon_shm_pool_cleanup_case"
+            local_wal_path.write_text("", encoding="utf-8")
+
+            with mock.patch.object(run_thesis_final_suite, "stop_workers_by_shm_name"), \
+                    mock.patch.object(run_thesis_final_suite, "cleanup_shm_segment"), \
+                    mock.patch.object(run_thesis_final_suite, "cleanup_manifest_journal"):
+                run_thesis_final_suite.cleanup_environment(
+                    pathlib.Path("/"),
+                    env={
+                        "TACHYON_SHM_NAME": shm_name,
+                        "TACHYON_LOCAL_WAL_PATH": str(local_wal_path),
+                    },
+                    shm_name=shm_name,
+                )
+
+            self.assertFalse(local_wal_path.exists())
+
+    def test_thesis_protocol_samples_force_cold_when_drop_caches_before_sample(self) -> None:
+        samples = run_thesis_final_suite.build_protocol_samples(
+            warmup_runs=1,
+            repeat=3,
+            drop_caches_before_sample=True,
+        )
+
+        self.assertEqual([sample.temperature_label for sample in samples], ["cold", "cold", "cold", "cold"])
+
+    def test_thesis_drop_kernel_caches_uses_sync_and_noninteractive_sudo_tee(self) -> None:
+        with mock.patch.object(run_thesis_final_suite.subprocess, "run") as run_mock:
+            run_mock.side_effect = [
+                subprocess.CompletedProcess(["sync"], 0, "", ""),
+                subprocess.CompletedProcess(["sudo"], 0, "", ""),
+            ]
+
+            run_thesis_final_suite.drop_kernel_caches(pathlib.Path("/repo"))
+
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(run_mock.call_args_list[0].args[0], ["sync"])
+        self.assertEqual(run_mock.call_args_list[0].kwargs["cwd"], "/repo")
+        self.assertEqual(run_mock.call_args_list[1].args[0], ["sudo", "-n", "tee", "/proc/sys/vm/drop_caches"])
+        self.assertEqual(run_mock.call_args_list[1].kwargs["input"], "3\n")
+        self.assertEqual(run_mock.call_args_list[1].kwargs["cwd"], "/repo")
+
+    def test_thesis_manifest_and_decision_record_drop_caches_before_sample(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            artifacts = run_thesis_final_suite.RunArtifacts(
+                run_id="drop-cache-contract",
+                output_dir=root,
+                result_csv=root / "results.csv",
+                aggregate_summary_path=root / "aggregate_summary.json",
+                manifest_path=root / "manifest.json",
+                decision_path=root / "decision.out",
+                env_summary_path=root / "env_summary.json",
+                logs_dir=root / "logs",
+                runtime_telemetry_manifest_path=root / "runtime_telemetry_manifest.json",
+            )
+            args = argparse.Namespace(
+                total_bytes=1024,
+                fsync_interval_ops=0,
+                fsync_interval_bytes=0,
+                skip_final_fsync=False,
+                capture_strace_summary=False,
+                capture_strace_detail=False,
+                capture_strace_workloads=[],
+                seed=1,
+                warmup_runs=0,
+                repeat=1,
+                drop_caches_before_sample=True,
+                trace_path=None,
+                golden_path=None,
+            )
+
+            run_thesis_final_suite.write_manifest(
+                artifacts.manifest_path,
+                artifacts,
+                args,
+                pathlib.Path("/repo/build/tests/thesis_io_workload"),
+                "EXECUTION",
+                "2026-04-27T00:00:00Z",
+                "2026-04-27T00:01:00Z",
+                "SUCCESS",
+                0,
+                [],
+                ["native_posix"],
+                ["sequential"],
+            )
+            run_thesis_final_suite.write_decision(
+                artifacts.decision_path,
+                artifacts,
+                total_cases=1,
+                failed_cases=0,
+                mode="EXECUTION",
+                status="SUCCESS",
+                warmup_runs=0,
+                repeat=1,
+                drop_caches_before_sample=True,
+            )
+
+            manifest = json.loads(artifacts.manifest_path.read_text(encoding="utf-8"))
+            decision = artifacts.decision_path.read_text(encoding="utf-8")
+
+        self.assertTrue(manifest["drop_caches_before_sample"])
+        self.assertIn("THESIS_SUITE_DROP_CACHES_BEFORE_SAMPLE=1", decision)
 
     def test_cleanup_case_isolation_removes_manifest_journal_and_payload(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:

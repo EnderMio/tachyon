@@ -20,7 +20,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BENCH_RUNS_ROOT = REPO_ROOT / "tests/benchmarks/runs"
 V2_PROTOCOL_RUNS_ROOT = BENCH_RUNS_ROOT / "v2_protocol"
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "docs/review/paper_supplement_bundle"
-DEFAULT_THESIS_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_t3_thesis_r4_20260416"
+DEFAULT_THESIS_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_t3_thesis_r30_w2_dropcache_20260427"
 DEFAULT_REALWORLD_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_t3_realworld_r4_20260416_homefs"
 DEFAULT_W4_DIR = REPO_ROOT / "tests/benchmarks/runs/v2_protocol/paper_t3_w4_r1_20260416"
 DEFAULT_W4_MATRIX_CREATE_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_w4_create_matrix_v1_20260420"
@@ -63,7 +63,7 @@ X8_EXPECTED_FSYNC_INTERVAL_OPS: Sequence[int] = (0, 1, 8, 32)
 DEFAULT_D2_THESIS_BASE_DIRS: Sequence[pathlib.Path] = (DEFAULT_THESIS_DIR,)
 DEFAULT_D2_REALWORLD_BASE_DIRS: Sequence[pathlib.Path] = (DEFAULT_REALWORLD_DIR,)
 DEFAULT_D2_W4_BASE_DIRS: Sequence[pathlib.Path] = (DEFAULT_W4_DIR,)
-DEFAULT_D2_THESIS_EXTRA_PREFIXES: Sequence[str] = ("paper_d2_thesis_",)
+DEFAULT_D2_THESIS_EXTRA_PREFIXES: Sequence[str] = ()
 DEFAULT_D2_REALWORLD_EXTRA_PREFIXES: Sequence[str] = ("paper_d2_realworld_",)
 DEFAULT_D2_W4_PROTOCOL_EXTRA_PREFIXES: Sequence[str] = ("paper_d2_w4_",)
 T4_RECOVERY_PREFIXES: Sequence[str] = ("paper_t4_smoke_", "paper_d2_t4_recovery_")
@@ -133,10 +133,272 @@ BACKEND_ALIAS = {
     "tachyon": "gateway",
 }
 BACKEND_DISPLAY_NAME = {
-    "native_posix": "POSIX",
-    "shm_only": "RAMFS",
-    "tachyon": "Tachyon",
+    "native_posix": "本地文件",
+    "shm_only": "前台页池",
+    "tachyon": "对象网关",
 }
+WORKLOAD_DISPLAY_NAME = {
+    "sequential": "顺序大文件",
+    "random64k": "随机 64KiB",
+    "w2_small_random_seek": "小随机读写",
+    "mixed": "混合 I/O",
+    "w3_cfitsio_trace": "CFITSIO 轨迹重放",
+    "pipeline_transform": "图像转换流水线",
+    "create": "CFITSIO 创建",
+    "update": "CFITSIO 更新",
+    "thesis:sequential": "顺序大文件",
+    "thesis:random64k": "随机 64KiB",
+    "thesis:w2_small_random_seek": "小随机读写",
+    "thesis:mixed": "混合 I/O",
+    "thesis:w3_cfitsio_trace": "CFITSIO 轨迹重放",
+    "realworld:pipeline_transform": "图像转换流水线",
+    "w4:create": "CFITSIO 创建",
+    "w4:update": "CFITSIO 更新",
+}
+F4_ECDF_COMMON_APIS: Sequence[str] = ("open", "read", "write", "lseek", "fstat", "close")
+EXCLUDED_PAPER_FIGURES: Sequence[str] = (
+    "figures/f2_write_path_sequence.svg",
+    "figures/f3_recovery_flow.svg",
+    "figures/f4_realworld_sync_wait.svg",
+    "figures/f4_realworld_throughput.svg",
+    "figures/f4_realworld_write_p95.svg",
+    "figures/f5_backend_fluctuation_sync_wait.svg",
+    "figures/f5_backend_fluctuation_throughput.svg",
+    "figures/f5_stage_length_read_p99.svg",
+    "figures/f5_stage_length_throughput.svg",
+    "figures/f5_sync_frequency_sync_wait.svg",
+    "figures/f5_sync_frequency_throughput.svg",
+    "figures/f5_workingset_read_p99.svg",
+    "figures/f5_workingset_throughput.svg",
+    "figures/f6_research_problem_scope.svg",
+    "figures/f7_three_layer_tension.svg",
+    "figures/f8_stage_synchronous_timeline.svg",
+    "figures/f9_minimal_contract_layers.svg",
+    "figures/f10_state_transition.svg",
+    "figures/f11_confirmation_boundary.svg",
+    "figures/f12_module_observability_map.svg",
+    "figures/f13_observation_pipeline.svg",
+    "figures/f14_runtime_overview.svg",
+    "figures/f15_frontend_resource_evolution.svg",
+    "figures/f16_backend_writeback_evolution.svg",
+    "figures/f17_sync_sequence.svg",
+    "figures/f18_epoch_progress.svg",
+    "figures/f19_barrier_window.svg",
+    "figures/f20_fault_injection_timeline.svg",
+    "figures/f21_recovery_convergence.svg",
+    "figures/f24_object_request_mix.svg",
+    "figures/f25_recovery_stage_durations.svg",
+    "figures/f26_applicability_map.svg",
+    "figures/x1_sequential_single_run.svg",
+    "figures/x2_random64k_single_run.svg",
+    "figures/x3_mixed_single_run.svg",
+    "figures/x4_pipeline_transform_single_run.svg",
+    "figures/x9_backend_fluctuation_sync_wait.svg",
+    "figures/x10_abnormal_sample_snapshots.svg",
+)
+EXCLUDED_PAPER_FIGURE_SET = set(EXCLUDED_PAPER_FIGURES)
+FIGURE_CURATION_DECISION_ROWS: Sequence[Tuple[str, str, str, str, str, str]] = (
+    (
+        "figures/f1_system_architecture.svg",
+        "main",
+        "Fig.1",
+        "front_admission_and_gateway_positioning",
+        "Only architecture figure directly establishes the standard file API to object storage gateway position",
+        "Keep and rewrite caption around semantics rather than speed",
+    ),
+    (
+        "figures/f2_write_confirmation_lifecycle.svg",
+        "main",
+        "Fig.2",
+        "front_admission_local_visibility_stage_confirmation_confirmed_version_safety",
+        "Merged lifecycle figure replacing the separate write path stage sync confirmation recovery contract and state diagrams",
+        "Use as the only main-text Fig.2 lifecycle figure",
+    ),
+    (
+        "figures/f2_write_path_sequence.svg",
+        "absorbed_source",
+        "Fig.2",
+        "front_admission_and_local_visibility",
+        "Overlaps with stage sync and confirmation boundary figures",
+        "Do not publish separately in main text",
+    ),
+    (
+        "figures/f8_stage_synchronous_timeline.svg",
+        "absorbed_source",
+        "Fig.2",
+        "stage_confirmation",
+        "Overlaps with write path and confirmation boundary figures",
+        "Do not publish separately in main text",
+    ),
+    (
+        "figures/f11_confirmation_boundary.svg",
+        "absorbed_source",
+        "Fig.2",
+        "stage_confirmation",
+        "Confirmation boundary belongs in the lifecycle figure",
+        "Do not publish separately in main text",
+    ),
+    (
+        "figures/f3_recovery_flow.svg",
+        "absorbed_source",
+        "Fig.2",
+        "confirmed_version_safety",
+        "Recovery is now explained by the confirmed-version boundary in the lifecycle figure",
+        "Do not publish separately in main text",
+    ),
+    (
+        "figures/f9_minimal_contract_layers.svg",
+        "absorbed_source",
+        "Fig.2",
+        "contract_definition",
+        "Contract layers are now carried by the lifecycle figure and prose",
+        "Do not publish separately in main text",
+    ),
+    (
+        "figures/f10_state_transition.svg",
+        "absorbed_source",
+        "Fig.2",
+        "confirmed_version_safety",
+        "State-machine detail is too fine-grained for a standalone main figure",
+        "Do not publish separately in main text",
+    ),
+    (
+        "figures/f4_thesis_elapsed.svg",
+        "main",
+        "Fig.3",
+        "performance_benefit_range",
+        "Shows end-to-end capability cost across storage modes",
+        "Keep but retitle as end-to-end completion time and state capability-cost tradeoff",
+    ),
+    (
+        "figures/f4_api_k_vector.svg",
+        "main",
+        "Fig.4",
+        "performance_benefit_range",
+        "Shows foreground admission cost reduction",
+        "Keep but clarify fsync and fdatasync are foreground return costs not remote object durability",
+    ),
+    (
+        "figures/f4_residual_breakdown.svg",
+        "main",
+        "Fig.5",
+        "performance_benefit_range",
+        "Explains where the foreground savings are paid back",
+        "Redraw with 3-4 representative workloads and rename residual to time decomposition",
+    ),
+    (
+        "figures/f4_rt_wan_evict_decoupling.svg",
+        "main_panel",
+        "Fig.6",
+        "boundary_and_decoupling",
+        "Directly proves remote upload and local release are decoupled",
+        "Use as panel A in boundary/decoupling figure",
+    ),
+    (
+        "figures/x8_workingset_sync_heatmap.svg",
+        "main_panel",
+        "Fig.6",
+        "benefit_boundary",
+        "Directly supports the T6 benefit-boundary claim",
+        "Use as panel B and mark effective/ineffective regions",
+    ),
+    (
+        "figures/f4_rt_gate_closure.svg",
+        "appendix",
+        "N/A",
+        "reliability_wait_model",
+        "Model validation is useful but only main-text-worthy if RT theory is a primary contribution",
+        "Move to appendix unless paper foregrounds RT model",
+    ),
+    (
+        "figures/f4_api_k_ecdf.svg",
+        "appendix",
+        "N/A",
+        "api_cost_distribution",
+        "Statistical support for the API k vector but too large for main text",
+        "Keep as appendix support",
+    ),
+    (
+        "figures/f4_api_k_distribution_density.svg",
+        "appendix_low_priority",
+        "N/A",
+        "api_cost_distribution",
+        "Supplemental visualization with lower self-contained value than ECDF",
+        "Appendix only if space allows",
+    ),
+    (
+        "figures/f4_api_call_vector.svg",
+        "appendix_or_table",
+        "N/A",
+        "api_vector_source",
+        "Too many labels for main text but useful for auditability",
+        "Prefer table or appendix",
+    ),
+    (
+        "figures/f22_ablation_contribution.svg",
+        "appendix",
+        "N/A",
+        "ablation_support",
+        "Ablation evidence is useful but not part of the minimal T6 main claim chain",
+        "Appendix unless the paper adds a focused ablation paragraph",
+    ),
+    (
+        "figures/f23_workingset_offset_heatmap.svg",
+        "appendix_conditional",
+        "N/A",
+        "w4_access_locality",
+        "Large evidence base but weak self-explanation",
+        "Appendix only if W4 access locality is discussed",
+    ),
+    (
+        "figures/w4_tachyon_matrix.svg",
+        "appendix_or_table",
+        "N/A",
+        "cfitsio_coverage",
+        "Shows CFITSIO coverage but is too tall and dense for main text",
+        "Use appendix or convert to table",
+    ),
+    (
+        "figures/w4_backend_comparison_matrix.svg",
+        "appendix_or_table",
+        "N/A",
+        "cfitsio_backend_comparison",
+        "Too tall and dense for main text",
+        "Use appendix comparison or table",
+    ),
+    (
+        "figures/w4_parameter_matrix.svg",
+        "appendix_low_priority",
+        "N/A",
+        "cfitsio_parameter_matrix",
+        "Overlaps with backend comparison matrix",
+        "Keep only if not redundant with other W4 appendix material",
+    ),
+    (
+        "figures/x5_ke6_fault_heatmap.svg",
+        "appendix_or_table",
+        "N/A",
+        "recovery_fault_matrix",
+        "Functionality evidence is important but T4 table is clearer",
+        "Prefer T4 table and keep heatmap as appendix",
+    ),
+    (
+        "figures/x6_queue_depth_sync_wait_correlation.svg",
+        "table_only",
+        "N/A",
+        "boundary_support",
+        "Only 12 data rows and weak visual advantage",
+        "Convert to small table or prose",
+    ),
+    (
+        "figures/x7_dirty_ratio_throughput_correlation.svg",
+        "table_only",
+        "N/A",
+        "boundary_support",
+        "Only 12 data rows and weak visual advantage",
+        "Convert to small table or prose",
+    ),
+)
 KE6_DISPLAY_LABEL = {
     "runtime": "运行期",
     "recover": "恢复期",
@@ -158,8 +420,8 @@ BACKEND_COLOR_MAP = {
     "shm_only": "#6b7280",
     "tachyon": "#111827",
 }
-TITLE_FONT_FAMILY = "KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif"
-BODY_FONT_FAMILY = "STSong, Songti SC, SimSun, Noto Serif CJK SC, serif"
+TITLE_FONT_FAMILY = "Noto Serif CJK SC, KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif"
+BODY_FONT_FAMILY = "Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif"
 FIGURE_TITLE_FONT_SIZE = 28
 FIGURE_TITLE_Y_COMPACT = 42
 FIGURE_SUBTITLE_Y_COMPACT = 72
@@ -465,6 +727,38 @@ def display_backend_label(label: str) -> str:
     return BACKEND_DISPLAY_NAME.get(label, label)
 
 
+def display_workload_label(label: str) -> str:
+    raw = str(label)
+    if raw in WORKLOAD_DISPLAY_NAME:
+        return WORKLOAD_DISPLAY_NAME[raw]
+    if ":" in raw:
+        suite, workload = raw.split(":", 1)
+        if workload in WORKLOAD_DISPLAY_NAME:
+            return WORKLOAD_DISPLAY_NAME[workload]
+    return raw.replace("_", " ")
+
+
+def filter_paper_figure_paths(paths: Sequence[str]) -> List[str]:
+    return [str(path) for path in paths if str(path) not in EXCLUDED_PAPER_FIGURE_SET]
+
+
+def remove_excluded_paper_figures(output_dir: pathlib.Path) -> None:
+    for relative_path in EXCLUDED_PAPER_FIGURE_SET:
+        path = output_dir / relative_path
+        if path.is_file():
+            path.unlink()
+
+
+def write_figure_curation_decision(output_dir: pathlib.Path) -> pathlib.Path:
+    path = output_dir / "indexes/figure_curation_decision.csv"
+    write_csv(
+        path,
+        ("asset", "decision", "slot", "claim", "reason", "next_action"),
+        FIGURE_CURATION_DECISION_ROWS,
+    )
+    return path
+
+
 def display_ke6_label(value: str) -> str:
     return KE6_DISPLAY_LABEL.get(value, value.replace("_", " "))
 
@@ -613,13 +907,23 @@ def svg_uses_only_monochrome_palette(svg_text: str) -> bool:
     return True
 
 
-def enlarge_svg_fonts(svg_text: str, *, min_font_size: float = 12.0, scale: float = 1.15) -> str:
+def enlarge_svg_fonts(svg_text: str, *, min_font_size: float = 14.0, scale: float = 1.25) -> str:
     def replace(match: re.Match[str]) -> str:
         value = float(match.group(1))
         next_value = max(min_font_size, value * scale)
         return f'font-size="{format_svg_number(next_value)}"'
 
     return re.sub(r'font-size="([0-9]+(?:\.[0-9]+)?)"', replace, svg_text)
+
+
+def force_svg_text_black(svg_text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        if re.search(r'\bfill="[^"]+"', tag):
+            return re.sub(r'\bfill="[^"]+"', 'fill="#000000"', tag)
+        return tag[:-1] + ' fill="#000000">'
+
+    return re.sub(r'<text\b[^>]*>', replace, svg_text)
 
 
 def _append_bbox(bboxes: List[Tuple[float, float, float, float]],
@@ -814,20 +1118,51 @@ def compact_svg_canvas(svg_text: str, *, padding: float = 18.0) -> str:
 def postprocess_svg_for_print(svg_text: str) -> str:
     svg_text = monochrome_svg(svg_text)
     svg_text = enlarge_svg_fonts(svg_text)
+    svg_text = force_svg_text_black(svg_text)
     svg_text = compact_svg_canvas(svg_text)
     return svg_text
 
 
 def postprocess_svg_for_presentation(svg_text: str) -> str:
     svg_text = enlarge_svg_fonts(svg_text)
+    svg_text = force_svg_text_black(svg_text)
     svg_text = compact_svg_canvas(svg_text)
     return svg_text
 
 
-def postprocess_bundle_svgs_for_print(output_dir: pathlib.Path) -> List[str]:
+def resolve_output_file_reference(output_dir: pathlib.Path, reference: Any) -> pathlib.Path:
+    path = pathlib.Path(str(reference))
+    if path.is_absolute():
+        return path
+    output_candidate = output_dir / path
+    if output_candidate.exists():
+        return output_candidate
+    return REPO_ROOT / path
+
+
+def postprocess_bundle_svgs_for_print(output_dir: pathlib.Path,
+                                      figure_paths: Optional[Sequence[Any]] = None) -> List[str]:
     presentation_color_figures = {"f4_api_k_distribution_density.svg"}
     processed: List[str] = []
-    for path in sorted((output_dir / "figures").glob("*.svg")):
+    if figure_paths is None:
+        paths = sorted((output_dir / "figures").glob("*.svg"))
+    else:
+        seen: set[pathlib.Path] = set()
+        paths = []
+        for reference in figure_paths:
+            path = resolve_output_file_reference(output_dir, reference)
+            if path.suffix.lower() != ".svg" or not path.is_file():
+                continue
+            try:
+                path.resolve().relative_to(output_dir.resolve())
+            except ValueError:
+                continue
+            if path in seen:
+                continue
+            seen.add(path)
+            paths.append(path)
+        paths.sort()
+    for path in paths:
         original = path.read_text(encoding="utf-8")
         if path.name in presentation_color_figures:
             rendered = postprocess_svg_for_presentation(original)
@@ -843,6 +1178,14 @@ def optional_float(value: Any) -> Optional[float]:
     if value in (None, ""):
         return None
     return float(value)
+
+
+def first_non_none_float(*values: Any) -> Optional[float]:
+    for value in values:
+        parsed = optional_float(value)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def optional_int(value: Any) -> Optional[int]:
@@ -1453,7 +1796,7 @@ def build_chapter5_residual_breakdown_rows(
 def svg_api_k_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     api_order = [api for api in CHAPTER5_API_ORDER if any(str(row[1]) == api for row in rows)]
     if not rows or not api_order:
-        return concept_canvas("接口单位代价向量", "缺少完整正式 k-vector run；请先运行 API k-vector microbench。", [])
+        return concept_canvas("前台接口返回成本", "缺少完整正式 k-vector run；请先运行 API k-vector microbench。", [])
     grouped: Dict[Tuple[str, str], float] = {}
     run_id = ""
     warmup_mode = ""
@@ -1519,8 +1862,8 @@ def svg_api_k_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     append_svg_title_block(
         lines,
         width,
-        "接口单位代价向量",
-        subtitle="正式 warm-k 拟合结果；单位开销 k (us/op)；全局 log scale",
+        "前台接口返回成本",
+        subtitle="正式拟合均值；单位接口耗时 k (us/次)，全局对数坐标；fsync/fdatasync 不表示远端对象持久化完成",
     )
     axis_y = margin_t - 26.0
     lines.append(f'<line x1="{margin_l:.1f}" y1="{axis_y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{axis_y:.1f}" stroke="#bbbbbb" stroke-width="1"/>')
@@ -1529,9 +1872,9 @@ def svg_api_k_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         tick_label = format_log_tick(tick)
         lines.append(f'<line x1="{x:.1f}" y1="{axis_y - 4.0:.1f}" x2="{x:.1f}" y2="{axis_y + 4.0:.1f}" stroke="#bbbbbb" stroke-width="1"/>')
         lines.append(f'<text x="{x:.1f}" y="{axis_y - 8.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#64748b">{tick_label}</text>')
-    lines.append(f'<text x="{table_x:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">k_N(us)</text>')
-    lines.append(f'<text x="{table_x + 92:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">k_T(us)</text>')
-    lines.append(f'<text x="{table_x + 176:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">N/T</text>')
+    lines.append(f'<text x="{table_x:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">本地(us)</text>')
+    lines.append(f'<text x="{table_x + 92:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">页池(us)</text>')
+    lines.append(f'<text x="{table_x + 176:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">倍数</text>')
     point_styles = {"native_posix": ("#111111", ""), "shm_only": ("#777777", ' stroke-dasharray="4 3"')}
     for index, api in enumerate(api_order):
         y = margin_t + index * row_h
@@ -1555,9 +1898,10 @@ def svg_api_k_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         lines.append(f'<text x="{table_x + 176.0:.1f}" y="{center_y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_speedup(posix, shm)}</text>')
     legend_y = height - 28.0
     lines.append(f'<circle cx="{margin_l:.1f}" cy="{legend_y - 4.0:.1f}" r="5" fill="#111111" stroke="#111111"/>')
-    lines.append(f'<text x="{margin_l + 14.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">POSIX</text>')
+    lines.append(f'<text x="{margin_l + 14.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{display_backend_label("native_posix")}</text>')
     lines.append(f'<circle cx="{margin_l + 86.0:.1f}" cy="{legend_y - 4.0:.1f}" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>')
-    lines.append(f'<text x="{margin_l + 100.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">SHM</text>')
+    lines.append(f'<text x="{margin_l + 100.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{display_backend_label("shm_only")}</text>')
+    lines.append(f'<text x="{margin_l + 230.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">同步接口的完整确认成本见同步等待与耗时分解图</text>')
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
@@ -1569,15 +1913,25 @@ def svg_api_k_distribution_ecdf_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     grouped: Dict[Tuple[str, str], List[float]] = defaultdict(list)
     for backend, api, _repeat_id, k_us, _run_id, _warmup_mode in rows:
         grouped[(str(api), str(backend))].append(float(k_us))
+    common_axis_apis = [api for api in api_order if api in F4_ECDF_COMMON_APIS][:6]
+    common_values = [
+        value
+        for api in common_axis_apis
+        for backend in ("native_posix", "shm_only")
+        for value in filter_iqr_outliers(grouped.get((api, backend), []))
+    ]
+    common_max_x = max(common_values) if common_values else 1.0
+    if common_max_x <= 0.0:
+        common_max_x = 1.0
 
-    width = 980
+    width = 1120
     panel_h = 164
     height = 132 + len(api_order) * panel_h
-    margin_l = 112
+    margin_l = 140
     margin_t = 108
-    plot_w = 560.0
+    plot_w = 600.0
     plot_h = 90.0
-    summary_x = margin_l + plot_w + 42.0
+    summary_x = margin_l + plot_w + 54.0
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
@@ -1586,7 +1940,7 @@ def svg_api_k_distribution_ecdf_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         lines,
         width,
         "接口单位代价分布",
-        subtitle="批量拟合样本的经验 ECDF；按组剔除 IQR 离群点；横轴为单位开销 k (us/op)",
+        subtitle="批量拟合样本的经验 ECDF；按组剔除 IQR 离群点；前六个接口使用共同横轴且从 0 开始；unlink 使用对数横轴",
     )
     series_specs = (
         ("native_posix", "N", "#111111", ""),
@@ -1601,16 +1955,47 @@ def svg_api_k_distribution_ecdf_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
             for backend in ("native_posix", "shm_only")
         }
         values = [value for backend in ("native_posix", "shm_only") for value in filtered_grouped.get(backend, [])]
-        min_x = max(0.001, min(values) if values else 0.001)
-        max_x = max(values) if values else 1.0
-        if max_x <= min_x:
-            max_x = min_x + max(min_x * 0.10, 0.001)
-        x_ticks = (
-            min_x,
-            (min_x + max_x) / 2.0,
-            max_x,
-        )
-        lines.append(f'<text x="34.0" y="{plot_top + plot_h / 2 + 4:.1f}" font-size="14" font-family="{BODY_FONT_FAMILY}" font-weight="600">{svg_escape(api)}</text>')
+        use_log_x = api == "unlink"
+        positive_min = max(0.001, min(values) if values else 0.001)
+        if use_log_x:
+            min_x = 0.0
+            max_x = max(values) if values else 1.0
+            if max_x <= positive_min:
+                max_x = positive_min * 10.0
+            log_min = math.log10(positive_min)
+            log_max = math.log10(max_x)
+            if log_max <= log_min:
+                log_max = log_min + 1.0
+
+            def x_for_value(value: float) -> float:
+                if value <= 0.0:
+                    return margin_l
+                clamped = min(max(value, positive_min), max_x)
+                # Reserve the left edge for the explicitly labelled zero origin.
+                return margin_l + 36.0 + ((math.log10(clamped) - log_min) / (log_max - log_min)) * (plot_w - 36.0)
+
+            x_ticks = (0.0, positive_min, 10 ** ((log_min + log_max) / 2.0), max_x)
+        elif api in common_axis_apis:
+            min_x = 0.0
+            max_x = common_max_x
+            if max_x <= min_x:
+                max_x = 1.0
+
+            def x_for_value(value: float) -> float:
+                return margin_l + ((value - min_x) / (max_x - min_x)) * plot_w
+
+            x_ticks = (0.0, max_x / 2.0, max_x)
+        else:
+            min_x = 0.0
+            max_x = max(values) if values else 1.0
+            if max_x <= min_x:
+                max_x = 1.0
+
+            def x_for_value(value: float) -> float:
+                return margin_l + ((value - min_x) / (max_x - min_x)) * plot_w
+
+            x_ticks = (0.0, max_x / 2.0, max_x)
+        lines.append(f'<text x="28.0" y="{plot_top + plot_h / 2 + 4:.1f}" font-size="14" font-family="{BODY_FONT_FAMILY}" font-weight="600">{svg_escape(api)}</text>')
         lines.append(f'<text x="{margin_l:.1f}" y="{plot_top - 10.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">累计概率 F(k)</text>')
         for tick in range(3):
             p = tick / 2.0
@@ -1618,23 +2003,20 @@ def svg_api_k_distribution_ecdf_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
             lines.append(f'<line x1="{margin_l:.1f}" y1="{y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{y:.1f}" stroke="#dddddd" stroke-width="1"/>')
             lines.append(f'<text x="{margin_l - 8:.1f}" y="{y + 4:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_svg_number(p)}</text>')
         for tick_value in x_ticks:
-            x = margin_l + ((tick_value - min_x) / (max_x - min_x)) * plot_w
+            x = x_for_value(tick_value)
             lines.append(f'<line x1="{x:.1f}" y1="{plot_top:.1f}" x2="{x:.1f}" y2="{plot_bottom:.1f}" stroke="#eeeeee" stroke-width="1"/>')
             lines.append(f'<text x="{x:.1f}" y="{plot_bottom + 17.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_svg_number(tick_value)}</text>')
         lines.append(f'<line x1="{margin_l:.1f}" y1="{plot_bottom:.1f}" x2="{margin_l + plot_w:.1f}" y2="{plot_bottom:.1f}" stroke="#111111" stroke-width="1"/>')
         lines.append(f'<line x1="{margin_l:.1f}" y1="{plot_top:.1f}" x2="{margin_l:.1f}" y2="{plot_bottom:.1f}" stroke="#111111" stroke-width="1"/>')
-        for backend, mechanism_label, color, dash in series_specs:
+        for backend, _mechanism_label, color, dash in series_specs:
             series = sorted(filtered_grouped.get(backend, []))
             if not series:
                 continue
-            path_cmd = empirical_ecdf_svg_path(
+            path_cmd = empirical_ecdf_svg_path_with_mapper(
                 series,
-                min_x=min_x,
-                max_x=max_x,
-                margin_l=margin_l,
+                x_for=x_for_value,
                 plot_top=plot_top,
                 plot_bottom=plot_bottom,
-                plot_w=plot_w,
             )
             lines.append(f'<path d="{path_cmd}" fill="none" stroke="{color}" stroke-width="2"{dash}/>')
             median = series[len(series) // 2]
@@ -1642,10 +2024,10 @@ def svg_api_k_distribution_ecdf_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
             lines.append(f'<line x1="{summary_x:.1f}" y1="{label_y - 4.0:.1f}" x2="{summary_x + 24.0:.1f}" y2="{label_y - 4.0:.1f}" stroke="{color}" stroke-width="2"{dash}/>')
             lines.append(
                 f'<text x="{summary_x + 32.0:.1f}" y="{label_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">'
-                f'{mechanism_label}: k<tspan baseline-shift="sub" font-size="10">{svg_escape(api)},{mechanism_label}</tspan></text>'
+                f'{display_backend_label(backend)} p50={format_svg_number(median)}</text>'
             )
-            lines.append(f'<text x="{summary_x + 116.0:.1f}" y="{label_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">p50={format_svg_number(median)}</text>')
-        lines.append(f'<text x="{margin_l + plot_w / 2:.1f}" y="{plot_bottom + 38.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">单位开销 k (us/op)</text>')
+        axis_note = "单位接口耗时 k (us/次，对数横轴)" if use_log_x else "单位接口耗时 k (us/次)"
+        lines.append(f'<text x="{margin_l + plot_w / 2:.1f}" y="{plot_bottom + 38.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{axis_note}</text>')
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
@@ -1722,6 +2104,36 @@ def empirical_ecdf_svg_path(
     return " ".join(path)
 
 
+def empirical_ecdf_svg_path_with_mapper(
+    series: Sequence[float],
+    *,
+    x_for: Any,
+    plot_top: float,
+    plot_bottom: float,
+) -> str:
+    values = sorted(max(float(value), 1e-12) for value in series if float(value) > 0.0)
+    if not values:
+        return ""
+
+    def y_for(probability: float) -> float:
+        return plot_bottom - probability * (plot_bottom - plot_top)
+
+    n = len(values)
+    points: List[Tuple[float, float]] = [(x_for(values[0]), y_for(0.0))]
+    previous_probability = 0.0
+    for index, value in enumerate(values, start=1):
+        x = x_for(value)
+        next_probability = index / float(n)
+        points.append((x, y_for(previous_probability)))
+        points.append((x, y_for(next_probability)))
+        previous_probability = next_probability
+    points.append((x_for(values[-1]), y_for(1.0)))
+    path = [f"M {points[0][0]:.1f} {points[0][1]:.1f}"]
+    for x, y in points[1:]:
+        path.append(f"L {x:.1f} {y:.1f}")
+    return " ".join(path)
+
+
 def svg_api_k_distribution_density_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     api_order = [api for api in CHAPTER5_API_ORDER if any(str(row[1]) == api for row in rows)]
     if not rows or not api_order:
@@ -1762,7 +2174,7 @@ def svg_api_k_distribution_density_figure(rows: Sequence[Tuple[Any, ...]]) -> st
         lines,
         width,
         "接口单位代价密度分布",
-        subtitle="重复批量拟合样本的核密度估计；统一坐标系；曲线颜色区分测试项；横轴为 log scale",
+        subtitle="重复批量拟合样本的核密度估计；统一坐标系；曲线颜色区分测试项；横轴为对数坐标",
     )
 
     api_colors = {
@@ -1828,7 +2240,7 @@ def svg_api_k_distribution_density_figure(rows: Sequence[Tuple[Any, ...]]) -> st
         lines.append(f'<text x="{x:.1f}" y="{plot_bottom + 28.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_svg_number(tick_value)}</text>')
     lines.append(f'<line x1="{margin_l:.1f}" y1="{plot_bottom:.1f}" x2="{margin_l + plot_w:.1f}" y2="{plot_bottom:.1f}" stroke="{axis_color}" stroke-width="1.2"/>')
     lines.append(f'<line x1="{margin_l:.1f}" y1="{plot_top:.1f}" x2="{margin_l:.1f}" y2="{plot_bottom:.1f}" stroke="{axis_color}" stroke-width="1.2"/>')
-    lines.append(f'<text x="{margin_l + plot_w / 2:.1f}" y="{plot_bottom + 60.0:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">单位开销 k (us/op, log scale)</text>')
+    lines.append(f'<text x="{margin_l + plot_w / 2:.1f}" y="{plot_bottom + 60.0:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">单位开销 k (us/次，对数坐标)</text>')
     lines.append(f'<text x="{margin_l - 72.0:.1f}" y="{plot_top + plot_h / 2:.1f}" transform="rotate(-90 {margin_l - 72.0:.1f} {plot_top + plot_h / 2:.1f})" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">概率密度</text>')
 
     for api_index, api in enumerate(api_order):
@@ -2064,15 +2476,15 @@ def fitted_lognormal_cdf_svg_path(
 
 def svg_api_call_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     if not rows:
-        return concept_canvas("工作负载 POSIX 调用向量", "缺少可汇总的 results.csv 调用计数字段。", [])
+        return concept_canvas("工作负载接口调用向量", "缺少可汇总的 results.csv 调用计数字段。", [])
     selected = [row for row in rows if str(row[1]) in ("native_posix", "shm_only", "tachyon")]
     workloads = sorted({str(row[0]) for row in selected})[:8]
-    width = 980
-    height = 160 + len(workloads) * 54
-    margin_l = 180
-    margin_t = 94
-    cell_w = 72
-    cell_h = 34
+    width = 1240
+    height = 190 + len(workloads) * 76
+    margin_l = 270
+    margin_t = 120
+    cell_w = 86
+    cell_h = 32
     max_value = max((float(row[-1]) for row in selected), default=1.0)
     if max_value <= 0:
         max_value = 1.0
@@ -2080,20 +2492,21 @@ def svg_api_call_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
     ]
-    append_svg_title_block(lines, width, "工作负载 POSIX 调用向量", subtitle="单元格为逻辑接口调用次数，颜色深度表示相对规模")
+    append_svg_title_block(lines, width, "工作负载接口调用向量", subtitle="单元格为逻辑接口调用次数，颜色深度表示相对规模")
     for col, api in enumerate(CHAPTER5_API_ORDER):
         x = margin_l + col * cell_w
-        lines.append(f'<text x="{x + cell_w/2:.1f}" y="{margin_t - 18:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(api)}</text>')
+        lines.append(f'<text x="{x + cell_w/2:.1f}" y="{margin_t - 22:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{svg_escape(api)}</text>')
     row_lookup = {(str(row[0]), str(row[1])): row for row in selected}
     y = margin_t
     for workload in workloads:
-        lines.append(f'<text x="{margin_l - 16:.1f}" y="{y + cell_h/2 + 4:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{svg_escape(workload)}</text>')
+        display_workload = display_workload_label(workload)
+        lines.append(f'<text x="{margin_l - 18:.1f}" y="{y + cell_h + 8:.1f}" text-anchor="end" font-size="14" font-family="{BODY_FONT_FAMILY}" font-weight="600">{svg_escape(display_workload)}</text>')
         for backend_idx, backend in enumerate(CHAPTER5_BACKEND_ORDER):
             row = row_lookup.get((workload, backend))
             if row is None:
                 continue
             backend_y = y + backend_idx * (cell_h + 3)
-            lines.append(f'<text x="52" y="{backend_y + cell_h/2 + 4:.1f}" font-size="11" font-family="{BODY_FONT_FAMILY}">{display_backend_label(backend)}</text>')
+            lines.append(f'<text x="{margin_l - 150:.1f}" y="{backend_y + cell_h/2 + 4:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{display_backend_label(backend)}</text>')
             for col, value in enumerate(row[2:2 + len(CHAPTER5_API_ORDER)]):
                 count = float(value)
                 ratio = min(1.0, math.log10(count + 1.0) / math.log10(max_value + 1.0))
@@ -2104,16 +2517,26 @@ def svg_api_call_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
                 label = str(int(count)) if count < 100000 else f"{count/1000.0:.0f}k"
                 text_fill = "#ffffff" if shade < 120 else "#111111"
                 lines.append(f'<text x="{x + (cell_w - 6)/2:.1f}" y="{backend_y + cell_h/2 + 4:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="{text_fill}">{label}</text>')
-        y += 3 * (cell_h + 3) + 14
+        y += 3 * (cell_h + 3) + 24
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
 
 def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     if not rows:
-        return concept_canvas("对象侧残余分解", "缺少可汇总的 completion / object request 字段。", [])
-    selected = [row for row in rows if str(row[1]) in ("shm_only", "tachyon")]
-    selected = selected[:14]
+        return concept_canvas("端到端耗时分解", "缺少可汇总的 completion / object request 字段。", [])
+    representative_workloads = (
+        "thesis:mixed",
+        "thesis:sequential",
+        "realworld:pipeline_transform",
+        "w4:create",
+    )
+    workload_rank = {workload: index for index, workload in enumerate(representative_workloads)}
+    selected = [
+        row for row in rows
+        if str(row[1]) in ("shm_only", "tachyon") and str(row[0]) in workload_rank
+    ]
+    selected.sort(key=lambda row: (workload_rank[str(row[0])], 0 if str(row[1]) == "shm_only" else 1))
     width = 980
     height = 180 + len(selected) * 44
     margin_l = 260
@@ -2138,7 +2561,7 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
     ]
-    append_svg_title_block(lines, width, "对象侧残余分解", subtitle="按阶段汇总平均耗时，单位为秒")
+    append_svg_title_block(lines, width, "端到端耗时分解", subtitle="前台收益被哪些同步和后台成本吸收；按阶段汇总平均耗时，单位为秒")
     legend_x = margin_l
     for idx, label in enumerate(stage_labels):
         x = legend_x + idx * 128
@@ -2146,7 +2569,8 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         lines.append(f'<text x="{x + 26:.1f}" y="87" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(label)}</text>')
     for idx, (workload, backend, values) in enumerate(parsed_rows):
         y = margin_t + idx * 44
-        lines.append(f'<text x="{margin_l - 14:.1f}" y="{y + 16:.1f}" text-anchor="end" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(workload)} {display_backend_label(backend)}</text>')
+        case_label = f"{display_workload_label(workload)} {display_backend_label(backend)}"
+        lines.append(f'<text x="{margin_l - 14:.1f}" y="{y + 16:.1f}" text-anchor="end" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(case_label)}</text>')
         x = margin_l
         for stage_idx, value in enumerate(values):
             w = (value / max_total) * plot_w
@@ -2160,6 +2584,16 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
 
 
 F4_RT_RATE_ORDER = ("control_above_lambda", "near_threshold", "moderate", "heavy")
+F4_RT_RATE_DISPLAY = {
+    "control_above_lambda": "无拥塞",
+    "near_threshold": "接近阈值",
+    "moderate": "中等限速",
+    "heavy": "重度限速",
+}
+
+
+def display_f4_rt_rate_label(label: str) -> str:
+    return F4_RT_RATE_DISPLAY.get(label, label.replace("_", " "))
 
 
 def sort_f4_rt_rate_labels(labels: Iterable[str]) -> List[str]:
@@ -2326,7 +2760,7 @@ def build_f4_rt_decoupling_rows(rt_run_dir: pathlib.Path) -> List[Tuple[Any, ...
 
 def svg_f4_rt_gate_closure_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     if not rows:
-        return concept_canvas("R_T gate 闭环拟合", "缺少 rt_closure_episode_residuals.csv。", [])
+        return concept_canvas("可靠性等待预测与实测", "缺少 rt_closure_episode_residuals.csv。", [])
     width = 1120
     height = 640
     margin_l = 112.0
@@ -2346,13 +2780,17 @@ def svg_f4_rt_gate_closure_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
     ]
-    append_svg_title_block(
-        lines,
-        width,
-        "R_T gate 闭环拟合",
-        subtitle="10 次重复实验；点为 rate label 聚合均值，误差条为 episode stddev",
+    lines.append(
+        f'<text x="{width / 2:.1f}" y="{FIGURE_TITLE_Y_COMPACT}" text-anchor="middle" '
+        f'font-size="{FIGURE_TITLE_FONT_SIZE}" font-family="{TITLE_FONT_FAMILY}">'
+        f'可靠性等待时间 R<tspan baseline-shift="sub" font-size="18">T</tspan> 的预测与实测</text>'
     )
-    lines.append(f'<text x="36" y="{margin_t + plot_h/2:.1f}" transform="rotate(-90 36 {margin_t + plot_h/2:.1f})" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">单次阻塞时间 T_gate (ms)</text>')
+    lines.append(
+        f'<text x="{width / 2:.1f}" y="{FIGURE_SUBTITLE_Y_COMPACT}" text-anchor="middle" '
+        f'font-size="12" font-family="{BODY_FONT_FAMILY}" fill="#475569">'
+        f'10 次重复实验；点为各限速档位的均值，误差条为单次等待波动</text>'
+    )
+    lines.append(f'<text x="36" y="{margin_t + plot_h/2:.1f}" transform="rotate(-90 36 {margin_t + plot_h/2:.1f})" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">单次等待时间 (ms)</text>')
     lines.append(f'<text x="{margin_l + plot_w/2:.1f}" y="{height - 30:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">限速档位</text>')
     for tick in range(6):
         value = max_y * tick / 5.0
@@ -2365,7 +2803,7 @@ def svg_f4_rt_gate_closure_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     observed_points: List[Tuple[float, float]] = []
     predicted_points: List[Tuple[float, float]] = []
     for index, row in enumerate(rows):
-        rate_label = str(row[0])
+        rate_label = display_f4_rt_rate_label(str(row[0]))
         wait_mean = float(row[2])
         wait_std = float(row[3])
         predicted_mean = float(row[4])
@@ -2392,23 +2830,23 @@ def svg_f4_rt_gate_closure_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         lines.append(f'<line x1="{observed_x:.1f}" y1="{observed_y:.1f}" x2="{predicted_x:.1f}" y2="{predicted_y:.1f}" stroke="#777777" stroke-width="1" stroke-dasharray="4 4"/>')
         label_y = margin_t + plot_h + 28.0
         lines.append(f'<text x="{center_x:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(rate_label)}</text>')
-        lines.append(f'<text x="{center_x:.1f}" y="{label_y + 21.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#475569">res={residual_mean:.3f} ms</text>')
+        lines.append(f'<text x="{center_x:.1f}" y="{label_y + 21.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#475569">差值={residual_mean:.3f} ms</text>')
     if len(observed_points) > 1:
         lines.append(f'<path d="{smooth_line_svg_path(observed_points)}" fill="none" stroke="#111111" stroke-width="2.2"/>')
         lines.append(f'<path d="{smooth_line_svg_path(predicted_points)}" fill="none" stroke="#111111" stroke-width="2.2" stroke-dasharray="7 5"/>')
     legend_y = margin_t + 16.0
     legend_x = margin_l + plot_w - 300.0
     lines.append(f'<circle cx="{legend_x:.1f}" cy="{legend_y:.1f}" r="5.5" fill="#111111" stroke="#111111"/>')
-    lines.append(f'<text x="{legend_x + 18.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">Shim 实测等待</text>')
+    lines.append(f'<text x="{legend_x + 18.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">实测等待</text>')
     lines.append(f'<rect x="{legend_x + 132.0:.1f}" y="{legend_y - 5.0:.1f}" width="10" height="10" fill="#ffffff" stroke="#111111" stroke-width="2"/>')
-    lines.append(f'<text x="{legend_x + 150.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">模型预测</text>')
+    lines.append(f'<text x="{legend_x + 150.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">理论预测</text>')
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
 
 def svg_f4_rt_wan_evict_decoupling_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     if not rows:
-        return concept_canvas("WAN 与前台 gate 解耦", "缺少 R_T 10x 速率聚合数据。", [])
+        return concept_canvas("远端上传与本地释放速率对比", "缺少 R_T 10x 速率聚合数据。", [])
     width = 1120
     height = 640
     margin_l = 112.0
@@ -2431,8 +2869,8 @@ def svg_f4_rt_wan_evict_decoupling_figure(rows: Sequence[Tuple[Any, ...]]) -> st
     append_svg_title_block(
         lines,
         width,
-        "WAN 与前台 gate 解耦",
-        subtitle="同一 10 次重复实验；WAN 为 proxy 上传速率，mu_evict 为 worker 页池有效释放速率",
+        "远端上传与本地释放速率对比",
+        subtitle="同一 10 次重复实验；远端上传决定后台排空，本地释放决定前台恢复",
     )
     lines.append(f'<text x="36" y="{margin_t + plot_h/2:.1f}" transform="rotate(-90 36 {margin_t + plot_h/2:.1f})" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">速率 (MiB/s)</text>')
     lines.append(f'<text x="{margin_l + plot_w/2:.1f}" y="{height - 30:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">限速档位</text>')
@@ -2447,7 +2885,7 @@ def svg_f4_rt_wan_evict_decoupling_figure(rows: Sequence[Tuple[Any, ...]]) -> st
     wan_points: List[Tuple[float, float]] = []
     evict_points: List[Tuple[float, float]] = []
     for index, row in enumerate(rows):
-        rate_label = str(row[0])
+        rate_label = display_f4_rt_rate_label(str(row[0]))
         mu_wan = float(row[3])
         mu_wan_std = float(row[4])
         mu_evict = float(row[8])
@@ -2474,16 +2912,16 @@ def svg_f4_rt_wan_evict_decoupling_figure(rows: Sequence[Tuple[Any, ...]]) -> st
         label_y = margin_t + plot_h + 28.0
         lines.append(f'<text x="{center_x:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(rate_label)}</text>')
         ratio = mu_evict / mu_wan if mu_wan > 0.0 else 0.0
-        lines.append(f'<text x="{center_x:.1f}" y="{label_y + 21.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#475569">mu_evict/WAN={ratio:.1f}x</text>')
+        lines.append(f'<text x="{center_x:.1f}" y="{label_y + 21.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#475569">本地/远端={ratio:.1f}x</text>')
     if len(wan_points) > 1:
         lines.append(f'<path d="{smooth_line_svg_path(wan_points)}" fill="none" stroke="#111111" stroke-width="2.2" stroke-dasharray="7 5"/>')
         lines.append(f'<path d="{smooth_line_svg_path(evict_points)}" fill="none" stroke="#111111" stroke-width="2.2"/>')
     legend_y = margin_t + 16.0
     legend_x = margin_l + plot_w - 330.0
     lines.append(f'<circle cx="{legend_x:.1f}" cy="{legend_y:.1f}" r="5.5" fill="#ffffff" stroke="#111111" stroke-width="2"/>')
-    lines.append(f'<text x="{legend_x + 18.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">WAN / proxy upload</text>')
+    lines.append(f'<text x="{legend_x + 18.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">远端上传速率</text>')
     lines.append(f'<rect x="{legend_x + 162.0:.1f}" y="{legend_y - 5.0:.1f}" width="10" height="10" fill="#111111" stroke="#111111"/>')
-    lines.append(f'<text x="{legend_x + 180.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">mu_evict</text>')
+    lines.append(f'<text x="{legend_x + 180.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">本地释放速率</text>')
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
@@ -3441,7 +3879,7 @@ def include_existing_figure_paths(output_dir: pathlib.Path, figure_paths: List[s
     }
     for path in sorted((output_dir / "figures").glob("*.svg")):
         relative_path = bundle_relpath(output_dir, path)
-        if relative_path in seen:
+        if relative_path in seen or relative_path in EXCLUDED_PAPER_FIGURE_SET:
             continue
         figure_paths.append(relative_path)
         seen.add(relative_path)
@@ -3716,7 +4154,14 @@ def build_t6_rows(ke6_dir: pathlib.Path,
         ("局部可见性", "架构规格 + 白盒测试", "第3/4章", "F2/F3/T6", "已支撑", "docs/architecture/TACHYON_CURRENT_IMPLEMENTATION_SPEC.md; tests/internal/test_overlay_read_visibility.cpp"),
         ("阶段确认语义", "恢复证据 + KE6 matrix", "第4章", "T4/F3/T6", "已支撑", stage_confirmation_evidence),
         ("已确认版本安全", "恢复证据 + formal/spec", "第4章", "T4/F3/T6", "已支撑", confirmed_version_evidence),
-        ("性能收益区间", "主结果表 + 性能图组", "第5章", "T3/F4/T6", "已支撑", "thesis_r4 + realworld_r4_homefs + W4"),
+        (
+            "性能收益区间",
+            "主结果表 + 性能图组",
+            "第5章",
+            "T3/F4/T6",
+            "已支撑",
+            f"{DEFAULT_THESIS_DIR.name} + {DEFAULT_REALWORLD_DIR.name} + {DEFAULT_W4_DIR.name}",
+        ),
         (
             "收益边界",
             "边界趋势图 + 联合 sweep",
@@ -4039,62 +4484,190 @@ def svg_sequence_figure(title: str,
     return "\n".join(lines) + "\n"
 
 
+def svg_f2_write_confirmation_lifecycle_figure() -> str:
+    return svg_flow_figure(
+        "F2 写入与确认生命周期",
+        [
+            {
+                "id": "app_write",
+                "label": "应用写入\nwrite / pwrite",
+                "x": 70,
+                "y": 155,
+                "w": 150,
+                "h": 70,
+                "fill": "#eff6ff",
+            },
+            {
+                "id": "admit",
+                "label": "前台接纳\n返回前进入本地受管状态",
+                "x": 288,
+                "y": 145,
+                "w": 205,
+                "h": 90,
+                "fill": "#ecfdf5",
+                "weight": "600",
+            },
+            {
+                "id": "pending",
+                "label": "待写回状态\n写版本与文件大小已推进",
+                "x": 565,
+                "y": 145,
+                "w": 205,
+                "h": 90,
+                "fill": "#fef3c7",
+            },
+            {
+                "id": "upload",
+                "label": "后台上传\n整理区间并提交对象",
+                "x": 842,
+                "y": 145,
+                "w": 205,
+                "h": 90,
+                "fill": "#dbeafe",
+            },
+            {
+                "id": "sync",
+                "label": "阶段同步或关闭\n请求当前阶段收敛",
+                "x": 288,
+                "y": 360,
+                "w": 205,
+                "h": 90,
+                "fill": "#fff7ed",
+            },
+            {
+                "id": "confirmed",
+                "label": "确认边界推进\n当前阶段成为确认版本",
+                "x": 565,
+                "y": 360,
+                "w": 205,
+                "h": 90,
+                "fill": "#ede9fe",
+                "weight": "600",
+            },
+            {
+                "id": "recover",
+                "label": "故障恢复\n回到最近确认版本",
+                "x": 842,
+                "y": 360,
+                "w": 205,
+                "h": 90,
+                "fill": "#fee2e2",
+            },
+            {
+                "id": "consume",
+                "label": "下游读取或校验\n只依赖已确认边界",
+                "x": 1115,
+                "y": 360,
+                "w": 205,
+                "h": 90,
+                "fill": "#f8fafc",
+            },
+        ],
+        [
+            {"from": "app_write", "to": "admit", "label": "文件接口调用"},
+            {"from": "admit", "to": "pending", "label": "写事件入队"},
+            {"from": "pending", "to": "upload", "label": "异步写回"},
+            {
+                "from": "admit",
+                "to": "app_write",
+                "label": "前台返回",
+                "dashed": True,
+                "color": "#0f766e",
+            },
+            {"from": "app_write", "to": "sync", "label": "阶段边界"},
+            {"from": "sync", "to": "confirmed", "label": "等待后台收敛"},
+            {"from": "upload", "to": "confirmed", "label": "对象提交完成"},
+            {
+                "from": "confirmed",
+                "to": "admit",
+                "label": "下一阶段继续改写",
+                "dashed": True,
+                "color": "#0f766e",
+            },
+            {"from": "confirmed", "to": "recover", "label": "恢复锚点"},
+            {"from": "confirmed", "to": "consume", "label": "确认后可见"},
+            {
+                "from": "recover",
+                "to": "admit",
+                "label": "恢复可写状态",
+                "dashed": True,
+                "color": "#0f766e",
+            },
+        ],
+        width=1390,
+        height=550,
+        subtitle="前台只承诺本地接纳；阶段同步把后台收敛转化为可恢复的确认边界",
+        groups=[
+            {"x": 46, "y": 108, "w": 1030, "h": 170, "label": "写入关键路径：接纳与异步写回", "fill": "#f8fafc"},
+            {"x": 248, "y": 320, "w": 1110, "h": 170, "label": "阶段边界：确认、恢复与下游消费", "fill": "#fffdf8"},
+        ],
+    )
+
+
+def generate_f2_write_confirmation_lifecycle(output_dir: pathlib.Path) -> List[str]:
+    figures_dir = output_dir / "figures"
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    path = figures_dir / "f2_write_confirmation_lifecycle.svg"
+    write_text(path, svg_f2_write_confirmation_lifecycle_figure())
+    return [relpath(path)]
+
+
 def generate_f123_sources(output_dir: pathlib.Path) -> List[str]:
     figures_dir = output_dir / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
     f1 = svg_flow_figure(
         "F1 系统总体架构图",
         [
-            {"id": "app", "label": "Legacy App\nCFITSIO / POSIX", "x": 60, "y": 210, "w": 170, "h": 72, "fill": "#eff6ff"},
-            {"id": "shim", "label": "LD_PRELOAD\nshim", "x": 295, "y": 210, "w": 150, "h": 72, "fill": "#fff7ed"},
-            {"id": "shm", "label": "共享内存\n数据平面", "x": 515, "y": 135, "w": 170, "h": 72, "fill": "#ecfdf5"},
-            {"id": "host", "label": "host libc\nkernel VFS", "x": 515, "y": 285, "w": 170, "h": 72, "fill": "#f8fafc"},
-            {"id": "worker", "label": "worker\n后台写回", "x": 765, "y": 135, "w": 160, "h": 72, "fill": "#fef3c7"},
-            {"id": "store", "label": "S3 兼容\n对象后端", "x": 990, "y": 135, "w": 150, "h": 72, "fill": "#ede9fe"},
-            {"id": "recover", "label": "recover\n恢复工具", "x": 765, "y": 285, "w": 160, "h": 72, "fill": "#fee2e2"},
+            {"id": "app", "label": "文件型科学应用\nCFITSIO 等", "x": 70, "y": 210, "w": 185, "h": 72, "fill": "#eff6ff"},
+            {"id": "gateway", "label": "文件接口网关\nTachyon", "x": 330, "y": 210, "w": 180, "h": 72, "fill": "#fff7ed", "weight": "600"},
+            {"id": "pool", "label": "前台共享页池\n快速接纳写入", "x": 590, "y": 138, "w": 190, "h": 76, "fill": "#ecfdf5"},
+            {"id": "worker", "label": "后台写回服务\n异步整理与提交", "x": 850, "y": 138, "w": 190, "h": 76, "fill": "#fef3c7"},
+            {"id": "store", "label": "S3 对象存储\n低成本与可扩展容量", "x": 590, "y": 308, "w": 220, "h": 78, "fill": "#ede9fe"},
+            {"id": "recover", "label": "恢复与校验工具\n回到最近确认版本", "x": 880, "y": 308, "w": 220, "h": 78, "fill": "#fee2e2"},
         ],
         [
-            {"from": "app", "to": "shim", "label": "LD_PRELOAD"},
-            {"from": "shim", "to": "shm", "label": "受管路径"},
-            {"from": "shim", "to": "host", "label": "非受管路径"},
-            {"from": "shm", "to": "worker"},
+            {"from": "app", "to": "gateway", "label": "文件读写请求"},
+            {"from": "gateway", "to": "pool", "label": "前台接纳"},
+            {"from": "pool", "to": "worker", "label": "后台事件"},
             {"from": "worker", "to": "store"},
-            {"from": "recover", "to": "shm"},
+            {"from": "gateway", "to": "store", "label": "对象访问", "dashed": True},
+            {"from": "recover", "to": "pool"},
             {"from": "recover", "to": "store"},
         ],
         height=500,
     )
     f2 = svg_sequence_figure(
         "F2 写路径时序图",
-        [("app", "App"), ("shim", "shim"), ("meta", "FileMeta"), ("ring", "RingBuffer"), ("worker", "worker")],
+        [("app", "应用"), ("gateway", "文件接口网关"), ("meta", "文件状态"), ("ring", "事件队列"), ("worker", "后台写回")],
         [
-            {"from": "app", "to": "shim", "label": "write / fsync / close"},
-            {"from": "shim", "to": "meta", "label": "定位或分配页面"},
-            {"from": "shim", "to": "meta", "label": "推进写版本与文件大小"},
-            {"from": "shim", "to": "ring", "label": "写入事件环"},
+            {"from": "app", "to": "gateway", "label": "写入 / 同步 / 关闭"},
+            {"from": "gateway", "to": "meta", "label": "定位或分配页面"},
+            {"from": "gateway", "to": "meta", "label": "推进写版本与文件大小"},
+            {"from": "gateway", "to": "ring", "label": "写入事件队列"},
             {"from": "worker", "to": "ring", "label": "取出后台事件"},
             {"from": "worker", "to": "worker", "label": "整理区间并上传"},
             {"from": "worker", "to": "meta", "label": "推进确认序列 / 发布可见版本"},
-            {"from": "shim", "to": "app", "label": "返回成功或 errno", "dashed": True, "color": "#0f766e"},
+            {"from": "gateway", "to": "app", "label": "返回成功或错误", "dashed": True, "color": "#0f766e"},
         ],
     )
     f3 = svg_flow_figure(
         "F3 恢复流程图",
         [
-            {"id": "crash", "label": "owner 丢失\n或心跳过期", "x": 52, "y": 215, "w": 145, "h": 72, "fill": "#fee2e2"},
-            {"id": "detect", "label": "检查 owner\n与会话信息", "x": 235, "y": 215, "w": 145, "h": 72},
-            {"id": "session", "label": "接管期间\n保持旧 session", "x": 418, "y": 215, "w": 150, "h": 72, "fill": "#fef3c7"},
-            {"id": "sweep", "label": "回收 orphan\n锚定最近确认版本", "x": 606, "y": 215, "w": 170, "h": 72, "fill": "#ecfdf5"},
-            {"id": "restart", "label": "启动新 worker", "x": 814, "y": 215, "w": 135, "h": 72},
-            {"id": "ready", "label": "切换 session\n回到 READY", "x": 987, "y": 215, "w": 145, "h": 72, "fill": "#dbeafe"},
+            {"id": "crash", "label": "后台失联\n或前台异常退出", "x": 52, "y": 215, "w": 160, "h": 72, "fill": "#fee2e2"},
+            {"id": "detect", "label": "发现共享状态\n存在未完成写入", "x": 250, "y": 215, "w": 170, "h": 72},
+            {"id": "freeze", "label": "冻结写入边界\n保留最近确认点", "x": 460, "y": 215, "w": 170, "h": 72, "fill": "#fef3c7"},
+            {"id": "sweep", "label": "清理未确认页面\n保留可恢复版本", "x": 670, "y": 215, "w": 178, "h": 72, "fill": "#ecfdf5"},
+            {"id": "restart", "label": "重启后台服务", "x": 888, "y": 215, "w": 145, "h": 72},
+            {"id": "ready", "label": "恢复可写状态", "x": 1070, "y": 215, "w": 150, "h": 72, "fill": "#dbeafe"},
         ],
         [
             {"from": "crash", "to": "detect"},
-            {"from": "detect", "to": "session"},
-            {"from": "session", "to": "sweep"},
+            {"from": "detect", "to": "freeze"},
+            {"from": "freeze", "to": "sweep"},
             {"from": "sweep", "to": "restart"},
             {"from": "restart", "to": "ready"},
         ],
+        width=1260,
         height=500,
     )
     mapping = [
@@ -4162,18 +4735,18 @@ def generate_f6_f13_sources(output_dir: pathlib.Path) -> List[str]:
             "f8_stage_synchronous_timeline.svg",
             svg_sequence_figure(
                 "阶段同步型工作负载时间线图",
-                [("app", "应用"), ("shim", "shim"), ("worker", "worker"), ("store", "对象后端")],
+                [("app", "应用"), ("gateway", "文件接口网关"), ("worker", "后台写回"), ("store", "对象存储")],
                 [
-                    {"from": "app", "to": "shim", "label": "open / write / seek / read"},
-                    {"from": "shim", "to": "app", "label": "前端接纳成立", "dashed": True, "color": "#0f766e"},
-                    {"from": "shim", "to": "worker", "label": "持续发布 WRITE_PAGE"},
+                    {"from": "app", "to": "gateway", "label": "持续读写与定位"},
+                    {"from": "gateway", "to": "app", "label": "前台接纳成立", "dashed": True, "color": "#0f766e"},
+                    {"from": "gateway", "to": "worker", "label": "持续提交后台写入事件"},
                     {"from": "worker", "to": "store", "label": "异步上传与发布"},
-                    {"from": "app", "to": "shim", "label": "fsync / close"},
-                    {"from": "shim", "to": "worker", "label": "FSYNC / FILE_CLOSE"},
+                    {"from": "app", "to": "gateway", "label": "阶段同步或关闭"},
+                    {"from": "gateway", "to": "worker", "label": "请求当前阶段收敛"},
                     {"from": "worker", "to": "store", "label": "收敛未完成上传"},
-                    {"from": "worker", "to": "shim", "label": "sync_ack_seq 推进", "dashed": True, "color": "#0f766e"},
-                    {"from": "shim", "to": "app", "label": "阶段确认返回", "dashed": True, "color": "#0f766e"},
-                    {"from": "app", "to": "shim", "label": "下一阶段继续读写"},
+                    {"from": "worker", "to": "gateway", "label": "确认边界推进", "dashed": True, "color": "#0f766e"},
+                    {"from": "gateway", "to": "app", "label": "阶段确认返回", "dashed": True, "color": "#0f766e"},
+                    {"from": "app", "to": "gateway", "label": "下一阶段继续读写"},
                     {"from": "app", "to": "app", "label": "文件级校验 / 下游消费"},
                 ],
                 sections=[
@@ -4189,7 +4762,7 @@ def generate_f6_f13_sources(output_dir: pathlib.Path) -> List[str]:
                 "最小语义契约层级图",
                 [
                     {"id": "accept", "label": "前端接纳语义\nwrite 返回前数据已进入受管状态", "x": 360, "y": 92, "w": 460, "h": 82, "fill": "#ecfdf5"},
-                    {"id": "barrier", "label": "阶段确认语义\nsync_request_seq / sync_ack_seq\n把阶段边界变成可判定确认点", "x": 360, "y": 232, "w": 460, "h": 96, "fill": "#dbeafe"},
+                    {"id": "barrier", "label": "阶段确认语义\n把阶段边界变成可判定确认点", "x": 360, "y": 232, "w": 460, "h": 96, "fill": "#dbeafe"},
                     {"id": "safe", "label": "已确认版本安全\n故障或恢复之后回到最近已确认版本", "x": 360, "y": 390, "w": 460, "h": 82, "fill": "#ede9fe"},
                 ],
                 [{"from": "accept", "to": "barrier"}, {"from": "barrier", "to": "safe"}],
@@ -4205,14 +4778,14 @@ def generate_f6_f13_sources(output_dir: pathlib.Path) -> List[str]:
                     {"id": "managed", "label": "前端受管\nwrite 被接纳", "x": 205, "y": 200, "w": 150, "h": 88, "fill": "#ecfdf5"},
                     {"id": "pending", "label": "待写回\n事件进入后台", "x": 430, "y": 200, "w": 150, "h": 88, "fill": "#fef3c7"},
                     {"id": "uploaded", "label": "已写回\n对象上传准备完成", "x": 655, "y": 200, "w": 160, "h": 88, "fill": "#dbeafe"},
-                    {"id": "confirmed", "label": "已确认\nack 序列推进", "x": 900, "y": 200, "w": 150, "h": 88, "fill": "#ede9fe"},
+                    {"id": "confirmed", "label": "已确认\n确认边界推进", "x": 900, "y": 200, "w": 150, "h": 88, "fill": "#ede9fe"},
                     {"id": "end", "label": "释放", "x": 260, "y": 390, "w": 88, "h": 52, "rx": 26, "fill": "#fee2e2"},
                 ],
                 [
                     {"from": "start", "to": "managed"},
-                    {"from": "managed", "to": "pending", "label": "WRITE_PAGE"},
+                    {"from": "managed", "to": "pending", "label": "写入事件"},
                     {"from": "pending", "to": "uploaded", "label": "上传 / 发布准备"},
-                    {"from": "uploaded", "to": "confirmed", "label": "sync_ack_seq"},
+                    {"from": "uploaded", "to": "confirmed", "label": "确认完成"},
                     {"points": [(975, 200), (975, 120), (280, 120), (280, 200)], "label": "下一阶段继续改写", "color": "#0f766e"},
                     {"from": "managed", "to": "end", "label": "文件释放或删除", "dashed": True},
                 ],
@@ -4223,18 +4796,18 @@ def generate_f6_f13_sources(output_dir: pathlib.Path) -> List[str]:
             "f11_confirmation_boundary.svg",
             svg_sequence_figure(
                 "确认边界推进图",
-                [("app", "应用"), ("shim", "shim"), ("meta", "FileMeta"), ("ring", "事件环"), ("worker", "worker")],
+                [("app", "应用"), ("gateway", "文件接口网关"), ("meta", "文件状态"), ("ring", "事件队列"), ("worker", "后台写回")],
                 [
-                    {"from": "app", "to": "shim", "label": "fsync()"},
-                    {"from": "shim", "to": "meta", "label": "sync_request_seq += 1"},
-                    {"from": "shim", "to": "ring", "label": "push(meta_offset, req_seq)"},
-                    {"from": "worker", "to": "ring", "label": "pop(FSYNC)"},
+                    {"from": "app", "to": "gateway", "label": "请求阶段同步"},
+                    {"from": "gateway", "to": "meta", "label": "记录新的确认请求"},
+                    {"from": "gateway", "to": "ring", "label": "提交同步事件"},
+                    {"from": "worker", "to": "ring", "label": "取出同步事件"},
                     {"from": "worker", "to": "worker", "label": "完成当前阶段收敛"},
-                    {"from": "worker", "to": "meta", "label": "sync_ack_seq = req_seq"},
-                    {"from": "worker", "to": "meta", "label": "sync_ack_errno = 0"},
-                    {"from": "shim", "to": "meta", "label": "轮询 ack 序列"},
-                    {"from": "meta", "to": "shim", "label": "ack_seq >= req_seq", "dashed": True, "color": "#0f766e"},
-                    {"from": "shim", "to": "app", "label": "barrier 确认成立", "dashed": True, "color": "#0f766e"},
+                    {"from": "worker", "to": "meta", "label": "推进确认边界"},
+                    {"from": "worker", "to": "meta", "label": "记录成功结果"},
+                    {"from": "gateway", "to": "meta", "label": "等待确认边界"},
+                    {"from": "meta", "to": "gateway", "label": "确认已经覆盖请求", "dashed": True, "color": "#0f766e"},
+                    {"from": "gateway", "to": "app", "label": "同步返回成功", "dashed": True, "color": "#0f766e"},
                 ],
             ),
         ),
@@ -4452,6 +5025,67 @@ def generate_f4_figures(output_dir: pathlib.Path, thesis_dir: pathlib.Path, real
         lines.append("</svg>")
         return "\n".join(lines) + "\n"
 
+    def svg_elapsed_dot_chart(group_labels: Sequence[str],
+                              series_order: Sequence[str],
+                              values_by_group: Dict[str, Dict[str, float]],
+                              *,
+                              legend_items: Sequence[Tuple[str, str]]) -> str:
+        width = 1120
+        row_h = 76
+        height = 172 + len(group_labels) * row_h
+        margin_l = 226
+        margin_r = 190
+        margin_t = 134
+        plot_w = width - margin_l - margin_r
+        legend_y = FIGURE_SUBTITLE_Y_COMPACT + 30.0
+        value_font_size = 12.0
+        lines = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+            '<rect width="100%" height="100%" fill="#fffdf8"/>',
+        ]
+        append_svg_title_block(
+            lines,
+            width,
+            "端到端能力代价",
+            subtitle="对象网关可能增加总耗时；每行单独缩放，只比较同一工作负载内的三种实现",
+        )
+        legend_start_x = margin_l
+        for idx, (label, color) in enumerate(legend_items):
+            x = legend_start_x + idx * 170.0
+            lines.append(f'<circle cx="{x:.1f}" cy="{legend_y:.1f}" r="5.5" fill="{color}"/>')
+            lines.append(f'<text x="{x + 14.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{svg_escape(label)}</text>')
+        for group_index, group_label in enumerate(group_labels):
+            y0 = margin_t + group_index * row_h
+            center_y = y0 + 26.0
+            group_values = values_by_group.get(group_label, {})
+            available_values = [
+                float(group_values.get(series_name, 0.0))
+                for series_name in series_order
+                if float(group_values.get(series_name, 0.0)) > 0.0
+            ]
+            group_max = max(available_values) if available_values else 1.0
+            display_label = display_workload_label(group_label)
+            lines.append(f'<text x="{margin_l - 24.0:.1f}" y="{center_y + 5.0:.1f}" text-anchor="end" font-size="13" font-family="{BODY_FONT_FAMILY}">{svg_escape(display_label)}</text>')
+            lines.append(f'<line x1="{margin_l:.1f}" y1="{center_y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{center_y:.1f}" stroke="#d8d1c7" stroke-width="1.2"/>')
+            lines.append(f'<text x="{margin_l:.1f}" y="{center_y + 24.0:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}">0</text>')
+            for series_index, series_name in enumerate(series_order):
+                value = float(group_values.get(series_name, 0.0))
+                ratio = 0.0 if group_max <= 0.0 else max(0.0, min(1.0, value / group_max))
+                x = margin_l + ratio * plot_w
+                y = center_y - 18.0 + series_index * 18.0
+                color = BACKEND_COLOR_MAP.get(series_name, "#111827")
+                lines.append(f'<line x1="{x:.1f}" y1="{center_y:.1f}" x2="{x:.1f}" y2="{y:.1f}" stroke="{color}" stroke-width="1" stroke-opacity="0.55"/>')
+                lines.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5.8" fill="{color}"/>')
+                if x > margin_l + plot_w - 110.0:
+                    label_x = x - 14.0
+                    anchor = "end"
+                else:
+                    label_x = x + 12.0
+                    anchor = "start"
+                lines.append(f'<text x="{label_x:.1f}" y="{y + 4.0:.1f}" text-anchor="{anchor}" font-size="{value_font_size:.0f}" font-family="{BODY_FONT_FAMILY}">{format_svg_number(value)} s</text>')
+        lines.append("</svg>")
+        return "\n".join(lines) + "\n"
+
     figures_dir = output_dir / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
     written: List[str] = []
@@ -4465,12 +5099,10 @@ def generate_f4_figures(output_dir: pathlib.Path, thesis_dir: pathlib.Path, real
             thesis_group_labels.append(workload)
             thesis_values_by_group[workload] = {}
         thesis_values_by_group[workload][backend] = float(group["metrics"]["elapsed_seconds"]["mean"])
-    thesis_svg = svg_grouped_bar_chart(
-        "Thesis 总完成时间",
+    thesis_svg = svg_elapsed_dot_chart(
         thesis_group_labels,
         backend_order,
         thesis_values_by_group,
-        "seconds",
         legend_items=backend_legend_items,
     )
     thesis_path = figures_dir / "f4_thesis_elapsed.svg"
@@ -5217,6 +5849,8 @@ def discover_child_dirs_with_file(search_root: pathlib.Path,
 def discover_benchmark_run_dirs(search_root: pathlib.Path,
                                 prefixes: Sequence[str],
                                 required_relative_path: str = "results.csv") -> List[pathlib.Path]:
+    if not prefixes:
+        return []
     return discover_child_dirs_with_file(search_root, required_relative_path, prefixes)
 
 
@@ -7058,12 +7692,12 @@ def generate_f22_ablation_contribution_figure(output_dir: pathlib.Path) -> List[
         ("realworld:pipeline_transform", "改变阶段确认策略"),
     ]
     label_map = {
-        ("thesis:sequential", "去掉前端受管状态"): "thesis:前端",
-        ("thesis:sequential", "去掉异步写回"): "thesis:写回",
-        ("thesis:sequential", "改变阶段确认策略"): "thesis:确认",
-        ("realworld:pipeline_transform", "去掉前端受管状态"): "real:前端",
-        ("realworld:pipeline_transform", "去掉异步写回"): "real:写回",
-        ("realworld:pipeline_transform", "改变阶段确认策略"): "real:确认",
+        ("thesis:sequential", "去掉前端受管状态"): "顺序大文件-前台状态",
+        ("thesis:sequential", "去掉异步写回"): "顺序大文件-后台写回",
+        ("thesis:sequential", "改变阶段确认策略"): "顺序大文件-确认时机",
+        ("realworld:pipeline_transform", "去掉前端受管状态"): "图像转换流水线-前台状态",
+        ("realworld:pipeline_transform", "去掉异步写回"): "图像转换流水线-后台写回",
+        ("realworld:pipeline_transform", "改变阶段确认策略"): "图像转换流水线-确认时机",
     }
     row_map = {
         (str(row.get("workload") or ""), str(row.get("ablation_item") or "")): row
@@ -7335,7 +7969,12 @@ def generate_f23_workingset_offset_heatmap(output_dir: pathlib.Path, w4_dir: pat
         '<rect width="100%" height="100%" fill="#fffdf8"/>',
         f'<rect x="{margin_l:.1f}" y="{margin_t:.1f}" width="{plot_w:.1f}" height="{plot_h:.1f}" fill="#fffefb" stroke="#e7dccd"/>',
     ]
-    append_svg_title_block(lines, width, "工作集/偏移访问热力图", subtitle="来源：CFITSIO single_update 真实事件日志，按归一化时间 × 文件偏移聚合")
+    append_svg_title_block(
+        lines,
+        width,
+        "工作集/偏移访问热力图",
+        subtitle="横轴为执行进度，纵轴为文件位置，颜色越深表示访问越集中",
+    )
 
     for y_bin in range(y_bins):
         for x_bin in range(x_bins):
@@ -7610,7 +8249,12 @@ def generate_x8_joint_sweep_heatmap(output_dir: pathlib.Path, sweep_dir: pathlib
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#fffdf8"/>',
     ]
-    append_svg_title_block(lines, width, "工作集规模 × 同步频率二维热力图", subtitle="来源：Tachyon sequential 联合 sweep，按工作集大小 × 同步间隔聚合真实测量均值")
+    append_svg_title_block(
+        lines,
+        width,
+        "工作集规模 × 同步频率二维热力图",
+        subtitle="横轴为同步间隔，纵轴为工作集规模，颜色越深数值越大",
+    )
 
     for panel_title, metric_key, max_value, x_offset in panels:
         panel_x = margin_l + x_offset
@@ -7659,7 +8303,7 @@ def generate_x8_joint_sweep_heatmap(output_dir: pathlib.Path, sweep_dir: pathlib
     lines.append(
         f'<text x="{y_axis_label_x:.1f}" y="{margin_t + panel_h/2:.1f}" transform="rotate(-90 {y_axis_label_x:.1f} {margin_t + panel_h/2:.1f})" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">{display_axis_label("working_set_mib")}</text>'
     )
-    note = f"联合 sweep；点位数={len(rows)}；每个点位为重复测量均值。"
+    note = f"二维扫描；点位数={len(rows)}；每个点位为重复测量均值。"
     append_wrapped_svg_text(
         lines,
         x=margin_l,
@@ -7909,7 +8553,7 @@ def generate_w4_parameter_matrix_figures(output_dir: pathlib.Path) -> List[str]:
 
     figures_dir = output_dir / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
-    workload_title = {"create": "Create", "update": "Update"}
+    workload_title = {"create": "CFITSIO 创建", "update": "CFITSIO 更新"}
     tachyon_rows = [row for row in rows if str(row.get("backend") or "") == "tachyon"]
     throughput_values = [
         optional_float(row.get("throughput_mib_per_s"))
@@ -7941,9 +8585,9 @@ def generate_w4_parameter_matrix_figures(output_dir: pathlib.Path) -> List[str]:
     tachyon_lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{tachyon_width}" height="{tachyon_height}" viewBox="0 0 {tachyon_width} {tachyon_height}">',
         '<rect width="100%" height="100%" fill="#fffdf8"/>',
-        f'<text x="{tachyon_margin_l + tachyon_cell_w/2:.1f}" y="{tachyon_margin_t - 16:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">Tachyon</text>',
+        f'<text x="{tachyon_margin_l + tachyon_cell_w/2:.1f}" y="{tachyon_margin_t - 16:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}">对象网关</text>',
     ]
-    append_svg_title_block(tachyon_lines, tachyon_width, "CFITSIO 参数矩阵：Tachyon 稳定完成区间")
+    append_svg_title_block(tachyon_lines, tachyon_width, "CFITSIO 参数矩阵：对象网关稳定完成区间")
     current_y = tachyon_margin_t
     for workload, group_rows in case_group_layouts:
         tachyon_lines.append(
@@ -7994,7 +8638,7 @@ def generate_w4_parameter_matrix_figures(output_dir: pathlib.Path) -> List[str]:
     tachyon_legend_items = (
         ("较低吞吐", "#ecfdf5"),
         ("较高吞吐", "#047857"),
-        ("Tachyon 真实失败", "#fecaca"),
+        ("对象网关真实失败", "#fecaca"),
     )
     for idx, (label, color) in enumerate(tachyon_legend_items):
         x = 48 + idx * 214
@@ -8032,7 +8676,7 @@ def generate_w4_parameter_matrix_figures(output_dir: pathlib.Path) -> List[str]:
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{compare_width}" height="{compare_height}" viewBox="0 0 {compare_width} {compare_height}">',
         '<rect width="100%" height="100%" fill="#fffdf8"/>',
     ]
-    append_svg_title_block(compare_lines, compare_width, "CFITSIO 参数矩阵：不同 backend 的完成情况与吞吐对照")
+    append_svg_title_block(compare_lines, compare_width, "CFITSIO 参数矩阵：不同实现的完成情况与吞吐对照")
     for col_idx, backend in enumerate(backend_order):
         x = compare_margin_l + col_idx * compare_cell_w
         compare_lines.append(
@@ -8088,7 +8732,7 @@ def generate_w4_parameter_matrix_figures(output_dir: pathlib.Path) -> List[str]:
     compare_legend_y = compare_height - 42
     compare_legend_items = (
         ("正常完成", "#d1fae5"),
-        ("RAMFS -", "#e5e7eb"),
+        ("前台页池越界", "#e5e7eb"),
         ("真实失败", "#fecaca"),
     )
     for idx, (label, color) in enumerate(compare_legend_items):
@@ -8101,7 +8745,7 @@ def generate_w4_parameter_matrix_figures(output_dir: pathlib.Path) -> List[str]:
     legacy_compare_path = figures_dir / "w4_parameter_matrix.svg"
     write_text(compare_path, compare_text)
     write_text(legacy_compare_path, compare_text)
-    return [relpath(tachyon_path), relpath(compare_path)]
+    return [relpath(tachyon_path), relpath(compare_path), relpath(legacy_compare_path)]
 
 
 def collect_f5_stage_length_rows(stage_runs: Sequence[Tuple[str, pathlib.Path]]) -> List[Dict[str, Any]]:
@@ -8241,6 +8885,25 @@ def collect_f5_backend_fluctuation_rows(fluctuation_dir: pathlib.Path) -> List[D
     return rows
 
 
+def format_backend_fluctuation_point_label(delay_ms: Any, jitter_ms: Any, sample_index: Any) -> str:
+    delay = optional_float(delay_ms) or 0.0
+    jitter = optional_float(jitter_ms) or 0.0
+    sample = optional_int(sample_index) or 0
+    delay_text = f"{delay:g}ms"
+    if jitter:
+        delay_text = f"{delay_text}±{jitter:g}ms"
+    return f"{delay_text} #{sample}"
+
+
+def format_backend_fluctuation_group_label(delay_ms: Any, jitter_ms: Any) -> str:
+    delay = optional_float(delay_ms) or 0.0
+    jitter = optional_float(jitter_ms) or 0.0
+    label = f"{delay:g}ms"
+    if jitter:
+        label = f"{label}±{jitter:g}ms"
+    return label
+
+
 def collect_f5_backend_fluctuation_sample_rows(fluctuation_dir: pathlib.Path) -> List[Dict[str, Any]]:
     palette = ["#0f766e", "#1d4ed8", "#b45309", "#7c3aed", "#dc2626", "#475569"]
     sample_rows: List[Dict[str, Any]] = []
@@ -8262,8 +8925,10 @@ def collect_f5_backend_fluctuation_sample_rows(fluctuation_dir: pathlib.Path) ->
             queue_depth_samples = optional_float(row.get("mpu_queue_depth_samples"))
             barrier_seconds = optional_float(row.get("barrier_seconds"))
             throughput = optional_float(row.get("throughput_mib_per_s"))
-            file_pending_remote_commit_pages = optional_float(
-                row.get("file_pending_remote_commit_pages")
+            file_pending_remote_commit_pages = first_non_none_float(
+                row.get("file_pending_remote_commit_pages"),
+                row.get("file_dirty_pages"),
+                row.get("dirty_pages"),
             )
             pool_total_pages = optional_float(row.get("pool_total_pages"))
             dirty_ratio = None
@@ -8287,7 +8952,11 @@ def collect_f5_backend_fluctuation_sample_rows(fluctuation_dir: pathlib.Path) ->
                     "dirty_pages": file_pending_remote_commit_pages,
                     "pool_total_pages": pool_total_pages,
                     "dirty_ratio": dirty_ratio,
-                    "point_label": f"{group['label']}-s{row.get('sample_index')}",
+                    "point_label": format_backend_fluctuation_point_label(
+                        group["delay_ms"],
+                        group["jitter_ms"],
+                        row.get("sample_index"),
+                    ),
                     "color": color,
                     "result_csv": relpath(result_csv),
                 }
@@ -8300,6 +8969,41 @@ def collect_f5_backend_fluctuation_sample_rows(fluctuation_dir: pathlib.Path) ->
         )
     )
     return sample_rows
+
+
+def aggregate_backend_fluctuation_sample_points(rows: Sequence[Dict[str, Any]],
+                                                *,
+                                                x_key: str,
+                                                y_key: str) -> List[Dict[str, Any]]:
+    grouped: Dict[Tuple[float, float], List[Dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        x_value = optional_float(row.get(x_key))
+        y_value = optional_float(row.get(y_key))
+        delay = optional_float(row.get("delay_ms"))
+        jitter = optional_float(row.get("jitter_ms")) or 0.0
+        if x_value is None or y_value is None or delay is None:
+            continue
+        grouped[(delay, jitter)].append(row)
+
+    points: List[Dict[str, Any]] = []
+    for (delay, jitter), group_rows in sorted(grouped.items()):
+        x_values = [float(row[x_key]) for row in group_rows if optional_float(row.get(x_key)) is not None]
+        y_values = [float(row[y_key]) for row in group_rows if optional_float(row.get(y_key)) is not None]
+        if not x_values or not y_values:
+            continue
+        color = str(group_rows[0].get("color") or "#111827")
+        points.append(
+            {
+                "delay_ms": delay,
+                "jitter_ms": jitter,
+                "sample_count": len(group_rows),
+                x_key: fmean(x_values),
+                y_key: fmean(y_values),
+                "point_label": format_backend_fluctuation_group_label(delay, jitter),
+                "color": color,
+            }
+        )
+    return points
 
 
 def write_f5_stage_length_summary(output_dir: pathlib.Path,
@@ -8664,9 +9368,14 @@ def generate_f5_backend_fluctuation_figures(output_dir: pathlib.Path,
                 for row in sample_rows
             ],
         )
+        x6_points = aggregate_backend_fluctuation_sample_points(
+            sample_rows,
+            x_key="queue_depth_peak",
+            y_key="sync_wait_seconds",
+        )
         x6_svg = svg_scatter_chart(
             "队列深度峰值与同步等待",
-            sample_rows,
+            x6_points,
             x_key="queue_depth_peak",
             y_key="sync_wait_seconds",
             x_label="队列深度峰值",
@@ -8712,18 +9421,25 @@ def generate_f5_backend_fluctuation_figures(output_dir: pathlib.Path,
                 for row in sample_rows
             ],
         )
-        x7_svg = svg_scatter_chart(
-            "脏页占比与吞吐",
+        x7_points = aggregate_backend_fluctuation_sample_points(
             sample_rows,
             x_key="dirty_ratio",
             y_key="throughput_mib_per_s",
-            x_label="脏页占比 (dirty_pages / pool_total_pages)",
+        )
+        x7_svg = svg_scatter_chart(
+            "脏页占比与吞吐",
+            x7_points,
+            x_key="dirty_ratio",
+            y_key="throughput_mib_per_s",
+            x_label="脏页占比",
             y_label="吞吐 (MiB/s)",
         )
         if x7_svg:
             x7_path = figures_dir / "x7_dirty_ratio_throughput_correlation.svg"
             write_text(x7_path, x7_svg)
             written.append(relpath(x7_path))
+        else:
+            remove_outputs(output_dir, ("figures/x7_dirty_ratio_throughput_correlation.svg",))
     return written
 
 
@@ -9012,7 +9728,7 @@ def build_readme(output_dir: pathlib.Path,
     table_line = f"- `tables/`：{'、'.join(table_items)}"
     if t5_completed:
         t5_scope = "扩展版" if len(t5_workloads) > 2 else "最小真实版"
-        workload_text = "、".join(f"`{workload}`" for workload in t5_workloads)
+        workload_text = "、".join(display_workload_label(workload) for workload in t5_workloads)
         t5_limit = (
             f"- T5 已完成真实{t5_scope}：三条 lane 均为真实 run，当前表覆盖 {len(t5_workloads)} 个 workload：{workload_text}。"
         )
@@ -9033,16 +9749,16 @@ def build_readme(output_dir: pathlib.Path,
     ]
     if t4_limit:
         limit_lines.append(t4_limit)
-    runtime_line = "- 运行过程图已接入结构化 runtime telemetry 子流水线；是否实际出图取决于本机是否存在 fresh telemetry run。"
+    runtime_line = "- 运行过程数据仍保留在 `data/` 与 `indexes/`；过程快照类弱图不纳入论文主图候选。"
     if runtime_context and runtime_context.get("figure_paths"):
-        runtime_line = f"- 运行过程图已接入结构化 runtime telemetry 子流水线；本次额外生成 {len(runtime_context['figure_paths'])} 张 runtime figure。"
-    f5_axes: List[str] = ["working-set 规模"]
+        runtime_line = f"- 运行过程数据仍保留在 `data/` 与 `indexes/`；本次生成的 {len(runtime_context['figure_paths'])} 张过程快照类弱图已从论文主图候选中剔除。"
+    f5_axes: List[str] = ["工作集规模"]
     if (output_dir / "data/F5_sync_frequency_summary.csv").is_file():
-        f5_axes.append("sync-frequency")
+        f5_axes.append("同步频率")
     if (output_dir / "data/F5_backend_fluctuation_summary.csv").is_file():
-        f5_axes.append("backend fluctuation")
+        f5_axes.append("后端波动")
     if (output_dir / "data/F5_stage_length_summary.csv").is_file():
-        f5_axes.append("LT2 阶段长度")
+        f5_axes.append("阶段长度")
     x10_generated = any(str(path).endswith("x10_abnormal_sample_snapshots.svg") for path in figure_paths)
     f23_generated = any(str(path).endswith("f23_workingset_offset_heatmap.svg") for path in figure_paths)
     x8_generated = any(str(path).endswith("x8_workingset_sync_heatmap.svg") for path in figure_paths)
@@ -9051,18 +9767,18 @@ def build_readme(output_dir: pathlib.Path,
         pending_runtime_items.append("F23")
     if not x8_generated:
         pending_runtime_items.append("X8")
-    if not x10_generated:
-        pending_runtime_items.append("X10")
+    _ = x10_generated
     limit_lines.extend(
         [
             t5_limit,
             "- D2 现在同时给出均值、标准差、95% 置信区间，以及按 backend 对比整理的效应量与区间重叠表；当前不额外引入外部统计库，所以不在主包里伪造 p 值。",
             "- T4 现在除产品相关故障矩阵外，额外给出跨多轮 KE6 run 的 scenario 级可靠性摘要；如果本机缺少 KE6 本地证据，则该部分会自然缺席。",
-            "- CFITSIO 参数矩阵现在拆成 Tachyon 主图和 backend 对照图；RAMFS 的 1GiB 越界点用“-”标示，不再误标成 Tachyon 失败。",
+            "- CFITSIO 参数矩阵现在拆成对象网关主图和实现对照图；前台页池的 1GiB 越界点用“-”标示，不再误标成对象网关失败。",
             runtime_line,
-            "- F4 `$R_T$` 微观闭环已接入 10 次重复统计图：`f4_rt_gate_closure.svg` 展示 Shim wait 与 gate prediction 贴合，`f4_rt_wan_evict_decoupling.svg` 展示 WAN/proxy upload 与本地 `mu_evict` 解耦。",
-            f"- F5 当前覆盖 {'、'.join(f5_axes)} {len(f5_axes)} 条真实轴。",
-            "- 收益边界相关主张已有四条单轴趋势和 X8 联合 sweep 共同支撑。",
+            "- F4 `$R_T$` 重复实验已接入 10 次统计图：`f4_rt_gate_closure.svg` 对比可靠性等待时间的实测值与理论预测值，`f4_rt_wan_evict_decoupling.svg` 对比远端上传速率与本地释放速率。",
+            f"- F5 扫描数据仍覆盖 {'、'.join(f5_axes)} {len(f5_axes)} 条真实轴；对应低信息趋势图暂不放入论文主图。",
+            "- 收益边界相关主张由筛选后的核心图与二维扫描数据共同支撑。",
+            "- 已剔除竖向柱状图、流程遥测快照、论文口径示意图、低信息散点/柱图；保留数据表与索引以便审计。",
         ]
     )
     if pending_runtime_items:
@@ -9070,8 +9786,7 @@ def build_readme(output_dir: pathlib.Path,
             f"- {'、'.join(pending_runtime_items)} 仍未纳入主包：现阶段要么证据口径不干净，要么缺少足够直接的原始导出，不做硬图。"
         )
     else:
-        limit_lines.append("- 当前已经覆盖补图清单中的全部图项。")
-    appendix_range = "X1-X10" if x8_generated and x10_generated else "X1-X7、X9、X10" if x10_generated else "X1-X7、X9"
+        limit_lines.append("- 现有图项按论文可读性与证据密度筛选，不再追求旧编号清单的逐项覆盖。")
     display_figure_paths = [normalize_bundle_reference(output_dir, path) for path in figure_paths]
     text = "\n".join(
         [
@@ -9081,7 +9796,7 @@ def build_readme(output_dir: pathlib.Path,
             "",
             "子目录：",
             table_line,
-            f"- `figures/`：F1-F5 基础图与边界图，F6-F26 结构/运行/边界图，以及 {appendix_range} 附录图",
+            "- `figures/`：论文主图候选与必要附录图；已剔除竖向柱状图、过程遥测快照、论文口径示意图和低信息图",
             "- `data/`：D2/D4 等直接可引用表",
             "- `indexes/`：原始产物与证据路径索引",
             "",
@@ -9139,6 +9854,7 @@ def main() -> int:
         raise SystemExit(f"missing f5 backend fluctuation dir: {fluctuation_dir}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    remove_excluded_paper_figures(output_dir)
     remove_outputs(
         output_dir,
         (
@@ -9169,6 +9885,7 @@ def main() -> int:
             "figures/f4_api_k_vector.svg",
             "figures/f4_api_call_vector.svg",
             "figures/f4_residual_breakdown.svg",
+            *EXCLUDED_PAPER_FIGURES,
         ),
     )
 
@@ -9390,6 +10107,7 @@ def main() -> int:
 
     figure_paths: List[str] = []
     figure_paths.extend(generate_f123_sources(output_dir))
+    figure_paths.extend(generate_f2_write_confirmation_lifecycle(output_dir))
     figure_paths.extend(generate_f6_f13_sources(output_dir))
     figure_paths.extend(generate_f4_figures(output_dir, thesis_dir, realworld_dir))
     figure_paths.extend(generate_chapter5_materials(output_dir, thesis_dir, realworld_dir, w4_dir))
@@ -9479,8 +10197,12 @@ def main() -> int:
         t5_metadata,
         runtime_context,
     )
+    write_figure_curation_decision(output_dir)
+    figure_paths = filter_paper_figure_paths(figure_paths)
+    remove_excluded_paper_figures(output_dir)
+    postprocess_bundle_svgs_for_print(output_dir, figure_paths)
     include_existing_figure_paths(output_dir, figure_paths)
-    postprocess_bundle_svgs_for_print(output_dir)
+    remove_excluded_paper_figures(output_dir)
     figure_paths = sorted(
         str(path.relative_to(output_dir))
         for path in (output_dir / "figures").glob("*.svg")

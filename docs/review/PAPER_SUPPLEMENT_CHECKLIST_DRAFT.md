@@ -1,6 +1,6 @@
 # 论文补件对照稿
 
-更新时间: 2026-04-18  
+更新时间: 2026-04-27
 对应清单: `~/论文补件清单.md`  
 图项对齐: `~/论文补图清单.md`
 
@@ -34,7 +34,7 @@
 | --- | --- | --- |
 | T1 | 已完成 | 已有主表，字段齐。 |
 | T2 | 已完成 | 已有主表，字段齐。 |
-| T3 | 已完成 | thesis、real-world、W4 三组真实 run 已整理成长表与宽表。 |
+| T3 | 已完成 | thesis 已切到 repeat=30 且包含 W2 的正式主 run；real-world、W4 保持真实 run。 |
 | T4 | 已完成 | recovery phase 表和 KE6 产品主线矩阵都已有真实实测产物，当前 7 个 scenario 全绿。 |
 | T5 | 已完成（扩展版） | 三条论文口径消融均已做成真实 lane；当前已覆盖 thesis sequential/random64k/mixed/w3_cfitsio_trace、real-world pipeline_transform，以及 cfitsio create/update。 |
 | T6 | 已完成 | 已形成对照表；“收益边界”现在由 working-set、LT2 阶段长度、sync-frequency、backend fluctuation 四条真实轴共同支撑。 |
@@ -112,9 +112,12 @@
 本表的真实来源不是推导，而是三组真实 run:
 
 - thesis:
-  - [paper_t3_thesis_r4_20260416/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t3_thesis_r4_20260416/decision.out)
+  - [paper_t3_thesis_r30_w2_dropcache_20260427/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t3_thesis_r30_w2_dropcache_20260427/decision.out)
   - `THESIS_SUITE_STATUS=SUCCESS`
-  - `THESIS_SUITE_REPEAT=3`
+  - `THESIS_SUITE_REPEAT=30`
+  - `THESIS_SUITE_TOTAL_CASES=450`
+  - `THESIS_SUITE_DROP_CACHES_BEFORE_SAMPLE=1`
+  - workloads: `sequential,random64k,w2_small_random_seek,mixed,w3_cfitsio_trace`
 - real-world:
   - [paper_t3_realworld_r4_20260416_homefs/decision.out](/home/ender/Workspace/Tachyon/tests/benchmarks/runs/paper_t3_realworld_r4_20260416_homefs/decision.out)
   - `FITS_REAL_WORLD_SUITE_STATUS=SUCCESS`

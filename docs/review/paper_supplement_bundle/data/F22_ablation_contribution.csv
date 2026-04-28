@@ -1,7 +1,7 @@
 label,workload,ablation_item,throughput_loss_pct,sync_wait_delta_pct,source_table
-thesis:前端,thesis:sequential,去掉前端受管状态,0.504000,11.239000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
-thesis:写回,thesis:sequential,去掉异步写回,86.355000,-91.517000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
-thesis:确认,thesis:sequential,改变阶段确认策略,9.102000,9.328000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
-real:前端,realworld:pipeline_transform,去掉前端受管状态,9.787000,52.324000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
-real:写回,realworld:pipeline_transform,去掉异步写回,97.153000,1472.888000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
-real:确认,realworld:pipeline_transform,改变阶段确认策略,22.015000,34.434000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
+顺序大文件-前台状态,thesis:sequential,去掉前端受管状态,0.504000,11.239000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
+顺序大文件-后台写回,thesis:sequential,去掉异步写回,86.355000,-91.517000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
+顺序大文件-确认时机,thesis:sequential,改变阶段确认策略,9.102000,9.328000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
+图像转换流水线-前台状态,realworld:pipeline_transform,去掉前端受管状态,9.787000,52.324000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
+图像转换流水线-后台写回,realworld:pipeline_transform,去掉异步写回,97.153000,1472.888000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv
+图像转换流水线-确认时机,realworld:pipeline_transform,改变阶段确认策略,22.015000,34.434000,docs/review/paper_supplement_bundle/tables/T5_ablation_results.csv

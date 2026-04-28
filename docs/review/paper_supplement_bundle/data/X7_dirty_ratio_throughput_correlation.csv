@@ -1,13 +1,13 @@
 label,delay_ms,jitter_ms,sample_index,sample_sequence,temperature_label,dirty_pages,pool_total_pages,dirty_ratio,throughput_mib_per_s,point_label,result_csv
-bf0,0.000,0.000,1,1,cold,,255.000000,,184.545000,bf0-s1,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf0/thesis_run/results.csv
-bf0,0.000,0.000,2,2,hot,,255.000000,,185.948000,bf0-s2,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf0/thesis_run/results.csv
-bf0,0.000,0.000,3,3,hot,,255.000000,,188.386000,bf0-s3,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf0/thesis_run/results.csv
-bf5j1,5.000,1.000,1,1,cold,,255.000000,,184.083000,bf5j1-s1,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf5j1/thesis_run/results.csv
-bf5j1,5.000,1.000,2,2,hot,,255.000000,,185.164000,bf5j1-s2,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf5j1/thesis_run/results.csv
-bf5j1,5.000,1.000,3,3,hot,,255.000000,,187.042000,bf5j1-s3,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf5j1/thesis_run/results.csv
-bf15j5,15.000,5.000,1,1,cold,,255.000000,,159.705000,bf15j5-s1,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf15j5/thesis_run/results.csv
-bf15j5,15.000,5.000,2,2,hot,,255.000000,,161.406000,bf15j5-s2,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf15j5/thesis_run/results.csv
-bf15j5,15.000,5.000,3,3,hot,,255.000000,,173.160000,bf15j5-s3,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf15j5/thesis_run/results.csv
-bf40j15,40.000,15.000,1,1,cold,,255.000000,,98.389000,bf40j15-s1,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf40j15/thesis_run/results.csv
-bf40j15,40.000,15.000,2,2,hot,,255.000000,,109.540000,bf40j15-s2,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf40j15/thesis_run/results.csv
-bf40j15,40.000,15.000,3,3,hot,,255.000000,,126.776000,bf40j15-s3,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf40j15/thesis_run/results.csv
+bf0,0.000,0.000,1,1,cold,15.000000,255.000000,0.058824,184.545000,0ms #1,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf0/thesis_run/results.csv
+bf0,0.000,0.000,2,2,hot,15.000000,255.000000,0.058824,185.948000,0ms #2,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf0/thesis_run/results.csv
+bf0,0.000,0.000,3,3,hot,15.000000,255.000000,0.058824,188.386000,0ms #3,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf0/thesis_run/results.csv
+bf5j1,5.000,1.000,1,1,cold,25.000000,255.000000,0.098039,184.083000,5ms±1ms #1,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf5j1/thesis_run/results.csv
+bf5j1,5.000,1.000,2,2,hot,26.000000,255.000000,0.101961,185.164000,5ms±1ms #2,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf5j1/thesis_run/results.csv
+bf5j1,5.000,1.000,3,3,hot,29.000000,255.000000,0.113725,187.042000,5ms±1ms #3,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf5j1/thesis_run/results.csv
+bf15j5,15.000,5.000,1,1,cold,44.000000,255.000000,0.172549,159.705000,15ms±5ms #1,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf15j5/thesis_run/results.csv
+bf15j5,15.000,5.000,2,2,hot,46.000000,255.000000,0.180392,161.406000,15ms±5ms #2,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf15j5/thesis_run/results.csv
+bf15j5,15.000,5.000,3,3,hot,47.000000,255.000000,0.184314,173.160000,15ms±5ms #3,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf15j5/thesis_run/results.csv
+bf40j15,40.000,15.000,1,1,cold,97.000000,255.000000,0.380392,98.389000,40ms±15ms #1,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf40j15/thesis_run/results.csv
+bf40j15,40.000,15.000,2,2,hot,102.000000,255.000000,0.400000,109.540000,40ms±15ms #2,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf40j15/thesis_run/results.csv
+bf40j15,40.000,15.000,3,3,hot,97.000000,255.000000,0.380392,126.776000,40ms±15ms #3,.tachyon-validation/experiments/paper_f5_backend_fluctuation_20260416/bf40j15/thesis_run/results.csv
