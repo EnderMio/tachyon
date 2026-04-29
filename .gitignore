@@ -52,6 +52,7 @@ Testing/
 docs/slides
 
 .worktrees/
+.superpowers/
 .sisyphus/
 .tachyon-validation/
 .deps/
