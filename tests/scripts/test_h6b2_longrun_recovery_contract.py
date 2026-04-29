@@ -51,6 +51,16 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         self.assertIn("timeseries_sample_count=", self.script)
         self.assertIn('if [[ "${timeseries_sample_count}" -gt 0 ]]; then', self.script)
 
+    def test_single_session_target_requires_successful_round(self) -> None:
+        self.assertIn('target_reached_without_successful_round', self.script)
+        self.assertNotIn('if (( target_reached == 1 )); then\n      FINAL_SUCCESS_ROUND=1\n      break\n    fi', self.script)
+
+    def test_longrun_recovery_does_not_override_missing_bench_evidence(self) -> None:
+        self.assertIn('LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS', self.script)
+        self.assertIn('longrun_recovery_missing=', self.script)
+        self.assertIn('longrun_recovery_contract_incomplete', self.script)
+        self.assertIn('bench_timeseries', self.script)
+
     def test_pressure_windows_use_actual_fault_elapsed_time(self) -> None:
         self.assertIn("H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SEC", self.script)
         self.assertIn('LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC=$((LONGRUN_RECOVERY_START_EPOCH - START_EPOCH))', self.script)

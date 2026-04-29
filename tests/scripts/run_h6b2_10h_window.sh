@@ -249,6 +249,7 @@ LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS=0
 LONGRUN_RECOVERY_COMPLETED_ROUND=0
 LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART=0
 LONGRUN_RECOVERY_RECOVER_OK=0
+LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS='not_evaluated'
 SINGLE_RUN_RECOVERY_EVIDENCE_OK=0
 PRESSURE_EVIDENCE_BEFORE_FAULT_OK=0
 PRESSURE_EVIDENCE_AFTER_RECOVERY_OK=0
@@ -3350,8 +3351,25 @@ run_single_session_soak() {
       target_reached=1
     fi
 
-    if (( target_reached == 1 )); then
-      FINAL_SUCCESS_ROUND=1
+    if (( target_reached == 1 && PASS_ROUNDS > 0 )); then
+      if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_COMPLETED == 1 && LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS > 0 )); then
+        FINAL_SUCCESS_ROUND=1
+        break
+      fi
+      log "target_reached_without_single_run_recovery_evidence elapsed_sec=${elapsed} pass_rounds=${PASS_ROUNDS} recovery_triggered=${LONGRUN_RECOVERY_TRIGGERED} recovery_completed=${LONGRUN_RECOVERY_COMPLETED} post_recovery_rounds=${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}"
+    elif (( target_reached == 1 )); then
+      LAST_CASE='single_session_target'
+      LAST_LOG="${SUMMARY_LOG}"
+      LAST_CLASS='CASE_FAIL'
+      LAST_RC=1
+      log "target_reached_without_successful_round elapsed_sec=${elapsed} pass_rounds=${PASS_ROUNDS} fail_rounds=${FAIL_ROUNDS}"
+      write_status 'RUNNING' 'single_session:target_reached_without_successful_round'
+      kill -9 "${worker_pid}" >/dev/null 2>&1 || true
+      wait "${worker_pid}" 2>/dev/null || true
+      return 1
+    fi
+
+    if (( FINAL_SUCCESS_ROUND == 1 )); then
       break
     fi
 
@@ -3508,6 +3526,15 @@ run_single_session_soak() {
       if (( LONGRUN_RECOVERY_COMPLETED == 1 && ROUND > LONGRUN_RECOVERY_COMPLETED_ROUND )); then
         LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS=$((LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS + 1))
       fi
+      now_epoch="$(date +%s)"
+      elapsed=$((now_epoch - START_EPOCH))
+      if (( elapsed >= TARGET_SEC )); then
+        if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_COMPLETED == 1 && LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS > 0 )); then
+          FINAL_SUCCESS_ROUND=1
+        else
+          log "target_reached_without_single_run_recovery_evidence elapsed_sec=${elapsed} pass_rounds=${PASS_ROUNDS} recovery_triggered=${LONGRUN_RECOVERY_TRIGGERED} recovery_completed=${LONGRUN_RECOVERY_COMPLETED} post_recovery_rounds=${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}"
+        fi
+      fi
     else
       FAIL_ROUNDS=$((FAIL_ROUNDS + 1))
       log "round=${ROUND} model=single_session_soak result=FAIL"
@@ -3532,6 +3559,9 @@ run_single_session_soak() {
     fi
 
     write_status 'RUNNING' "round=${ROUND}:single_session:done:ok=${round_ok}"
+    if (( FINAL_SUCCESS_ROUND == 1 )); then
+      break
+    fi
     sleep "${SINGLE_SESSION_LOOP_INTERVAL_SEC}"
   done
 
@@ -3561,6 +3591,7 @@ finalize_and_exit() {
   local pressure_queue_pending_max pressure_queue_inflight_max pressure_gate_state pressure_throttled_seen pressure_signal_seen pressure_bounded_terminal
   local pressure_before_summary pressure_after_summary pressure_fault_elapsed_sec pressure_after_start_sec pressure_before_start_sec pressure_before_end_sec pressure_after_end_sec
   local bench_timeseries_count recovery_timeline_count recovery_events_count owner_session_switched
+  local longrun_recovery_missing_items longrun_recovery_contract_hit
 
   if (( FINALIZE_DONE == 1 )); then
     return 0
@@ -3702,7 +3733,8 @@ finalize_and_exit() {
   fi
 
   if (( evidence_missing_hit == 1 && pressure_only_missing_items == 1 )); then
-    if (( MECHANISM_TIMESERIES_SAMPLE_COUNT > 0 && pressure_throttled_seen == 1 && pressure_signal_seen == 1 && pressure_bounded_terminal == 1 )); then
+    if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] && \
+       (( MECHANISM_TIMESERIES_SAMPLE_COUNT > 0 && pressure_throttled_seen == 1 && pressure_signal_seen == 1 && pressure_bounded_terminal == 1 )); then
       if ! (( pressure_gate_throttled_count > 0 && pressure_enter_total == 0 )); then
         if ! (( pressure_enter_total > 0 && pressure_gate_throttled_count == 0 )); then
           pressure_evidence_override=1
@@ -3746,6 +3778,101 @@ finalize_and_exit() {
   if [[ "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}" != 'NA' && "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}" != 'NA' && "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}" != "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}" ]]; then
     owner_session_switched=1
   fi
+  longrun_recovery_missing_items='NONE'
+  if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
+    if (( LONGRUN_RECOVERY_TRIGGERED != 1 )); then
+      longrun_recovery_missing_items='fault_injection'
+    fi
+    if (( LONGRUN_RECOVERY_COMPLETED != 1 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='recovery_complete'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},recovery_complete"
+      fi
+    fi
+    if (( LONGRUN_RECOVERY_RECOVER_OK != 1 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='recover_orphans'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},recover_orphans"
+      fi
+    fi
+    if (( LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART != 1 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='worker_ready_after_recovery'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},worker_ready_after_recovery"
+      fi
+    fi
+    if (( owner_session_switched != 1 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='owner_session_switch'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},owner_session_switch"
+      fi
+    fi
+    if (( LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS <= 0 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='post_recovery_round'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},post_recovery_round"
+      fi
+    fi
+    if (( bench_timeseries_count <= 0 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='bench_timeseries'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},bench_timeseries"
+      fi
+    fi
+    if (( recovery_timeline_count <= 0 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='fault_recovery_timeline'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},fault_recovery_timeline"
+      fi
+    fi
+    if (( recovery_events_count <= 0 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='fault_recovery_events'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},fault_recovery_events"
+      fi
+    fi
+    if (( POOL_TIMESERIES_SAMPLE_COUNT <= 0 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='pool_timeseries'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},pool_timeseries"
+      fi
+    fi
+    if (( MECHANISM_TIMESERIES_SAMPLE_COUNT <= 0 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='mechanism_timeseries'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},mechanism_timeseries"
+      fi
+    fi
+    if (( PRESSURE_EVIDENCE_BEFORE_FAULT_OK != 1 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='pressure_before_fault'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},pressure_before_fault"
+      fi
+    fi
+    if (( PRESSURE_EVIDENCE_AFTER_RECOVERY_OK != 1 )); then
+      if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
+        longrun_recovery_missing_items='pressure_after_recovery'
+      else
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},pressure_after_recovery"
+      fi
+    fi
+  fi
+  LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS="${longrun_recovery_missing_items}"
+  longrun_recovery_contract_hit=0
+  if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' && "${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS}" != 'NONE' ]]; then
+    longrun_recovery_contract_hit=1
+  fi
   SINGLE_RUN_RECOVERY_EVIDENCE_OK=0
   if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]] && \
      (( LONGRUN_RECOVERY_TRIGGERED == 1 && LONGRUN_RECOVERY_COMPLETED == 1 && LONGRUN_RECOVERY_RECOVER_OK == 1 && LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART == 1 )) && \
@@ -3758,6 +3885,9 @@ finalize_and_exit() {
   effective_recommendation="${recommendation}"
   if (( evidence_missing_hit == 1 )) && [[ "${effective_recommendation}" != 'BLOCKED_ENV' && "${effective_recommendation}" != 'ABORTED' && "${effective_recommendation}" != 'BLOCKED_BUILD' ]]; then
     effective_recommendation='INSUFFICIENT_EVIDENCE'
+  fi
+  if (( longrun_recovery_contract_hit == 1 )) && [[ "${effective_recommendation}" != 'BLOCKED_ENV' && "${effective_recommendation}" != 'ABORTED' && "${effective_recommendation}" != 'BLOCKED_BUILD' ]]; then
+    effective_recommendation='KEEP_BLOCKED'
   fi
   FINAL_RECOMMENDATION="${effective_recommendation}"
 
@@ -3853,6 +3983,7 @@ H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE=${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE
 H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER=${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}
 H6B2_FAULT_RECOVERY_OWNER_SESSION_SWITCHED=${owner_session_switched}
 H6B2_POST_RECOVERY_ROUNDS=${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}
+H6B2_LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS=${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS}
 H6B2_PRESSURE_EVIDENCE_BEFORE_FAULT_OK=${PRESSURE_EVIDENCE_BEFORE_FAULT_OK}
 H6B2_PRESSURE_EVIDENCE_AFTER_RECOVERY_OK=${PRESSURE_EVIDENCE_AFTER_RECOVERY_OK}
 H6B2_PRESSURE_EVIDENCE_WINDOW_SEC=${PRESSURE_EVIDENCE_WINDOW_SEC}
@@ -3983,6 +4114,7 @@ fault_recovery_takeover_wait_sec=${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}
 fault_recovery_owner_session_before=${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}
 fault_recovery_owner_session_after=${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}
 post_recovery_rounds=${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}
+longrun_recovery_missing=${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS}
 pressure_evidence_before_fault_ok=${PRESSURE_EVIDENCE_BEFORE_FAULT_OK}
 pressure_evidence_after_recovery_ok=${PRESSURE_EVIDENCE_AFTER_RECOVERY_OK}
 pressure_evidence_window_sec=${PRESSURE_EVIDENCE_WINDOW_SEC}
@@ -4081,6 +4213,11 @@ EOF_DECISION
     "${LONGRUN_RECOVERY_DURATION_SEC}" "${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}" \
     "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}" "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}" \
     "${owner_session_switched}" "${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}" "${SINGLE_RUN_RECOVERY_EVIDENCE_OK}" >> "${SUMMARY_LOG}"
+  if (( longrun_recovery_contract_hit == 1 )); then
+    printf 'LONGRUN_RECOVERY_GATE summary=longrun_recovery_contract_incomplete;longrun_recovery_missing=%s;recommendation=%s\n' \
+      "${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS}" "${effective_recommendation}" >> "${SUMMARY_LOG}"
+    log "longrun_recovery_contract_incomplete longrun_recovery_missing=${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS} recommendation=${effective_recommendation}"
+  fi
 
   LAST_CLASS='DONE'
   LAST_EVENT="finalized:${effective_recommendation}"
