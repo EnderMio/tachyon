@@ -302,19 +302,31 @@ def build_recover_env(repo_root: pathlib.Path, env: Optional[Dict[str, str]] = N
     return merged
 
 
+def recover_binary_path(repo_root: pathlib.Path, env: Optional[Dict[str, str]] = None) -> pathlib.Path:
+    build_dir_value = None if env is None else env.get("TACHYON_BUILD_DIR")
+    if build_dir_value:
+        build_dir = pathlib.Path(build_dir_value)
+        if not build_dir.is_absolute():
+            build_dir = repo_root / build_dir
+    else:
+        build_dir = repo_root / "build"
+    return build_dir / "src/tachyon_recover"
+
+
 def run_recover_stats_json(
     repo_root: pathlib.Path,
     *,
     env: Optional[Dict[str, str]] = None,
     timeout_sec: float = 5.0,
 ) -> Dict[str, Any]:
-    recover_bin = repo_root / "build/src/tachyon_recover"
+    recover_env = build_recover_env(repo_root, env)
+    recover_bin = recover_binary_path(repo_root, recover_env)
     if not recover_bin.is_file():
         raise RuntimeError(f"missing recover binary: {recover_bin}")
     proc = subprocess.run(
         [str(recover_bin), "stats", "--json"],
         cwd=str(repo_root),
-        env=build_recover_env(repo_root, env),
+        env=recover_env,
         capture_output=True,
         text=True,
         timeout=timeout_sec,
@@ -373,21 +385,49 @@ def wait_for_background_object_store_completion(
         result["status"] = "slot_id_missing"
         return result
     if target_generation is None or target_generation <= 0:
-        result["status"] = "target_generation_missing"
-        return result
+        recover_env = build_recover_env(repo_root, env)
+        recover_bin = recover_binary_path(repo_root, recover_env)
+        recover_proc = subprocess.run(
+            [str(recover_bin), "recover", str(slot_id)],
+            cwd=str(repo_root),
+            env=recover_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        result["stdout"] = recover_proc.stdout
+        result["stderr"] = recover_proc.stderr
+        if recover_proc.returncode != 0:
+            result["status"] = f"recover_failed:{recover_proc.returncode}"
+            return result
 
-    recover_bin = repo_root / "build/src/tachyon_recover"
+        refresh_payload = run_recover_stats_json(repo_root, env=env)
+        refreshed = find_tracked_file_state(refresh_payload, tracked_path)
+        if refreshed is None:
+            result["status"] = "tracked_path_missing_after_recover"
+            return result
+        target_generation = optional_int(refreshed.get("local_visible_generation"))
+        remote_before = optional_int(refreshed.get("remote_committed_generation"))
+        result["target_generation"] = target_generation
+        result["remote_committed_generation_before"] = remote_before
+        if target_generation is None or target_generation <= 0:
+            result["status"] = "target_generation_missing_after_recover"
+            return result
+
+    recover_env = build_recover_env(repo_root, env)
+    recover_bin = recover_binary_path(repo_root, recover_env)
     proc = subprocess.run(
         [str(recover_bin), "commit_complete", str(slot_id), str(target_generation)],
         cwd=str(repo_root),
-        env=build_recover_env(repo_root, env),
+        env=recover_env,
         capture_output=True,
         text=True,
         timeout=timeout_sec,
         check=False,
     )
-    result["stdout"] = proc.stdout
-    result["stderr"] = proc.stderr
+    result["stdout"] = (result["stdout"] + proc.stdout) if result["stdout"] else proc.stdout
+    result["stderr"] = (result["stderr"] + proc.stderr) if result["stderr"] else proc.stderr
 
     try:
         after_payload = run_recover_stats_json(repo_root, env=env)
@@ -539,9 +579,9 @@ class RecoverStatsSampler:
         sample_interval_sec: float = DEFAULT_SAMPLE_INTERVAL_SEC,
     ) -> None:
         self._repo_root = repo_root
-        self._recover_bin = repo_root / "build/src/tachyon_recover"
         self._pool_csv_path = pool_csv_path
         self._env = build_recover_env(repo_root, env)
+        self._recover_bin = recover_binary_path(repo_root, self._env)
         self._tracked_paths = [path for path in tracked_paths if path]
         self._sample_interval_sec = sample_interval_sec
         self._stop_event = threading.Event()

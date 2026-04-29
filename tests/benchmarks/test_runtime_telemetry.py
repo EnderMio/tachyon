@@ -1568,6 +1568,148 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertIsNone(contract["backend_drain_after_foreground_seconds"])
         self.assertEqual(contract["completion_contract_status"], "insufficient_evidence")
 
+    def test_background_object_store_wait_recovers_generation_before_commit_complete(self) -> None:
+        repo_root = pathlib.Path("/repo")
+        tracked_path = "/tachyon/wal-visible.dat"
+        build_dir = repo_root / "build-perf-relwithdebinfo"
+        stats_payloads = [
+            {
+                "session_id": 7,
+                "tracked_files": [
+                    {
+                        "filename": tracked_path,
+                        "slot_id": 3,
+                        "local_visible_generation": 0,
+                        "remote_committed_generation": 0,
+                    }
+                ],
+            },
+            {
+                "session_id": 7,
+                "tracked_files": [
+                    {
+                        "filename": tracked_path,
+                        "slot_id": 3,
+                        "local_visible_generation": 5,
+                        "remote_committed_generation": 0,
+                    }
+                ],
+            },
+            {
+                "session_id": 7,
+                "tracked_files": [
+                    {
+                        "filename": tracked_path,
+                        "slot_id": 3,
+                        "local_visible_generation": 5,
+                        "remote_committed_generation": 5,
+                    }
+                ],
+            },
+        ]
+        commands = []
+
+        def fake_run(args, **kwargs):
+            commands.append(list(args))
+            if args[1] == "recover":
+                return subprocess.CompletedProcess(args=args, returncode=0, stdout="recover ok\n", stderr="")
+            if args[1] == "commit_complete":
+                return subprocess.CompletedProcess(args=args, returncode=0, stdout="commit ok\n", stderr="")
+            raise AssertionError(f"unexpected command: {args}")
+
+        with mock.patch.object(
+            runtime_telemetry,
+            "run_recover_stats_json",
+            side_effect=stats_payloads,
+        ), mock.patch.object(runtime_telemetry.subprocess, "run", side_effect=fake_run):
+            result = runtime_telemetry.wait_for_background_object_store_completion(
+                repo_root,
+                env={"TACHYON_SHM_NAME": "/tachyon-test", "TACHYON_BUILD_DIR": str(build_dir)},
+                tracked_path=tracked_path,
+            )
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["target_generation"], 5)
+        self.assertEqual(result["remote_committed_generation_before"], 0)
+        self.assertEqual(result["remote_committed_generation_after"], 5)
+        self.assertEqual([pathlib.Path(command[0]) for command in commands], [
+            build_dir / "src/tachyon_recover",
+            build_dir / "src/tachyon_recover",
+        ])
+        self.assertEqual([command[1:] for command in commands], [["recover", "3"], ["commit_complete", "3", "5"]])
+
+    def test_recover_stats_uses_tachyon_build_dir_from_env(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            repo_root = pathlib.Path(tmp_dir)
+            build_dir = repo_root / "build-perf-relwithdebinfo"
+            recover_bin = build_dir / "src/tachyon_recover"
+            recover_bin.parent.mkdir(parents=True)
+            recover_bin.write_text("", encoding="utf-8")
+            commands = []
+
+            def fake_run(args, **kwargs):
+                commands.append(list(args))
+                return subprocess.CompletedProcess(args=args, returncode=0, stdout='{"tracked_files":[]}', stderr="")
+
+            with mock.patch.object(runtime_telemetry.subprocess, "run", side_effect=fake_run):
+                payload = runtime_telemetry.run_recover_stats_json(
+                    repo_root,
+                    env={"TACHYON_BUILD_DIR": str(build_dir)},
+                )
+
+        selfEqual = self.assertEqual
+        selfEqual(payload, {"tracked_files": []})
+        selfEqual(commands, [[str(recover_bin), "stats", "--json"]])
+
+    def test_background_object_store_wait_reports_missing_generation_after_recover(self) -> None:
+        repo_root = pathlib.Path("/repo")
+        tracked_path = "/tachyon/wal-invisible.dat"
+        stats_payloads = [
+            {
+                "session_id": 7,
+                "tracked_files": [
+                    {
+                        "filename": tracked_path,
+                        "slot_id": 3,
+                        "local_visible_generation": 0,
+                        "remote_committed_generation": 0,
+                    }
+                ],
+            },
+            {
+                "session_id": 7,
+                "tracked_files": [
+                    {
+                        "filename": tracked_path,
+                        "slot_id": 3,
+                        "local_visible_generation": 0,
+                        "remote_committed_generation": 0,
+                    }
+                ],
+            },
+        ]
+        commands = []
+
+        def fake_run(args, **kwargs):
+            commands.append(list(args))
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="recover ok\n", stderr="")
+
+        with mock.patch.object(
+            runtime_telemetry,
+            "run_recover_stats_json",
+            side_effect=stats_payloads,
+        ), mock.patch.object(runtime_telemetry.subprocess, "run", side_effect=fake_run):
+            result = runtime_telemetry.wait_for_background_object_store_completion(
+                repo_root,
+                env={},
+                tracked_path=tracked_path,
+            )
+
+        self.assertEqual(result["status"], "target_generation_missing_after_recover")
+        self.assertEqual(result["slot_id"], 3)
+        self.assertEqual(result["target_generation"], 0)
+        self.assertEqual([command[1:] for command in commands], [["recover", "3"]])
+
     def test_realworld_results_export_split_completion_columns(self) -> None:
         columns = run_fits_real_world_suite.result_columns()
         for expected in (
