@@ -99,6 +99,20 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertGreaterEqual(min(stroke_widths), 2.0)
         self.assertNotRegex(rendered, r'(?:^|[-\s])opacity="(?:0(?:\.[0-9]+)?|[.][0-9]+)"')
 
+    def test_svg_postprocess_for_print_keeps_light_panels_white(self) -> None:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160" viewBox="0 0 300 160">'
+            '<rect x="20" y="20" width="220" height="90" rx="12" fill="#eff6ff" stroke="#d8d1c7"/>'
+            '<text x="40" y="70" font-size="12" fill="#334155">panel</text>'
+            '</svg>'
+        )
+
+        rendered = build_paper_supplement_bundle.postprocess_svg_for_print(svg)
+
+        self.assertRegex(rendered, r'<rect\b[^>]*width="220"[^>]*fill="#ffffff"')
+        self.assertRegex(rendered, r'<rect\b[^>]*width="220"[^>]*stroke="#000000"')
+        self.assertNotRegex(rendered, r'<rect\b[^>]*width="220"[^>]*fill="#000000"')
+
     def test_svg_font_family_prefers_installed_cjk_font_for_print_rendering(self) -> None:
         self.assertTrue(build_paper_supplement_bundle.BODY_FONT_FAMILY.startswith("Noto Serif CJK SC"))
         self.assertTrue(build_paper_supplement_bundle.TITLE_FONT_FAMILY.startswith("Noto Serif CJK SC"))

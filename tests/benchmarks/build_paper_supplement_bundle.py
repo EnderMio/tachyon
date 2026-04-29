@@ -950,7 +950,7 @@ def _hex_to_print_black_white(match: re.Match[str]) -> str:
         g = int(raw[3:5], 16)
         b = int(raw[5:7], 16)
     gray = round(0.2126 * r + 0.7152 * g + 0.0722 * b)
-    return "#ffffff" if gray >= 250 else "#000000"
+    return "#ffffff" if gray >= 210 else "#000000"
 
 
 def monochrome_svg(svg_text: str) -> str:
@@ -959,6 +959,10 @@ def monochrome_svg(svg_text: str) -> str:
 
 def black_white_svg(svg_text: str) -> str:
     return re.sub(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?\b", _hex_to_print_black_white, svg_text)
+
+
+def force_svg_strokes_black(svg_text: str) -> str:
+    return re.sub(r'\bstroke="(?!none\b)[^"]+"', 'stroke="#000000"', svg_text)
 
 
 def svg_uses_only_monochrome_palette(svg_text: str) -> bool:
@@ -1217,6 +1221,7 @@ def postprocess_svg_for_print(svg_text: str) -> str:
     svg_text = black_white_svg(svg_text)
     svg_text = enlarge_svg_fonts(svg_text)
     svg_text = force_svg_text_black(svg_text)
+    svg_text = force_svg_strokes_black(svg_text)
     svg_text = remove_svg_opacity(svg_text)
     svg_text = enforce_svg_min_stroke_width(svg_text)
     svg_text = compact_svg_canvas(svg_text)
