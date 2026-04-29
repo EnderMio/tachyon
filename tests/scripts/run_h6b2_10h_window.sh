@@ -118,6 +118,11 @@ SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT="${H6B2_SINGLE_SESSION_BENCH_MIXED_SEQ_R
 SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT="${H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT:-}"
 SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES="${H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES:-}"
 FAULT_INJECT_MODE="${H6B2_FAULT_INJECT_MODE:-none}" # none|kill_worker
+LONGRUN_RECOVERY_ENABLE="${H6B2_LONGRUN_RECOVERY_ENABLE:-0}" # 0|1
+FAULT_INJECT_AT_SEC="${H6B2_FAULT_INJECT_AT_SEC:-21600}"
+PRESSURE_EVIDENCE_WINDOW_SEC="${H6B2_PRESSURE_EVIDENCE_WINDOW_SEC:-600}"
+LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC="${H6B2_LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC:-30}"
+LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC="${H6B2_LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC:-300}"
 SHM_PREFLIGHT_HEADROOM_PCT="${H6B2_SHM_PREFLIGHT_HEADROOM_PCT:-125}"
 BUILD_DIR_RAW="${TACHYON_BUILD_DIR:-./build}"
 BUILD_DIR="$(resolve_path "${BUILD_DIR_RAW}")"
@@ -169,6 +174,7 @@ STATUS_FILE="${RUN_DIR}/status.env"
 DECISION_FILE="${RUN_DIR}/decision.out"
 WAIT_SAMPLES_FILE="${RUN_DIR}/lock_wait_samples_ms.log"
 BENCH_SAMPLES_FILE="${RUN_DIR}/bench_samples.log"
+BENCH_TIMESERIES_FILE="${RUN_DIR}/bench_timeseries.csv"
 TAIL_LATENCY_TIMESERIES_FILE="${RUN_DIR}/tail_latency_timeseries.csv"
 MECHANISM_TIMESERIES_FILE="${RUN_DIR}/mechanism_timeseries.csv"
 POOL_TIMESERIES_FILE="${RUN_DIR}/pool_timeseries.csv"
@@ -191,6 +197,8 @@ WATCHDOG_STDERR_LOG="${RUN_DIR}/watchdog.stderr.log"
 FAULT_INJECTION_LOG="${RUN_DIR}/fault_injection.log"
 FAULT_INJECTION_STATUS_FILE="${RUN_DIR}/fault_injection.status.env"
 FAULT_INJECTOR_PID_FILE="${RUN_DIR}/fault_injector.pid"
+FAULT_RECOVERY_TIMELINE_FILE="${RUN_DIR}/fault_recovery_timeline.csv"
+FAULT_RECOVERY_EVENTS_FILE="${RUN_DIR}/fault_recovery_events.jsonl"
 SHM_JANITOR_REPORT_FILE="${RUN_DIR}/shm_janitor.env"
 SHM_JANITOR_LOG="${RUN_DIR}/shm_janitor.log"
 POOL_SAMPLE_INTERVAL_SEC="${H6B2_POOL_SAMPLE_INTERVAL_SEC:-5}"
@@ -204,8 +212,11 @@ touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
   "${FAULT_INJECTION_LOG}" "${FAULT_INJECTION_STATUS_FILE}" \
   "${POOL_TIMESERIES_LOG}"
 printf '%s\n' 'round,sample_epoch,sample_utc,source,write_p95_us,write_p99_us,read_p95_us,read_p99_us,fsync_p95_us,fsync_p99_us' > "${TAIL_LATENCY_TIMESERIES_FILE}"
+printf '%s\n' 'run_id,round,sample_epoch,sample_utc,elapsed_sec,elapsed_hours,workload,read_mbps,write_mbps,read_iops,write_iops,throughput_mib_per_s,elapsed_seconds,source_log' > "${BENCH_TIMESERIES_FILE}"
 printf '%s\n' 'round,sample_epoch,sample_utc,source,event_read_miss_total,range_get_requests,range_get_bytes,range_get_avg_bytes,mpu_queue_depth_samples,mpu_queue_depth_sum,mpu_queue_depth_peak,backpressure_gate_state,file_pending_remote_commit_pages,file_pinned_pages,mpu_queue_pending,mpu_queue_inflight,mpu_queue_pending_peak,mpu_queue_inflight_peak,mpu_queue_depth_nonzero_samples,mpu_queue_depth_ge_2_samples,mpu_queue_depth_ge_4_samples,backpressure_high_pages,backpressure_low_pages,backpressure_notify_open_total,backpressure_enter_throttled_total,backpressure_exit_throttled_total,backpressure_wait_wakeup_total,backpressure_wait_timeout_total,event_write_total,event_fsync_total,event_close_total,upload_part_requests,write_amplification,emergency_finalize_total,read_miss_pool_pending,read_miss_pool_inflight,read_miss_pool_pending_peak,read_miss_pool_inflight_peak,dispatcher_fsync_wait_pending_ms_max,dispatcher_fsync_total_ms_max,dispatcher_file_close_wait_pending_ms_max,dispatcher_file_close_total_ms_max,dispatcher_eviction_pressure_ms_max,reason_tag,dirty_write_amplification,remote_closeout_queue_observed,remote_closeout_queue_pending,remote_closeout_queue_inflight,remote_closeout_queue_pending_peak,remote_closeout_queue_inflight_peak,remote_closeout_queue_depth_samples,remote_closeout_queue_depth_sum,remote_closeout_queue_depth_nonzero_samples,remote_closeout_queue_depth_ge_2_samples,remote_closeout_queue_depth_ge_4_samples,remote_closeout_queue_depth_peak' > "${MECHANISM_TIMESERIES_FILE}"
 printf '%s\n' 'sample_epoch,sample_utc,pool_sample_epoch,pool_sample_utc,mechanism_round,mechanism_sample_epoch,mechanism_sample_utc,mechanism_reason_tag,guard_enabled,inputs_ready,free_pages,mpu_queue_pending,write_amplification,dirty_write_amplification,upload_part_requests_delta,emergency_finalize_total_delta,range_get_requests_delta,worker_backpressure_enter_delta,worker_backpressure_timeout_delta,bench_backpressure_enter_delta,bench_backpressure_timeout_delta,abnormal_sample,consecutive_abnormal_samples,triggered,reason' > "${RUNTIME_GUARD_TIMESERIES_FILE}"
+printf '%s\n' 'run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail' > "${FAULT_RECOVERY_TIMELINE_FILE}"
+: > "${FAULT_RECOVERY_EVENTS_FILE}"
 echo "$$" > "${PID_FILE}"
 
 HEARTBEAT_INTERVAL_SEC="${H6B2_HEARTBEAT_INTERVAL_SEC:-5}"
@@ -223,6 +234,25 @@ FAULT_INJECTION_TRIGGERED=0
 FAULT_INJECTION_PHASE='DISABLED'
 FAULT_INJECTION_RESULT='DISABLED'
 FAULT_INJECTION_REASON='not_requested'
+LONGRUN_RECOVERY_TRIGGERED=0
+LONGRUN_RECOVERY_COMPLETED=0
+LONGRUN_RECOVERY_RESULT='DISABLED'
+LONGRUN_RECOVERY_REASON='not_enabled'
+LONGRUN_RECOVERY_START_EPOCH=0
+LONGRUN_RECOVERY_LAST_EVENT_EPOCH=0
+LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC=0
+LONGRUN_RECOVERY_DURATION_SEC=0
+LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC=0
+LONGRUN_RECOVERY_OWNER_SESSION_BEFORE='NA'
+LONGRUN_RECOVERY_OWNER_SESSION_AFTER='NA'
+LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS=0
+LONGRUN_RECOVERY_COMPLETED_ROUND=0
+LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART=0
+LONGRUN_RECOVERY_RECOVER_OK=0
+SINGLE_RUN_RECOVERY_EVIDENCE_OK=0
+PRESSURE_EVIDENCE_BEFORE_FAULT_OK=0
+PRESSURE_EVIDENCE_AFTER_RECOVERY_OK=0
+PRESSURE_EVIDENCE_SUMMARY='not_evaluated'
 FINAL_RECOMMENDATION='UNSET'
 ACTIVE_SINGLE_SESSION_SHM_NAME=''
 SINGLE_SESSION_SHM_CLEANUP_DONE=0
@@ -279,6 +309,32 @@ fi
 
 if [[ "${FAULT_INJECT_MODE}" != 'none' && "${FAULT_INJECT_MODE}" != 'kill_worker' ]]; then
   echo "[H6B2] ERROR: unsupported H6B2_FAULT_INJECT_MODE='${FAULT_INJECT_MODE}' (allowed: none|kill_worker)." >&2
+  exit 2
+fi
+
+if [[ "${LONGRUN_RECOVERY_ENABLE}" != '0' && "${LONGRUN_RECOVERY_ENABLE}" != '1' ]]; then
+  echo "[H6B2] ERROR: H6B2_LONGRUN_RECOVERY_ENABLE must be 0 or 1 (got '${LONGRUN_RECOVERY_ENABLE}')." >&2
+  exit 2
+fi
+
+if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
+  if [[ "${EXEC_MODEL}" != 'single_session_soak' ]]; then
+    echo "[H6B2] ERROR: longrun_recovery_requires_single_session_soak (H6B2_EXEC_MODEL='${EXEC_MODEL}')." >&2
+    exit 2
+  fi
+  if [[ "${FAULT_INJECT_MODE}" != 'none' ]]; then
+    echo "[H6B2] ERROR: H6B2_LONGRUN_RECOVERY_ENABLE=1 must use H6B2_FAULT_INJECT_MODE=none; old kill_worker fault injection remains fail-fast." >&2
+    exit 2
+  fi
+fi
+
+if ! [[ "${FAULT_INJECT_AT_SEC}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_FAULT_INJECT_AT_SEC must be a positive integer (got '${FAULT_INJECT_AT_SEC}')." >&2
+  exit 2
+fi
+
+if ! [[ "${PRESSURE_EVIDENCE_WINDOW_SEC}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_PRESSURE_EVIDENCE_WINDOW_SEC must be a positive integer (got '${PRESSURE_EVIDENCE_WINDOW_SEC}')." >&2
   exit 2
 fi
 
@@ -532,6 +588,14 @@ read_kv_file() {
     value="${fallback}"
   fi
   printf '%s\n' "${value}"
+}
+
+json_escape_string() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+print(json.dumps(sys.argv[1], ensure_ascii=True)[1:-1])
+PY
 }
 
 pid_file_value() {
@@ -1216,6 +1280,96 @@ pool_timeseries_metric() {
   kv_line_metric "$@"
 }
 
+pressure_window_signal_summary() {
+  local start_sec="$1"
+  local end_sec="$2"
+  python3 - "${POOL_TIMESERIES_FILE}" "${MECHANISM_TIMESERIES_FILE}" "${RUNTIME_GUARD_TIMESERIES_FILE}" "${START_EPOCH}" "${start_sec}" "${end_sec}" <<'PY'
+import csv
+import pathlib
+import sys
+
+pool_path = pathlib.Path(sys.argv[1])
+mechanism_path = pathlib.Path(sys.argv[2])
+guard_path = pathlib.Path(sys.argv[3])
+start_epoch = int(sys.argv[4])
+window_start = int(sys.argv[5])
+window_end = int(sys.argv[6])
+
+metrics = {
+    "pool_dirty_max": 0,
+    "pool_used_max": 0,
+    "pool_gate_throttled": 0,
+    "mechanism_queue_max": 0,
+    "mechanism_backpressure_events": 0,
+    "mechanism_remote_backlog": 0,
+    "guard_pressure_events": 0,
+}
+
+def as_int(value):
+    try:
+        return int(float(str(value or "0")))
+    except Exception:
+        return 0
+
+def in_window(row, field="sample_epoch"):
+    epoch = as_int(row.get(field))
+    elapsed = epoch - start_epoch
+    return window_start <= elapsed <= window_end
+
+if pool_path.is_file():
+    with pool_path.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if not in_window(row):
+                continue
+            metrics["pool_dirty_max"] = max(metrics["pool_dirty_max"], as_int(row.get("dirty_pages")))
+            metrics["pool_used_max"] = max(metrics["pool_used_max"], as_int(row.get("used_pages")))
+            if row.get("backpressure_gate_state") == "THROTTLED":
+                metrics["pool_gate_throttled"] += 1
+
+if mechanism_path.is_file():
+    with mechanism_path.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if not in_window(row):
+                continue
+            queue_max = max(
+                as_int(row.get("mpu_queue_pending")),
+                as_int(row.get("mpu_queue_inflight")),
+                as_int(row.get("mpu_queue_pending_peak")),
+                as_int(row.get("mpu_queue_inflight_peak")),
+                as_int(row.get("read_miss_pool_pending")),
+                as_int(row.get("read_miss_pool_inflight")),
+            )
+            metrics["mechanism_queue_max"] = max(metrics["mechanism_queue_max"], queue_max)
+            metrics["mechanism_backpressure_events"] += (
+                as_int(row.get("backpressure_enter_throttled_total"))
+                + as_int(row.get("backpressure_wait_wakeup_total"))
+                + as_int(row.get("backpressure_wait_timeout_total"))
+            )
+            metrics["mechanism_remote_backlog"] = max(
+                metrics["mechanism_remote_backlog"],
+                as_int(row.get("remote_closeout_queue_pending")),
+                as_int(row.get("remote_closeout_queue_inflight")),
+                as_int(row.get("file_pending_remote_commit_pages")),
+            )
+
+if guard_path.is_file():
+    with guard_path.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if not in_window(row):
+                continue
+            metrics["guard_pressure_events"] += (
+                as_int(row.get("worker_backpressure_enter_delta"))
+                + as_int(row.get("worker_backpressure_timeout_delta"))
+                + as_int(row.get("bench_backpressure_enter_delta"))
+                + as_int(row.get("bench_backpressure_timeout_delta"))
+            )
+
+ok = any(value > 0 for value in metrics.values())
+summary = ";".join(f"{key}={value}" for key, value in metrics.items())
+print(f"ok={1 if ok else 0};window_start_sec={window_start};window_end_sec={window_end};{summary}")
+PY
+}
+
 append_pool_timeseries_anomaly() {
   local current_value="$1"
   local next_value="$2"
@@ -1483,6 +1637,260 @@ launch_fault_injector() {
   injector_pid="$!"
   printf '%s\n' "${injector_pid}" > "${FAULT_INJECTOR_PID_FILE}"
   log "fault_injection_armed mode=${FAULT_INJECT_MODE} injector_pid=${injector_pid} target_pid_file=${WORKER_PID_FILE}"
+}
+
+stats_json_value() {
+  local json_file="$1"
+  local dotted_key="$2"
+  local fallback="$3"
+  python3 - "${json_file}" "${dotted_key}" "${fallback}" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+dotted_key = sys.argv[2]
+fallback = sys.argv[3]
+try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+except Exception:
+    print(fallback)
+    sys.exit(0)
+value = data
+for part in dotted_key.split("."):
+    if isinstance(value, dict) and part in value:
+        value = value[part]
+    else:
+        print(fallback)
+        sys.exit(0)
+if value is None:
+    print(fallback)
+elif isinstance(value, bool):
+    print("true" if value else "false")
+else:
+    print(value)
+PY
+}
+
+capture_longrun_stats_json() {
+  local output_file="$1"
+  local shm_name="${2:-${ACTIVE_SINGLE_SESSION_SHM_NAME:-${TACHYON_SHM_NAME:-}}}"
+  if [[ -z "${shm_name}" ]]; then
+    printf '%s\n' 'missing_longrun_shm_name' > "${output_file}.stderr"
+    return 1
+  fi
+  H6B2_LONGRUN_SHM_NAME="${shm_name}" timeout 15 bash -lc '
+    set +e
+    cd "$1" || exit 1
+    source tachyon.env >/dev/null 2>&1
+    export TACHYON_SHM_NAME="${H6B2_LONGRUN_SHM_NAME}"
+    "$2" stats --json
+  ' bash "${ROOT_DIR}" "${RECOVER_BIN}" \
+    > "${output_file}" 2>"${output_file}.stderr"
+}
+
+current_owner_session() {
+  local snapshot_file="$1"
+  local session_id
+  capture_longrun_stats_json "${snapshot_file}" || true
+  session_id="$(stats_json_value "${snapshot_file}" 'session_id' 'NA')"
+  printf '%s\n' "${session_id}"
+}
+
+emit_fault_recovery_event() {
+  local event_name="$1"
+  local phase_name="$2"
+  local detail="$3"
+  local worker_pid_value="${4:-NA}"
+  local owner_session_value="${5:-NA}"
+  local now_epoch now_utc elapsed duration_since_prev recovery_elapsed escaped_detail
+
+  now_epoch="$(date +%s)"
+  now_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  elapsed=$((now_epoch - START_EPOCH))
+  duration_since_prev=''
+  if (( LONGRUN_RECOVERY_LAST_EVENT_EPOCH > 0 )); then
+    duration_since_prev=$((now_epoch - LONGRUN_RECOVERY_LAST_EVENT_EPOCH))
+  fi
+  LONGRUN_RECOVERY_LAST_EVENT_EPOCH="${now_epoch}"
+  recovery_elapsed=''
+  if (( LONGRUN_RECOVERY_START_EPOCH > 0 )); then
+    recovery_elapsed=$((now_epoch - LONGRUN_RECOVERY_START_EPOCH))
+  fi
+
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    "${RUN_ID}" "${event_name}" "${phase_name}" "${now_epoch}" "${now_utc}" \
+    "${elapsed}" "${duration_since_prev}" "${recovery_elapsed}" \
+    "${worker_pid_value}" "${owner_session_value}" "${detail//,/;}" >> "${FAULT_RECOVERY_TIMELINE_FILE}"
+
+  escaped_detail="$(json_escape_string "${detail}")"
+  printf '{"run_id":"%s","event":"%s","phase":"%s","event_epoch":%s,"event_utc":"%s","elapsed_sec":%s,"duration_since_prev_sec":"%s","recovery_elapsed_sec":"%s","worker_pid":"%s","owner_session":"%s","detail":"%s"}\n' \
+    "${RUN_ID}" "${event_name}" "${phase_name}" "${now_epoch}" "${now_utc}" \
+    "${elapsed}" "${duration_since_prev}" "${recovery_elapsed}" \
+    "${worker_pid_value}" "${owner_session_value}" "${escaped_detail}" >> "${FAULT_RECOVERY_EVENTS_FILE}"
+}
+
+wait_for_longrun_owner_takeover() {
+  local start_epoch now_epoch elapsed snapshot_file takeover_eligible owner_status heartbeat_age threshold
+  snapshot_file="${RUN_DIR}/longrun_owner_takeover_wait.json"
+  start_epoch="$(date +%s)"
+  emit_fault_recovery_event 'restart_wait_owner_start' 'restart' 'waiting_for_owner_takeover' "${WORKER_PID}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+  while true; do
+    capture_longrun_stats_json "${snapshot_file}" || true
+    takeover_eligible="$(stats_json_value "${snapshot_file}" 'owner.takeover_eligible' 'false')"
+    owner_status="$(stats_json_value "${snapshot_file}" 'owner.status' 'unknown')"
+    heartbeat_age="$(stats_json_value "${snapshot_file}" 'owner.heartbeat_age_ms' 'NA')"
+    threshold="$(stats_json_value "${snapshot_file}" 'owner.takeover_threshold_ms' 'NA')"
+    if [[ "${takeover_eligible}" == 'true' ]]; then
+      now_epoch="$(date +%s)"
+      LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC=$((now_epoch - start_epoch))
+      emit_fault_recovery_event 'restart_takeover_ready' 'restart' "owner_status=${owner_status};heartbeat_age_ms=${heartbeat_age};threshold_ms=${threshold}" "${WORKER_PID}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+      return 0
+    fi
+    now_epoch="$(date +%s)"
+    elapsed=$((now_epoch - start_epoch))
+    if (( elapsed >= LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC )); then
+      LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC="${elapsed}"
+      LONGRUN_RECOVERY_RESULT='FAILED'
+      LONGRUN_RECOVERY_REASON="owner_takeover_timeout status=${owner_status} age_ms=${heartbeat_age} threshold_ms=${threshold}"
+      emit_fault_recovery_event 'restart_takeover_timeout' 'restart' "${LONGRUN_RECOVERY_REASON}" "${WORKER_PID}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
+run_longrun_recover_orphans() {
+  local recover_log recover_rc shm_name
+  recover_log="${RUN_DIR}/longrun_recover_orphans.out"
+  shm_name="${ACTIVE_SINGLE_SESSION_SHM_NAME:-${TACHYON_SHM_NAME:-}}"
+  if [[ -z "${shm_name}" ]]; then
+    LONGRUN_RECOVERY_RESULT='FAILED'
+    LONGRUN_RECOVERY_REASON='recover-orphans_missing_longrun_shm_name'
+    emit_fault_recovery_event 'recover_failed' 'recover' "${LONGRUN_RECOVERY_REASON};log=${recover_log}" "${WORKER_PID}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+    return 1
+  fi
+  emit_fault_recovery_event 'recover_start' 'recover' 'tachyon_recover recover-orphans' "${WORKER_PID}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+  H6B2_LONGRUN_SHM_NAME="${shm_name}" timeout "${LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC}" bash -lc '
+    set +e
+    cd "$1" || exit 1
+    source tachyon.env >/dev/null 2>&1
+    export TACHYON_SHM_NAME="${H6B2_LONGRUN_SHM_NAME}"
+    "$2" recover-orphans
+  ' bash "${ROOT_DIR}" "${RECOVER_BIN}" \
+    > "${recover_log}" 2>&1
+  recover_rc=$?
+  if [[ "${recover_rc}" -ne 0 ]]; then
+    LONGRUN_RECOVERY_RESULT='FAILED'
+    LONGRUN_RECOVERY_REASON="recover-orphans_failed rc=${recover_rc}"
+    emit_fault_recovery_event 'recover_failed' 'recover' "${LONGRUN_RECOVERY_REASON};log=${recover_log}" "${WORKER_PID}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+    return 1
+  fi
+  LONGRUN_RECOVERY_RECOVER_OK=1
+  emit_fault_recovery_event 'recover_done' 'recover' "recover-orphans_ok log=${recover_log}" "${WORKER_PID}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+  return 0
+}
+
+restart_longrun_worker_and_wait_ready() {
+  local worker_log="$1"
+  local single_shm_name="$2"
+  local new_worker_pid snapshot_file
+  emit_fault_recovery_event 'worker_restart_start' 'restart' 'starting_tachyon_worker' 'NA' "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+  export TACHYON_SHM_NAME="${single_shm_name}"
+  "${WORKER_BIN}" > >(python3 -u "${COMPACT_LOG_FILTER_BIN}" --mode worker >>"${worker_log}") 2>&1 &
+  new_worker_pid="$!"
+  WORKER_PID="${new_worker_pid}"
+  WORKER_EXIT_REASON='RUNNING'
+  printf '%s\n' "${new_worker_pid}" > "${WORKER_PID_FILE}"
+  write_fault_injection_status
+  write_pool_timeseries_shm_name "${single_shm_name}"
+  if ! wait_for_worker_ready_single_session "${new_worker_pid}" "${worker_log}" 30; then
+    LONGRUN_RECOVERY_RESULT='FAILED'
+    LONGRUN_RECOVERY_REASON='worker_restart_ready_timeout'
+    emit_fault_recovery_event 'worker_ready_after_recovery_failed' 'restart' "${LONGRUN_RECOVERY_REASON}" "${new_worker_pid}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+    return 1
+  fi
+  snapshot_file="${RUN_DIR}/longrun_after_restart_ready.json"
+  LONGRUN_RECOVERY_OWNER_SESSION_AFTER="$(current_owner_session "${snapshot_file}")"
+  LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART=1
+  WORKER_EXIT_REASON='READY'
+  write_fault_injection_status
+  emit_fault_recovery_event 'worker_ready_after_recovery' 'restart' 'READY' "${new_worker_pid}" "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}"
+  return 0
+}
+
+perform_longrun_recovery_if_due() {
+  local elapsed="$1"
+  local worker_log="$2"
+  local single_shm_name="$3"
+  local old_worker_pid snapshot_file kill_wait_start now_epoch
+
+  if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_TRIGGERED == 1 )); then
+    return 0
+  fi
+  if (( elapsed < FAULT_INJECT_AT_SEC )); then
+    return 0
+  fi
+
+  LONGRUN_RECOVERY_TRIGGERED=1
+  LONGRUN_RECOVERY_RESULT='RUNNING'
+  LONGRUN_RECOVERY_REASON='running'
+  LONGRUN_RECOVERY_START_EPOCH="$(date +%s)"
+  LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC=$((LONGRUN_RECOVERY_START_EPOCH - START_EPOCH))
+  LONGRUN_RECOVERY_LAST_EVENT_EPOCH=0
+  old_worker_pid="${WORKER_PID}"
+  snapshot_file="${RUN_DIR}/longrun_before_fault.json"
+  LONGRUN_RECOVERY_OWNER_SESSION_BEFORE="$(current_owner_session "${snapshot_file}")"
+  emit_fault_recovery_event 'fault_inject_start' 'fault' 'kill_worker_for_recover_and_continue' "${old_worker_pid}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+  kill -9 "${old_worker_pid}" >/dev/null 2>&1 || true
+  kill_wait_start="$(date +%s)"
+  while kill -0 "${old_worker_pid}" >/dev/null 2>&1; do
+    now_epoch="$(date +%s)"
+    if (( now_epoch - kill_wait_start >= 10 )); then
+      break
+    fi
+    sleep 0.1
+  done
+  wait "${old_worker_pid}" 2>/dev/null || true
+  FAULT_INJECTION_REQUESTED=1
+  FAULT_INJECTION_TRIGGERED=1
+  FAULT_INJECTION_PHASE='LONGRUN_RECOVERY'
+  FAULT_INJECTION_RESULT='KILLED'
+  FAULT_INJECTION_REASON='longrun_recovery_kill_worker'
+  WORKER_EXIT_REASON='LONGRUN_RECOVERY_FAULT_INJECTED'
+  write_fault_injection_status
+  emit_fault_recovery_event 'fault_inject_done' 'fault' 'worker_killed' "${old_worker_pid}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+
+  if ! wait_for_longrun_owner_takeover; then
+    LAST_CASE='longrun_recovery_owner_takeover'
+    LAST_LOG="${FAULT_RECOVERY_TIMELINE_FILE}"
+    LAST_CLASS='BLOCKED_ENV'
+    LAST_RC=77
+    return 1
+  fi
+  if ! run_longrun_recover_orphans; then
+    LAST_CASE='longrun_recovery_recover_orphans'
+    LAST_LOG="${RUN_DIR}/longrun_recover_orphans.out"
+    LAST_CLASS='KEEP_BLOCKED'
+    LAST_RC=1
+    return 1
+  fi
+  if ! restart_longrun_worker_and_wait_ready "${worker_log}" "${single_shm_name}"; then
+    LAST_CASE='longrun_recovery_worker_restart'
+    LAST_LOG="${worker_log}"
+    LAST_CLASS='KEEP_BLOCKED'
+    LAST_RC=1
+    return 1
+  fi
+
+  LONGRUN_RECOVERY_COMPLETED=1
+  LONGRUN_RECOVERY_COMPLETED_ROUND="${ROUND}"
+  LONGRUN_RECOVERY_RESULT='RECOVERED'
+  LONGRUN_RECOVERY_REASON='recovered_and_continued'
+  now_epoch="$(date +%s)"
+  LONGRUN_RECOVERY_DURATION_SEC=$((now_epoch - LONGRUN_RECOVERY_START_EPOCH))
+  emit_fault_recovery_event 'fault_recovery_done' 'done' "${LONGRUN_RECOVERY_REASON}" "${WORKER_PID}" "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}"
+  return 0
 }
 
 single_session_worker_alive() {
@@ -1947,13 +2355,16 @@ collect_round_lock_health() {
 }
 
 collect_benchmark_samples() {
-  local stats_file sample_file sample_count source_tag tail_sample_count sample_epoch sample_utc
+  local stats_file sample_file timeseries_sample_file sample_count source_tag tail_sample_count timeseries_sample_count sample_epoch sample_utc
+  local elapsed_sec elapsed_hours
   local -a round_case_logs
 
   stats_file="${RUN_DIR}/round_${ROUND}_recover_stats.out"
   sample_file="${RUN_DIR}/round_${ROUND}_bench_samples.out"
+  timeseries_sample_file="${RUN_DIR}/round_${ROUND}_bench_timeseries.out"
   source_tag='stats_and_case_logs'
   : > "${sample_file}"
+  : > "${timeseries_sample_file}"
 
   shopt -s nullglob
   round_case_logs=("${RUN_DIR}"/round_"${ROUND}"_*.log)
@@ -2014,9 +2425,55 @@ collect_benchmark_samples() {
     }
   ' "${stats_file}" "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
 
+  awk -v workload_default="${SINGLE_SESSION_BENCH_WORKLOAD}" '
+    function clean(v) {
+      gsub(/[^0-9.]/, "", v);
+      return v;
+    }
+    {
+      workload = workload_default;
+      read_mbps = "";
+      write_mbps = "";
+      read_iops = "";
+      write_iops = "";
+      throughput = "";
+      elapsed_seconds = "";
+      for (i = 1; i <= NF; i++) {
+        split($i, kv, "=");
+        key = kv[1];
+        val = kv[2];
+        numeric = clean(val);
+        if (key == "workload" && val != "") workload = val;
+        else if (key == "bench_read_mbps" || key == "read_mbps") read_mbps = numeric;
+        else if (key == "bench_write_mbps" || key == "write_mbps") write_mbps = numeric;
+        else if (key == "bench_read_iops" || key == "read_iops") read_iops = numeric;
+        else if (key == "bench_write_iops" || key == "write_iops") write_iops = numeric;
+        else if (key == "throughput_mib_per_s") throughput = numeric;
+        else if (key == "elapsed_seconds") elapsed_seconds = numeric;
+      }
+      if (read_mbps != "" && write_mbps != "" && read_iops != "" && write_iops != "") {
+        if (throughput == "") {
+          throughput = sprintf("%.6f", read_mbps + write_mbps);
+        }
+        if (elapsed_seconds == "") {
+          elapsed_seconds = "NA";
+        }
+        print workload " " read_mbps " " write_mbps " " read_iops " " write_iops " " throughput " " elapsed_seconds " " FILENAME;
+      }
+    }
+  ' "${stats_file}" "${round_case_logs[@]}" 2>/dev/null >> "${timeseries_sample_file}" || true
+
   sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
+  timeseries_sample_count="$(awk '
+    NF >= 8 && $2 ~ /^[0-9]+([.][0-9]+)?$/ && $3 ~ /^[0-9]+([.][0-9]+)?$/ && $4 ~ /^[0-9]+([.][0-9]+)?$/ && $5 ~ /^[0-9]+([.][0-9]+)?$/ {
+      count++;
+    }
+    END {
+      print count + 0;
+    }
+  ' "${timeseries_sample_file}" 2>/dev/null)"
   tail_sample_count=0
-  if [[ "${sample_count}" -eq 0 ]]; then
+  if [[ "${sample_count}" -eq 0 && "${timeseries_sample_count}" -eq 0 ]]; then
     source_tag='none'
   fi
   if [[ "${sample_count}" -gt 0 ]]; then
@@ -2032,6 +2489,8 @@ collect_benchmark_samples() {
     if [[ "${tail_sample_count}" -gt 0 ]]; then
       sample_epoch="$(date +%s)"
       sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+      elapsed_sec=$((sample_epoch - START_EPOCH))
+      elapsed_hours="$(awk -v sec="${elapsed_sec}" 'BEGIN { printf "%.6f", sec / 3600.0 }')"
       awk -v round="${ROUND}" -v sample_epoch="${sample_epoch}" -v sample_utc="${sample_utc}" -v source="${source_tag}" '
         BEGIN {
           OFS = ",";
@@ -2042,7 +2501,23 @@ collect_benchmark_samples() {
       ' "${sample_file}" >> "${TAIL_LATENCY_TIMESERIES_FILE}"
     fi
   fi
+  if [[ "${timeseries_sample_count}" -gt 0 ]]; then
+    sample_epoch="$(date +%s)"
+    sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    elapsed_sec=$((sample_epoch - START_EPOCH))
+    elapsed_hours="$(awk -v sec="${elapsed_sec}" 'BEGIN { printf "%.6f", sec / 3600.0 }')"
+    awk -v run_id="${RUN_ID}" -v round="${ROUND}" -v sample_epoch="${sample_epoch}" -v sample_utc="${sample_utc}" \
+        -v elapsed_sec="${elapsed_sec}" -v elapsed_hours="${elapsed_hours}" '
+      BEGIN {
+        OFS = ",";
+      }
+      NF >= 8 && $2 ~ /^[0-9]+([.][0-9]+)?$/ && $3 ~ /^[0-9]+([.][0-9]+)?$/ && $4 ~ /^[0-9]+([.][0-9]+)?$/ && $5 ~ /^[0-9]+([.][0-9]+)?$/ {
+        print run_id, round, sample_epoch, sample_utc, elapsed_sec, elapsed_hours, $1, $2, $3, $4, $5, $6, $7, $8;
+      }
+    ' "${timeseries_sample_file}" >> "${BENCH_TIMESERIES_FILE}"
+  fi
   log "round=${ROUND} bench_samples source=${source_tag} count=${sample_count}"
+  log "round=${ROUND} bench_timeseries source=${source_tag} count=${timeseries_sample_count}"
   log "round=${ROUND} tail_latency_timeseries source=${source_tag} count=${tail_sample_count}"
 
   LAST_BENCH_SAMPLE_SOURCE="${source_tag}"
@@ -2838,6 +3313,7 @@ run_single_session_soak() {
   fi
 
   log "single_session launching worker bin=${WORKER_BIN}"
+  export TACHYON_SHM_NAME="${single_shm_name}"
   "${WORKER_BIN}" > >(python3 -u "${COMPACT_LOG_FILTER_BIN}" --mode worker >"${worker_log}") 2>&1 &
   worker_pid="$!"
   WORKER_PID="${worker_pid}"
@@ -3015,6 +3491,23 @@ run_single_session_soak() {
     if (( round_ok == 1 )); then
       PASS_ROUNDS=$((PASS_ROUNDS + 1))
       log "round=${ROUND} model=single_session_soak result=PASS"
+      now_epoch="$(date +%s)"
+      elapsed=$((now_epoch - START_EPOCH))
+      if ! perform_longrun_recovery_if_due "${elapsed}" "${worker_log}" "${single_shm_name}"; then
+        write_status 'RUNNING' "round=${ROUND}:single_session:longrun_recovery_failed:${LONGRUN_RECOVERY_REASON}"
+        if [[ "${LAST_CLASS}" == 'BLOCKED_ENV' ]]; then
+          kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
+          wait "${WORKER_PID}" 2>/dev/null || true
+          return 1
+        fi
+        kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
+        wait "${WORKER_PID}" 2>/dev/null || true
+        return 1
+      fi
+      worker_pid="${WORKER_PID}"
+      if (( LONGRUN_RECOVERY_COMPLETED == 1 && ROUND > LONGRUN_RECOVERY_COMPLETED_ROUND )); then
+        LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS=$((LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS + 1))
+      fi
     else
       FAIL_ROUNDS=$((FAIL_ROUNDS + 1))
       log "round=${ROUND} model=single_session_soak result=FAIL"
@@ -3066,6 +3559,8 @@ finalize_and_exit() {
   local pressure_evidence_override pressure_evidence_override_reason pressure_only_missing_items
   local pressure_gate_throttled_count pressure_enter_total pressure_exit_total pressure_wait_wakeup_total pressure_wait_timeout_total
   local pressure_queue_pending_max pressure_queue_inflight_max pressure_gate_state pressure_throttled_seen pressure_signal_seen pressure_bounded_terminal
+  local pressure_before_summary pressure_after_summary pressure_fault_elapsed_sec pressure_after_start_sec pressure_before_start_sec pressure_before_end_sec pressure_after_end_sec
+  local bench_timeseries_count recovery_timeline_count recovery_events_count owner_session_switched
 
   if (( FINALIZE_DONE == 1 )); then
     return 0
@@ -3087,6 +3582,9 @@ finalize_and_exit() {
   duration=$((end_epoch - START_EPOCH))
   wait_count="$(wc -l < "${WAIT_SAMPLES_FILE}" | tr -d ' ')"
   bench_count="$(wc -l < "${BENCH_SAMPLES_FILE}" | tr -d ' ')"
+  bench_timeseries_count="$(awk -F ',' 'NR > 1 { count++ } END { print count + 0 }' "${BENCH_TIMESERIES_FILE}" 2>/dev/null)"
+  recovery_timeline_count="$(awk -F ',' 'NR > 1 { count++ } END { print count + 0 }' "${FAULT_RECOVERY_TIMELINE_FILE}" 2>/dev/null)"
+  recovery_events_count="$(wc -l < "${FAULT_RECOVERY_EVENTS_FILE}" 2>/dev/null | tr -d ' ')"
   tail_latency_count="$(awk -F ',' 'NR > 1 { count++ } END { print count + 0 }' "${TAIL_LATENCY_TIMESERIES_FILE}" 2>/dev/null)"
   wait_p50="$(percentile_from_wait_samples 50 "${WAIT_SAMPLES_FILE}")"
   wait_p95="$(percentile_from_wait_samples 95 "${WAIT_SAMPLES_FILE}")"
@@ -3218,6 +3716,44 @@ finalize_and_exit() {
     fi
   fi
 
+  pressure_fault_elapsed_sec="${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC}"
+  if (( pressure_fault_elapsed_sec <= 0 )); then
+    pressure_fault_elapsed_sec="${FAULT_INJECT_AT_SEC}"
+  fi
+  pressure_before_start_sec=$((pressure_fault_elapsed_sec - PRESSURE_EVIDENCE_WINDOW_SEC))
+  if (( pressure_before_start_sec < 0 )); then
+    pressure_before_start_sec=0
+  fi
+  pressure_before_end_sec="${pressure_fault_elapsed_sec}"
+  pressure_after_start_sec="${pressure_fault_elapsed_sec}"
+  if (( LONGRUN_RECOVERY_DURATION_SEC > 0 )); then
+    pressure_after_start_sec=$((pressure_fault_elapsed_sec + LONGRUN_RECOVERY_DURATION_SEC))
+  fi
+  pressure_after_end_sec=$((pressure_after_start_sec + PRESSURE_EVIDENCE_WINDOW_SEC))
+  pressure_before_summary="$(pressure_window_signal_summary "${pressure_before_start_sec}" "${pressure_before_end_sec}")"
+  pressure_after_summary="$(pressure_window_signal_summary "${pressure_after_start_sec}" "${pressure_after_end_sec}")"
+  PRESSURE_EVIDENCE_BEFORE_FAULT_OK="$(printf '%s\n' "${pressure_before_summary}" | sed -n 's/^ok=\([01]\).*/\1/p')"
+  PRESSURE_EVIDENCE_AFTER_RECOVERY_OK="$(printf '%s\n' "${pressure_after_summary}" | sed -n 's/^ok=\([01]\).*/\1/p')"
+  if [[ -z "${PRESSURE_EVIDENCE_BEFORE_FAULT_OK}" ]]; then
+    PRESSURE_EVIDENCE_BEFORE_FAULT_OK=0
+  fi
+  if [[ -z "${PRESSURE_EVIDENCE_AFTER_RECOVERY_OK}" ]]; then
+    PRESSURE_EVIDENCE_AFTER_RECOVERY_OK=0
+  fi
+  PRESSURE_EVIDENCE_SUMMARY="before:${pressure_before_summary}|after:${pressure_after_summary}"
+
+  owner_session_switched=0
+  if [[ "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}" != 'NA' && "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}" != 'NA' && "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}" != "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}" ]]; then
+    owner_session_switched=1
+  fi
+  SINGLE_RUN_RECOVERY_EVIDENCE_OK=0
+  if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]] && \
+     (( LONGRUN_RECOVERY_TRIGGERED == 1 && LONGRUN_RECOVERY_COMPLETED == 1 && LONGRUN_RECOVERY_RECOVER_OK == 1 && LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART == 1 )) && \
+     (( owner_session_switched == 1 && LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS > 0 && bench_timeseries_count > 0 && recovery_timeline_count > 0 && recovery_events_count > 0 )) && \
+     (( POOL_TIMESERIES_SAMPLE_COUNT > 0 && MECHANISM_TIMESERIES_SAMPLE_COUNT > 0 && PRESSURE_EVIDENCE_BEFORE_FAULT_OK == 1 && PRESSURE_EVIDENCE_AFTER_RECOVERY_OK == 1 )); then
+    SINGLE_RUN_RECOVERY_EVIDENCE_OK=1
+  fi
+
   base_recommendation="${recommendation}"
   effective_recommendation="${recommendation}"
   if (( evidence_missing_hit == 1 )) && [[ "${effective_recommendation}" != 'BLOCKED_ENV' && "${effective_recommendation}" != 'ABORTED' && "${effective_recommendation}" != 'BLOCKED_BUILD' ]]; then
@@ -3232,6 +3768,9 @@ H6B2_RUN_PURPOSE=${RUN_PURPOSE}
 H6B2_START_UTC=${START_UTC}
 H6B2_END_UTC=${end_utc}
 H6B2_TARGET_SEC=${TARGET_SEC}
+H6B2_LONGRUN_RECOVERY_ENABLED=${LONGRUN_RECOVERY_ENABLE}
+H6B2_FAULT_INJECT_AT_SEC=${FAULT_INJECT_AT_SEC}
+H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SEC=${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC}
 H6B2_BENCH_WORKLOAD=${SINGLE_SESSION_BENCH_WORKLOAD}
 H6B2_BENCH_TOTAL_BYTES=${SINGLE_SESSION_BENCH_TOTAL_BYTES}
 H6B2_BENCH_IO_SIZE_BYTES=${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}
@@ -3266,6 +3805,8 @@ H6B2_BENCH_READ_MBPS=${bench_read_mbps}
 H6B2_BENCH_WRITE_MBPS=${bench_write_mbps}
 H6B2_BENCH_READ_IOPS=${bench_read_iops}
 H6B2_BENCH_WRITE_IOPS=${bench_write_iops}
+H6B2_BENCH_TIMESERIES_FILE=${BENCH_TIMESERIES_FILE}
+H6B2_BENCH_TIMESERIES_SAMPLE_COUNT=${bench_timeseries_count}
 H6B2_BENCH_SEQ_READ_OPS_TOTAL=${bench_seq_read_ops_total}
 H6B2_BENCH_RAND_READ_OPS_TOTAL=${bench_rand_read_ops_total}
 H6B2_BENCH_HOT_WRITE_OPS_TOTAL=${bench_hot_write_ops_total}
@@ -3300,6 +3841,23 @@ H6B2_FAULT_INJECTION_REQUESTED=${FAULT_INJECTION_REQUESTED}
 H6B2_FAULT_INJECTION_TRIGGERED=${FAULT_INJECTION_TRIGGERED}
 H6B2_FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
 H6B2_FAULT_INJECTION_REASON=${FAULT_INJECTION_REASON}
+H6B2_FAULT_RECOVERY_TIMELINE_FILE=${FAULT_RECOVERY_TIMELINE_FILE}
+H6B2_FAULT_RECOVERY_EVENT_FILE=${FAULT_RECOVERY_EVENTS_FILE}
+H6B2_FAULT_RECOVERY_TIMELINE_EVENT_COUNT=${recovery_timeline_count}
+H6B2_FAULT_RECOVERY_JSON_EVENT_COUNT=${recovery_events_count}
+H6B2_FAULT_RECOVERY_RESULT=${LONGRUN_RECOVERY_RESULT}
+H6B2_FAULT_RECOVERY_REASON=${LONGRUN_RECOVERY_REASON}
+H6B2_FAULT_RECOVERY_DURATION_SEC=${LONGRUN_RECOVERY_DURATION_SEC}
+H6B2_FAULT_RECOVERY_TAKEOVER_WAIT_SEC=${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}
+H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE=${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}
+H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER=${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}
+H6B2_FAULT_RECOVERY_OWNER_SESSION_SWITCHED=${owner_session_switched}
+H6B2_POST_RECOVERY_ROUNDS=${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}
+H6B2_PRESSURE_EVIDENCE_BEFORE_FAULT_OK=${PRESSURE_EVIDENCE_BEFORE_FAULT_OK}
+H6B2_PRESSURE_EVIDENCE_AFTER_RECOVERY_OK=${PRESSURE_EVIDENCE_AFTER_RECOVERY_OK}
+H6B2_PRESSURE_EVIDENCE_WINDOW_SEC=${PRESSURE_EVIDENCE_WINDOW_SEC}
+H6B2_PRESSURE_EVIDENCE_SUMMARY=${PRESSURE_EVIDENCE_SUMMARY}
+H6B2_SINGLE_RUN_RECOVERY_EVIDENCE_OK=${SINGLE_RUN_RECOVERY_EVIDENCE_OK}
 H6B2_RUNTIME_GUARD_FILE=${RUNTIME_GUARD_FILE}
 H6B2_RUNTIME_GUARD_TIMESERIES_FILE=${RUNTIME_GUARD_TIMESERIES_FILE}
 H6B2_RUNTIME_GUARD_PID_FILE=${RUNTIME_GUARD_PID_FILE}
@@ -3385,6 +3943,8 @@ file_close_precheck_fail_total_count=${FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT}
 file_close_precheck_fail_unresolved_count=${FILE_CLOSE_PRECHECK_FAIL_COUNT}
 bench_sample_count=${bench_count}
 bench_sample_source=${bench_source}
+bench_timeseries_file=${BENCH_TIMESERIES_FILE}
+bench_timeseries_sample_count=${bench_timeseries_count}
 bench_read_mbps=${bench_read_mbps}
 bench_write_mbps=${bench_write_mbps}
 bench_read_iops=${bench_read_iops}
@@ -3412,6 +3972,22 @@ tail_latency_zero_sample_hit=${tail_latency_zero_sample_hit}
 evidence_status=${evidence_status}
 evidence_missing=${evidence_missing_hit}
 evidence_missing_items=${evidence_missing_items}
+longrun_recovery_enabled=${LONGRUN_RECOVERY_ENABLE}
+fault_inject_at_sec=${FAULT_INJECT_AT_SEC}
+fault_recovery_trigger_elapsed_sec=${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC}
+fault_recovery_timeline_file=${FAULT_RECOVERY_TIMELINE_FILE}
+fault_recovery_event_file=${FAULT_RECOVERY_EVENTS_FILE}
+fault_recovery_result=${LONGRUN_RECOVERY_RESULT}
+fault_recovery_duration_sec=${LONGRUN_RECOVERY_DURATION_SEC}
+fault_recovery_takeover_wait_sec=${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}
+fault_recovery_owner_session_before=${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}
+fault_recovery_owner_session_after=${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}
+post_recovery_rounds=${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}
+pressure_evidence_before_fault_ok=${PRESSURE_EVIDENCE_BEFORE_FAULT_OK}
+pressure_evidence_after_recovery_ok=${PRESSURE_EVIDENCE_AFTER_RECOVERY_OK}
+pressure_evidence_window_sec=${PRESSURE_EVIDENCE_WINDOW_SEC}
+pressure_evidence_summary=${PRESSURE_EVIDENCE_SUMMARY}
+single_run_recovery_evidence_ok=${SINGLE_RUN_RECOVERY_EVIDENCE_OK}
 runtime_guard_file=${RUNTIME_GUARD_FILE}
 runtime_guard_timeseries_file=${RUNTIME_GUARD_TIMESERIES_FILE}
 runtime_guard_pid_file=${RUNTIME_GUARD_PID_FILE}
@@ -3500,6 +4076,11 @@ EOF_DECISION
     "${evidence_status}" "${evidence_missing_items}" "${base_recommendation}" "${effective_recommendation}" >> "${SUMMARY_LOG}"
   printf 'PRESSURE_EVIDENCE_GATE summary=override=%s;reason=%s;throttled_count=%s;enter_total=%s;exit_total=%s;wait_timeout_total=%s;last_gate_state=%s\n' \
     "${pressure_evidence_override}" "${pressure_evidence_override_reason}" "${pressure_gate_throttled_count}" "${pressure_enter_total}" "${pressure_exit_total}" "${pressure_wait_timeout_total}" "${pressure_gate_state}" >> "${SUMMARY_LOG}"
+  printf 'LONGRUN_RECOVERY summary=enabled=%s;triggered=%s;completed=%s;result=%s;duration_sec=%s;takeover_wait_sec=%s;owner_before=%s;owner_after=%s;owner_switched=%s;post_recovery_rounds=%s;evidence_ok=%s\n' \
+    "${LONGRUN_RECOVERY_ENABLE}" "${LONGRUN_RECOVERY_TRIGGERED}" "${LONGRUN_RECOVERY_COMPLETED}" "${LONGRUN_RECOVERY_RESULT}" \
+    "${LONGRUN_RECOVERY_DURATION_SEC}" "${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}" \
+    "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}" "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}" \
+    "${owner_session_switched}" "${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}" "${SINGLE_RUN_RECOVERY_EVIDENCE_OK}" >> "${SUMMARY_LOG}"
 
   LAST_CLASS='DONE'
   LAST_EVENT="finalized:${effective_recommendation}"
@@ -3509,7 +4090,7 @@ EOF_DECISION
   log "final_gate_evidence status=${evidence_status} missing=${evidence_missing_items} base_recommendation=${base_recommendation} recommendation=${effective_recommendation}"
   log "final_gate_runtime_guard summary=${runtime_guard_summary}"
   log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"
-  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE} mechanism=${MECHANISM_TIMESERIES_FILE} runtime_guard=${RUNTIME_GUARD_FILE} runtime_guard_timeseries=${RUNTIME_GUARD_TIMESERIES_FILE}"
+  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} bench_timeseries=${BENCH_TIMESERIES_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE} mechanism=${MECHANISM_TIMESERIES_FILE} runtime_guard=${RUNTIME_GUARD_FILE} runtime_guard_timeseries=${RUNTIME_GUARD_TIMESERIES_FILE} fault_timeline=${FAULT_RECOVERY_TIMELINE_FILE} fault_events=${FAULT_RECOVERY_EVENTS_FILE}"
 }
 
 abort_handler() {
