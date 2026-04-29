@@ -15,6 +15,7 @@
 #include <aws/core/Aws.h>
 #include <aws/s3/S3Client.h>
 
+#include "core/s3_factory.hpp"
 #include "core/allocator.hpp"
 #include "core/config.hpp"
 #include "core/file_registry.hpp"
@@ -40,6 +41,19 @@ using tachyon::worker::ImmutableExtentCatalog;
 
 std::atomic<int> g_upload_file_to_s3_calls{0};
 std::atomic<int> g_remote_closeout_enqueues{0};
+
+Aws::SDKOptions& process_aws_options() {
+    static Aws::SDKOptions options;
+    return options;
+}
+
+void ensure_process_aws_initialized() {
+    static const bool initialized = []() {
+        Aws::InitAPI(process_aws_options());
+        return true;
+    }();
+    (void)initialized;
+}
 
 std::filesystem::path make_unique_catalog_journal_path(const char* case_name) {
     const auto base = std::filesystem::temp_directory_path();
@@ -88,7 +102,6 @@ struct Fixture {
     std::filesystem::path journal_path;
     std::unique_ptr<ImmutableExtentCatalog> catalog;
     ManifestPublicationRegistry publication_registry;
-    Aws::SDKOptions aws_options;
     std::unique_ptr<Aws::S3::S3Client> s3_client;
 
     explicit Fixture(const char* suffix)
@@ -106,6 +119,7 @@ struct Fixture {
         setenv("TACHYON_PAGE_SIZE", "4096", 1);
         setenv("TACHYON_POOL_SIZE", "262144", 1);
         setenv("TACHYON_PERSISTENCE_MODE", "shm_only", 1);
+        setenv("AWS_EC2_METADATA_DISABLED", "true", 1);
         TachyonConfig::Reload();
 
         format_shared_memory(shm.get_base());
@@ -124,15 +138,14 @@ struct Fixture {
         g_immutable_extent_catalog.store(catalog.get(), std::memory_order_release);
         g_manifest_publication_registry.store(&publication_registry, std::memory_order_release);
 
-        Aws::InitAPI(aws_options);
-        s3_client = std::make_unique<Aws::S3::S3Client>();
+        ensure_process_aws_initialized();
+        s3_client = std::make_unique<Aws::S3::S3Client>(S3Factory::CreateClient());
     }
 
     ~Fixture() {
         g_manifest_publication_registry.store(nullptr, std::memory_order_release);
         g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
         s3_client.reset();
-        Aws::ShutdownAPI(aws_options);
         cleanup_catalog_files(journal_path);
     }
 };
@@ -230,6 +243,55 @@ bool case_file_close_does_not_route_through_upload_pipeline() {
            meta->sync_ack_seq.load(std::memory_order_acquire) == 9 &&
            meta->sync_ack_errno.load(std::memory_order_acquire) == 0 &&
            meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
+           !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
+}
+
+bool case_file_close_publishes_manifest_for_wal_durable_pages() {
+    Fixture fixture("file_close_wal_durable");
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    FileMeta* meta =
+        create_single_page_file(fixture, "/tachyon/file_close_wal_durable.dat", "WAL", &meta_offset);
+    if (!meta || meta_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+    Page* page = reinterpret_cast<Page*>(fixture.shm.get_ptr(meta->first_page_offset));
+    if (!page) {
+        return false;
+    }
+    const uint32_t write_epoch = page->write_epoch.load(std::memory_order_acquire);
+    page->local_durable_epoch.store(write_epoch, std::memory_order_release);
+    page->committed_epoch.store(0, std::memory_order_release);
+
+    WorkerCloseoutContext ctx = make_closeout_context(fixture);
+    g_upload_file_to_s3_calls.store(0, std::memory_order_release);
+    g_remote_closeout_enqueues.store(0, std::memory_order_release);
+    handle_file_close_event(ctx, meta_offset, 11);
+    fixture.remote_closeout_pool.wait_for_file(meta_offset);
+
+    tachyon::worker::manifest_journal::ManifestVisibleHead visible_head;
+    {
+        std::lock_guard<std::mutex> guard(fixture.publication_registry.mutex);
+        auto* publication_state =
+            ensure_manifest_publication_state_locked(&fixture.publication_registry, meta_offset);
+        if (publication_state) {
+            visible_head = publication_state->visible_head();
+        }
+    }
+
+    return g_upload_file_to_s3_calls.load(std::memory_order_acquire) == 0 &&
+           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 0 &&
+           meta->sync_ack_seq.load(std::memory_order_acquire) == 11 &&
+           meta->sync_ack_errno.load(std::memory_order_acquire) == 0 &&
+           visible_head.has_visible_generation &&
+           visible_head.visible_file_size == meta->file_size &&
+           visible_head.visible_extents.size() == 1 &&
+           visible_head.visible_extents.front().payload &&
+           visible_head.visible_extents.front().extent.logical_length == meta->file_size &&
+           meta->local_visible_generation.load(std::memory_order_acquire) ==
+               visible_head.generation.generation &&
+           meta->remote_committed_generation.load(std::memory_order_acquire) == 0 &&
+           meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) == 0 &&
+           file_has_remote_commit_tail_pages(fixture.shm, fixture.sb, meta) &&
            !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
 }
 
@@ -428,6 +490,11 @@ int main() {
     }
     if (!case_file_close_does_not_route_through_upload_pipeline()) {
         std::cerr << "[FAIL] file-close closeout still routes through upload pipeline." << std::endl;
+        return 1;
+    }
+    if (!case_file_close_publishes_manifest_for_wal_durable_pages()) {
+        std::cerr << "[FAIL] file-close should publish a visible manifest for WAL-durable pages."
+                  << std::endl;
         return 1;
     }
     if (!case_explicit_remote_commit_request_enqueues_remote_closeout()) {

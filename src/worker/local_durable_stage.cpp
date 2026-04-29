@@ -14,6 +14,7 @@
 #include "core/shm_manager.hpp"
 #include "worker/immutable_extent_catalog.hpp"
 #include "worker/manifest_publication_runtime.hpp"
+#include "worker/page_cache_state.hpp"
 #include "worker/remote_closeout.hpp"
 #include "worker/shared_memory_owner.hpp"
 
@@ -180,6 +181,99 @@ bool snapshot_non_local_durable_spans(SharedMemoryManager& shm,
             .page_offset = page_offset,
             .write_epoch = write_epoch,
         });
+    }
+
+    std::sort(
+        out_snapshot->spans.begin(),
+        out_snapshot->spans.end(),
+        [](const PreparedFileLocalDurableSpan& lhs, const PreparedFileLocalDurableSpan& rhs) {
+            return lhs.file_offset < rhs.file_offset;
+        });
+    return true;
+}
+
+bool snapshot_local_durable_resident_spans(SharedMemoryManager& shm,
+                                           const SuperBlock* sb,
+                                           FileMeta* meta,
+                                           uint32_t meta_offset,
+                                           PreparedFileLocalDurableSnapshot* out_snapshot,
+                                           std::string* error) {
+    if (!sb || !meta || !out_snapshot) {
+        if (error) {
+            *error = "invalid arguments for local durable resident snapshot";
+        }
+        return false;
+    }
+
+    out_snapshot->spans.clear();
+    out_snapshot->dirty_pages.clear();
+    out_snapshot->meta_offset = meta_offset;
+    out_snapshot->visible_file_size = meta->file_size;
+    const uint64_t visible_file_size = out_snapshot->visible_file_size;
+    if (meta->first_page_offset == TachyonConfig::NULL_OFFSET || visible_file_size == 0) {
+        return true;
+    }
+
+    const uint64_t page_size = static_cast<uint64_t>(TachyonConfig::Get().page_size);
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > static_cast<size_t>(sb->total_pages) + 1) {
+            if (error) {
+                *error = "page chain loop detected while snapshotting local durable resident spans";
+            }
+            return false;
+        }
+        if (!is_valid_page_offset(sb, current)) {
+            if (error) {
+                *error = "invalid page offset while snapshotting local durable resident spans";
+            }
+            return false;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        current = page->next_offset;
+
+        if (page->state.load(std::memory_order_acquire) != PageState::READY) {
+            continue;
+        }
+        if (page_has_non_local_durable_writes(page)) {
+            continue;
+        }
+        if (page->file_offset >= visible_file_size) {
+            continue;
+        }
+
+        const uint64_t page_visible_end =
+            std::min<uint64_t>(visible_file_size, page->file_offset + page_size);
+        if (page_visible_end <= page->file_offset) {
+            continue;
+        }
+        const uint64_t visible_len64 = page_visible_end - page->file_offset;
+        if (visible_len64 == 0) {
+            continue;
+        }
+        if (visible_len64 > std::numeric_limits<uint32_t>::max()) {
+            if (error) {
+                *error = "local durable resident span length overflow";
+            }
+            return false;
+        }
+        const uint32_t visible_len = static_cast<uint32_t>(visible_len64);
+        if (page->data_len < visible_len) {
+            if (error) {
+                *error = "local durable resident page does not cover the visible file range";
+            }
+            return false;
+        }
+
+        const char* page_data = static_cast<const char*>(shm.get_ptr(page->data_offset));
+        PreparedFileLocalDurableSpan span{};
+        span.page_offset = static_cast<uint32_t>(shm.get_offset(page));
+        span.file_offset = page->file_offset;
+        span.write_epoch = page->write_epoch.load(std::memory_order_acquire);
+        span.data.assign(page_data, page_data + visible_len);
+        out_snapshot->spans.push_back(std::move(span));
     }
 
     std::sort(
@@ -362,6 +456,104 @@ bool stage_file_pages_locally_durable(SharedMemoryManager& shm,
         return false;
     }
     mark_pages_locally_durable(shm, sb, snapshot.dirty_pages);
+    result.published_manifest = true;
+    if (out_result) {
+        *out_result = result;
+    }
+    if (error) {
+        error->clear();
+    }
+    return true;
+}
+
+bool publish_file_local_durable_resident_pages(SharedMemoryManager& shm,
+                                               const SuperBlock* sb,
+                                               FileMeta* meta,
+                                               uint32_t meta_offset,
+                                               LocalDurableStageResult* out_result,
+                                               std::string* error) {
+    if (out_result) {
+        *out_result = LocalDurableStageResult{};
+    }
+    if (!sb || !meta) {
+        if (error) {
+            *error = "invalid arguments for local durable resident publish";
+        }
+        return false;
+    }
+    if (!is_valid_meta_offset(sb, meta_offset)) {
+        errno = EINVAL;
+        if (error) {
+            *error = "invalid meta offset for local durable resident publish";
+        }
+        return false;
+    }
+
+    auto* extent_catalog = g_immutable_extent_catalog.load(std::memory_order_acquire);
+    if (!extent_catalog) {
+        if (error) {
+            *error = "immutable extent catalog unavailable";
+        }
+        return false;
+    }
+
+    if (!verify_per_file_lock_order("LOCAL_DURABLE_RESIDENT_PUBLISH", meta_offset)) {
+        if (error) {
+            *error = "local durable resident publish lock order violation";
+        }
+        return false;
+    }
+    PerFileRWLockTable lock_table(shm.get_base());
+    PerFileWriteGuard write_guard;
+    const auto& lock_timing = PerFileLockTuning::WorkerRuntime();
+    if (!lock_table.try_acquire_write(meta_offset,
+                                      worker_lock_owner_session_id(sb),
+                                      lock_timing.timeout_ns,
+                                      lock_timing.lease_ns,
+                                      &write_guard)) {
+        errno = ETIMEDOUT;
+        if (error) {
+            *error = "timed out acquiring per-file write lock for local durable resident publish";
+        }
+        return false;
+    }
+
+    if (file_has_non_local_durable_pages(shm, sb, meta)) {
+        if (error) {
+            *error = "local durable resident publish requires all resident pages to be local durable";
+        }
+        return false;
+    }
+
+    PreparedFileLocalDurableSnapshot snapshot{};
+    if (!snapshot_local_durable_resident_spans(
+            shm,
+            sb,
+            meta,
+            meta_offset,
+            &snapshot,
+            error)) {
+        return false;
+    }
+
+    LocalDurableStageResult result{};
+    if (!stage_prepared_file_local_durable_extents(*extent_catalog, snapshot, &result, error)) {
+        return false;
+    }
+
+    std::string publish_error;
+    if (!maybe_publish_manifest_generation_for_file_size(
+            meta_offset,
+            meta,
+            snapshot.visible_file_size,
+            "LOCAL_DURABLE_RESIDENT_PUBLISH",
+            &publish_error)) {
+        if (error) {
+            *error = publish_error;
+        }
+        return false;
+    }
+
     result.published_manifest = true;
     if (out_result) {
         *out_result = result;

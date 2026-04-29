@@ -88,6 +88,54 @@ bool ensure_file_local_durable_ready(WorkerCloseoutContext& ctx,
     return true;
 }
 
+bool ensure_file_local_visible_manifest_ready(WorkerCloseoutContext& ctx,
+                                              FileMeta* meta,
+                                              uint32_t meta_offset,
+                                              const char* reason_tag,
+                                              int* out_errno) {
+    if (out_errno) {
+        *out_errno = 0;
+    }
+    if (!meta) {
+        if (out_errno) {
+            *out_errno = EINVAL;
+        }
+        errno = EINVAL;
+        return false;
+    }
+    if (meta->file_size == 0 || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return true;
+    }
+    if (file_has_non_local_durable_pages(ctx.shm, ctx.sb, meta)) {
+        if (!ensure_file_local_durable_ready(ctx, meta, meta_offset, reason_tag, out_errno)) {
+            return false;
+        }
+    }
+
+    tachyon::worker::LocalDurableStageResult publish_result{};
+    std::string publish_error;
+    if (!tachyon::worker::publish_file_local_durable_resident_pages(
+            ctx.shm,
+            ctx.sb,
+            meta,
+            meta_offset,
+            &publish_result,
+            &publish_error)) {
+        errno = EIO;
+        if (out_errno) {
+            *out_errno = EIO;
+        }
+        std::cerr << "[Upload][" << (reason_tag ? reason_tag : "CLOSEOUT")
+                  << "] Local visible manifest publish failed"
+                  << " file=" << meta->filename
+                  << " meta_offset=" << meta_offset
+                  << " detail=" << publish_error
+                  << std::endl;
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 void acknowledge_sync_request(FileMeta* meta, uint32_t req_seq, int ack_errno) {
@@ -274,6 +322,24 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
             std::cout << "[Upload][FILE_CLOSE] Local durable state already ready"
                       << " file=" << meta->filename
                       << std::endl;
+            if (meta->local_visible_generation.load(std::memory_order_acquire) == 0) {
+                const auto sync_begin = std::chrono::steady_clock::now();
+                int closeout_errno = 0;
+                if (!ensure_file_local_visible_manifest_ready(
+                        ctx,
+                        meta,
+                        meta_offset,
+                        "FILE_CLOSE",
+                        &closeout_errno)) {
+                    const int publish_errno = closeout_errno != 0 ? closeout_errno : ((errno != 0) ? errno : EIO);
+                    std::cerr << "[Upload][FILE_CLOSE] Local visible manifest publish failed."
+                              << " errno=" << publish_errno
+                              << std::endl;
+                    acknowledge_sync_request(meta, req_seq, publish_errno);
+                    return;
+                }
+                sync_upload_ms = elapsed_wait_ms(sync_begin);
+            }
         }
 
         std::cout << "[Upload][FILE_CLOSE] Close timing"
@@ -349,6 +415,22 @@ bool handle_remote_commit_request_event(WorkerCloseoutContext& ctx, uint32_t met
             const int upload_errno = closeout_errno != 0 ? closeout_errno : ((errno != 0) ? errno : EIO);
             std::cerr << "[Upload][REMOTE_COMMIT] Local durable stage failed."
                       << " errno=" << upload_errno << std::endl;
+            return false;
+        }
+    }
+
+    if (has_cached_pages &&
+        meta->local_visible_generation.load(std::memory_order_acquire) == 0) {
+        int publish_errno = 0;
+        if (!ensure_file_local_visible_manifest_ready(
+                ctx,
+                meta,
+                meta_offset,
+                "REMOTE_COMMIT",
+                &publish_errno)) {
+            std::cerr << "[Upload][REMOTE_COMMIT] Local visible manifest publish failed."
+                      << " errno=" << (publish_errno != 0 ? publish_errno : ((errno != 0) ? errno : EIO))
+                      << std::endl;
             return false;
         }
     }

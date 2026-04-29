@@ -54,6 +54,13 @@ bool stage_file_pages_locally_durable(SharedMemoryManager& shm,
                                       LocalDurableStageResult* out_result,
                                       std::string* error);
 
+bool publish_file_local_durable_resident_pages(SharedMemoryManager& shm,
+                                               const SuperBlock* sb,
+                                               FileMeta* meta,
+                                               uint32_t meta_offset,
+                                               LocalDurableStageResult* out_result,
+                                               std::string* error);
+
 bool stage_file_pages_locally_durable_and_enqueue_remote_closeout(
     SharedMemoryManager& shm,
     const SuperBlock* sb,

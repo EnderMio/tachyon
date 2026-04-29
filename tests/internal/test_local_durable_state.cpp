@@ -132,6 +132,19 @@ std::string view_bytes(const tachyon::worker::ImmutableExtentView& view) {
     return std::string(view.payload->data() + begin, view.payload->data() + begin + length);
 }
 
+std::string visible_extent_bytes(
+    const tachyon::worker::manifest_journal::ManifestVisibleExtent& extent) {
+    if (!extent.payload) {
+        return {};
+    }
+    const size_t begin = static_cast<size_t>(extent.payload_offset);
+    const size_t length = static_cast<size_t>(extent.extent.logical_length);
+    if (begin > extent.payload->size() || begin + length > extent.payload->size()) {
+        return {};
+    }
+    return std::string(extent.payload->data() + begin, extent.payload->data() + begin + length);
+}
+
 bool case_local_durable_predicate_is_distinct_from_remote_commit() {
     ShmFixture fixture("predicate");
     FileMeta* meta = nullptr;
@@ -316,6 +329,77 @@ bool case_file_local_durable_stage_publishes_visible_overlay() {
                 visible_head.visible_extents.front().payload_offset,
             visible_head.visible_extents.front().payload->data() +
                 visible_head.visible_extents.front().payload_offset + 5) == "LOCAL";
+
+    g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
+    g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+    cleanup_catalog_files(journal_path);
+    return ok;
+}
+
+bool case_local_durable_resident_publish_publishes_wal_durable_bytes() {
+    ShmFixture fixture("resident_publish_wal_durable");
+    FileMeta* meta = nullptr;
+    Page* page = allocate_ready_page(fixture, &meta, nullptr);
+    std::memcpy(fixture.shm->get_ptr(page->data_offset), "WAL!", 4);
+    page->data_len = 4;
+    page->write_epoch.store(23, std::memory_order_release);
+    page->local_durable_epoch.store(23, std::memory_order_release);
+    page->committed_epoch.store(0, std::memory_order_release);
+    meta->file_size = 4;
+
+    const auto journal_path = make_unique_catalog_journal_path("resident_publish_wal_durable");
+    cleanup_catalog_files(journal_path);
+    tachyon::worker::ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationRegistry publication_registry;
+    publication_registry.journal_path = journal_path;
+    publication_registry.catalog = &catalog;
+
+    g_immutable_extent_catalog.store(&catalog, std::memory_order_release);
+    g_manifest_publication_registry.store(&publication_registry, std::memory_order_release);
+
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(*fixture.shm, fixture.sb, meta, &meta_offset)) {
+        g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
+        g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+        cleanup_catalog_files(journal_path);
+        return false;
+    }
+
+    tachyon::worker::LocalDurableStageResult result{};
+    std::string error;
+    const bool published = tachyon::worker::publish_file_local_durable_resident_pages(
+        *fixture.shm,
+        fixture.sb,
+        meta,
+        meta_offset,
+        &result,
+        &error);
+
+    tachyon::worker::manifest_journal::ManifestVisibleHead visible_head;
+    {
+        std::lock_guard<std::mutex> guard(publication_registry.mutex);
+        auto* publication_state =
+            ensure_manifest_publication_state_locked(&publication_registry, meta_offset);
+        if (publication_state) {
+            visible_head = publication_state->visible_head();
+        }
+    }
+
+    const bool ok =
+        published &&
+        error.empty() &&
+        result.staged_extent_count == 1 &&
+        result.staged_bytes == 4 &&
+        result.published_manifest &&
+        visible_head.has_visible_generation &&
+        visible_head.visible_file_size == 4 &&
+        visible_head.visible_extents.size() == 1 &&
+        visible_extent_bytes(visible_head.visible_extents.front()) == "WAL!" &&
+        meta->local_visible_generation.load(std::memory_order_acquire) ==
+            visible_head.generation.generation &&
+        meta->remote_committed_generation.load(std::memory_order_acquire) == 0 &&
+        file_has_remote_commit_tail_pages(*fixture.shm, fixture.sb, meta) &&
+        !file_has_non_local_durable_pages(*fixture.shm, fixture.sb, meta);
 
     g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
     g_manifest_publication_registry.store(nullptr, std::memory_order_release);
@@ -1101,6 +1185,11 @@ int main() {
     }
     if (!case_file_local_durable_stage_publishes_visible_overlay()) {
         std::cerr << "[FAIL] file local durable stage must publish a visible local overlay."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_local_durable_resident_publish_publishes_wal_durable_bytes()) {
+        std::cerr << "[FAIL] resident local-durable publish must make WAL-durable bytes visible."
                   << std::endl;
         return 1;
     }
