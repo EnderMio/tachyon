@@ -3221,9 +3221,17 @@ def svg_f6_boundary_decoupling_figure(
         return concept_canvas("收益边界与解耦", "缺少远端上传/本地释放或 X8 二维扫描数据。", [])
 
     width = 1280
-    height = 620
-    panel_y = 126.0
-    panel_h = 330.0
+    height = 700
+    title_font = 30
+    subtitle_font = 16
+    section_font = 20
+    label_font = 16
+    value_font = 15
+    axis_font = 16
+    note_font = 16
+    region_font = 16
+    panel_y = 136.0
+    panel_h = 350.0
     panel_gap = 82.0
     left_x = 92.0
     left_w = 480.0
@@ -3255,14 +3263,17 @@ def svg_f6_boundary_decoupling_figure(
         '</pattern>',
         '</defs>',
     ]
-    append_svg_title_block(
-        lines,
-        width,
-        "收益边界与解耦",
-        subtitle="左侧验证远端对象上传不在本地释放关键路径；右侧标出工作集和同步频率的有效/失效区",
+    lines.append(
+        f'<text x="{width / 2:.1f}" y="{FIGURE_TITLE_Y_COMPACT}" text-anchor="middle" '
+        f'font-size="{title_font}" font-family="{TITLE_FONT_FAMILY}" font-weight="700">收益边界与解耦</text>'
     )
-    lines.append(f'<text x="{left_x:.1f}" y="{panel_y - 24.0:.1f}" font-size="16" font-family="{BODY_FONT_FAMILY}" font-weight="600">A. 远端上传与本地释放</text>')
-    lines.append(f'<text x="{right_x:.1f}" y="{panel_y - 24.0:.1f}" font-size="16" font-family="{BODY_FONT_FAMILY}" font-weight="600">B. 工作集 × 同步频率边界</text>')
+    lines.append(
+        f'<text x="{width / 2:.1f}" y="{FIGURE_SUBTITLE_Y_COMPACT}" text-anchor="middle" '
+        f'font-size="{subtitle_font}" font-family="{BODY_FONT_FAMILY}" fill="#111111" font-weight="500">'
+        f'左侧验证远端对象上传不在本地释放关键路径；右侧标出工作集和同步频率的有效/失效区</text>'
+    )
+    lines.append(f'<text x="{left_x:.1f}" y="{panel_y - 24.0:.1f}" font-size="{section_font}" font-family="{BODY_FONT_FAMILY}" font-weight="700">A. 远端上传与本地释放</text>')
+    lines.append(f'<text x="{right_x:.1f}" y="{panel_y - 24.0:.1f}" font-size="{section_font}" font-family="{BODY_FONT_FAMILY}" font-weight="700">B. 工作集 × 同步频率边界</text>')
 
     labels = [display_f4_rt_rate_label(str(row[0])) for row in decoupling_rows]
     mu_wan = [float(row[3]) for row in decoupling_rows]
@@ -3276,7 +3287,7 @@ def svg_f6_boundary_decoupling_figure(
     lines.append(f'<line x1="{axis_x:.1f}" y1="{panel_y + panel_h:.1f}" x2="{axis_x + plot_w:.1f}" y2="{panel_y + panel_h:.1f}" stroke="#111111" stroke-width="1"/>')
     for idx, label in enumerate(labels):
         center_y = panel_y + idx * bar_group_h + bar_group_h / 2.0
-        lines.append(f'<text x="{axis_x - 12.0:.1f}" y="{center_y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{svg_escape(label)}</text>')
+        lines.append(f'<text x="{axis_x - 12.0:.1f}" y="{center_y + 5.0:.1f}" text-anchor="end" font-size="{label_font}" font-family="{BODY_FONT_FAMILY}" font-weight="500">{svg_escape(label)}</text>')
         for series_idx, (value, fill, name, series_id) in enumerate(
             (
                 (mu_wan[idx], "url(#f6-remote-hatch)", "远端上传", "remote-upload"),
@@ -3300,14 +3311,15 @@ def svg_f6_boundary_decoupling_figure(
                 print_fill_attr = ""
             lines.append(
                 f'<text data-series="{series_id}"{print_fill_attr} x="{text_x:.1f}" y="{y + bar_h - 5.0:.1f}" '
-                f'text-anchor="{anchor}" font-size="11" font-family="{BODY_FONT_FAMILY}" fill="{text_fill}">{value_label}</text>'
+                f'text-anchor="{anchor}" font-size="{value_font}" font-family="{BODY_FONT_FAMILY}" '
+                f'fill="{text_fill}" font-weight="600">{value_label}</text>'
             )
-    legend_y = panel_y + panel_h + 36.0
+    legend_y = panel_y + panel_h + 40.0
     for idx, (fill, name) in enumerate((("url(#f6-remote-hatch)", "远端上传"), ("#111111", "本地释放"), ("url(#f6-input-dots)", "前台写入"))):
         x = left_x + idx * 126.0
         lines.append(f'<rect x="{x:.1f}" y="{legend_y - 12.0:.1f}" width="20" height="12" fill="{fill}" stroke="#111111" stroke-width="2"/>')
-        lines.append(f'<text x="{x + 28.0:.1f}" y="{legend_y - 2.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{name}</text>')
-    lines.append(f'<text x="{axis_x + plot_w / 2.0:.1f}" y="{legend_y + 26.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">速率 (MiB/s)</text>')
+        lines.append(f'<text x="{x + 28.0:.1f}" y="{legend_y - 1.0:.1f}" font-size="{label_font}" font-family="{BODY_FONT_FAMILY}" font-weight="500">{name}</text>')
+    lines.append(f'<text x="{axis_x + plot_w / 2.0:.1f}" y="{legend_y + 34.0:.1f}" text-anchor="middle" font-size="{axis_font}" font-family="{BODY_FONT_FAMILY}" font-weight="600">速率 (MiB/s)</text>')
 
     grid_rows: Dict[Tuple[int, int], Dict[str, float]] = {}
     for row in x8_rows:
@@ -3335,7 +3347,7 @@ def svg_f6_boundary_decoupling_figure(
     lines.append(f'<rect x="{right_x:.1f}" y="{panel_y:.1f}" width="{right_w:.1f}" height="{panel_h:.1f}" fill="#fffefb" stroke="#d1d5db"/>')
     for row_idx, ws in enumerate(reversed(ws_values)):
         y = panel_y + row_idx * cell_h
-        lines.append(f'<text x="{right_x - 12.0:.1f}" y="{y + cell_h / 2.0 + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{ws} MiB</text>')
+        lines.append(f'<text x="{right_x - 12.0:.1f}" y="{y + cell_h / 2.0 + 5.0:.1f}" text-anchor="end" font-size="{label_font}" font-family="{BODY_FONT_FAMILY}" font-weight="500">{ws} MiB</text>')
         for col_idx, fsync in enumerate(fsync_values):
             x = right_x + col_idx * cell_w
             value = grid_rows[(ws, fsync)]
@@ -3343,12 +3355,13 @@ def svg_f6_boundary_decoupling_figure(
             label_text = format_svg_number(value["throughput"])
             label_x = x + cell_w / 2.0
             label_y = y + cell_h / 2.0 - 2.0
-            label_w = max(46.0, len(label_text) * 7.2 + 12.0)
+            label_w = max(54.0, len(label_text) * 8.8 + 14.0)
             lines.append(
-                f'<rect x="{label_x - label_w / 2.0:.1f}" y="{label_y - 13.0:.1f}" '
-                f'width="{label_w:.1f}" height="18.0" fill="#ffffff" stroke="#111111" stroke-width="2"/>'
+                f'<rect data-value-label-box="f6-boundary" x="{label_x - label_w / 2.0:.1f}" '
+                f'y="{label_y - 18.0:.1f}" width="{label_w:.1f}" height="30.0" '
+                f'fill="#ffffff" stroke="#111111" stroke-width="2"/>'
             )
-            lines.append(f'<text x="{label_x:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}" fill="#111111">{label_text}</text>')
+            lines.append(f'<text x="{label_x:.1f}" y="{label_y + 3.0:.1f}" text-anchor="middle" font-size="{value_font}" font-family="{BODY_FONT_FAMILY}" fill="#111111" font-weight="600">{label_text}</text>')
             region = regions.get((ws, fsync), "")
             if region:
                 stroke = "#111111" if region == "effective" else "#991b1b"
@@ -3357,24 +3370,24 @@ def svg_f6_boundary_decoupling_figure(
                 lines.append(f'<rect x="{x + 5.0:.1f}" y="{y + 5.0:.1f}" width="{cell_w - 10.0:.1f}" height="{cell_h - 10.0:.1f}" fill="none" stroke="{stroke}" stroke-width="2"{dash}/>')
                 region_id = "effective" if region == "effective" else "failed"
                 region_label_x = x + cell_w / 2.0
-                region_label_y = y + cell_h - 14.0
-                region_label_w = max(54.0, len(label) * 13.0 + 18.0)
+                region_label_y = y + cell_h - 15.0
+                region_label_w = max(64.0, len(label) * 16.0 + 20.0)
                 lines.append(
                     f'<rect data-region-label-box="{region_id}" x="{region_label_x - region_label_w / 2.0:.1f}" '
-                    f'y="{region_label_y - 16.0:.1f}" width="{region_label_w:.1f}" height="22.0" '
+                    f'y="{region_label_y - 22.0:.1f}" width="{region_label_w:.1f}" height="32.0" '
                     f'fill="#ffffff" stroke="#111111" stroke-width="2"/>'
                 )
                 lines.append(
                     f'<text data-region-label="{region_id}" x="{region_label_x:.1f}" y="{region_label_y:.1f}" '
-                    f'text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}" '
-                    f'fill="#111111" font-weight="600">{label}</text>'
+                    f'text-anchor="middle" font-size="{region_font}" font-family="{BODY_FONT_FAMILY}" '
+                    f'fill="#111111" font-weight="700">{label}</text>'
                 )
     for col_idx, fsync in enumerate(fsync_values):
         x = right_x + col_idx * cell_w + cell_w / 2.0
-        lines.append(f'<text x="{x:.1f}" y="{panel_y + panel_h + 24.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{fsync}</text>')
-    lines.append(f'<text x="{right_x + right_w/2:.1f}" y="{panel_y + panel_h + 50.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">同步间隔 (每 N 次操作)</text>')
-    lines.append(f'<text x="{right_x - 66.0:.1f}" y="{panel_y + panel_h/2:.1f}" transform="rotate(-90 {right_x - 66.0:.1f} {panel_y + panel_h/2:.1f})" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">工作集大小</text>')
-    lines.append(f'<text x="{right_x:.1f}" y="{height - 46.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}" fill="#475569">有效区=高吞吐且低同步等待；失效区=低吞吐且高同步等待。</text>')
+        lines.append(f'<text x="{x:.1f}" y="{panel_y + panel_h + 34.0:.1f}" text-anchor="middle" font-size="{axis_font}" font-family="{BODY_FONT_FAMILY}" font-weight="500">{fsync}</text>')
+    lines.append(f'<text x="{right_x + right_w/2:.1f}" y="{panel_y + panel_h + 68.0:.1f}" text-anchor="middle" font-size="{axis_font}" font-family="{BODY_FONT_FAMILY}" font-weight="600">同步间隔 (每 N 次操作)</text>')
+    lines.append(f'<text x="{right_x - 70.0:.1f}" y="{panel_y + panel_h/2:.1f}" transform="rotate(-90 {right_x - 70.0:.1f} {panel_y + panel_h/2:.1f})" text-anchor="middle" font-size="{axis_font}" font-family="{BODY_FONT_FAMILY}" font-weight="600">工作集大小</text>')
+    lines.append(f'<text x="{right_x:.1f}" y="{height - 48.0:.1f}" font-size="{note_font}" font-family="{BODY_FONT_FAMILY}" fill="#111111" font-weight="500">有效区=高吞吐且低同步等待；失效区=低吞吐且高同步等待。</text>')
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 

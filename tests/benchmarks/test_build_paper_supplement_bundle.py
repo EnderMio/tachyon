@@ -673,6 +673,48 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         self.assertRegex(rendered, r'<text\b[^>]*data-region-label="effective"[^>]*fill="#111111"[^>]*>有效区<')
         self.assertRegex(rendered, r'<text\b[^>]*data-region-label="failed"[^>]*fill="#111111"[^>]*>失效区<')
 
+    def test_boundary_decoupling_uses_readable_font_sizes_and_bottom_spacing(self) -> None:
+        decoupling_rows = [
+            ("moderate", 3, 3, 28.0, 1.0, 300.0, 5.0, 3, 280.0, 4.0, 250.0),
+            ("heavy", 3, 3, 27.0, 1.0, 310.0, 5.0, 3, 290.0, 4.0, 250.0),
+        ]
+        x8_rows = [
+            {"working_set_mib": "8", "fsync_interval_ops": "0", "throughput_mib_per_s": "100", "sync_wait_seconds": "0.1"},
+            {"working_set_mib": "8", "fsync_interval_ops": "1", "throughput_mib_per_s": "2", "sync_wait_seconds": "20"},
+            {"working_set_mib": "16", "fsync_interval_ops": "0", "throughput_mib_per_s": "90", "sync_wait_seconds": "0.2"},
+            {"working_set_mib": "16", "fsync_interval_ops": "1", "throughput_mib_per_s": "1", "sync_wait_seconds": "30"},
+        ]
+
+        rendered = bundle.svg_f6_boundary_decoupling_figure(decoupling_rows, x8_rows)
+
+        font_sizes = [float(value) for value in re.findall(r'font-size="([0-9.]+)"', rendered)]
+        self.assertTrue(font_sizes)
+        self.assertGreaterEqual(min(font_sizes), 14.0)
+        self.assertRegex(rendered, r'<text\b[^>]*>同步间隔 \(每 N 次操作\)</text>')
+        tick_match = re.search(r'<text x="[0-9.]+" y="(?P<y>[0-9.]+)" text-anchor="middle" font-size="[0-9.]+"[^>]*>0</text>', rendered)
+        axis_match = re.search(r'<text x="[0-9.]+" y="(?P<y>[0-9.]+)" text-anchor="middle" font-size="[0-9.]+"[^>]*>同步间隔 \(每 N 次操作\)</text>', rendered)
+        note_match = re.search(r'<text x="[0-9.]+" y="(?P<y>[0-9.]+)" font-size="[0-9.]+"[^>]*>有效区=高吞吐且低同步等待；失效区=低吞吐且高同步等待。</text>', rendered)
+        self.assertIsNotNone(tick_match)
+        self.assertIsNotNone(axis_match)
+        self.assertIsNotNone(note_match)
+        assert tick_match is not None
+        assert axis_match is not None
+        assert note_match is not None
+        self.assertGreaterEqual(float(axis_match.group("y")) - float(tick_match.group("y")), 32.0)
+        self.assertGreaterEqual(float(note_match.group("y")) - float(axis_match.group("y")), 42.0)
+        value_box_heights = [
+            float(value)
+            for value in re.findall(r'<rect\b[^>]*data-value-label-box="f6-boundary"[^>]* height="([0-9.]+)"', rendered)
+        ]
+        region_box_heights = [
+            float(value)
+            for value in re.findall(r'<rect\b[^>]*data-region-label-box="(?:effective|failed)"[^>]* height="([0-9.]+)"', rendered)
+        ]
+        self.assertTrue(value_box_heights)
+        self.assertTrue(region_box_heights)
+        self.assertGreaterEqual(min(value_box_heights), 30.0)
+        self.assertGreaterEqual(min(region_box_heights), 32.0)
+
     def test_postprocess_preserves_explicit_white_print_text(self) -> None:
         rendered = bundle.postprocess_svg_for_print(
             '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">'
