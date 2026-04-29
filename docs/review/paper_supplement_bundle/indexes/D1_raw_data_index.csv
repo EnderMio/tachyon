@@ -1,5 +1,6 @@
 dataset,path,key_artifacts
 thesis,tests/benchmarks/runs/paper_t3_thesis_r30_w2_dropcache_20260429_perf_r2,results.csv; aggregate_summary.json; logs/
+completion_evidence,tests/benchmarks/runs/paper_t3_completion_evidence_20260429_perf,results.csv; aggregate_summary.json; logs/
 realworld,tests/benchmarks/runs/paper_t3_realworld_r4_20260416_homefs,results.csv; aggregate_summary.json; logs/
 w4,tests/benchmarks/runs/v2_protocol/paper_t3_w4_r1_20260416,protocol_summary.json; suite_runs/w4/*/results.csv
 w4_protocol_events,tests/benchmarks/runs/v2_protocol/paper_t3_w4_r1_20260416/suite_runs/w4,*/logs/*.events.jsonl

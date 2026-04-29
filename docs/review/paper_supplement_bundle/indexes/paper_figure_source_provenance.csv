@@ -1,5 +1,5 @@
 figure,source_run,bench_entry,build_type,status
 figures/f4_thesis_elapsed.svg,tests/benchmarks/runs/paper_t3_thesis_r30_w2_dropcache_20260429_perf_r2,/home/ender/Workspace/Tachyon/build-perf-relwithdebinfo/tests/thesis_io_workload,RelWithDebInfo,ok
-figures/f4_residual_breakdown.svg,tests/benchmarks/runs/paper_t3_thesis_r30_w2_dropcache_20260429_perf_r2,/home/ender/Workspace/Tachyon/build-perf-relwithdebinfo/tests/thesis_io_workload,RelWithDebInfo,ok
+figures/f4_residual_breakdown.svg,tests/benchmarks/runs/paper_t3_completion_evidence_20260429_perf,/home/ender/Workspace/Tachyon/build-perf-relwithdebinfo/tests/thesis_io_workload,RelWithDebInfo,ok
 figures/f4_api_k_vector.svg,tests/benchmarks/runs/api-k-vector-full-warm-10k-mf32768-20260429-003406,,RelWithDebInfo,ok
 figures/f6_boundary_decoupling.svg,tests/benchmarks/runs/paper_x8_joint_sweep_20260429_perf,/home/ender/Workspace/Tachyon/build-perf-relwithdebinfo/tests/thesis_io_workload,RelWithDebInfo,ok
