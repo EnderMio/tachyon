@@ -19,6 +19,63 @@ if str(SCRIPT_DIR) not in sys.path:
 import build_paper_supplement_bundle as bundle
 
 
+def write_single_run_recovery_fixture(root: pathlib.Path, *, valid: bool = True) -> pathlib.Path:
+    run_dir = root / "h6b2_single_run_recovery"
+    run_dir.mkdir(parents=True)
+    target_sec = "43200" if valid else "120"
+    evidence_ok = "1" if valid else "0"
+    (run_dir / "decision.out").write_text(
+        "\n".join(
+            [
+                "H6B2_RUN_ID=h6b2_fixture",
+                "H6B2_START_UTC=2026-04-30T00:00:00Z",
+                f"H6B2_TARGET_SEC={target_sec}",
+                "H6B2_WINDOW_OK=1",
+                "H6B2_FAULT_INJECT_AT_SEC=21600",
+                "H6B2_LONGRUN_RECOVERY_ENABLED=1",
+                f"H6B2_SINGLE_RUN_RECOVERY_EVIDENCE_OK={evidence_ok}",
+                "H6B2_FAULT_RECOVERY_DURATION_SEC=8.5",
+                "H6B2_FAULT_RECOVERY_TAKEOVER_WAIT_SEC=5.0",
+                "H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE=101",
+                "H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER=102",
+                "H6B2_POST_RECOVERY_ROUNDS=3",
+                "H6B2_PRESSURE_EVIDENCE_BEFORE_FAULT_OK=1",
+                "H6B2_PRESSURE_EVIDENCE_AFTER_RECOVERY_OK=1",
+                "H6B2_PRESSURE_EVIDENCE_WINDOW_SEC=600",
+                "H6B2_PRESSURE_EVIDENCE_SUMMARY=before_dirty=3;after_dirty=2",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "bench_timeseries.csv").write_text(
+        "run_id,round,sample_epoch,sample_utc,elapsed_sec,elapsed_hours,workload,read_mbps,write_mbps,read_iops,write_iops,throughput_mib_per_s,elapsed_seconds,source_log\n"
+        "h6b2_fixture,1,1777507200,2026-04-30T00:00:00Z,0,0.0,mixed,1,9,1,9,10,1,round_1.log\n"
+        "h6b2_fixture,2,1777528800,2026-04-30T06:00:00Z,21600,6.0,mixed,2,8,2,8,10,1,round_2.log\n"
+        "h6b2_fixture,3,1777550400,2026-04-30T12:00:00Z,43200,12.0,mixed,3,7,3,7,10,1,round_3.log\n",
+        encoding="utf-8",
+    )
+    (run_dir / "pool_timeseries.csv").write_text(
+        "sample_epoch,sample_utc,sample_rc,shm_name,state,state_code,ring_has_data,total_pages,used_pages,free_pages,dirty_pages,pinned_pages,dirty_orphan_files,backpressure_gate_state,backpressure_gate_state_code,backpressure_high_pages,backpressure_low_pages,sample_error,abnormal_state,anomaly\n"
+        "1777507200,2026-04-30T00:00:00Z,0,tachyon,READY,2,1,100,10,90,3,1,0,OPEN,0,80,40,0,0,none\n"
+        "1777550400,2026-04-30T12:00:00Z,0,tachyon,READY,2,1,100,8,92,2,1,0,OPEN,0,80,40,0,0,none\n",
+        encoding="utf-8",
+    )
+    (run_dir / "mechanism_timeseries.csv").write_text(
+        "round,sample_epoch,sample_utc,source,event_read_miss_total,range_get_requests,range_get_bytes,range_get_avg_bytes,mpu_queue_depth_samples,mpu_queue_depth_sum,mpu_queue_depth_peak,backpressure_gate_state,file_pending_remote_commit_pages,file_pinned_pages,mpu_queue_pending,mpu_queue_inflight,mpu_queue_pending_peak,mpu_queue_inflight_peak,mpu_queue_depth_nonzero_samples,mpu_queue_depth_ge_2_samples,mpu_queue_depth_ge_4_samples,backpressure_high_pages,backpressure_low_pages,backpressure_notify_open_total,backpressure_enter_throttled_total,backpressure_exit_throttled_total,backpressure_wait_wakeup_total,backpressure_wait_timeout_total,event_write_total,event_fsync_total,event_close_total,upload_part_requests,write_amplification,emergency_finalize_total,read_miss_pool_pending,read_miss_pool_inflight,read_miss_pool_pending_peak,read_miss_pool_inflight_peak,dispatcher_fsync_wait_pending_ms_max,dispatcher_fsync_total_ms_max,dispatcher_file_close_wait_pending_ms_max,dispatcher_file_close_total_ms_max,dispatcher_eviction_pressure_ms_max,reason_tag,dirty_write_amplification,remote_closeout_queue_observed,remote_closeout_queue_pending,remote_closeout_queue_inflight,remote_closeout_queue_pending_peak,remote_closeout_queue_inflight_peak,remote_closeout_queue_depth_samples,remote_closeout_queue_depth_sum,remote_closeout_queue_depth_nonzero_samples,remote_closeout_queue_depth_ge_2_samples,remote_closeout_queue_depth_ge_4_samples,remote_closeout_queue_depth_peak\n"
+        "1,1777528800,2026-04-30T06:00:00Z,fixture,1,1,4096,4096,1,1,1,OPEN,1,1,1,0,1,0,1,0,0,80,40,0,1,1,0,0,1,1,1,1,1.0,0,0,0,0,0,0,0,0,0,0,fixture,1.0,1,1,0,1,0,1,1,1,0,0,1\n",
+        encoding="utf-8",
+    )
+    (run_dir / "fault_recovery_timeline.csv").write_text(
+        "run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail\n"
+        "h6b2_fixture,fault_inject_start,fault,1777528800,2026-04-30T06:00:00Z,21600,,0,123,101,kill_worker\n"
+        "h6b2_fixture,recover_done,recover,1777528808,2026-04-30T06:00:08Z,21608,8,8,123,101,recover-orphans\n"
+        "h6b2_fixture,worker_ready_after_recovery,restart,1777528810,2026-04-30T06:00:10Z,21610,2,10,456,102,READY\n",
+        encoding="utf-8",
+    )
+    return run_dir
+
+
 class PaperSupplementBundleFigureTest(unittest.TestCase):
     def test_default_thesis_dir_uses_repeat30_w2_dropcache_macro_suite(self) -> None:
         self.assertEqual(bundle.DEFAULT_THESIS_DIR.name, "paper_t3_thesis_r30_w2_dropcache_20260429_perf_r2")
@@ -45,6 +102,46 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             (run_dir / "results.csv").write_text("status\nok\n", encoding="utf-8")
 
             self.assertEqual(bundle.discover_benchmark_run_dirs(root, ()), [])
+
+    def test_single_run_recovery_dir_requires_explicit_source(self) -> None:
+        with mock.patch.dict("os.environ", {"H6B2_LONGRUN_RECOVERY_RUN_DIR": ""}, clear=False):
+            self.assertIsNone(bundle.resolve_single_run_longrun_recovery_dir(None))
+
+    def test_single_run_recovery_missing_evidence_writes_diagnostic_without_svg(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=False)
+            output_dir = root / "bundle"
+
+            produced = bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            missing_path = output_dir / "data/F26_single_run_longrun_recovery_missing.csv"
+            self.assertEqual(produced, [])
+            self.assertTrue(missing_path.is_file())
+            self.assertFalse((output_dir / "figures/f26_single_run_longrun_recovery.svg").exists())
+            reasons = missing_path.read_text(encoding="utf-8")
+            self.assertIn("H6B2_SINGLE_RUN_RECOVERY_EVIDENCE_OK", reasons)
+
+    def test_single_run_recovery_valid_fixture_exports_csv_and_svg(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            output_dir = root / "bundle"
+
+            produced = bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            self.assertEqual(produced, ["figures/f26_single_run_longrun_recovery.svg"])
+            self.assertTrue((output_dir / "data/F26_single_run_longrun_recovery.csv").is_file())
+            self.assertTrue((output_dir / "data/F26_single_run_longrun_recovery_timeline.csv").is_file())
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            self.assertIn("12 小时", svg)
+            self.assertIn("故障注入", svg)
+            self.assertIn("恢复", svg)
+
+    def test_parse_args_accepts_single_run_recovery_dir(self) -> None:
+        args = bundle.parse_args(["--single-run-longrun-recovery-dir", "/tmp/h6b2-run"])
+
+        self.assertEqual(args.single_run_longrun_recovery_dir, pathlib.Path("/tmp/h6b2-run"))
 
     def test_t6_performance_evidence_uses_repeat30_w2_dropcache_thesis_suite(self) -> None:
         rows = bundle.build_t6_rows(pathlib.Path("/missing-ke6"), pathlib.Path("/missing-fluctuation"))

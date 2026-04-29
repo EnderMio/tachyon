@@ -641,6 +641,19 @@ def read_tsv_rows(path: pathlib.Path) -> List[Dict[str, str]]:
         return list(csv.DictReader(fh, delimiter="\t"))
 
 
+def read_key_value_file(path: pathlib.Path) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+    return values
+
+
 def write_csv(path: pathlib.Path, header: Sequence[str], rows: Iterable[Sequence[Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as fh:
@@ -8626,6 +8639,338 @@ def generate_f26_applicability_map(output_dir: pathlib.Path,
     return written
 
 
+def resolve_single_run_longrun_recovery_dir(cli_value: Optional[pathlib.Path]) -> Optional[pathlib.Path]:
+    if cli_value is not None and str(cli_value).strip():
+        return pathlib.Path(cli_value)
+    env_value = os.environ.get("H6B2_LONGRUN_RECOVERY_RUN_DIR", "").strip()
+    if env_value:
+        return pathlib.Path(env_value)
+    return None
+
+
+SINGLE_RUN_LONGRUN_RECOVERY_REQUIRED_FILES: Sequence[str] = (
+    "decision.out",
+    "bench_timeseries.csv",
+    "pool_timeseries.csv",
+    "mechanism_timeseries.csv",
+    "fault_recovery_timeline.csv",
+)
+
+
+def _kv_int(values: Dict[str, str], key: str) -> Optional[int]:
+    raw_value = values.get(key)
+    if raw_value is None:
+        return None
+    try:
+        return int(str(raw_value).strip())
+    except Exception:
+        return None
+
+
+def validate_single_run_longrun_recovery_dir(
+    run_dir: pathlib.Path,
+    *,
+    allow_smoke: bool = False,
+) -> Tuple[bool, List[str], Dict[str, str]]:
+    run_dir = pathlib.Path(run_dir)
+    reasons: List[str] = []
+    for filename in SINGLE_RUN_LONGRUN_RECOVERY_REQUIRED_FILES:
+        path = run_dir / filename
+        if not path.is_file():
+            reasons.append(f"missing required same-run artifact: {filename}")
+
+    decision = read_key_value_file(run_dir / "decision.out")
+    required_flags = (
+        "H6B2_SINGLE_RUN_RECOVERY_EVIDENCE_OK",
+        "H6B2_LONGRUN_RECOVERY_ENABLED",
+        "H6B2_WINDOW_OK",
+        "H6B2_PRESSURE_EVIDENCE_BEFORE_FAULT_OK",
+        "H6B2_PRESSURE_EVIDENCE_AFTER_RECOVERY_OK",
+    )
+    for key in required_flags:
+        if decision.get(key) != "1":
+            reasons.append(f"{key} must be 1")
+
+    target_sec = _kv_int(decision, "H6B2_TARGET_SEC")
+    if target_sec is None:
+        reasons.append("H6B2_TARGET_SEC missing or invalid")
+    elif not allow_smoke and target_sec < 43200:
+        reasons.append("H6B2_TARGET_SEC must be at least 43200")
+
+    fault_at_sec = _kv_int(decision, "H6B2_FAULT_INJECT_AT_SEC")
+    if fault_at_sec is None:
+        reasons.append("H6B2_FAULT_INJECT_AT_SEC missing or invalid")
+    elif not allow_smoke and fault_at_sec != 21600:
+        reasons.append("H6B2_FAULT_INJECT_AT_SEC must be 21600")
+
+    owner_before = decision.get("H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE", "").strip()
+    owner_after = decision.get("H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER", "").strip()
+    if not owner_before or not owner_after or owner_before == "NA" or owner_after == "NA":
+        reasons.append("owner session fields must be present")
+    elif owner_before == owner_after:
+        reasons.append("owner session must change after recovery")
+
+    if _kv_int(decision, "H6B2_POST_RECOVERY_ROUNDS") is None:
+        reasons.append("H6B2_POST_RECOVERY_ROUNDS missing or invalid")
+    elif (_kv_int(decision, "H6B2_POST_RECOVERY_ROUNDS") or 0) <= 0:
+        reasons.append("H6B2_POST_RECOVERY_ROUNDS must be positive")
+
+    bench_rows = read_csv_rows(run_dir / "bench_timeseries.csv") if (run_dir / "bench_timeseries.csv").is_file() else []
+    timeline_rows = read_csv_rows(run_dir / "fault_recovery_timeline.csv") if (run_dir / "fault_recovery_timeline.csv").is_file() else []
+    if not bench_rows:
+        reasons.append("bench_timeseries.csv must contain at least one sample")
+    if not timeline_rows:
+        reasons.append("fault_recovery_timeline.csv must contain recovery events")
+    else:
+        events = {str(row.get("event") or "") for row in timeline_rows}
+        for event in ("fault_inject_start", "recover_done", "worker_ready_after_recovery"):
+            if event not in events:
+                reasons.append(f"fault_recovery_timeline.csv missing event: {event}")
+
+    return not reasons, reasons, decision
+
+
+def _single_run_float(row: Dict[str, str], key: str, fallback: float = 0.0) -> float:
+    try:
+        return float(str(row.get(key, "")).strip())
+    except Exception:
+        return fallback
+
+
+def svg_f26_single_run_longrun_recovery(
+    bench_rows: Sequence[Dict[str, str]],
+    timeline_rows: Sequence[Dict[str, str]],
+    decision: Dict[str, str],
+) -> str:
+    width = 1220
+    height = 700
+    margin_l = 86
+    margin_r = 54
+    top = 112
+    panel_gap = 42
+    panel_h = 150
+    plot_w = width - margin_l - margin_r
+    plot_left = margin_l
+    plot_right = plot_left + plot_w
+    throughput_top = top
+    resource_top = throughput_top + panel_h + panel_gap
+    recovery_top = resource_top + panel_h + panel_gap
+    hours = [_single_run_float(row, "elapsed_hours") for row in bench_rows]
+    throughputs = [_single_run_float(row, "throughput_mib_per_s") for row in bench_rows]
+    max_hour = max([12.0, *hours])
+    max_tp = max([1.0, *throughputs]) * 1.15
+
+    def map_x(hour: float) -> float:
+        return plot_left + (hour / max_hour) * plot_w
+
+    def map_y(value: float, panel_top: float, y_max: float) -> float:
+        return panel_top + panel_h - (value / y_max) * panel_h
+
+    def polyline(points: Sequence[Tuple[float, float]]) -> str:
+        return " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+
+    fault_sec = _kv_int(decision, "H6B2_FAULT_INJECT_AT_SEC") or 21600
+    fault_hour = fault_sec / 3600.0
+    recovery_duration = optional_float(decision.get("H6B2_FAULT_RECOVERY_DURATION_SEC")) or 0.0
+    recovery_done_hour = fault_hour + recovery_duration / 3600.0
+    throughput_points = [
+        (map_x(_single_run_float(row, "elapsed_hours")), map_y(_single_run_float(row, "throughput_mib_per_s"), throughput_top, max_tp))
+        for row in bench_rows
+    ]
+    timeline_by_event = {str(row.get("event") or ""): row for row in timeline_rows}
+    recovery_events = [
+        ("故障注入", "fault_inject_start", "#b91c1c"),
+        ("恢复完成", "recover_done", "#0f766e"),
+        ("READY", "worker_ready_after_recovery", "#1d4ed8"),
+    ]
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#fffdf8"/>',
+    ]
+    append_svg_title_block(
+        lines,
+        width,
+        "单次连续长稳态与恢复",
+        subtitle=f"12 小时高压窗口；恢复耗时 {format_svg_number(recovery_duration)} s；来源 {pathlib.Path(decision.get('H6B2_RUN_ID', 'run')).name}",
+    )
+
+    for panel_top, title in (
+        (throughput_top, "吞吐量"),
+        (resource_top, "资源压力证据"),
+        (recovery_top, "故障与恢复时间线"),
+    ):
+        lines.append(f'<text x="{plot_left:.1f}" y="{panel_top - 18:.1f}" font-size="16" font-family="{BODY_FONT_FAMILY}" font-weight="600">{svg_escape(title)}</text>')
+        lines.append(f'<line x1="{plot_left:.1f}" y1="{panel_top + panel_h:.1f}" x2="{plot_right:.1f}" y2="{panel_top + panel_h:.1f}" stroke="#334155" stroke-width="1.4"/>')
+        lines.append(f'<line x1="{plot_left:.1f}" y1="{panel_top:.1f}" x2="{plot_left:.1f}" y2="{panel_top + panel_h:.1f}" stroke="#334155" stroke-width="1.4"/>')
+        for tick in (0, 3, 6, 9, 12):
+            if tick > max_hour:
+                continue
+            x = map_x(float(tick))
+            lines.append(f'<line x1="{x:.1f}" y1="{panel_top + panel_h:.1f}" x2="{x:.1f}" y2="{panel_top + panel_h + 6:.1f}" stroke="#64748b" stroke-width="1"/>')
+            lines.append(f'<text x="{x:.1f}" y="{panel_top + panel_h + 23:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{tick}h</text>')
+
+    for tick_value in (0, max_tp / 2.0, max_tp):
+        y = map_y(tick_value, throughput_top, max_tp)
+        lines.append(f'<text x="{plot_left - 10:.1f}" y="{y + 4:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_svg_number(tick_value)}</text>')
+        lines.append(f'<line x1="{plot_left:.1f}" y1="{y:.1f}" x2="{plot_right:.1f}" y2="{y:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
+    if len(throughput_points) >= 2:
+        lines.append(f'<polyline points="{polyline(throughput_points)}" fill="none" stroke="#111827" stroke-width="2.4"/>')
+    for x, y in throughput_points:
+        lines.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#111827"/>')
+
+    for hour, label, color in ((fault_hour, "故障注入", "#b91c1c"), (recovery_done_hour, "恢复完成", "#0f766e")):
+        x = map_x(hour)
+        for panel_top in (throughput_top, resource_top, recovery_top):
+            lines.append(f'<line x1="{x:.1f}" y1="{panel_top:.1f}" x2="{x:.1f}" y2="{panel_top + panel_h:.1f}" stroke="{color}" stroke-width="1.6" stroke-dasharray="6 4"/>')
+        lines.append(f'<text x="{x + 6:.1f}" y="{throughput_top + 16:.1f}" font-size="13" font-family="{BODY_FONT_FAMILY}" fill="{color}">{svg_escape(label)}</text>')
+
+    pressure_text = decision.get("H6B2_PRESSURE_EVIDENCE_SUMMARY", "")
+    pressure_lines = wrap_svg_text(
+        f"故障前窗口 OK；恢复后窗口 OK；窗口 {decision.get('H6B2_PRESSURE_EVIDENCE_WINDOW_SEC', 'NA')} s；{pressure_text}",
+        plot_w - 30,
+        14.0,
+    )[:4]
+    for idx, text in enumerate(pressure_lines):
+        lines.append(f'<text x="{plot_left + 16:.1f}" y="{resource_top + 38 + idx * 24:.1f}" font-size="14" font-family="{BODY_FONT_FAMILY}">{svg_escape(text)}</text>')
+
+    base_y = recovery_top + panel_h / 2.0
+    lines.append(f'<line x1="{plot_left:.1f}" y1="{base_y:.1f}" x2="{plot_right:.1f}" y2="{base_y:.1f}" stroke="#94a3b8" stroke-width="2"/>')
+    for label, event, color in recovery_events:
+        row = timeline_by_event.get(event)
+        if row is None:
+            continue
+        hour = _single_run_float(row, "elapsed_sec") / 3600.0
+        x = map_x(hour)
+        lines.append(f'<circle cx="{x:.1f}" cy="{base_y:.1f}" r="7" fill="{color}"/>')
+        lines.append(f'<text x="{x:.1f}" y="{base_y - 18:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}" fill="{color}">{svg_escape(label)}</text>')
+    owner_note = (
+        f"owner session {decision.get('H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE', 'NA')} -> "
+        f"{decision.get('H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER', 'NA')}；"
+        f"post-recovery rounds={decision.get('H6B2_POST_RECOVERY_ROUNDS', 'NA')}"
+    )
+    lines.append(f'<text x="{plot_left:.1f}" y="{height - 30:.1f}" font-size="13" font-family="{BODY_FONT_FAMILY}" fill="#475569">{svg_escape(owner_note)}</text>')
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def generate_f26_single_run_longrun_recovery(
+    output_dir: pathlib.Path,
+    run_dir: pathlib.Path,
+    *,
+    allow_smoke: bool = False,
+    write_auxiliary_figures: bool = True,
+) -> List[str]:
+    output_dir = pathlib.Path(output_dir)
+    run_dir = pathlib.Path(run_dir)
+    valid, reasons, decision = validate_single_run_longrun_recovery_dir(run_dir, allow_smoke=allow_smoke)
+    missing_path = output_dir / "data/F26_single_run_longrun_recovery_missing.csv"
+    data_path = output_dir / "data/F26_single_run_longrun_recovery.csv"
+    timeline_path = output_dir / "data/F26_single_run_longrun_recovery_timeline.csv"
+    figure_path = output_dir / "figures/f26_single_run_longrun_recovery.svg"
+
+    if not valid:
+        write_csv(missing_path, ("run_dir", "reason"), [(relpath(run_dir), reason) for reason in reasons])
+        remove_outputs(
+            output_dir,
+            (
+                "data/F26_single_run_longrun_recovery.csv",
+                "data/F26_single_run_longrun_recovery_timeline.csv",
+                "figures/f26_single_run_longrun_recovery.svg",
+            ),
+        )
+        return []
+
+    if missing_path.is_file():
+        missing_path.unlink()
+    bench_rows = read_csv_rows(run_dir / "bench_timeseries.csv")
+    timeline_rows = read_csv_rows(run_dir / "fault_recovery_timeline.csv")
+    write_csv(
+        data_path,
+        (
+            "run_id",
+            "round",
+            "elapsed_sec",
+            "elapsed_hours",
+            "workload",
+            "read_mbps",
+            "write_mbps",
+            "read_iops",
+            "write_iops",
+            "throughput_mib_per_s",
+            "source_run",
+        ),
+        [
+            (
+                row.get("run_id", decision.get("H6B2_RUN_ID", "")),
+                row.get("round", ""),
+                row.get("elapsed_sec", ""),
+                row.get("elapsed_hours", ""),
+                row.get("workload", decision.get("H6B2_BENCH_WORKLOAD", "")),
+                row.get("read_mbps", ""),
+                row.get("write_mbps", ""),
+                row.get("read_iops", ""),
+                row.get("write_iops", ""),
+                row.get("throughput_mib_per_s", ""),
+                relpath(run_dir),
+            )
+            for row in bench_rows
+        ],
+    )
+    write_csv(
+        timeline_path,
+        (
+            "run_id",
+            "event",
+            "phase",
+            "event_epoch",
+            "event_utc",
+            "elapsed_sec",
+            "duration_since_prev_sec",
+            "recovery_elapsed_sec",
+            "worker_pid",
+            "owner_session",
+            "detail",
+            "source_run",
+        ),
+        [
+            (
+                row.get("run_id", decision.get("H6B2_RUN_ID", "")),
+                row.get("event", ""),
+                row.get("phase", ""),
+                row.get("event_epoch", ""),
+                row.get("event_utc", ""),
+                row.get("elapsed_sec", ""),
+                row.get("duration_since_prev_sec", ""),
+                row.get("recovery_elapsed_sec", ""),
+                row.get("worker_pid", ""),
+                row.get("owner_session", ""),
+                row.get("detail", ""),
+                relpath(run_dir),
+            )
+            for row in timeline_rows
+        ],
+    )
+    if not write_auxiliary_figures:
+        if figure_path.is_file():
+            figure_path.unlink()
+        return []
+    write_text(figure_path, svg_f26_single_run_longrun_recovery(bench_rows, timeline_rows, decision))
+    return [bundle_relpath(output_dir, figure_path)]
+
+
+def single_run_longrun_recovery_data_paths(output_dir: pathlib.Path) -> List[str]:
+    return [
+        relative_path
+        for relative_path in (
+            "data/F26_single_run_longrun_recovery.csv",
+            "data/F26_single_run_longrun_recovery_timeline.csv",
+            "data/F26_single_run_longrun_recovery_missing.csv",
+        )
+        if (output_dir / relative_path).is_file()
+    ]
+
+
 def generate_f23_workingset_offset_heatmap(output_dir: pathlib.Path,
                                            w4_dir: pathlib.Path,
                                            *,
@@ -10780,12 +11125,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=DEFAULT_OUTPUT_DIR,
         help="Directory to write bundle outputs into.",
     )
+    parser.add_argument(
+        "--single-run-longrun-recovery-dir",
+        type=pathlib.Path,
+        default=None,
+        help="Explicit H6B2 run dir for F26 single-run longrun recovery evidence.",
+    )
     return parser.parse_args(argv)
 
 
 def main() -> int:
     args = parse_args()
     output_dir = pathlib.Path(args.output_dir).resolve()
+    single_run_longrun_recovery_dir = resolve_single_run_longrun_recovery_dir(
+        getattr(args, "single_run_longrun_recovery_dir", None)
+    )
     thesis_dir = DEFAULT_THESIS_DIR
     completion_evidence_dir = DEFAULT_COMPLETION_EVIDENCE_DIR
     realworld_dir = DEFAULT_REALWORLD_DIR
@@ -11129,6 +11483,14 @@ def main() -> int:
     figure_paths.extend(generate_f22_ablation_contribution_figure(output_dir, write_auxiliary_figures=write_auxiliary_figures))
     runtime_context = generate_runtime_figure_artifacts(output_dir, write_auxiliary_figures=write_auxiliary_figures)
     figure_paths.extend(runtime_context.get("figure_paths") or [])
+    if single_run_longrun_recovery_dir is not None:
+        figure_paths.extend(generate_f26_single_run_longrun_recovery(
+            output_dir,
+            single_run_longrun_recovery_dir,
+            write_auxiliary_figures=write_auxiliary_figures,
+        ))
+        runtime_context.setdefault("sources", {})["single_run_longrun_recovery_dir"] = relpath(single_run_longrun_recovery_dir)
+        runtime_context.setdefault("data_paths", []).extend(single_run_longrun_recovery_data_paths(output_dir))
     figure_paths.extend(generate_f26_applicability_map(output_dir, sweep_dir, write_auxiliary_figures=write_auxiliary_figures))
     if ke6_available:
         figure_paths.extend(generate_x5_ke6_fault_heatmap(output_dir, ke6_dir, write_auxiliary_figures=write_auxiliary_figures))
