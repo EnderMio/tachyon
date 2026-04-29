@@ -3355,7 +3355,20 @@ def svg_f6_boundary_decoupling_figure(
                 dash = "" if region == "effective" else ' stroke-dasharray="6 4"'
                 label = "有效区" if region == "effective" else "失效区"
                 lines.append(f'<rect x="{x + 5.0:.1f}" y="{y + 5.0:.1f}" width="{cell_w - 10.0:.1f}" height="{cell_h - 10.0:.1f}" fill="none" stroke="{stroke}" stroke-width="2"{dash}/>')
-                lines.append(f'<text x="{x + cell_w/2:.1f}" y="{y + cell_h - 12.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="{stroke}" font-weight="600">{label}</text>')
+                region_id = "effective" if region == "effective" else "failed"
+                region_label_x = x + cell_w / 2.0
+                region_label_y = y + cell_h - 14.0
+                region_label_w = max(54.0, len(label) * 13.0 + 18.0)
+                lines.append(
+                    f'<rect data-region-label-box="{region_id}" x="{region_label_x - region_label_w / 2.0:.1f}" '
+                    f'y="{region_label_y - 16.0:.1f}" width="{region_label_w:.1f}" height="22.0" '
+                    f'fill="#ffffff" stroke="#111111" stroke-width="2"/>'
+                )
+                lines.append(
+                    f'<text data-region-label="{region_id}" x="{region_label_x:.1f}" y="{region_label_y:.1f}" '
+                    f'text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}" '
+                    f'fill="#111111" font-weight="600">{label}</text>'
+                )
     for col_idx, fsync in enumerate(fsync_values):
         x = right_x + col_idx * cell_w + cell_w / 2.0
         lines.append(f'<text x="{x:.1f}" y="{panel_y + panel_h + 24.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{fsync}</text>')

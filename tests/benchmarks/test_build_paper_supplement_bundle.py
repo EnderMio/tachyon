@@ -657,6 +657,22 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         self.assertRegex(postprocessed, r'<text\b[^>]*data-series="local-release"[^>]*fill="#ffffff"[^>]*>280\.0<')
         self.assertNotIn("rgb(", postprocessed)
 
+    def test_boundary_decoupling_region_labels_have_white_backing_boxes(self) -> None:
+        decoupling_rows = [
+            ("moderate", 3, 3, 28.0, 1.0, 300.0, 5.0, 3, 280.0, 4.0, 250.0),
+        ]
+        x8_rows = [
+            {"working_set_mib": "8", "fsync_interval_ops": "0", "throughput_mib_per_s": "100", "sync_wait_seconds": "0.1"},
+            {"working_set_mib": "8", "fsync_interval_ops": "1", "throughput_mib_per_s": "2", "sync_wait_seconds": "20"},
+        ]
+
+        rendered = bundle.svg_f6_boundary_decoupling_figure(decoupling_rows, x8_rows)
+
+        self.assertRegex(rendered, r'<rect\b[^>]*data-region-label-box="effective"[^>]*fill="#ffffff"[^>]*stroke="#111111"')
+        self.assertRegex(rendered, r'<rect\b[^>]*data-region-label-box="failed"[^>]*fill="#ffffff"[^>]*stroke="#111111"')
+        self.assertRegex(rendered, r'<text\b[^>]*data-region-label="effective"[^>]*fill="#111111"[^>]*>有效区<')
+        self.assertRegex(rendered, r'<text\b[^>]*data-region-label="failed"[^>]*fill="#111111"[^>]*>失效区<')
+
     def test_postprocess_preserves_explicit_white_print_text(self) -> None:
         rendered = bundle.postprocess_svg_for_print(
             '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">'
