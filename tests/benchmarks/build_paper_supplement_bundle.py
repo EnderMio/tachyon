@@ -23,6 +23,7 @@ BENCH_RUNS_ROOT = REPO_ROOT / "tests/benchmarks/runs"
 V2_PROTOCOL_RUNS_ROOT = BENCH_RUNS_ROOT / "v2_protocol"
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "docs/review/paper_supplement_bundle"
 DEFAULT_THESIS_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_t3_thesis_r30_w2_dropcache_20260429_perf_r2"
+DEFAULT_COMPLETION_EVIDENCE_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_t3_completion_evidence_20260429_perf"
 DEFAULT_REALWORLD_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_t3_realworld_r4_20260416_homefs"
 DEFAULT_W4_DIR = REPO_ROOT / "tests/benchmarks/runs/v2_protocol/paper_t3_w4_r1_20260416"
 DEFAULT_W4_MATRIX_CREATE_DIR = REPO_ROOT / "tests/benchmarks/runs/paper_w4_create_matrix_v1_20260420"
@@ -167,6 +168,7 @@ MAIN_PAPER_FIGURES: Sequence[str] = (
     "figures/f6_boundary_decoupling.svg",
 )
 MAIN_PAPER_FIGURE_SET = set(MAIN_PAPER_FIGURES)
+WRITE_AUXILIARY_PAPER_FIGURES = os.environ.get("TACHYON_PAPER_AUX_FIGURES", "").strip() == "1"
 EXCLUDED_PAPER_FIGURES: Sequence[str] = (
     "figures/f2_write_path_sequence.svg",
     "figures/f3_recovery_flow.svg",
@@ -800,6 +802,26 @@ def remove_excluded_paper_figures(output_dir: pathlib.Path) -> None:
     remove_non_main_paper_figures(output_dir)
 
 
+def should_write_paper_figure(relative_path: str, *, write_auxiliary_figures: bool = True) -> bool:
+    return write_auxiliary_figures or relative_path in MAIN_PAPER_FIGURE_SET
+
+
+def write_paper_figure(
+    output_dir: pathlib.Path,
+    relative_path: str,
+    svg_text: str,
+    written: List[str],
+    *,
+    write_auxiliary_figures: bool = True,
+) -> Optional[pathlib.Path]:
+    if not should_write_paper_figure(relative_path, write_auxiliary_figures=write_auxiliary_figures):
+        return None
+    path = output_dir / relative_path
+    write_text(path, svg_text)
+    written.append(relpath(path))
+    return path
+
+
 def write_figure_curation_decision(output_dir: pathlib.Path) -> pathlib.Path:
     path = output_dir / "indexes/figure_curation_decision.csv"
     write_csv(
@@ -958,7 +980,20 @@ def monochrome_svg(svg_text: str) -> str:
 
 
 def black_white_svg(svg_text: str) -> str:
-    return re.sub(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?\b", _hex_to_print_black_white, svg_text)
+    svg_text = re.sub(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?\b", _hex_to_print_black_white, svg_text)
+
+    def rgb_to_print_black_white(match: re.Match[str]) -> str:
+        r = int(match.group(1))
+        g = int(match.group(2))
+        b = int(match.group(3))
+        gray = round(0.2126 * r + 0.7152 * g + 0.0722 * b)
+        return "#ffffff" if gray >= 210 else "#000000"
+
+    return re.sub(
+        r"rgb\(\s*([0-9]{1,3})\s*,\s*([0-9]{1,3})\s*,\s*([0-9]{1,3})\s*\)",
+        rgb_to_print_black_white,
+        svg_text,
+    )
 
 
 def force_svg_strokes_black(svg_text: str) -> str:
@@ -990,11 +1025,18 @@ def enlarge_svg_fonts(svg_text: str, *, min_font_size: float = 14.0, scale: floa
 
 
 def force_svg_text_black(svg_text: str) -> str:
+    fill_attr_re = re.compile(r'(?<![-:\w])fill="[^"]+"')
+
+    def set_text_fill(tag: str, fill: str) -> str:
+        if fill_attr_re.search(tag):
+            return fill_attr_re.sub(f'fill="{fill}"', tag)
+        return tag[:-1] + f' fill="{fill}">'
+
     def replace(match: re.Match[str]) -> str:
         tag = match.group(0)
-        if re.search(r'\bfill="[^"]+"', tag):
-            return re.sub(r'\bfill="[^"]+"', 'fill="#000000"', tag)
-        return tag[:-1] + ' fill="#000000">'
+        if re.search(r'\bdata-print-fill="white"', tag):
+            return set_text_fill(tag, "#ffffff")
+        return set_text_fill(tag, "#000000")
 
     return re.sub(r'<text\b[^>]*>', replace, svg_text)
 
@@ -1873,6 +1915,8 @@ def build_chapter5_residual_breakdown_rows(
         "sync_wait_seconds",
         "foreground_completion_seconds",
         "background_object_store_completion_seconds",
+        "background_completion_after_foreground_seconds",
+        "backend_drain_completion_seconds",
         "backend_drain_after_foreground_seconds",
         "object_putobject_calls",
         "object_upload_part_calls",
@@ -1881,7 +1925,17 @@ def build_chapter5_residual_breakdown_rows(
     rows: List[Tuple[Any, ...]] = []
     for suite, run_dir in (("thesis", thesis_dir),):
         source_rows = _chapter5_result_rows_from_run(run_dir, suite=suite)
-        for (workload, backend), metrics in _mean_rows_by_key(source_rows, ("workload", "backend"), numeric_fields):
+        filtered_rows: List[Dict[str, str]] = []
+        for row in source_rows:
+            backend = str(row.get("backend") or "").strip()
+            if backend == "tachyon":
+                contract_status = str(row.get("completion_contract_status") or "").strip()
+                background_done = optional_float(row.get("background_object_store_completion_seconds"))
+                drain_after_foreground = optional_float(row.get("backend_drain_after_foreground_seconds"))
+                if contract_status != "ok" or background_done is None or drain_after_foreground is None:
+                    continue
+            filtered_rows.append(dict(row))
+        for (workload, backend), metrics in _mean_rows_by_key(filtered_rows, ("workload", "backend"), numeric_fields):
             rows.append(
                 (
                     f"{suite}:{workload}",
@@ -1892,7 +1946,10 @@ def build_chapter5_residual_breakdown_rows(
                     format_num(metrics.get("barrier_seconds"), 6),
                     format_num(metrics.get("close_seconds"), 6),
                     format_num(metrics.get("sync_wait_seconds"), 6),
+                    format_num(metrics.get("foreground_completion_seconds"), 6),
                     format_num(metrics.get("background_object_store_completion_seconds"), 6),
+                    format_num(metrics.get("background_completion_after_foreground_seconds"), 6),
+                    format_num(metrics.get("backend_drain_completion_seconds"), 6),
                     format_num(metrics.get("backend_drain_after_foreground_seconds"), 6),
                     "" if "object_putobject_calls" not in metrics else str(int(round(metrics["object_putobject_calls"]))),
                     "" if "object_upload_part_calls" not in metrics else str(int(round(metrics["object_upload_part_calls"]))),
@@ -2651,7 +2708,7 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
     margin_l = 260
     margin_t = 96
     plot_w = 560
-    max_total = 1.0
+    max_total = 0.0
     parsed_rows = []
     for row in selected:
         workload, backend = str(row[0]), str(row[1])
@@ -2659,12 +2716,33 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         read_s = optional_float(row[4]) or 0.0
         barrier_s = optional_float(row[5]) or 0.0
         close_s = optional_float(row[6]) or 0.0
-        background_s = optional_float(row[8]) or 0.0
-        drain_s = optional_float(row[9]) or 0.0
-        values = [write_s + read_s, barrier_s + close_s, background_s, drain_s]
+        if len(row) >= 16:
+            foreground_completion_s = optional_float(row[8])
+            object_completion_s = optional_float(row[9])
+            object_after_foreground_s = optional_float(row[10])
+            drain_completion_s = optional_float(row[11])
+            drain_after_foreground_s = optional_float(row[12])
+            if object_after_foreground_s is None:
+                object_after_foreground_s = (
+                    max(0.0, object_completion_s - foreground_completion_s)
+                    if object_completion_s is not None and foreground_completion_s is not None
+                    else 0.0
+                )
+            if drain_completion_s is not None and object_completion_s is not None:
+                drain_tail_s = max(0.0, drain_completion_s - object_completion_s)
+            elif drain_after_foreground_s is not None and object_after_foreground_s is not None:
+                drain_tail_s = max(0.0, drain_after_foreground_s - object_after_foreground_s)
+            else:
+                drain_tail_s = 0.0
+        else:
+            object_after_foreground_s = optional_float(row[8]) or 0.0
+            drain_tail_s = optional_float(row[9]) or 0.0
+        values = [write_s + read_s, barrier_s + close_s, object_after_foreground_s or 0.0, drain_tail_s]
         max_total = max(max_total, sum(values))
         parsed_rows.append((workload, backend, values))
-    stage_labels = ("前台读写", "阶段等待", "对象完成", "后台排空")
+    if max_total <= 0.0:
+        max_total = 1.0
+    stage_labels = ("前台读写", "阶段等待", "对象尾部", "排空尾部")
     stage_ids = ("foreground", "stage_wait", "object_done", "drain")
     stage_fills = ("#111111", "url(#stage-wait-hatch)", "url(#object-done-vstripe)", "url(#drain-crosshatch)")
     lines = [
@@ -2685,7 +2763,7 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         '</pattern>',
         '</defs>',
     ]
-    append_svg_title_block(lines, width, "端到端耗时分解", subtitle="前台收益被哪些同步和后台成本吸收；按阶段汇总平均耗时，单位为秒")
+    append_svg_title_block(lines, width, "端到端耗时分解", subtitle="前台返回后，对象完成与后台排空仍需支付的尾部时间；单位为秒")
     legend_x = margin_l
     for idx, label in enumerate(stage_labels):
         x = legend_x + idx * 128
@@ -2699,11 +2777,27 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         for stage_idx, value in enumerate(values):
             w = (value / max_total) * plot_w
             lines.append(f'<rect data-stage="{stage_ids[stage_idx]}" x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="24" fill="{stage_fills[stage_idx]}" stroke="#111111" stroke-width="2"/>')
-            if w > 34:
-                text_x = x + w - 5.0 if stage_idx == 0 else x + w / 2.0
-                text_anchor = "end" if stage_idx == 0 else "middle"
-                text_y = y - 4.0 if stage_idx == 0 else y + 16.0
-                lines.append(f'<text x="{text_x:.1f}" y="{text_y:.1f}" text-anchor="{text_anchor}" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#111111">{format_svg_number(value)}</text>')
+            if value > 0.0 and (w > 34 or stage_idx == 0):
+                value_label = format_svg_number(value)
+                if w > 34:
+                    text_x = x + w - 5.0 if stage_idx == 0 else x + w / 2.0
+                    text_anchor = "end" if stage_idx == 0 else "middle"
+                    text_y = y - 4.0 if stage_idx == 0 else y + 16.0
+                    needs_box = stage_idx != 0
+                else:
+                    text_x = x + max(w, 0.0) + 8.0
+                    text_anchor = "start"
+                    text_y = y + 16.0
+                    needs_box = True
+                if needs_box:
+                    label_w = max(46.0, len(value_label) * 7.2 + 12.0)
+                    label_x = text_x - label_w / 2.0 if text_anchor == "middle" else text_x - 6.0
+                    lines.append(
+                        f'<rect data-label-box="{stage_ids[stage_idx]}" x="{label_x:.1f}" '
+                        f'y="{text_y - 13.0:.1f}" width="{label_w:.1f}" height="18.0" '
+                        f'fill="#ffffff" stroke="#111111" stroke-width="2"/>'
+                    )
+                lines.append(f'<text data-label="{stage_ids[stage_idx]}" x="{text_x:.1f}" y="{text_y:.1f}" text-anchor="{text_anchor}" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#111111">{value_label}</text>')
             x += w
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
@@ -3053,7 +3147,9 @@ def svg_f4_rt_wan_evict_decoupling_figure(rows: Sequence[Tuple[Any, ...]]) -> st
 
 
 def generate_f4_rt_closure_figures(output_dir: pathlib.Path,
-                                   rt_run_dir: pathlib.Path = DEFAULT_F4_RT_CLOSURE_RUN_DIR) -> List[str]:
+                                   rt_run_dir: pathlib.Path = DEFAULT_F4_RT_CLOSURE_RUN_DIR,
+                                   *,
+                                   write_auxiliary_figures: bool = True) -> List[str]:
     if not rt_run_dir.is_dir():
         return []
     data_dir = output_dir / "data"
@@ -3097,11 +3193,24 @@ def generate_f4_rt_closure_figures(output_dir: pathlib.Path,
         ),
         decoupling_rows,
     )
-    gate_path = figures_dir / "f4_rt_gate_closure.svg"
-    decoupling_path = figures_dir / "f4_rt_wan_evict_decoupling.svg"
-    write_text(gate_path, svg_f4_rt_gate_closure_figure(gate_rows))
-    write_text(decoupling_path, svg_f4_rt_wan_evict_decoupling_figure(decoupling_rows))
-    return [str(gate_path), str(decoupling_path)]
+    written: List[str] = []
+    if not write_auxiliary_figures:
+        return written
+    write_paper_figure(
+        output_dir,
+        "figures/f4_rt_gate_closure.svg",
+        svg_f4_rt_gate_closure_figure(gate_rows),
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    write_paper_figure(
+        output_dir,
+        "figures/f4_rt_wan_evict_decoupling.svg",
+        svg_f4_rt_wan_evict_decoupling_figure(decoupling_rows),
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    return written
 
 
 def svg_f6_boundary_decoupling_figure(
@@ -3123,6 +3232,28 @@ def svg_f6_boundary_decoupling_figure(
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
+        '<defs>',
+        '<pattern id="f6-remote-hatch" patternUnits="userSpaceOnUse" width="8" height="8">',
+        '<rect width="8" height="8" fill="#ffffff"/>',
+        '<path d="M -2 8 L 8 -2 M 0 10 L 10 0" fill="none" stroke="#000000" stroke-width="2"/>',
+        '</pattern>',
+        '<pattern id="f6-input-dots" patternUnits="userSpaceOnUse" width="8" height="8">',
+        '<rect width="8" height="8" fill="#ffffff"/>',
+        '<circle cx="4" cy="4" r="1.6" fill="#000000"/>',
+        '</pattern>',
+        '<pattern id="f6-effective-fill" patternUnits="userSpaceOnUse" width="8" height="8">',
+        '<rect width="8" height="8" fill="#ffffff"/>',
+        '<path d="M 0 8 L 8 0" fill="none" stroke="#000000" stroke-width="2"/>',
+        '</pattern>',
+        '<pattern id="f6-mid-fill" patternUnits="userSpaceOnUse" width="8" height="8">',
+        '<rect width="8" height="8" fill="#ffffff"/>',
+        '<path d="M 4 0 L 4 8" fill="none" stroke="#000000" stroke-width="2"/>',
+        '</pattern>',
+        '<pattern id="f6-failed-fill" patternUnits="userSpaceOnUse" width="8" height="8">',
+        '<rect width="8" height="8" fill="#ffffff"/>',
+        '<circle cx="4" cy="4" r="1.6" fill="#000000"/>',
+        '</pattern>',
+        '</defs>',
     ]
     append_svg_title_block(
         lines,
@@ -3146,23 +3277,35 @@ def svg_f6_boundary_decoupling_figure(
     for idx, label in enumerate(labels):
         center_y = panel_y + idx * bar_group_h + bar_group_h / 2.0
         lines.append(f'<text x="{axis_x - 12.0:.1f}" y="{center_y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{svg_escape(label)}</text>')
-        for series_idx, (value, fill, name) in enumerate(
+        for series_idx, (value, fill, name, series_id) in enumerate(
             (
-                (mu_wan[idx], "#9ca3af", "远端上传"),
-                (mu_release[idx], "#111111", "本地释放"),
-                (lambda_in[idx], "#d1d5db", "前台写入"),
+                (mu_wan[idx], "url(#f6-remote-hatch)", "远端上传", "remote-upload"),
+                (mu_release[idx], "#111111", "本地释放", "local-release"),
+                (lambda_in[idx], "url(#f6-input-dots)", "前台写入", "foreground-input"),
             )
         ):
             y = center_y - bar_h * 1.8 + series_idx * (bar_h + 3.0)
             w = (value / max_rate) * plot_w
-            lines.append(f'<rect x="{axis_x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{bar_h:.1f}" fill="{fill}" stroke="#555555" stroke-width="0.4"/>')
-            if w > 44.0:
-                text_fill = "#ffffff" if fill == "#111111" else "#111111"
-                lines.append(f'<text x="{axis_x + w - 5.0:.1f}" y="{y + bar_h - 5.0:.1f}" text-anchor="end" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="{text_fill}">{format_svg_number(value)}</text>')
+            lines.append(f'<rect x="{axis_x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{bar_h:.1f}" fill="{fill}" stroke="#111111" stroke-width="2"/>')
+            value_label = format_svg_number(value)
+            if fill == "#111111" and w > 54.0:
+                text_x = axis_x + w - 6.0
+                anchor = "end"
+                text_fill = "#ffffff"
+                print_fill_attr = ' data-print-fill="white"'
+            else:
+                text_x = axis_x + w + 7.0
+                anchor = "start"
+                text_fill = "#000000"
+                print_fill_attr = ""
+            lines.append(
+                f'<text data-series="{series_id}"{print_fill_attr} x="{text_x:.1f}" y="{y + bar_h - 5.0:.1f}" '
+                f'text-anchor="{anchor}" font-size="11" font-family="{BODY_FONT_FAMILY}" fill="{text_fill}">{value_label}</text>'
+            )
     legend_y = panel_y + panel_h + 36.0
-    for idx, (fill, name) in enumerate((("#9ca3af", "远端上传"), ("#111111", "本地释放"), ("#d1d5db", "前台写入"))):
+    for idx, (fill, name) in enumerate((("url(#f6-remote-hatch)", "远端上传"), ("#111111", "本地释放"), ("url(#f6-input-dots)", "前台写入"))):
         x = left_x + idx * 126.0
-        lines.append(f'<rect x="{x:.1f}" y="{legend_y - 12.0:.1f}" width="20" height="12" fill="{fill}" stroke="#555555"/>')
+        lines.append(f'<rect x="{x:.1f}" y="{legend_y - 12.0:.1f}" width="20" height="12" fill="{fill}" stroke="#111111" stroke-width="2"/>')
         lines.append(f'<text x="{x + 28.0:.1f}" y="{legend_y - 2.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{name}</text>')
     lines.append(f'<text x="{axis_x + plot_w / 2.0:.1f}" y="{legend_y + 26.0:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">速率 (MiB/s)</text>')
 
@@ -3183,10 +3326,11 @@ def svg_f6_boundary_decoupling_figure(
 
     def cell_fill(throughput: float) -> str:
         ratio = 0.0 if max_throughput <= 0.0 else min(1.0, throughput / max_throughput)
-        start = (239, 246, 255)
-        end = (3, 105, 161)
-        rgb = tuple(int(start[idx] + (end[idx] - start[idx]) * ratio) for idx in range(3))
-        return f"rgb({rgb[0]},{rgb[1]},{rgb[2]})"
+        if ratio >= 0.70:
+            return "url(#f6-effective-fill)"
+        if ratio >= 0.25:
+            return "url(#f6-mid-fill)"
+        return "url(#f6-failed-fill)"
 
     lines.append(f'<rect x="{right_x:.1f}" y="{panel_y:.1f}" width="{right_w:.1f}" height="{panel_h:.1f}" fill="#fffefb" stroke="#d1d5db"/>')
     for row_idx, ws in enumerate(reversed(ws_values)):
@@ -3196,7 +3340,15 @@ def svg_f6_boundary_decoupling_figure(
             x = right_x + col_idx * cell_w
             value = grid_rows[(ws, fsync)]
             lines.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{cell_w:.1f}" height="{cell_h:.1f}" fill="{cell_fill(value["throughput"])}" stroke="#eef2f7"/>')
-            lines.append(f'<text x="{x + cell_w/2:.1f}" y="{y + cell_h/2 - 2.0:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}" fill="#111111">{format_svg_number(value["throughput"])}</text>')
+            label_text = format_svg_number(value["throughput"])
+            label_x = x + cell_w / 2.0
+            label_y = y + cell_h / 2.0 - 2.0
+            label_w = max(46.0, len(label_text) * 7.2 + 12.0)
+            lines.append(
+                f'<rect x="{label_x - label_w / 2.0:.1f}" y="{label_y - 13.0:.1f}" '
+                f'width="{label_w:.1f}" height="18.0" fill="#ffffff" stroke="#111111" stroke-width="2"/>'
+            )
+            lines.append(f'<text x="{label_x:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}" fill="#111111">{label_text}</text>')
             region = regions.get((ws, fsync), "")
             if region:
                 stroke = "#111111" if region == "effective" else "#991b1b"
@@ -3246,7 +3398,10 @@ def generate_f6_boundary_decoupling_figure(output_dir: pathlib.Path) -> List[str
 def generate_chapter5_materials(output_dir: pathlib.Path,
                                 thesis_dir: pathlib.Path,
                                 realworld_dir: pathlib.Path,
-                                w4_dir: pathlib.Path) -> List[str]:
+                                w4_dir: pathlib.Path,
+                                residual_thesis_dir: Optional[pathlib.Path] = None,
+                                *,
+                                write_auxiliary_figures: bool = True) -> List[str]:
     data_dir = output_dir / "data"
     figures_dir = output_dir / "figures"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -3255,7 +3410,11 @@ def generate_chapter5_materials(output_dir: pathlib.Path,
     api_k_rows = build_chapter5_api_k_vector_rows()
     api_k_distribution_rows = build_chapter5_api_k_distribution_rows()
     call_vector_rows = build_chapter5_api_call_vector_rows(thesis_dir, realworld_dir, w4_dir)
-    residual_rows = build_chapter5_residual_breakdown_rows(thesis_dir, realworld_dir, w4_dir)
+    residual_rows = build_chapter5_residual_breakdown_rows(
+        residual_thesis_dir or thesis_dir,
+        realworld_dir,
+        w4_dir,
+    )
 
     write_csv(
         data_dir / "F4_api_k_vector.csv",
@@ -3283,7 +3442,10 @@ def generate_chapter5_materials(output_dir: pathlib.Path,
             "barrier_seconds",
             "close_seconds",
             "sync_wait_seconds",
+            "foreground_completion_seconds",
             "background_object_store_completion_seconds",
+            "background_completion_after_foreground_seconds",
+            "backend_drain_completion_seconds",
             "backend_drain_after_foreground_seconds",
             "object_putobject_calls",
             "object_upload_part_calls",
@@ -3292,18 +3454,43 @@ def generate_chapter5_materials(output_dir: pathlib.Path,
         residual_rows,
     )
 
-    figure_specs = (
-        ("f4_api_k_vector.svg", svg_api_k_vector_figure(api_k_rows)),
-        ("f4_api_k_ecdf.svg", svg_api_k_distribution_ecdf_figure(api_k_distribution_rows)),
-        ("f4_api_k_distribution_density.svg", svg_api_k_distribution_density_figure(api_k_distribution_rows)),
-        ("f4_api_call_vector.svg", svg_api_call_vector_figure(call_vector_rows)),
-        ("f4_residual_breakdown.svg", svg_residual_breakdown_figure(residual_rows)),
-    )
     written: List[str] = []
-    for filename, svg_text in figure_specs:
-        path = figures_dir / filename
-        write_text(path, svg_text)
-        written.append(relpath(path))
+    write_paper_figure(
+        output_dir,
+        "figures/f4_api_k_vector.svg",
+        svg_api_k_vector_figure(api_k_rows),
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    if write_auxiliary_figures:
+        write_paper_figure(
+            output_dir,
+            "figures/f4_api_k_ecdf.svg",
+            svg_api_k_distribution_ecdf_figure(api_k_distribution_rows),
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
+        write_paper_figure(
+            output_dir,
+            "figures/f4_api_k_distribution_density.svg",
+            svg_api_k_distribution_density_figure(api_k_distribution_rows),
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
+        write_paper_figure(
+            output_dir,
+            "figures/f4_api_call_vector.svg",
+            svg_api_call_vector_figure(call_vector_rows),
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
+    write_paper_figure(
+        output_dir,
+        "figures/f4_residual_breakdown.svg",
+        svg_residual_breakdown_figure(residual_rows),
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
     return written
 
 
@@ -4095,18 +4282,21 @@ def get_default_t4_reliability_scenario_runs() -> Dict[str, Sequence[pathlib.Pat
 
 def restore_t4_outputs_from_archive(output_dir: pathlib.Path, archive_path: pathlib.Path) -> List[str]:
     restored: List[str] = []
-    wanted = (
+    wanted_data = (
         "tables/T4_recovery_phase_matrix.csv",
         "tables/T4_ke6_fault_matrix.csv",
         "data/D4_recovery_contract_summary.csv",
         "data/F20_fault_injection_timeline.csv",
         "data/F21_recovery_convergence_timeline.csv",
         "data/F25_recovery_stage_durations.csv",
+    )
+    wanted_figures = (
         "figures/x5_ke6_fault_heatmap.svg",
         "figures/f20_fault_injection_timeline.svg",
         "figures/f21_recovery_convergence.svg",
         "figures/f25_recovery_stage_durations.svg",
     )
+    wanted = (*wanted_data, *(wanted_figures if WRITE_AUXILIARY_PAPER_FIGURES else ()))
     for relative_path in wanted:
         try:
             content = extract_archived_bundle_text(archive_path, relative_path)
@@ -4844,7 +5034,7 @@ def svg_f2_write_confirmation_lifecycle_figure() -> str:
             },
             {
                 "id": "consume",
-                "label": "下游读取或校验\n只依赖已确认边界",
+                "label": "下游读取或校验\n依赖已确认边界",
                 "x": 1115,
                 "y": 360,
                 "w": 205,
@@ -4885,7 +5075,7 @@ def svg_f2_write_confirmation_lifecycle_figure() -> str:
         ],
         width=1390,
         height=550,
-        subtitle="前台只承诺本地接纳；阶段同步把后台收敛转化为可恢复的确认边界",
+        subtitle="前台返回表示本地接纳；阶段同步把后台收敛转化为可恢复的确认边界",
         groups=[
             {"x": 46, "y": 108, "w": 1030, "h": 170, "label": "写入关键路径：接纳与异步写回", "fill": "#f8fafc"},
             {"x": 248, "y": 320, "w": 1110, "h": 170, "label": "阶段边界：确认、恢复与下游消费", "fill": "#fffdf8"},
@@ -4901,7 +5091,7 @@ def generate_f2_write_confirmation_lifecycle(output_dir: pathlib.Path) -> List[s
     return [relpath(path)]
 
 
-def generate_f123_sources(output_dir: pathlib.Path) -> List[str]:
+def generate_f123_sources(output_dir: pathlib.Path, *, write_auxiliary_figures: bool = True) -> List[str]:
     figures_dir = output_dir / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
     f1 = svg_flow_figure(
@@ -5038,13 +5228,19 @@ def generate_f123_sources(output_dir: pathlib.Path) -> List[str]:
     ]
     written: List[str] = []
     for filename, svg_text in mapping:
-        path = figures_dir / filename
-        write_text(path, svg_text)
-        written.append(relpath(path))
+        write_paper_figure(
+            output_dir,
+            f"figures/{filename}",
+            svg_text,
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
     return written
 
 
-def generate_f6_f13_sources(output_dir: pathlib.Path) -> List[str]:
+def generate_f6_f13_sources(output_dir: pathlib.Path, *, write_auxiliary_figures: bool = True) -> List[str]:
+    if not write_auxiliary_figures:
+        return []
     figures_dir = output_dir / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
     mapping = [
@@ -5238,13 +5434,139 @@ def generate_f6_f13_sources(output_dir: pathlib.Path) -> List[str]:
     ]
     written: List[str] = []
     for filename, svg_text in mapping:
-        path = figures_dir / filename
-        write_text(path, svg_text)
-        written.append(relpath(path))
+        write_paper_figure(
+            output_dir,
+            f"figures/{filename}",
+            svg_text,
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
     return written
 
 
-def generate_f4_figures(output_dir: pathlib.Path, thesis_dir: pathlib.Path, realworld_dir: pathlib.Path) -> List[str]:
+def append_elapsed_marker(lines: List[str], series_name: str, x: float, y: float, *, legend: bool = False) -> None:
+    if series_name == "native_posix":
+        lines.append(
+            f'<circle data-marker="{series_name}" cx="{x:.1f}" cy="{y:.1f}" r="5.8" '
+            f'fill="#111111" stroke="#111111" stroke-width="2"/>'
+        )
+    elif series_name == "shm_only":
+        size = 11.6
+        lines.append(
+            f'<rect data-marker="{series_name}" x="{x - size / 2.0:.1f}" y="{y - size / 2.0:.1f}" '
+            f'width="{size:.1f}" height="{size:.1f}" fill="#ffffff" stroke="#111111" stroke-width="2"/>'
+        )
+    elif series_name == "tachyon":
+        size = 7.0
+        points = (
+            f"{x:.1f},{y - size:.1f} "
+            f"{x - size:.1f},{y + size:.1f} "
+            f"{x + size:.1f},{y + size:.1f}"
+        )
+        lines.append(
+            f'<polygon data-marker="{series_name}" points="{points}" fill="#111111" stroke="#111111" stroke-width="2"/>'
+        )
+    else:
+        lines.append(
+            f'<circle data-marker="{series_name}" cx="{x:.1f}" cy="{y:.1f}" r="5.8" '
+            f'fill="#ffffff" stroke="#111111" stroke-width="2"/>'
+        )
+
+
+def svg_elapsed_dot_chart_for_test(
+    group_labels: Sequence[str],
+    series_order: Sequence[str],
+    values_by_group: Dict[str, Dict[str, float]],
+    *,
+    legend_items: Optional[Sequence[Tuple[str, str]]] = None,
+) -> str:
+    def group_positive_values(group_label: str) -> List[float]:
+        group_values = values_by_group.get(group_label, {})
+        return [
+            float(group_values.get(series_name, 0.0))
+            for series_name in series_order
+            if float(group_values.get(series_name, 0.0)) > 0.0
+        ]
+
+    non_cfitsio_labels = [label for label in group_labels if "cfitsio" not in label.lower()]
+    shared_non_cfitsio_values = [
+        value
+        for label in non_cfitsio_labels
+        for value in group_positive_values(label)
+    ]
+    shared_non_cfitsio_axis_max = max(shared_non_cfitsio_values) if shared_non_cfitsio_values else 1.0
+    if shared_non_cfitsio_axis_max <= 0.0:
+        shared_non_cfitsio_axis_max = 1.0
+
+    width = 1120
+    row_h = 76
+    height = 172 + len(group_labels) * row_h
+    margin_l = 226
+    margin_r = 260
+    margin_t = 134
+    plot_w = width - margin_l - margin_r
+    legend_y = FIGURE_SUBTITLE_Y_COMPACT + 30.0
+    value_font_size = 12.0
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#fffdf8"/>',
+    ]
+    append_svg_title_block(
+        lines,
+        width,
+        "端到端能力代价",
+        subtitle="对象网关可能增加总耗时；前四项共享横轴，CFITSIO 轨迹重放单独缩放",
+    )
+    rendered_legend_items = legend_items or [(display_backend_label(name), "#111111") for name in series_order]
+    legend_start_x = margin_l
+    for idx, series_name in enumerate(series_order):
+        label = rendered_legend_items[idx][0] if idx < len(rendered_legend_items) else display_backend_label(series_name)
+        x = legend_start_x + idx * 170.0
+        append_elapsed_marker(lines, series_name, x, legend_y, legend=True)
+        lines.append(f'<text x="{x + 14.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{svg_escape(label)}</text>')
+    for group_index, group_label in enumerate(group_labels):
+        y0 = margin_t + group_index * row_h
+        center_y = y0 + 26.0
+        group_values = values_by_group.get(group_label, {})
+        available_values = group_positive_values(group_label)
+        group_max = max(available_values) if available_values else 1.0
+        axis_max = group_max if "cfitsio" in group_label.lower() else shared_non_cfitsio_axis_max
+        if axis_max <= 0.0:
+            axis_max = 1.0
+        display_label = display_workload_label(group_label)
+        lines.append(f'<text x="{margin_l - 24.0:.1f}" y="{center_y + 5.0:.1f}" text-anchor="end" font-size="13" font-family="{BODY_FONT_FAMILY}">{svg_escape(display_label)}</text>')
+        lines.append(f'<line x1="{margin_l:.1f}" y1="{center_y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{center_y:.1f}" stroke="#111111" stroke-width="2"/>')
+        axis_label_y = center_y + 24.0
+        lines.append(f'<text x="{margin_l:.1f}" y="{axis_label_y:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}">0</text>')
+        lines.append(
+            f'<text data-axis-max="{svg_escape(display_label)}" x="{margin_l + plot_w + 12.0:.1f}" y="{center_y - 8.0:.1f}" '
+            f'text-anchor="start" font-size="11" font-family="{BODY_FONT_FAMILY}">上限 {format_svg_number(axis_max)} s</text>'
+        )
+        for series_index, series_name in enumerate(series_order):
+            value = float(group_values.get(series_name, 0.0))
+            ratio = 0.0 if axis_max <= 0.0 else max(0.0, min(1.0, value / axis_max))
+            x = margin_l + ratio * plot_w
+            y = center_y - 18.0 + series_index * 18.0
+            lines.append(f'<line x1="{x:.1f}" y1="{center_y:.1f}" x2="{x:.1f}" y2="{y:.1f}" stroke="#111111" stroke-width="2"/>')
+            append_elapsed_marker(lines, series_name, x, y)
+            if x > margin_l + plot_w - 110.0:
+                label_x = x - 18.0
+                label_y = y + 4.0
+                anchor = "end"
+            else:
+                label_x = x + 12.0
+                label_y = y + 4.0
+                anchor = "start"
+            lines.append(f'<text x="{label_x:.1f}" y="{label_y:.1f}" text-anchor="{anchor}" font-size="{value_font_size:.0f}" font-family="{BODY_FONT_FAMILY}">{format_svg_number(value)} s</text>')
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def generate_f4_figures(output_dir: pathlib.Path,
+                        thesis_dir: pathlib.Path,
+                        realworld_dir: pathlib.Path,
+                        *,
+                        write_auxiliary_figures: bool = True) -> List[str]:
     thesis_data = load_json(thesis_dir / "aggregate_summary.json")
     realworld_data = load_json(realworld_dir / "aggregate_summary.json")
 
@@ -5391,61 +5713,12 @@ def generate_f4_figures(output_dir: pathlib.Path, thesis_dir: pathlib.Path, real
                               values_by_group: Dict[str, Dict[str, float]],
                               *,
                               legend_items: Sequence[Tuple[str, str]]) -> str:
-        width = 1120
-        row_h = 76
-        height = 172 + len(group_labels) * row_h
-        margin_l = 226
-        margin_r = 190
-        margin_t = 134
-        plot_w = width - margin_l - margin_r
-        legend_y = FIGURE_SUBTITLE_Y_COMPACT + 30.0
-        value_font_size = 12.0
-        lines = [
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
-            '<rect width="100%" height="100%" fill="#fffdf8"/>',
-        ]
-        append_svg_title_block(
-            lines,
-            width,
-            "端到端能力代价",
-            subtitle="对象网关可能增加总耗时；每行单独缩放，只比较同一工作负载内的三种实现",
+        return svg_elapsed_dot_chart_for_test(
+            group_labels,
+            series_order,
+            values_by_group,
+            legend_items=legend_items,
         )
-        legend_start_x = margin_l
-        for idx, (label, color) in enumerate(legend_items):
-            x = legend_start_x + idx * 170.0
-            lines.append(f'<circle cx="{x:.1f}" cy="{legend_y:.1f}" r="5.5" fill="{color}"/>')
-            lines.append(f'<text x="{x + 14.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{svg_escape(label)}</text>')
-        for group_index, group_label in enumerate(group_labels):
-            y0 = margin_t + group_index * row_h
-            center_y = y0 + 26.0
-            group_values = values_by_group.get(group_label, {})
-            available_values = [
-                float(group_values.get(series_name, 0.0))
-                for series_name in series_order
-                if float(group_values.get(series_name, 0.0)) > 0.0
-            ]
-            group_max = max(available_values) if available_values else 1.0
-            display_label = display_workload_label(group_label)
-            lines.append(f'<text x="{margin_l - 24.0:.1f}" y="{center_y + 5.0:.1f}" text-anchor="end" font-size="13" font-family="{BODY_FONT_FAMILY}">{svg_escape(display_label)}</text>')
-            lines.append(f'<line x1="{margin_l:.1f}" y1="{center_y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{center_y:.1f}" stroke="#d8d1c7" stroke-width="1.2"/>')
-            lines.append(f'<text x="{margin_l:.1f}" y="{center_y + 24.0:.1f}" text-anchor="middle" font-size="11" font-family="{BODY_FONT_FAMILY}">0</text>')
-            for series_index, series_name in enumerate(series_order):
-                value = float(group_values.get(series_name, 0.0))
-                ratio = 0.0 if group_max <= 0.0 else max(0.0, min(1.0, value / group_max))
-                x = margin_l + ratio * plot_w
-                y = center_y - 18.0 + series_index * 18.0
-                color = BACKEND_COLOR_MAP.get(series_name, "#111827")
-                lines.append(f'<line x1="{x:.1f}" y1="{center_y:.1f}" x2="{x:.1f}" y2="{y:.1f}" stroke="{color}" stroke-width="1" stroke-opacity="0.55"/>')
-                lines.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5.8" fill="{color}"/>')
-                if x > margin_l + plot_w - 110.0:
-                    label_x = x - 14.0
-                    anchor = "end"
-                else:
-                    label_x = x + 12.0
-                    anchor = "start"
-                lines.append(f'<text x="{label_x:.1f}" y="{y + 4.0:.1f}" text-anchor="{anchor}" font-size="{value_font_size:.0f}" font-family="{BODY_FONT_FAMILY}">{format_svg_number(value)} s</text>')
-        lines.append("</svg>")
-        return "\n".join(lines) + "\n"
 
     figures_dir = output_dir / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
@@ -5466,9 +5739,13 @@ def generate_f4_figures(output_dir: pathlib.Path, thesis_dir: pathlib.Path, real
         thesis_values_by_group,
         legend_items=backend_legend_items,
     )
-    thesis_path = figures_dir / "f4_thesis_elapsed.svg"
-    write_text(thesis_path, thesis_svg)
-    written.append(relpath(thesis_path))
+    write_paper_figure(
+        output_dir,
+        "figures/f4_thesis_elapsed.svg",
+        thesis_svg,
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
 
     rw_labels: List[str] = []
     rw_tp: List[float] = []
@@ -5479,10 +5756,15 @@ def generate_f4_figures(output_dir: pathlib.Path, thesis_dir: pathlib.Path, real
         rw_labels.append(display_backend_label(group["backend"]))
         rw_tp.append(float(group["metrics"]["throughput_mib_per_s"]["mean"]))
         rw_colors.append(BACKEND_COLOR_MAP.get(group["backend"], "#999999"))
-    rw_svg = svg_bar_chart("Real-World 吞吐", rw_labels, rw_tp, "MiB/s", rw_colors)
-    rw_path = figures_dir / "f4_realworld_throughput.svg"
-    write_text(rw_path, rw_svg)
-    written.append(relpath(rw_path))
+    if write_auxiliary_figures:
+        rw_svg = svg_bar_chart("Real-World 吞吐", rw_labels, rw_tp, "MiB/s", rw_colors)
+        write_paper_figure(
+            output_dir,
+            "figures/f4_realworld_throughput.svg",
+            rw_svg,
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
 
     sync_labels: List[str] = []
     sync_values: List[float] = []
@@ -5493,22 +5775,35 @@ def generate_f4_figures(output_dir: pathlib.Path, thesis_dir: pathlib.Path, real
         sync_labels.append(display_backend_label(group["backend"]))
         sync_values.append(float(group["metrics"]["sync_wait_seconds"]["mean"]) * 1000.0)
         sync_colors.append(BACKEND_COLOR_MAP.get(group["backend"], "#999999"))
-    sync_svg = svg_bar_chart("Real-World 同步等待", sync_labels, sync_values, "ms", sync_colors)
-    sync_path = figures_dir / "f4_realworld_sync_wait.svg"
-    write_text(sync_path, sync_svg)
-    written.append(relpath(sync_path))
+    if write_auxiliary_figures:
+        sync_svg = svg_bar_chart("Real-World 同步等待", sync_labels, sync_values, "ms", sync_colors)
+        write_paper_figure(
+            output_dir,
+            "figures/f4_realworld_sync_wait.svg",
+            sync_svg,
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
     return written
 
 
-def generate_f4_write_p95_from_current_data(output_dir: pathlib.Path) -> List[str]:
+def generate_f4_write_p95_from_current_data(output_dir: pathlib.Path, *, write_auxiliary_figures: bool = True) -> List[str]:
     data_path = output_dir / "data/F4_realworld_write_p95.csv"
     if not data_path.is_file():
         return []
     from render_f4_realworld_write_p95 import load_current_values_from_csv, render_current_svg
 
-    figure_path = output_dir / "figures/f4_realworld_write_p95.svg"
-    write_text(figure_path, render_current_svg(load_current_values_from_csv(data_path)))
-    return [relpath(figure_path)]
+    written: List[str] = []
+    if not write_auxiliary_figures:
+        return written
+    write_paper_figure(
+        output_dir,
+        "figures/f4_realworld_write_p95.svg",
+        render_current_svg(load_current_values_from_csv(data_path)),
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    return written
 
 
 def svg_line_chart(title: str,
@@ -7170,7 +7465,7 @@ def svg_abnormal_case_snapshot_figure(title: str,
     return "\n".join(lines) + "\n"
 
 
-def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any]:
+def generate_runtime_figure_artifacts(output_dir: pathlib.Path, *, write_auxiliary_figures: bool = True) -> Dict[str, Any]:
     data_dir = output_dir / "data"
     figures_dir = output_dir / "figures"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -7231,11 +7526,15 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
         if runtime_overview:
             write_runtime_overview_csv(f14_data_path, "sequential", runtime_overview)
             data_paths.append(relpath(f14_data_path))
-            f14_svg = svg_runtime_overview_figure("运行总览", runtime_overview)
-            if f14_svg:
-                f14_path = figures_dir / "f14_runtime_overview.svg"
-                write_text(f14_path, f14_svg)
-                figure_paths.append(relpath(f14_path))
+            if write_auxiliary_figures:
+                f14_svg = svg_runtime_overview_figure("运行总览", runtime_overview)
+                write_paper_figure(
+                    output_dir,
+                    "figures/f14_runtime_overview.svg",
+                    f14_svg,
+                    figure_paths,
+                    write_auxiliary_figures=write_auxiliary_figures,
+                )
 
         sequential_unified_markers = runtime_panel_markers(sequential_panels)
 
@@ -7248,22 +7547,26 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
                 f17_rows,
             )
             data_paths.append(relpath(f17_data_path))
-            f17_svg = svg_panel_line_figure(
-                "同步序列推进",
-                [
-                    ("请求与确认序列", {
-                        "sync_request_seq": [(float(row[0]), float(row[1])) for row in f17_rows],
-                        "sync_ack_seq": [(float(row[0]), float(row[2])) for row in f17_rows],
-                    }),
-                    ("同步 gap", {"sync_gap": [(float(row[0]), float(row[3])) for row in f17_rows if row[3] != ""]}),
-                ],
-                x_label="相对写开始时间 (s)",
-                markers=sequential_unified_markers,
-            )
-            if f17_svg:
-                f17_path = figures_dir / "f17_sync_sequence.svg"
-                write_text(f17_path, f17_svg)
-                figure_paths.append(relpath(f17_path))
+            if write_auxiliary_figures:
+                f17_svg = svg_panel_line_figure(
+                    "同步序列推进",
+                    [
+                        ("请求与确认序列", {
+                            "sync_request_seq": [(float(row[0]), float(row[1])) for row in f17_rows],
+                            "sync_ack_seq": [(float(row[0]), float(row[2])) for row in f17_rows],
+                        }),
+                        ("同步 gap", {"sync_gap": [(float(row[0]), float(row[3])) for row in f17_rows if row[3] != ""]}),
+                    ],
+                    x_label="相对写开始时间 (s)",
+                    markers=sequential_unified_markers,
+                )
+                write_paper_figure(
+                    output_dir,
+                    "figures/f17_sync_sequence.svg",
+                    f17_svg,
+                    figure_paths,
+                    write_auxiliary_figures=write_auxiliary_figures,
+                )
 
         f18_rows = build_epoch_progress_rows(sequential_panels)
         if f18_rows:
@@ -7274,22 +7577,26 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
                 f18_rows,
             )
             data_paths.append(relpath(f18_data_path))
-            f18_svg = svg_panel_line_figure(
-                "页面版本推进",
-                [
-                    ("写入与已提交 epoch", {
-                        "max_write_epoch": [(float(row[0]), float(row[1])) for row in f18_rows],
-                        "max_committed_epoch": [(float(row[0]), float(row[2])) for row in f18_rows],
-                    }),
-                    ("commit lag", {"commit_lag": [(float(row[0]), float(row[3])) for row in f18_rows if row[3] != ""]}),
-                ],
-                x_label="相对写开始时间 (s)",
-                markers=sequential_unified_markers,
-            )
-            if f18_svg:
-                f18_path = figures_dir / "f18_epoch_progress.svg"
-                write_text(f18_path, f18_svg)
-                figure_paths.append(relpath(f18_path))
+            if write_auxiliary_figures:
+                f18_svg = svg_panel_line_figure(
+                    "页面版本推进",
+                    [
+                        ("写入与已提交 epoch", {
+                            "max_write_epoch": [(float(row[0]), float(row[1])) for row in f18_rows],
+                            "max_committed_epoch": [(float(row[0]), float(row[2])) for row in f18_rows],
+                        }),
+                        ("commit lag", {"commit_lag": [(float(row[0]), float(row[3])) for row in f18_rows if row[3] != ""]}),
+                    ],
+                    x_label="相对写开始时间 (s)",
+                    markers=sequential_unified_markers,
+                )
+                write_paper_figure(
+                    output_dir,
+                    "figures/f18_epoch_progress.svg",
+                    f18_svg,
+                    figure_paths,
+                    write_auxiliary_figures=write_auxiliary_figures,
+                )
 
         f19_rows = build_barrier_window_rows(sequential_panels)
         if f19_rows:
@@ -7300,39 +7607,47 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
                 f19_rows,
             )
             data_paths.append(relpath(f19_data_path))
-            barrier_start = float(f19_rows[0][4])
-            barrier_end = float(f19_rows[0][5])
-            f19_panels: List[Tuple[str, Dict[str, List[Tuple[float, float]]]]] = []
-            for panel_label, desired_series in (
-                ("同步边界", ("sync_gap", "dirty_pages", "free_pages")),
-                ("后台队列", ("mpu_queue_pending", "mpu_queue_inflight")),
-            ):
-                series: Dict[str, List[Tuple[float, float]]] = {}
-                for _, series_name, ts_value, value, _, _ in f19_rows:
-                    if series_name in desired_series:
-                        series.setdefault(series_name, []).append((float(ts_value), float(value)))
-                if series:
-                    f19_panels.append((panel_label, series))
-            f19_svg = svg_panel_line_figure(
-                "同步边界收敛",
-                f19_panels,
-                x_label="相对写开始时间 (s)",
-                markers=[(barrier_start, "barrier start", "#b45309"), (barrier_end, "barrier end", "#0f766e")],
-                x_domain=(barrier_start, barrier_end),
-            )
-            if f19_svg:
-                f19_path = figures_dir / "f19_barrier_window.svg"
-                write_text(f19_path, f19_svg)
-                figure_paths.append(relpath(f19_path))
+            if write_auxiliary_figures:
+                barrier_start = float(f19_rows[0][4])
+                barrier_end = float(f19_rows[0][5])
+                f19_panels: List[Tuple[str, Dict[str, List[Tuple[float, float]]]]] = []
+                for panel_label, desired_series in (
+                    ("同步边界", ("sync_gap", "dirty_pages", "free_pages")),
+                    ("后台队列", ("mpu_queue_pending", "mpu_queue_inflight")),
+                ):
+                    series: Dict[str, List[Tuple[float, float]]] = {}
+                    for _, series_name, ts_value, value, _, _ in f19_rows:
+                        if series_name in desired_series:
+                            series.setdefault(series_name, []).append((float(ts_value), float(value)))
+                    if series:
+                        f19_panels.append((panel_label, series))
+                f19_svg = svg_panel_line_figure(
+                    "同步边界收敛",
+                    f19_panels,
+                    x_label="相对写开始时间 (s)",
+                    markers=[(barrier_start, "barrier start", "#b45309"), (barrier_end, "barrier end", "#0f766e")],
+                    x_domain=(barrier_start, barrier_end),
+                )
+                write_paper_figure(
+                    output_dir,
+                    "figures/f19_barrier_window.svg",
+                    f19_svg,
+                    figure_paths,
+                    write_auxiliary_figures=write_auxiliary_figures,
+                )
 
         x1_data_path = data_dir / "X1_sequential_single_run_timeseries.csv"
         write_runtime_panel_csv(x1_data_path, "sequential", sequential_panels)
         data_paths.append(relpath(x1_data_path))
-        x1_svg = svg_panel_line_figure("单次 run 时序：sequential", sequential_panels["panels"], markers=sequential_panels["markers"])
-        if x1_svg:
-            x1_path = figures_dir / "x1_sequential_single_run.svg"
-            write_text(x1_path, x1_svg)
-            figure_paths.append(relpath(x1_path))
+        if write_auxiliary_figures:
+            x1_svg = svg_panel_line_figure("单次 run 时序：sequential", sequential_panels["panels"], markers=sequential_panels["markers"])
+            write_paper_figure(
+                output_dir,
+                "figures/x1_sequential_single_run.svg",
+                x1_svg,
+                figure_paths,
+                write_auxiliary_figures=write_auxiliary_figures,
+            )
 
     for workload, data_name, figure_name, title in (
         ("random64k", "X2_random64k_single_run_timeseries.csv", "x2_random64k_single_run.svg", "单次 run 时序：random64k"),
@@ -7345,11 +7660,15 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
         data_path = data_dir / data_name
         write_runtime_panel_csv(data_path, workload, panel_info)
         data_paths.append(relpath(data_path))
-        svg_text = svg_panel_line_figure(title, panel_info["panels"], markers=panel_info["markers"])
-        if svg_text:
-            figure_path = figures_dir / figure_name
-            write_text(figure_path, svg_text)
-            figure_paths.append(relpath(figure_path))
+        if write_auxiliary_figures:
+            svg_text = svg_panel_line_figure(title, panel_info["panels"], markers=panel_info["markers"])
+            write_paper_figure(
+                output_dir,
+                f"figures/{figure_name}",
+                svg_text,
+                figure_paths,
+                write_auxiliary_figures=write_auxiliary_figures,
+            )
 
     request_rows: List[Tuple[Any, ...]] = []
     for workload, panel_info in panel_cache.items():
@@ -7363,11 +7682,15 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
             for workload, metric, value in request_rows
             if metric in ("upload_part_requests", "range_get_requests", "event_read_miss_total")
         ]
-        f24_svg = svg_simple_bar_chart("对象请求组成", count_rows, y_label="请求数")
-        if f24_svg:
-            f24_path = figures_dir / "f24_object_request_mix.svg"
-            write_text(f24_path, f24_svg)
-            figure_paths.append(relpath(f24_path))
+        if write_auxiliary_figures:
+            f24_svg = svg_simple_bar_chart("对象请求组成", count_rows, y_label="请求数")
+            write_paper_figure(
+                output_dir,
+                "figures/f24_object_request_mix.svg",
+                f24_svg,
+                figure_paths,
+                write_auxiliary_figures=write_auxiliary_figures,
+            )
 
     recovery_runtime_dir = discover_latest_child_dir_with_file(DEFAULT_RUNTIME_RECOVERY_SEARCH_ROOT, "lifecycle_summary.json")
     if recovery_runtime_dir is not None:
@@ -7410,15 +7733,19 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
                 ],
             )
             data_paths.append(relpath(f21_data_path))
-            f21_svg = svg_event_timeline(
-                "恢复收敛过程",
-                recovery_lifecycle["events"],
-                subtitle="基于恢复生命周期事件日志的阶段时间线",
-            )
-            if f21_svg:
-                f21_path = figures_dir / "f21_recovery_convergence.svg"
-                write_text(f21_path, f21_svg)
-                figure_paths.append(relpath(f21_path))
+            if write_auxiliary_figures:
+                f21_svg = svg_event_timeline(
+                    "恢复收敛过程",
+                    recovery_lifecycle["events"],
+                    subtitle="基于恢复生命周期事件日志的阶段时间线",
+                )
+                write_paper_figure(
+                    output_dir,
+                    "figures/f21_recovery_convergence.svg",
+                    f21_svg,
+                    figure_paths,
+                    write_auxiliary_figures=write_auxiliary_figures,
+                )
 
             summary = recovery_lifecycle["summary"]
             duration_rows = [
@@ -7437,11 +7764,15 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
                     [(name, value, relpath(recovery_runtime_dir)) for name, value in compact_duration_rows],
                 )
                 data_paths.append(relpath(f25_data_path))
-                f25_svg = svg_simple_bar_chart("恢复子阶段耗时", compact_duration_rows, y_label="秒")
-                if f25_svg:
-                    f25_path = figures_dir / "f25_recovery_stage_durations.svg"
-                    write_text(f25_path, f25_svg)
-                    figure_paths.append(relpath(f25_path))
+                if write_auxiliary_figures:
+                    f25_svg = svg_simple_bar_chart("恢复子阶段耗时", compact_duration_rows, y_label="秒")
+                    write_paper_figure(
+                        output_dir,
+                        "figures/f25_recovery_stage_durations.svg",
+                        f25_svg,
+                        figure_paths,
+                        write_auxiliary_figures=write_auxiliary_figures,
+                    )
 
     ke6_runtime_dir = discover_latest_child_dir_with_file(DEFAULT_RUNTIME_KE6_SEARCH_ROOT, "result.json")
     if ke6_runtime_dir is not None:
@@ -7498,15 +7829,19 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
                 ],
             )
             data_paths.append(relpath(f20_data_path))
-            f20_svg = svg_event_timeline(
-                "故障注入演化",
-                lifecycle["events"],
-                subtitle=f"{scenario_name} / {scenario_row.get('fault_class', '')}:{scenario_row.get('fault_stage', '')}",
-            )
-            if f20_svg:
-                f20_path = figures_dir / "f20_fault_injection_timeline.svg"
-                write_text(f20_path, f20_svg)
-                figure_paths.append(relpath(f20_path))
+            if write_auxiliary_figures:
+                f20_svg = svg_event_timeline(
+                    "故障注入演化",
+                    lifecycle["events"],
+                    subtitle=f"{scenario_name} / {scenario_row.get('fault_class', '')}:{scenario_row.get('fault_stage', '')}",
+                )
+                write_paper_figure(
+                    output_dir,
+                    "figures/f20_fault_injection_timeline.svg",
+                    f20_svg,
+                    figure_paths,
+                    write_auxiliary_figures=write_auxiliary_figures,
+                )
 
             x10_rows = build_abnormal_case_snapshot_rows(scenario_name, scenario_row, lifecycle)
             if x10_rows:
@@ -7544,15 +7879,19 @@ def generate_runtime_figure_artifacts(output_dir: pathlib.Path) -> Dict[str, Any
                     x10_rows,
                 )
                 data_paths.append(relpath(x10_data_path))
-                x10_svg = svg_abnormal_case_snapshot_figure(
-                    "异常样本状态个例",
-                    lifecycle["events"],
-                    subtitle=f"{scenario_name} / {scenario_row.get('fault_class', '')}:{scenario_row.get('fault_stage', '')}",
-                )
-                if x10_svg:
-                    x10_path = figures_dir / "x10_abnormal_sample_snapshots.svg"
-                    write_text(x10_path, x10_svg)
-                    figure_paths.append(relpath(x10_path))
+                if write_auxiliary_figures:
+                    x10_svg = svg_abnormal_case_snapshot_figure(
+                        "异常样本状态个例",
+                        lifecycle["events"],
+                        subtitle=f"{scenario_name} / {scenario_row.get('fault_class', '')}:{scenario_row.get('fault_stage', '')}",
+                    )
+                    write_paper_figure(
+                        output_dir,
+                        "figures/x10_abnormal_sample_snapshots.svg",
+                        x10_svg,
+                        figure_paths,
+                        write_auxiliary_figures=write_auxiliary_figures,
+                    )
 
     produced_runtime_paths = {
         output_relative_reference(output_dir, path)
@@ -7702,7 +8041,9 @@ def write_runtime_series_csv(path: pathlib.Path,
 
 
 def generate_f15_frontend_resource_figure(output_dir: pathlib.Path,
-                                          lt2_run_dir: pathlib.Path) -> List[str]:
+                                          lt2_run_dir: pathlib.Path,
+                                          *,
+                                          write_auxiliary_figures: bool = True) -> List[str]:
     pool_path = lt2_run_dir / "pool_timeseries.csv"
     if not pool_path.is_file():
         return []
@@ -7760,6 +8101,8 @@ def generate_f15_frontend_resource_figure(output_dir: pathlib.Path,
         source=relpath(pool_path),
         panels=panels,
     )
+    if not write_auxiliary_figures:
+        return []
 
     width = 1240
     margin_l = 86
@@ -7892,13 +8235,21 @@ def generate_f15_frontend_resource_figure(output_dir: pathlib.Path,
         panel_top += panel_h + panel_gap
 
     lines.append("</svg>")
-    figure_path = figures_dir / "f15_frontend_resource_evolution.svg"
-    write_text(figure_path, "\n".join(lines) + "\n")
-    return [relpath(figure_path)]
+    written: List[str] = []
+    write_paper_figure(
+        output_dir,
+        "figures/f15_frontend_resource_evolution.svg",
+        "\n".join(lines) + "\n",
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    return written
 
 
 def generate_f16_backend_writeback_figure(output_dir: pathlib.Path,
-                                          lt2_run_dir: pathlib.Path) -> List[str]:
+                                          lt2_run_dir: pathlib.Path,
+                                          *,
+                                          write_auxiliary_figures: bool = True) -> List[str]:
     mechanism_path = lt2_run_dir / "mechanism_timeseries.csv"
     if not mechanism_path.is_file():
         return []
@@ -7956,6 +8307,8 @@ def generate_f16_backend_writeback_figure(output_dir: pathlib.Path,
         source=relpath(mechanism_path),
         panels=panels,
     )
+    if not write_auxiliary_figures:
+        return []
 
     width = 1240
     margin_l = 86
@@ -8031,12 +8384,18 @@ def generate_f16_backend_writeback_figure(output_dir: pathlib.Path,
         panel_top += panel_h + panel_gap
 
     lines.append("</svg>")
-    figure_path = figures_dir / "f16_backend_writeback_evolution.svg"
-    write_text(figure_path, "\n".join(lines) + "\n")
-    return [relpath(figure_path)]
+    written: List[str] = []
+    write_paper_figure(
+        output_dir,
+        "figures/f16_backend_writeback_evolution.svg",
+        "\n".join(lines) + "\n",
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    return written
 
 
-def generate_f22_ablation_contribution_figure(output_dir: pathlib.Path) -> List[str]:
+def generate_f22_ablation_contribution_figure(output_dir: pathlib.Path, *, write_auxiliary_figures: bool = True) -> List[str]:
     path = output_dir / "tables/T5_ablation_results.csv"
     if not path.is_file():
         return []
@@ -8086,6 +8445,8 @@ def generate_f22_ablation_contribution_figure(output_dir: pathlib.Path) -> List[
             for label, workload, ablation_item, throughput_loss, sync_wait_delta in plotted
         ],
     )
+    if not write_auxiliary_figures:
+        return []
 
     width = 1260
     height = 178 + len(plotted) * 58
@@ -8150,14 +8511,23 @@ def generate_f22_ablation_contribution_figure(output_dir: pathlib.Path) -> List[
         ]
     )
     lines.append("</svg>")
-    figure_path = figures_dir / "f22_ablation_contribution.svg"
-    write_text(figure_path, "\n".join(lines) + "\n")
-    return [relpath(figure_path)]
+    written: List[str] = []
+    write_paper_figure(
+        output_dir,
+        "figures/f22_ablation_contribution.svg",
+        "\n".join(lines) + "\n",
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    return written
 
 
-def generate_f26_applicability_map(output_dir: pathlib.Path, sweep_dir: pathlib.Path) -> List[str]:
+def generate_f26_applicability_map(output_dir: pathlib.Path,
+                                   sweep_dir: pathlib.Path,
+                                   *,
+                                   write_auxiliary_figures: bool = True) -> List[str]:
     working_rows = read_tsv_rows(sweep_dir / "sweep_summary.tsv") if (sweep_dir / "sweep_summary.tsv").is_file() else []
-    if not working_rows:
+    if not working_rows or not write_auxiliary_figures:
         return []
 
     figures_dir = output_dir / "figures"
@@ -8219,12 +8589,21 @@ def generate_f26_applicability_map(output_dir: pathlib.Path, sweep_dir: pathlib.
         fill="#475569",
     )
     lines.append("</svg>")
-    figure_path = figures_dir / "f26_applicability_map.svg"
-    write_text(figure_path, "\n".join(lines) + "\n")
-    return [relpath(figure_path)]
+    written: List[str] = []
+    write_paper_figure(
+        output_dir,
+        "figures/f26_applicability_map.svg",
+        "\n".join(lines) + "\n",
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    return written
 
 
-def generate_f23_workingset_offset_heatmap(output_dir: pathlib.Path, w4_dir: pathlib.Path) -> List[str]:
+def generate_f23_workingset_offset_heatmap(output_dir: pathlib.Path,
+                                           w4_dir: pathlib.Path,
+                                           *,
+                                           write_auxiliary_figures: bool = True) -> List[str]:
     event_paths = sorted(w4_dir.glob("suite_runs/w4/*/logs/tachyon_single_update_*.events.jsonl"))
     if not event_paths:
         return []
@@ -8304,6 +8683,8 @@ def generate_f23_workingset_offset_heatmap(output_dir: pathlib.Path, w4_dir: pat
         ),
         raw_rows,
     )
+    if not write_auxiliary_figures:
+        return []
 
     width = 1360
     height = 792
@@ -8397,9 +8778,15 @@ def generate_f23_workingset_offset_heatmap(output_dir: pathlib.Path, w4_dir: pat
     )
     lines.append("</svg>")
 
-    figure_path = figures_dir / "f23_workingset_offset_heatmap.svg"
-    write_text(figure_path, "\n".join(lines) + "\n")
-    return [relpath(figure_path)]
+    written: List[str] = []
+    write_paper_figure(
+        output_dir,
+        "figures/f23_workingset_offset_heatmap.svg",
+        "\n".join(lines) + "\n",
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    return written
 
 
 def _parse_x8_coord(row: Dict[str, str], key: str, *, context: str) -> int:
@@ -8512,7 +8899,10 @@ def _load_validated_x8_rows(sweep_dir: pathlib.Path) -> List[Dict[str, str]]:
     )
 
 
-def generate_x8_joint_sweep_heatmap(output_dir: pathlib.Path, sweep_dir: pathlib.Path) -> List[str]:
+def generate_x8_joint_sweep_heatmap(output_dir: pathlib.Path,
+                                    sweep_dir: pathlib.Path,
+                                    *,
+                                    write_auxiliary_figures: bool = True) -> List[str]:
     rows = _load_validated_x8_rows(sweep_dir)
 
     working_set_values = sorted({int(row["working_set_mib"]) for row in rows})
@@ -8564,6 +8954,8 @@ def generate_x8_joint_sweep_heatmap(output_dir: pathlib.Path, sweep_dir: pathlib
             for row in rows
         ],
     )
+    if not write_auxiliary_figures:
+        return []
 
     metric_values: Dict[Tuple[int, int], Dict[str, float]] = {}
     for row in rows:
@@ -8698,9 +9090,15 @@ def generate_x8_joint_sweep_heatmap(output_dir: pathlib.Path, sweep_dir: pathlib
     lines.append(f'<text x="{margin_l + 284.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">失效: 低吞吐且高同步等待</text>')
     lines.append("</svg>")
 
-    figure_path = figures_dir / "x8_workingset_sync_heatmap.svg"
-    write_text(figure_path, "\n".join(lines) + "\n")
-    return [relpath(figure_path)]
+    written: List[str] = []
+    write_paper_figure(
+        output_dir,
+        "figures/x8_workingset_sync_heatmap.svg",
+        "\n".join(lines) + "\n",
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    return written
 
 
 def classify_x8_boundary_regions(metric_values: Mapping[Tuple[int, int], Mapping[str, float]]) -> Dict[Tuple[int, int], str]:
@@ -8727,12 +9125,15 @@ def classify_x8_boundary_regions(metric_values: Mapping[Tuple[int, int], Mapping
     return regions
 
 
-def generate_x5_ke6_fault_heatmap(output_dir: pathlib.Path, ke6_dir: pathlib.Path) -> List[str]:
+def generate_x5_ke6_fault_heatmap(output_dir: pathlib.Path,
+                                  ke6_dir: pathlib.Path,
+                                  *,
+                                  write_auxiliary_figures: bool = True) -> List[str]:
     table_path = output_dir / "tables/T4_ke6_fault_matrix.csv"
     if not table_path.is_file():
         return []
     rows = read_csv_rows(table_path)
-    if not rows:
+    if not rows or not write_auxiliary_figures:
         return []
 
     figures_dir = output_dir / "figures"
@@ -8828,13 +9229,19 @@ def generate_x5_ke6_fault_heatmap(output_dir: pathlib.Path, ke6_dir: pathlib.Pat
         lines.append(f'<text x="{x + 20:.1f}" y="{y:.1f}" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(display_ke6_label(label))}</text>')
 
     lines.append("</svg>")
-    figure_path = figures_dir / "x5_ke6_fault_heatmap.svg"
-    write_text(figure_path, "\n".join(lines) + "\n")
-    return [relpath(figure_path)]
+    written: List[str] = []
+    write_paper_figure(
+        output_dir,
+        "figures/x5_ke6_fault_heatmap.svg",
+        "\n".join(lines) + "\n",
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    return written
 
 
-def generate_w4_parameter_matrix_figure(output_dir: pathlib.Path) -> List[str]:
-    return generate_w4_parameter_matrix_figures(output_dir)
+def generate_w4_parameter_matrix_figure(output_dir: pathlib.Path, *, write_auxiliary_figures: bool = True) -> List[str]:
+    return generate_w4_parameter_matrix_figures(output_dir, write_auxiliary_figures=write_auxiliary_figures)
 
 
 def ordered_unique_strings(values: Iterable[str]) -> List[str]:
@@ -8921,12 +9328,12 @@ def w4_throughput_label(row: Optional[Dict[str, str]]) -> str:
     return f"{throughput:.1f} MiB/s"
 
 
-def generate_w4_parameter_matrix_figures(output_dir: pathlib.Path) -> List[str]:
+def generate_w4_parameter_matrix_figures(output_dir: pathlib.Path, *, write_auxiliary_figures: bool = True) -> List[str]:
     data_path = output_dir / "data/W4_parameter_matrix.csv"
     if not data_path.is_file():
         return []
     rows = read_csv_rows(data_path)
-    if not rows:
+    if not rows or not write_auxiliary_figures:
         return []
 
     rows = [row for row in rows if str(row.get("backend") or "") in BACKEND_DISPLAY_NAME]
@@ -9051,8 +9458,14 @@ def generate_w4_parameter_matrix_figures(output_dir: pathlib.Path) -> List[str]:
         tachyon_lines.append(f'<rect x="{x:.1f}" y="{tachyon_legend_y - 12:.1f}" width="18" height="12" fill="{color}" stroke="#d6cdbf"/>')
         tachyon_lines.append(f'<text x="{x + 26:.1f}" y="{tachyon_legend_y - 2:.1f}" font-size="11" font-family="{BODY_FONT_FAMILY}">{label}</text>')
     tachyon_lines.append("</svg>")
-    tachyon_path = figures_dir / "w4_tachyon_matrix.svg"
-    write_text(tachyon_path, "\n".join(tachyon_lines) + "\n")
+    written: List[str] = []
+    write_paper_figure(
+        output_dir,
+        "figures/w4_tachyon_matrix.svg",
+        "\n".join(tachyon_lines) + "\n",
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
 
     compare_width = 1460
     compare_margin_l = 526
@@ -9147,11 +9560,21 @@ def generate_w4_parameter_matrix_figures(output_dir: pathlib.Path) -> List[str]:
         compare_lines.append(f'<text x="{x + 26:.1f}" y="{compare_legend_y - 2:.1f}" font-size="11" font-family="{BODY_FONT_FAMILY}">{label}</text>')
     compare_lines.append("</svg>")
     compare_text = "\n".join(compare_lines) + "\n"
-    compare_path = figures_dir / "w4_backend_comparison_matrix.svg"
-    legacy_compare_path = figures_dir / "w4_parameter_matrix.svg"
-    write_text(compare_path, compare_text)
-    write_text(legacy_compare_path, compare_text)
-    return [relpath(tachyon_path), relpath(compare_path), relpath(legacy_compare_path)]
+    write_paper_figure(
+        output_dir,
+        "figures/w4_backend_comparison_matrix.svg",
+        compare_text,
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    write_paper_figure(
+        output_dir,
+        "figures/w4_parameter_matrix.svg",
+        compare_text,
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
+    return written
 
 
 def collect_f5_stage_length_rows(stage_runs: Sequence[Tuple[str, pathlib.Path]]) -> List[Dict[str, Any]]:
@@ -9562,7 +9985,11 @@ def write_f5_backend_fluctuation_summary(output_dir: pathlib.Path,
 
 def generate_f5_figures(output_dir: pathlib.Path,
                         sweep_dir: pathlib.Path,
-                        stage_runs: Sequence[Tuple[str, pathlib.Path]]) -> List[str]:
+                        stage_runs: Sequence[Tuple[str, pathlib.Path]],
+                        *,
+                        write_auxiliary_figures: bool = True) -> List[str]:
+    if not write_auxiliary_figures:
+        return []
     rows = read_tsv_rows(sweep_dir / "sweep_summary.tsv")
     figures_dir = output_dir / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
@@ -9585,12 +10012,22 @@ def generate_f5_figures(output_dir: pathlib.Path,
         values.sort()
 
     throughput_svg = svg_line_chart("Working-Set 对吞吐的影响", grouped, "MiB/s", "alpha_pct")
-    throughput_path = figures_dir / "f5_workingset_throughput.svg"
-    write_text(throughput_path, throughput_svg)
+    written: List[str] = []
+    write_paper_figure(
+        output_dir,
+        "figures/f5_workingset_throughput.svg",
+        throughput_svg,
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
     p99_svg = svg_line_chart("Working-Set 对 read p99 的影响", grouped_p99, "us", "alpha_pct")
-    p99_path = figures_dir / "f5_workingset_read_p99.svg"
-    write_text(p99_path, p99_svg)
-    written = [relpath(throughput_path), relpath(p99_path)]
+    write_paper_figure(
+        output_dir,
+        "figures/f5_workingset_read_p99.svg",
+        p99_svg,
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
 
     stage_rows = collect_f5_stage_length_rows(stage_runs)
     if stage_rows:
@@ -9615,9 +10052,13 @@ def generate_f5_figures(output_dir: pathlib.Path,
             "stage_length_minutes",
             {"lt2": "#1d4ed8"},
         )
-        stage_tp_path = figures_dir / "f5_stage_length_throughput.svg"
-        write_text(stage_tp_path, stage_tp_svg)
-        written.append(relpath(stage_tp_path))
+        write_paper_figure(
+            output_dir,
+            "figures/f5_stage_length_throughput.svg",
+            stage_tp_svg,
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
 
         stage_p99_svg = svg_line_chart(
             "LT2 阶段长度对 read p99 的影响",
@@ -9626,15 +10067,23 @@ def generate_f5_figures(output_dir: pathlib.Path,
             "stage_length_minutes",
             {"lt2": "#1d4ed8"},
         )
-        stage_p99_path = figures_dir / "f5_stage_length_read_p99.svg"
-        write_text(stage_p99_path, stage_p99_svg)
-        written.append(relpath(stage_p99_path))
+        write_paper_figure(
+            output_dir,
+            "figures/f5_stage_length_read_p99.svg",
+            stage_p99_svg,
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
 
     return written
 
 
 def generate_f5_sync_frequency_figures(output_dir: pathlib.Path,
-                                       sync_runs: Sequence[Tuple[str, int, pathlib.Path]]) -> List[str]:
+                                       sync_runs: Sequence[Tuple[str, int, pathlib.Path]],
+                                       *,
+                                       write_auxiliary_figures: bool = True) -> List[str]:
+    if not write_auxiliary_figures:
+        return []
     rows = collect_f5_sync_frequency_rows(sync_runs)
     if not rows:
         return []
@@ -9663,9 +10112,13 @@ def generate_f5_sync_frequency_figures(output_dir: pathlib.Path,
         "fsync_interval_ops",
         {"gateway": "#7c3aed"},
     )
-    throughput_path = figures_dir / "f5_sync_frequency_throughput.svg"
-    write_text(throughput_path, throughput_svg)
-    written.append(relpath(throughput_path))
+    write_paper_figure(
+        output_dir,
+        "figures/f5_sync_frequency_throughput.svg",
+        throughput_svg,
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
 
     sync_wait_svg = svg_line_chart(
         "同步频率对同步等待的影响",
@@ -9674,14 +10127,20 @@ def generate_f5_sync_frequency_figures(output_dir: pathlib.Path,
         "fsync_interval_ops",
         {"gateway": "#c2410c"},
     )
-    sync_wait_path = figures_dir / "f5_sync_frequency_sync_wait.svg"
-    write_text(sync_wait_path, sync_wait_svg)
-    written.append(relpath(sync_wait_path))
+    write_paper_figure(
+        output_dir,
+        "figures/f5_sync_frequency_sync_wait.svg",
+        sync_wait_svg,
+        written,
+        write_auxiliary_figures=write_auxiliary_figures,
+    )
     return written
 
 
 def generate_f5_backend_fluctuation_figures(output_dir: pathlib.Path,
-                                            fluctuation_dir: pathlib.Path) -> List[str]:
+                                            fluctuation_dir: pathlib.Path,
+                                            *,
+                                            write_auxiliary_figures: bool = True) -> List[str]:
     rows = collect_f5_backend_fluctuation_rows(fluctuation_dir)
     if not rows:
         return []
@@ -9703,38 +10162,51 @@ def generate_f5_backend_fluctuation_figures(output_dir: pathlib.Path,
         ]
     }
     written: List[str] = []
-    throughput_svg = svg_line_chart(
-        "后端波动对吞吐的影响",
-        throughput_series,
-        "MiB/s",
-        "delay_ms",
-        {"gateway": "#0f766e"},
-    )
-    throughput_path = figures_dir / "f5_backend_fluctuation_throughput.svg"
-    write_text(throughput_path, throughput_svg)
-    written.append(relpath(throughput_path))
+    if write_auxiliary_figures:
+        throughput_svg = svg_line_chart(
+            "后端波动对吞吐的影响",
+            throughput_series,
+            "MiB/s",
+            "delay_ms",
+            {"gateway": "#0f766e"},
+        )
+        write_paper_figure(
+            output_dir,
+            "figures/f5_backend_fluctuation_throughput.svg",
+            throughput_svg,
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
 
-    sync_wait_svg = svg_line_chart(
-        "后端波动对同步等待的影响",
-        sync_wait_series,
-        "seconds",
-        "delay_ms",
-        {"gateway": "#c2410c"},
-    )
-    sync_wait_path = figures_dir / "f5_backend_fluctuation_sync_wait.svg"
-    write_text(sync_wait_path, sync_wait_svg)
-    written.append(relpath(sync_wait_path))
+        sync_wait_svg = svg_line_chart(
+            "后端波动对同步等待的影响",
+            sync_wait_series,
+            "seconds",
+            "delay_ms",
+            {"gateway": "#c2410c"},
+        )
+        write_paper_figure(
+            output_dir,
+            "figures/f5_backend_fluctuation_sync_wait.svg",
+            sync_wait_svg,
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
 
-    x9_svg = svg_line_chart(
-        "后端波动与同步等待",
-        sync_wait_series,
-        "seconds",
-        "delay_ms",
-        {"gateway": "#c2410c"},
-    )
-    x9_path = figures_dir / "x9_backend_fluctuation_sync_wait.svg"
-    write_text(x9_path, x9_svg)
-    written.append(relpath(x9_path))
+        x9_svg = svg_line_chart(
+            "后端波动与同步等待",
+            sync_wait_series,
+            "seconds",
+            "delay_ms",
+            {"gateway": "#c2410c"},
+        )
+        write_paper_figure(
+            output_dir,
+            "figures/x9_backend_fluctuation_sync_wait.svg",
+            x9_svg,
+            written,
+            write_auxiliary_figures=write_auxiliary_figures,
+        )
 
     sample_rows = collect_f5_backend_fluctuation_sample_rows(fluctuation_dir)
     if sample_rows:
@@ -9774,23 +10246,28 @@ def generate_f5_backend_fluctuation_figures(output_dir: pathlib.Path,
                 for row in sample_rows
             ],
         )
-        x6_points = aggregate_backend_fluctuation_sample_points(
-            sample_rows,
-            x_key="queue_depth_peak",
-            y_key="sync_wait_seconds",
-        )
-        x6_svg = svg_scatter_chart(
-            "队列深度峰值与同步等待",
-            x6_points,
-            x_key="queue_depth_peak",
-            y_key="sync_wait_seconds",
-            x_label="队列深度峰值",
-            y_label="同步等待 / barrier 时间 (s)",
-        )
-        if x6_svg:
-            x6_path = figures_dir / "x6_queue_depth_sync_wait_correlation.svg"
-            write_text(x6_path, x6_svg)
-            written.append(relpath(x6_path))
+        if write_auxiliary_figures:
+            x6_points = aggregate_backend_fluctuation_sample_points(
+                sample_rows,
+                x_key="queue_depth_peak",
+                y_key="sync_wait_seconds",
+            )
+            x6_svg = svg_scatter_chart(
+                "队列深度峰值与同步等待",
+                x6_points,
+                x_key="queue_depth_peak",
+                y_key="sync_wait_seconds",
+                x_label="队列深度峰值",
+                y_label="同步等待 / barrier 时间 (s)",
+            )
+            if x6_svg:
+                write_paper_figure(
+                    output_dir,
+                    "figures/x6_queue_depth_sync_wait_correlation.svg",
+                    x6_svg,
+                    written,
+                    write_auxiliary_figures=write_auxiliary_figures,
+                )
 
         x7_data_path = data_dir / "X7_dirty_ratio_throughput_correlation.csv"
         write_csv(
@@ -9827,25 +10304,30 @@ def generate_f5_backend_fluctuation_figures(output_dir: pathlib.Path,
                 for row in sample_rows
             ],
         )
-        x7_points = aggregate_backend_fluctuation_sample_points(
-            sample_rows,
-            x_key="dirty_ratio",
-            y_key="throughput_mib_per_s",
-        )
-        x7_svg = svg_scatter_chart(
-            "脏页占比与吞吐",
-            x7_points,
-            x_key="dirty_ratio",
-            y_key="throughput_mib_per_s",
-            x_label="脏页占比",
-            y_label="吞吐 (MiB/s)",
-        )
-        if x7_svg:
-            x7_path = figures_dir / "x7_dirty_ratio_throughput_correlation.svg"
-            write_text(x7_path, x7_svg)
-            written.append(relpath(x7_path))
-        else:
-            remove_outputs(output_dir, ("figures/x7_dirty_ratio_throughput_correlation.svg",))
+        if write_auxiliary_figures:
+            x7_points = aggregate_backend_fluctuation_sample_points(
+                sample_rows,
+                x_key="dirty_ratio",
+                y_key="throughput_mib_per_s",
+            )
+            x7_svg = svg_scatter_chart(
+                "脏页占比与吞吐",
+                x7_points,
+                x_key="dirty_ratio",
+                y_key="throughput_mib_per_s",
+                x_label="脏页占比",
+                y_label="吞吐 (MiB/s)",
+            )
+            if x7_svg:
+                write_paper_figure(
+                    output_dir,
+                    "figures/x7_dirty_ratio_throughput_correlation.svg",
+                    x7_svg,
+                    written,
+                    write_auxiliary_figures=write_auxiliary_figures,
+                )
+            else:
+                remove_outputs(output_dir, ("figures/x7_dirty_ratio_throughput_correlation.svg",))
     return written
 
 
@@ -9914,13 +10396,15 @@ def _paper_source_status(build_type: str) -> str:
 def paper_figure_source_provenance_rows(
     *,
     thesis_dir: pathlib.Path = DEFAULT_THESIS_DIR,
+    completion_evidence_dir: pathlib.Path = DEFAULT_COMPLETION_EVIDENCE_DIR,
     x8_dir: pathlib.Path = DEFAULT_X8_JOINT_SWEEP_DIR,
     api_k_dir: Optional[pathlib.Path] = None,
 ) -> List[Tuple[str, str, str, str, str]]:
     rows: List[Tuple[str, str, str, str, str]] = []
     thesis_build_type, thesis_bench = _run_build_metadata(thesis_dir)
-    for figure in ("figures/f4_thesis_elapsed.svg", "figures/f4_residual_breakdown.svg"):
-        rows.append((figure, relpath(thesis_dir), thesis_bench, thesis_build_type, _paper_source_status(thesis_build_type)))
+    rows.append(("figures/f4_thesis_elapsed.svg", relpath(thesis_dir), thesis_bench, thesis_build_type, _paper_source_status(thesis_build_type)))
+    completion_build_type, completion_bench = _run_build_metadata(completion_evidence_dir)
+    rows.append(("figures/f4_residual_breakdown.svg", relpath(completion_evidence_dir), completion_bench, completion_build_type, _paper_source_status(completion_build_type)))
     if api_k_dir is None:
         api_runs = discover_api_k_vector_runs()
         api_k_dir = api_runs[0] if api_runs else None
@@ -9947,6 +10431,7 @@ def paper_figure_source_provenance_rows(
 
 def build_data_indexes(output_dir: pathlib.Path,
                        thesis_dir: pathlib.Path,
+                       completion_evidence_dir: pathlib.Path,
                        realworld_dir: pathlib.Path,
                        w4_dir: pathlib.Path,
                        recovery_dir: Optional[pathlib.Path],
@@ -10028,10 +10513,14 @@ def build_data_indexes(output_dir: pathlib.Path,
     write_csv(
         output_dir / "indexes/paper_figure_source_provenance.csv",
         ("figure", "source_run", "bench_entry", "build_type", "status"),
-        paper_figure_source_provenance_rows(thesis_dir=thesis_dir),
+        paper_figure_source_provenance_rows(
+            thesis_dir=thesis_dir,
+            completion_evidence_dir=completion_evidence_dir,
+        ),
     )
     d1_rows = [
         ("thesis", relpath(thesis_dir), "results.csv; aggregate_summary.json; logs/"),
+        ("completion_evidence", relpath(completion_evidence_dir), "results.csv; aggregate_summary.json; logs/"),
         ("realworld", relpath(realworld_dir), "results.csv; aggregate_summary.json; logs/"),
         ("w4", relpath(w4_dir), "protocol_summary.json; suite_runs/w4/*/results.csv"),
         ("w4_protocol_events", relpath(w4_dir / "suite_runs/w4"), "*/logs/*.events.jsonl"),
@@ -10272,6 +10761,7 @@ def main() -> int:
     args = parse_args()
     output_dir = pathlib.Path(args.output_dir).resolve()
     thesis_dir = DEFAULT_THESIS_DIR
+    completion_evidence_dir = DEFAULT_COMPLETION_EVIDENCE_DIR
     realworld_dir = DEFAULT_REALWORLD_DIR
     w4_dir = DEFAULT_W4_DIR
     recovery_dir = (
@@ -10292,6 +10782,8 @@ def main() -> int:
 
     if not thesis_dir.is_dir():
         raise SystemExit(f"missing thesis dir: {thesis_dir}")
+    if not completion_evidence_dir.is_dir():
+        raise SystemExit(f"missing completion evidence dir: {completion_evidence_dir}")
     if not realworld_dir.is_dir():
         raise SystemExit(f"missing real-world dir: {realworld_dir}")
     if not w4_dir.is_dir():
@@ -10551,32 +11043,70 @@ def main() -> int:
     elif archive_bundle is not None:
         restore_t4_outputs_from_archive(output_dir, archive_bundle)
 
+    write_auxiliary_figures = WRITE_AUXILIARY_PAPER_FIGURES
+
     figure_paths: List[str] = []
-    figure_paths.extend(generate_f123_sources(output_dir))
+    figure_paths.extend(generate_f123_sources(output_dir, write_auxiliary_figures=write_auxiliary_figures))
     figure_paths.extend(generate_f2_write_confirmation_lifecycle(output_dir))
-    figure_paths.extend(generate_f6_f13_sources(output_dir))
-    figure_paths.extend(generate_f4_figures(output_dir, thesis_dir, realworld_dir))
-    figure_paths.extend(generate_chapter5_materials(output_dir, thesis_dir, realworld_dir, w4_dir))
-    figure_paths.extend(generate_f4_rt_closure_figures(output_dir, DEFAULT_F4_RT_CLOSURE_RUN_DIR))
-    figure_paths.extend(generate_f4_write_p95_from_current_data(output_dir))
+    figure_paths.extend(generate_f6_f13_sources(output_dir, write_auxiliary_figures=write_auxiliary_figures))
+    figure_paths.extend(generate_f4_figures(output_dir, thesis_dir, realworld_dir, write_auxiliary_figures=write_auxiliary_figures))
+    figure_paths.extend(generate_chapter5_materials(
+        output_dir,
+        thesis_dir,
+        realworld_dir,
+        w4_dir,
+        residual_thesis_dir=completion_evidence_dir,
+        write_auxiliary_figures=write_auxiliary_figures,
+    ))
+    figure_paths.extend(generate_f4_rt_closure_figures(
+        output_dir,
+        DEFAULT_F4_RT_CLOSURE_RUN_DIR,
+        write_auxiliary_figures=write_auxiliary_figures,
+    ))
+    figure_paths.extend(generate_f4_write_p95_from_current_data(output_dir, write_auxiliary_figures=write_auxiliary_figures))
     stage_summary_csv = write_f5_stage_length_summary(output_dir, DEFAULT_F5_STAGE_LENGTH_RUNS)
     fluctuation_summary_csv = write_f5_backend_fluctuation_summary(output_dir, fluctuation_dir)
     sync_summary_csv = write_f5_sync_frequency_summary(output_dir, DEFAULT_F5_SYNC_FREQUENCY_RUNS)
-    figure_paths.extend(generate_f5_figures(output_dir, sweep_dir, DEFAULT_F5_STAGE_LENGTH_RUNS))
-    figure_paths.extend(generate_f5_backend_fluctuation_figures(output_dir, fluctuation_dir))
-    figure_paths.extend(generate_f5_sync_frequency_figures(output_dir, DEFAULT_F5_SYNC_FREQUENCY_RUNS))
-    figure_paths.extend(generate_f23_workingset_offset_heatmap(output_dir, w4_dir))
-    figure_paths.extend(generate_x8_joint_sweep_heatmap(output_dir, DEFAULT_X8_JOINT_SWEEP_DIR))
+    figure_paths.extend(generate_f5_figures(
+        output_dir,
+        sweep_dir,
+        DEFAULT_F5_STAGE_LENGTH_RUNS,
+        write_auxiliary_figures=write_auxiliary_figures,
+    ))
+    figure_paths.extend(generate_f5_backend_fluctuation_figures(
+        output_dir,
+        fluctuation_dir,
+        write_auxiliary_figures=write_auxiliary_figures,
+    ))
+    figure_paths.extend(generate_f5_sync_frequency_figures(
+        output_dir,
+        DEFAULT_F5_SYNC_FREQUENCY_RUNS,
+        write_auxiliary_figures=write_auxiliary_figures,
+    ))
+    figure_paths.extend(generate_f23_workingset_offset_heatmap(output_dir, w4_dir, write_auxiliary_figures=write_auxiliary_figures))
+    figure_paths.extend(generate_x8_joint_sweep_heatmap(
+        output_dir,
+        DEFAULT_X8_JOINT_SWEEP_DIR,
+        write_auxiliary_figures=write_auxiliary_figures,
+    ))
     figure_paths.extend(generate_f6_boundary_decoupling_figure(output_dir))
-    figure_paths.extend(generate_f15_frontend_resource_figure(output_dir, DEFAULT_LT2_RUN_DIR))
-    figure_paths.extend(generate_f16_backend_writeback_figure(output_dir, DEFAULT_LT2_RUN_DIR))
-    figure_paths.extend(generate_f22_ablation_contribution_figure(output_dir))
-    runtime_context = generate_runtime_figure_artifacts(output_dir)
+    figure_paths.extend(generate_f15_frontend_resource_figure(
+        output_dir,
+        DEFAULT_LT2_RUN_DIR,
+        write_auxiliary_figures=write_auxiliary_figures,
+    ))
+    figure_paths.extend(generate_f16_backend_writeback_figure(
+        output_dir,
+        DEFAULT_LT2_RUN_DIR,
+        write_auxiliary_figures=write_auxiliary_figures,
+    ))
+    figure_paths.extend(generate_f22_ablation_contribution_figure(output_dir, write_auxiliary_figures=write_auxiliary_figures))
+    runtime_context = generate_runtime_figure_artifacts(output_dir, write_auxiliary_figures=write_auxiliary_figures)
     figure_paths.extend(runtime_context.get("figure_paths") or [])
-    figure_paths.extend(generate_f26_applicability_map(output_dir, sweep_dir))
+    figure_paths.extend(generate_f26_applicability_map(output_dir, sweep_dir, write_auxiliary_figures=write_auxiliary_figures))
     if ke6_available:
-        figure_paths.extend(generate_x5_ke6_fault_heatmap(output_dir, ke6_dir))
-    figure_paths.extend(generate_w4_parameter_matrix_figure(output_dir))
+        figure_paths.extend(generate_x5_ke6_fault_heatmap(output_dir, ke6_dir, write_auxiliary_figures=write_auxiliary_figures))
+    figure_paths.extend(generate_w4_parameter_matrix_figure(output_dir, write_auxiliary_figures=write_auxiliary_figures))
     restored_outputs = restore_outputs_from_archives(
         output_dir,
         (
@@ -10596,23 +11126,29 @@ def main() -> int:
             "data/X3_mixed_single_run_timeseries.csv",
             "data/X4_pipeline_transform_single_run_timeseries.csv",
             "data/X10_abnormal_sample_snapshots.csv",
-            "figures/f5_stage_length_throughput.svg",
-            "figures/f5_stage_length_read_p99.svg",
-            "figures/f15_frontend_resource_evolution.svg",
-            "figures/f16_backend_writeback_evolution.svg",
-            "figures/f14_runtime_overview.svg",
-            "figures/f17_sync_sequence.svg",
-            "figures/f18_epoch_progress.svg",
-            "figures/f19_barrier_window.svg",
-            "figures/f20_fault_injection_timeline.svg",
-            "figures/f21_recovery_convergence.svg",
-            "figures/f24_object_request_mix.svg",
-            "figures/f25_recovery_stage_durations.svg",
-            "figures/x1_sequential_single_run.svg",
-            "figures/x2_random64k_single_run.svg",
-            "figures/x3_mixed_single_run.svg",
-            "figures/x4_pipeline_transform_single_run.svg",
-            "figures/x10_abnormal_sample_snapshots.svg",
+            *(
+                (
+                    "figures/f5_stage_length_throughput.svg",
+                    "figures/f5_stage_length_read_p99.svg",
+                    "figures/f15_frontend_resource_evolution.svg",
+                    "figures/f16_backend_writeback_evolution.svg",
+                    "figures/f14_runtime_overview.svg",
+                    "figures/f17_sync_sequence.svg",
+                    "figures/f18_epoch_progress.svg",
+                    "figures/f19_barrier_window.svg",
+                    "figures/f20_fault_injection_timeline.svg",
+                    "figures/f21_recovery_convergence.svg",
+                    "figures/f24_object_request_mix.svg",
+                    "figures/f25_recovery_stage_durations.svg",
+                    "figures/x1_sequential_single_run.svg",
+                    "figures/x2_random64k_single_run.svg",
+                    "figures/x3_mixed_single_run.svg",
+                    "figures/x4_pipeline_transform_single_run.svg",
+                    "figures/x10_abnormal_sample_snapshots.svg",
+                )
+                if write_auxiliary_figures
+                else ()
+            ),
         ),
     )
     for relative_path in restored_outputs:
@@ -10636,6 +11172,7 @@ def main() -> int:
     build_data_indexes(
         output_dir,
         thesis_dir,
+        completion_evidence_dir,
         realworld_dir,
         w4_dir,
         recovery_dir if recovery_available else None,
@@ -10668,6 +11205,7 @@ def main() -> int:
         "indexes": sorted(str(path.relative_to(output_dir)) for path in (output_dir / "indexes").glob("*")),
         "sources": {
             "thesis": relpath(thesis_dir),
+            "completion_evidence": relpath(completion_evidence_dir),
             "realworld": relpath(realworld_dir),
             "w4": relpath(w4_dir),
             "f5_working_set": relpath(sweep_dir),

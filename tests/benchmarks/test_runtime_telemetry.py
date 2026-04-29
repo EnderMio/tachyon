@@ -353,7 +353,7 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         rendered = build_paper_supplement_bundle.svg_residual_breakdown_figure(rows)
 
         self.assertIn("端到端耗时分解", rendered)
-        self.assertIn("前台收益被哪些同步和后台成本吸收", rendered)
+        self.assertIn("前台返回后，对象完成与后台排空仍需支付的尾部时间", rendered)
         self.assertIn("顺序大文件", rendered)
         self.assertIn("随机 64KiB", rendered)
         self.assertIn("混合 I/O", rendered)
@@ -406,6 +406,33 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertIn('fill="url(#object-done-vstripe)"', rendered)
         self.assertIn('fill="url(#drain-crosshatch)"', rendered)
 
+    def test_residual_breakdown_stacks_completion_tail_increments(self) -> None:
+        rows = [
+            ("thesis:sequential", "tachyon", "18.0", "1.0", "2.0", "3.0", "4.0", "7.0", "10.0", "15.0", "5.0", "18.0", "8.0", "", "", ""),
+        ]
+
+        rendered = build_paper_supplement_bundle.svg_residual_breakdown_figure(rows)
+
+        self.assertIn(">5.00<", rendered)
+        self.assertIn(">3.00<", rendered)
+        self.assertNotIn(">15.0<", rendered)
+        self.assertNotIn(">18.0<", rendered)
+
+    def test_residual_breakdown_scales_short_completion_runs_to_plot_width(self) -> None:
+        rows = [
+            ("thesis:sequential", "tachyon", "0.08", "0.002", "0.000", "0.027", "0.000", "0.027", "0.036", "0.088", "0.052", "0.0881", "0.0521", "", "", ""),
+        ]
+
+        rendered = build_paper_supplement_bundle.svg_residual_breakdown_figure(rows)
+
+        widths = [
+            float(value)
+            for value in re.findall(r'data-stage="(?:foreground|stage_wait|object_done|drain)"[^>]* width="([0-9.]+)"', rendered)
+        ]
+        # Skip the four legend swatches. The only data bar should occupy the plotting area, not
+        # a few dozen pixels caused by a stale 1-second scale floor.
+        self.assertGreater(sum(widths[4:]), 520.0)
+
     def test_thesis_elapsed_figure_uses_readable_workload_names_and_per_row_scale(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
             root = pathlib.Path(tmp_dir)
@@ -435,7 +462,8 @@ class RuntimeCompletionContractTest(unittest.TestCase):
 
         self.assertIn("端到端能力代价", rendered)
         self.assertIn("对象网关可能增加总耗时", rendered)
-        self.assertIn("每行单独缩放", rendered)
+        self.assertIn("前四项共享横轴", rendered)
+        self.assertIn("CFITSIO 轨迹重放单独缩放", rendered)
         self.assertIn("小随机读写", rendered)
         self.assertIn("CFITSIO 轨迹重放", rendered)
         self.assertIn(">本地文件<", rendered)
@@ -853,9 +881,9 @@ class RuntimeCompletionContractTest(unittest.TestCase):
             (thesis / "results.csv").write_text(
                 "\n".join(
                     [
-                        "backend,workload,status,sample_kind,write_ops,read_ops,fsync_count,strace_open_calls,strace_read_calls,strace_write_calls,strace_seek_calls,strace_fsync_calls,strace_close_calls,op_count,elapsed_seconds,write_seconds,read_seconds,barrier_seconds,close_seconds,sync_wait_seconds,object_putobject_calls,object_upload_part_calls,object_complete_multipart_calls,foreground_completion_seconds,background_object_store_completion_seconds,backend_drain_after_foreground_seconds",
-                        "native_posix,sequential,ok,measured,2,3,1,1,3,2,4,1,1,9,1.0,0.2,0.3,0.01,0.02,0.03,0,0,0,,,",
-                        "tachyon,sequential,ok,measured,2,3,1,1,3,2,4,1,1,9,1.5,0.21,0.31,0.02,0.03,0.05,1,2,1,1.1,1.4,0.3",
+                        "backend,workload,status,sample_kind,write_ops,read_ops,fsync_count,strace_open_calls,strace_read_calls,strace_write_calls,strace_seek_calls,strace_fsync_calls,strace_close_calls,op_count,elapsed_seconds,write_seconds,read_seconds,barrier_seconds,close_seconds,sync_wait_seconds,object_putobject_calls,object_upload_part_calls,object_complete_multipart_calls,foreground_completion_seconds,background_object_store_completion_seconds,backend_drain_after_foreground_seconds,completion_contract_status",
+                        "native_posix,sequential,ok,measured,2,3,1,1,3,2,4,1,1,9,1.0,0.2,0.3,0.01,0.02,0.03,0,0,0,,,,",
+                        "tachyon,sequential,ok,measured,2,3,1,1,3,2,4,1,1,9,1.5,0.21,0.31,0.02,0.03,0.05,1,2,1,1.1,1.4,0.3,ok",
                         "",
                     ]
                 ),
@@ -897,6 +925,35 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertIn(("sequential", "tachyon", 1, 3, 2, 4, 0, 1, 1, 0, 0, 12), call_rows)
         self.assertNotIn(("create", "tachyon", 0, 2, 5, 0, 0, 1, 1, 0, 0, 9), call_rows)
         self.assertTrue(any(row[0] == "thesis:sequential" and row[1] == "tachyon" for row in residual_rows))
+
+    def test_chapter5_residual_breakdown_rejects_tachyon_rows_without_completion_evidence(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
+            root = pathlib.Path(tmp_dir)
+            thesis = root / "thesis"
+            thesis.mkdir()
+            (thesis / "results.csv").write_text(
+                "\n".join(
+                    [
+                        "backend,workload,status,sample_kind,elapsed_seconds,write_seconds,read_seconds,barrier_seconds,close_seconds,foreground_completion_seconds,background_object_store_completion_seconds,backend_drain_after_foreground_seconds,completion_contract_status",
+                        "native_posix,sequential,ok,measured,1.0,0.2,0.3,0.01,0.02,,,,",
+                        "tachyon,sequential,ok,measured,1.2,0.2,0.3,0.01,0.02,0.9,,,insufficient_evidence",
+                        "tachyon,random64k,ok,measured,1.4,0.2,0.3,0.01,0.02,0.9,1.1,0.2,ok",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            residual_rows = build_paper_supplement_bundle.build_chapter5_residual_breakdown_rows(
+                thesis_dir=thesis,
+                realworld_dir=root / "missing-realworld",
+                w4_dir=root / "missing-w4",
+            )
+
+        labels = {(row[0], row[1]) for row in residual_rows}
+        self.assertIn(("thesis:sequential", "native_posix"), labels)
+        self.assertNotIn(("thesis:sequential", "tachyon"), labels)
+        self.assertIn(("thesis:random64k", "tachyon"), labels)
 
     def test_chapter5_api_k_source_rejects_incomplete_sample_run(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:

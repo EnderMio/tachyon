@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import csv
+import contextlib
 import pathlib
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -23,6 +25,13 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
 
     def test_default_x8_dir_uses_20260429_perf_sweep(self) -> None:
         self.assertEqual(bundle.DEFAULT_X8_JOINT_SWEEP_DIR.name, "paper_x8_joint_sweep_20260429_perf")
+
+    def test_residual_breakdown_uses_dedicated_completion_evidence_dir(self) -> None:
+        self.assertEqual(
+            bundle.DEFAULT_COMPLETION_EVIDENCE_DIR.name,
+            "paper_t3_completion_evidence_20260429_perf",
+        )
+        self.assertNotEqual(bundle.DEFAULT_COMPLETION_EVIDENCE_DIR, bundle.DEFAULT_THESIS_DIR)
 
     def test_d2_thesis_statistics_do_not_merge_legacy_extra_runs(self) -> None:
         self.assertEqual(bundle.DEFAULT_D2_THESIS_BASE_DIRS, (bundle.DEFAULT_THESIS_DIR,))
@@ -142,6 +151,141 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             ],
         )
 
+    def test_main_generation_does_not_write_non_main_svg_slots(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            output_dir = root / "bundle"
+            required_dirs = {
+                "thesis": root / "thesis",
+                "completion": root / "completion",
+                "realworld": root / "realworld",
+                "w4": root / "w4",
+                "fluctuation": root / "fluctuation",
+                "sweep": root / "sweep",
+                "rt": root / "rt",
+                "x8": root / "x8",
+            }
+            for path in required_dirs.values():
+                path.mkdir(parents=True)
+
+            original_write_text = bundle.write_text
+            written_svgs = []
+
+            def recording_write_text(path: pathlib.Path, text: str) -> None:
+                if path.suffix == ".svg" and path.parent.name == "figures":
+                    written_svgs.append(str(path.resolve().relative_to(output_dir.resolve())))
+                original_write_text(path, text)
+
+            def write_svgs(out_dir: pathlib.Path, relative_paths) -> list[str]:
+                written = []
+                for relative_path in relative_paths:
+                    path = out_dir / relative_path
+                    bundle.write_text(path, "<svg/>\n")
+                    written.append(str(path))
+                return written
+
+            def f123_stub(out_dir: pathlib.Path, *, write_auxiliary_figures: bool = True) -> list[str]:
+                paths = ["figures/f1_system_architecture.svg"]
+                if write_auxiliary_figures:
+                    paths.extend(["figures/f2_write_path_sequence.svg", "figures/f3_recovery_flow.svg"])
+                return write_svgs(out_dir, paths)
+
+            def f4_stub(out_dir: pathlib.Path, *_args, write_auxiliary_figures: bool = True) -> list[str]:
+                paths = ["figures/f4_thesis_elapsed.svg"]
+                if write_auxiliary_figures:
+                    paths.extend(["figures/f4_realworld_throughput.svg", "figures/f4_realworld_sync_wait.svg"])
+                return write_svgs(out_dir, paths)
+
+            def chapter5_stub(out_dir: pathlib.Path, *_args, write_auxiliary_figures: bool = True, **_kwargs) -> list[str]:
+                paths = ["figures/f4_api_k_vector.svg", "figures/f4_residual_breakdown.svg"]
+                if write_auxiliary_figures:
+                    paths.extend(["figures/f4_api_k_ecdf.svg", "figures/f4_api_call_vector.svg"])
+                return write_svgs(out_dir, paths)
+
+            def optional_extra_stub(relative_path: str):
+                def _stub(
+                    out_dir: pathlib.Path,
+                    *_args,
+                    write_auxiliary_figures: bool = True,
+                    write_figures: bool = True,
+                    write_figure: bool = True,
+                    **_kwargs,
+                ):
+                    if not write_auxiliary_figures or not write_figures or not write_figure:
+                        return []
+                    return write_svgs(out_dir, [relative_path])
+                return _stub
+
+            def runtime_stub(out_dir: pathlib.Path, *, write_auxiliary_figures: bool = True):
+                figure_paths = write_svgs(out_dir, ["figures/f14_runtime_overview.svg"]) if write_auxiliary_figures else []
+                return {"figure_paths": figure_paths, "data_paths": [], "sources": {}}
+
+            patches = [
+                mock.patch.object(bundle, "parse_args", return_value=type("Args", (), {"output_dir": output_dir})()),
+                mock.patch.object(bundle, "DEFAULT_THESIS_DIR", required_dirs["thesis"]),
+                mock.patch.object(bundle, "DEFAULT_COMPLETION_EVIDENCE_DIR", required_dirs["completion"]),
+                mock.patch.object(bundle, "DEFAULT_REALWORLD_DIR", required_dirs["realworld"]),
+                mock.patch.object(bundle, "DEFAULT_W4_DIR", required_dirs["w4"]),
+                mock.patch.object(bundle, "DEFAULT_F5_BACKEND_FLUCTUATION_DIR", required_dirs["fluctuation"]),
+                mock.patch.object(bundle, "DEFAULT_F5_SWEEP_DIR", required_dirs["sweep"]),
+                mock.patch.object(bundle, "DEFAULT_F4_RT_CLOSURE_RUN_DIR", required_dirs["rt"]),
+                mock.patch.object(bundle, "DEFAULT_X8_JOINT_SWEEP_DIR", required_dirs["x8"]),
+                mock.patch.object(bundle, "DEFAULT_RECOVERY_SMOKE_DIR", root / "missing_recovery"),
+                mock.patch.object(bundle, "DEFAULT_KE6_DIR", root / "missing_ke6"),
+                mock.patch.object(bundle, "DEFAULT_F5_STAGE_LENGTH_RUNS", ()),
+                mock.patch.object(bundle, "DEFAULT_F5_SYNC_FREQUENCY_RUNS", ()),
+                mock.patch.object(bundle, "write_text", side_effect=recording_write_text),
+                mock.patch.object(bundle, "archived_supplement_bundle_path", return_value=None),
+                mock.patch.object(bundle, "archived_supplement_bundle_candidates", return_value=[]),
+                mock.patch.object(bundle, "discover_child_dirs_with_file", return_value=[]),
+                mock.patch.object(bundle, "collect_t1_rows", return_value=[]),
+                mock.patch.object(bundle, "collect_t2_rows", return_value=[]),
+                mock.patch.object(bundle, "build_t3_long_rows", return_value=[]),
+                mock.patch.object(bundle, "build_t3_wide_rows", return_value=[]),
+                mock.patch.object(bundle, "build_d2_rows", return_value=[]),
+                mock.patch.object(bundle, "build_d2_effect_rows", return_value=[]),
+                mock.patch.object(bundle, "build_w4_parameter_matrix_rows", return_value=[]),
+                mock.patch.object(bundle, "build_t5_rows", return_value=[]),
+                mock.patch.object(bundle, "build_t5_metadata", return_value={"completed": False, "workloads": []}),
+                mock.patch.object(bundle, "build_t6_rows", return_value=[]),
+                mock.patch.object(bundle, "build_data_indexes", return_value=None),
+                mock.patch.object(bundle, "build_f5_index", return_value=[]),
+                mock.patch.object(bundle, "write_figure_curation_decision", return_value=output_dir / "indexes/figure_curation_decision.csv"),
+                mock.patch.object(bundle, "postprocess_bundle_svgs_for_print", return_value=None),
+                mock.patch.object(bundle, "restore_t4_outputs_from_archive", return_value=[]),
+                mock.patch.object(bundle, "restore_outputs_from_archives", return_value=[]),
+                mock.patch.object(bundle, "generate_f123_sources", side_effect=f123_stub),
+                mock.patch.object(bundle, "generate_f2_write_confirmation_lifecycle", side_effect=lambda out_dir: write_svgs(out_dir, ["figures/f2_write_confirmation_lifecycle.svg"])),
+                mock.patch.object(bundle, "generate_f6_f13_sources", side_effect=optional_extra_stub("figures/f9_minimal_contract_layers.svg")),
+                mock.patch.object(bundle, "generate_f4_figures", side_effect=f4_stub),
+                mock.patch.object(bundle, "generate_chapter5_materials", side_effect=chapter5_stub),
+                mock.patch.object(bundle, "generate_f4_rt_closure_figures", side_effect=optional_extra_stub("figures/f4_rt_gate_closure.svg")),
+                mock.patch.object(bundle, "generate_f4_write_p95_from_current_data", side_effect=optional_extra_stub("figures/f4_realworld_write_p95.svg")),
+                mock.patch.object(bundle, "write_f5_stage_length_summary", return_value=None),
+                mock.patch.object(bundle, "write_f5_backend_fluctuation_summary", return_value=None),
+                mock.patch.object(bundle, "write_f5_sync_frequency_summary", return_value=None),
+                mock.patch.object(bundle, "generate_f5_figures", side_effect=optional_extra_stub("figures/f5_workingset_throughput.svg")),
+                mock.patch.object(bundle, "generate_f5_backend_fluctuation_figures", side_effect=optional_extra_stub("figures/f5_backend_fluctuation_throughput.svg")),
+                mock.patch.object(bundle, "generate_f5_sync_frequency_figures", side_effect=optional_extra_stub("figures/f5_sync_frequency_throughput.svg")),
+                mock.patch.object(bundle, "generate_f23_workingset_offset_heatmap", side_effect=optional_extra_stub("figures/f23_workingset_offset_heatmap.svg")),
+                mock.patch.object(bundle, "generate_x8_joint_sweep_heatmap", side_effect=optional_extra_stub("figures/x8_workingset_sync_heatmap.svg")),
+                mock.patch.object(bundle, "generate_f6_boundary_decoupling_figure", side_effect=lambda out_dir: write_svgs(out_dir, ["figures/f6_boundary_decoupling.svg"])),
+                mock.patch.object(bundle, "generate_f15_frontend_resource_figure", side_effect=optional_extra_stub("figures/f15_frontend_resource_evolution.svg")),
+                mock.patch.object(bundle, "generate_f16_backend_writeback_figure", side_effect=optional_extra_stub("figures/f16_backend_writeback_evolution.svg")),
+                mock.patch.object(bundle, "generate_f22_ablation_contribution_figure", side_effect=optional_extra_stub("figures/f22_ablation_contribution.svg")),
+                mock.patch.object(bundle, "generate_runtime_figure_artifacts", side_effect=runtime_stub),
+                mock.patch.object(bundle, "generate_f26_applicability_map", side_effect=optional_extra_stub("figures/f26_applicability_map.svg")),
+                mock.patch.object(bundle, "generate_x5_ke6_fault_heatmap", side_effect=optional_extra_stub("figures/x5_ke6_fault_heatmap.svg")),
+                mock.patch.object(bundle, "generate_w4_parameter_matrix_figure", side_effect=optional_extra_stub("figures/w4_parameter_matrix.svg")),
+            ]
+
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                bundle.main()
+
+        self.assertEqual(sorted(set(written_svgs)), sorted(bundle.MAIN_PAPER_FIGURES))
+
     def test_paper_figure_source_provenance_flags_unoptimized_benchmark_runs(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
             root = pathlib.Path(tmp)
@@ -152,12 +296,40 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            rows = bundle.paper_figure_source_provenance_rows(thesis_dir=run_dir)
+            rows = bundle.paper_figure_source_provenance_rows(
+                thesis_dir=run_dir,
+                completion_evidence_dir=run_dir,
+            )
             by_figure = {row[0]: row for row in rows}
 
         self.assertEqual(by_figure["figures/f4_thesis_elapsed.svg"][3], "")
         self.assertEqual(by_figure["figures/f4_thesis_elapsed.svg"][4], "unoptimized_or_unknown_build")
         self.assertEqual(by_figure["figures/f4_residual_breakdown.svg"][4], "unoptimized_or_unknown_build")
+
+    def test_paper_figure_source_provenance_records_residual_completion_evidence_source(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            thesis_dir = root / "thesis"
+            completion_dir = root / "completion"
+            thesis_dir.mkdir()
+            completion_dir.mkdir()
+            (thesis_dir / "env_summary.json").write_text(
+                '{"bench_entry":"/repo/build-perf-relwithdebinfo/tests/thesis_io_workload","bench_build_type":"RelWithDebInfo"}\n',
+                encoding="utf-8",
+            )
+            (completion_dir / "env_summary.json").write_text(
+                '{"bench_entry":"/repo/build-perf-relwithdebinfo/tests/thesis_io_workload","bench_build_type":"RelWithDebInfo"}\n',
+                encoding="utf-8",
+            )
+
+            rows = bundle.paper_figure_source_provenance_rows(
+                thesis_dir=thesis_dir,
+                completion_evidence_dir=completion_dir,
+            )
+            by_figure = {row[0]: row for row in rows}
+
+        self.assertEqual(by_figure["figures/f4_thesis_elapsed.svg"][1], bundle.relpath(thesis_dir))
+        self.assertEqual(by_figure["figures/f4_residual_breakdown.svg"][1], bundle.relpath(completion_dir))
 
     def test_chapter5_residual_figure_uses_only_fresh_thesis_representatives(self) -> None:
         rows = [
@@ -177,6 +349,60 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         self.assertIn("CFITSIO 轨迹重放", rendered)
         self.assertNotIn("图像转换流水线", rendered)
         self.assertNotIn("CFITSIO 创建", rendered)
+
+    def test_residual_breakdown_value_labels_have_white_backing_boxes(self) -> None:
+        rows = [
+            (
+                "thesis:sequential",
+                "tachyon",
+                "10",
+                "0.001",
+                "0.001",
+                "0.025",
+                "0.002",
+                "0",
+                "0.030",
+                "0.055",
+                "0.025",
+                "0.056",
+                "0.026",
+                "1",
+                "0",
+                "1",
+            ),
+        ]
+
+        rendered = bundle.svg_residual_breakdown_figure(rows)
+
+        self.assertRegex(rendered, r'<rect\b[^>]*data-label-box="stage_wait"[^>]*fill="#ffffff"[^>]*stroke="#111111"')
+        self.assertRegex(rendered, r'<rect\b[^>]*data-label-box="object_done"[^>]*fill="#ffffff"[^>]*stroke="#111111"')
+
+    def test_residual_breakdown_tiny_foreground_segments_get_external_value_labels(self) -> None:
+        rows = [
+            (
+                "thesis:random64k",
+                "tachyon",
+                "10",
+                "0.0002",
+                "0.0001",
+                "0.020",
+                "0.002",
+                "0",
+                "0.030",
+                "0.055",
+                "0.025",
+                "0.056",
+                "0.026",
+                "1",
+                "0",
+                "1",
+            ),
+        ]
+
+        rendered = bundle.svg_residual_breakdown_figure(rows)
+
+        self.assertRegex(rendered, r'<rect\b[^>]*data-label-box="foreground"[^>]*fill="#ffffff"[^>]*stroke="#111111"')
+        self.assertRegex(rendered, r'<text\b[^>]*data-label="foreground"[^>]*>0\.0003<')
 
     def test_formal_api_k_vector_rejects_unoptimized_build_type(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
@@ -224,8 +450,118 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         self.assertIn("确认边界推进", rendered)
         self.assertIn("最近确认版本", rendered)
         self.assertIn("故障恢复", rendered)
+        self.assertNotIn("只", rendered)
         for source_title in ("写路径时序图", "阶段同步型工作负载时间线图", "确认边界推进图", "恢复流程图", "最小语义契约层级图", "状态转移图"):
             self.assertNotIn(source_title, rendered)
+
+    def test_elapsed_dot_chart_uses_distinct_print_shapes_and_shared_first_four_axis(self) -> None:
+        values_by_group = {
+            "sequential": {
+                "native_posix": 1.0,
+                "shm_only": 2.0,
+                "tachyon": 4.0,
+            },
+            "random64k": {
+                "native_posix": 1.5,
+                "shm_only": 3.0,
+                "tachyon": 6.0,
+            },
+            "mixed": {
+                "native_posix": 2.0,
+                "shm_only": 4.0,
+                "tachyon": 8.0,
+            },
+            "w2_small_random_seek": {
+                "native_posix": 2.5,
+                "shm_only": 5.0,
+                "tachyon": 10.0,
+            },
+            "w3_cfitsio_trace": {
+                "native_posix": 0.1,
+                "shm_only": 0.2,
+                "tachyon": 0.3,
+            },
+        }
+
+        rendered = bundle.svg_elapsed_dot_chart_for_test(
+            ["sequential", "random64k", "mixed", "w2_small_random_seek", "w3_cfitsio_trace"],
+            ["native_posix", "shm_only", "tachyon"],
+            values_by_group,
+        )
+
+        self.assertIn('data-marker="native_posix"', rendered)
+        self.assertIn('data-marker="shm_only"', rendered)
+        self.assertIn('data-marker="tachyon"', rendered)
+        self.assertIn('data-axis-max="顺序大文件"', rendered)
+        self.assertEqual(len(re.findall(r'<text\b[^>]*data-axis-max="[^"]+"[^>]*>上限 10\.00 s<', rendered)), 4)
+        self.assertIn(">上限 0.30 s<", rendered)
+        self.assertNotRegex(rendered, r'data-marker="tachyon"[^>]*(?:cx|x)="930\.0"')
+        self.assertNotIn("只", rendered)
+
+    def test_elapsed_dot_chart_places_right_edge_value_label_next_to_marker(self) -> None:
+        rendered = bundle.svg_elapsed_dot_chart_for_test(
+            ["w3_cfitsio_trace"],
+            ["native_posix", "shm_only", "tachyon"],
+            {
+                "w3_cfitsio_trace": {
+                    "native_posix": 0.10,
+                    "shm_only": 0.20,
+                    "tachyon": 0.30,
+                },
+            },
+        )
+
+        match = re.search(
+            r'<polygon data-marker="tachyon" points="(?P<points>[^"]+)"[^>]*/>\n'
+            r'<text x="(?P<label_x>[0-9.]+)" y="(?P<label_y>[0-9.]+)"[^>]*>0\.30 s</text>',
+            rendered,
+        )
+        self.assertIsNotNone(match)
+        assert match is not None
+        marker_ys = [float(pair.split(",")[1]) for pair in match.group("points").split()]
+        marker_xs = [float(pair.split(",")[0]) for pair in match.group("points").split()]
+        marker_center_y = (min(marker_ys) + max(marker_ys)) / 2.0
+        marker_left = min(marker_xs)
+        label_x = float(match.group("label_x"))
+        label_y = float(match.group("label_y"))
+
+        self.assertLessEqual(label_x, marker_left - 6.0)
+        self.assertAlmostEqual(label_y, marker_center_y + 4.0, places=1)
+
+    def test_elapsed_dot_chart_avoids_axis_max_label_overlap_on_cfitsio_right_edge_marker(self) -> None:
+        rendered = bundle.svg_elapsed_dot_chart_for_test(
+            ["w3_cfitsio_trace"],
+            ["native_posix", "shm_only", "tachyon"],
+            {
+                "w3_cfitsio_trace": {
+                    "native_posix": 0.10,
+                    "shm_only": 0.20,
+                    "tachyon": 0.30,
+                },
+            },
+        )
+
+        axis_match = re.search(
+            r'<text data-axis-max="CFITSIO 轨迹重放" x="(?P<x>[0-9.]+)" y="(?P<y>[0-9.]+)" '
+            r'text-anchor="(?P<anchor>[^"]+)"[^>]*>上限 0\.30 s</text>',
+            rendered,
+        )
+        marker_match = re.search(
+            r'<polygon data-marker="tachyon" points="(?P<points>[^"]+)"[^>]*/>',
+            rendered[axis_match.end():] if axis_match is not None else "",
+        )
+        self.assertIsNotNone(axis_match)
+        self.assertIsNotNone(marker_match)
+        assert axis_match is not None
+        assert marker_match is not None
+        marker_xs = [float(pair.split(",")[0]) for pair in marker_match.group("points").split()]
+        marker_ys = [float(pair.split(",")[1]) for pair in marker_match.group("points").split()]
+        axis_x = float(axis_match.group("x"))
+        axis_y = float(axis_match.group("y"))
+
+        self.assertEqual(axis_match.group("anchor"), "start")
+        self.assertGreaterEqual(axis_x, max(marker_xs) + 4.0)
+        self.assertLessEqual(axis_y, min(marker_ys) - 2.0)
 
     def test_write_figure_curation_decision_records_lifecycle_merge(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
@@ -302,6 +638,35 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         self.assertIn("B. 工作集 × 同步频率边界", rendered)
         self.assertIn("有效区", rendered)
         self.assertIn("失效区", rendered)
+
+    def test_boundary_decoupling_black_bars_use_visible_white_value_labels(self) -> None:
+        decoupling_rows = [
+            ("moderate", 3, 3, 28.0, 1.0, 300.0, 5.0, 3, 280.0, 4.0, 250.0),
+        ]
+        x8_rows = [
+            {"working_set_mib": "8", "fsync_interval_ops": "0", "throughput_mib_per_s": "100", "sync_wait_seconds": "0.1"},
+        ]
+
+        rendered = bundle.svg_f6_boundary_decoupling_figure(decoupling_rows, x8_rows)
+
+        self.assertIn('id="f6-remote-hatch"', rendered)
+        self.assertIn('id="f6-effective-fill"', rendered)
+        self.assertRegex(rendered, r'<text\b[^>]*data-series="local-release"[^>]*data-print-fill="white"[^>]*fill="#ffffff"[^>]*>280\.0<')
+        self.assertRegex(rendered, r'<text\b[^>]*data-series="remote-upload"[^>]*fill="#000000"[^>]*>28\.00<')
+        postprocessed = bundle.postprocess_svg_for_print(rendered)
+        self.assertRegex(postprocessed, r'<text\b[^>]*data-series="local-release"[^>]*fill="#ffffff"[^>]*>280\.0<')
+        self.assertNotIn("rgb(", postprocessed)
+
+    def test_postprocess_preserves_explicit_white_print_text(self) -> None:
+        rendered = bundle.postprocess_svg_for_print(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">'
+            '<rect width="100%" height="100%" fill="#ffffff"/>'
+            '<rect x="10" y="10" width="80" height="20" fill="#111111" stroke="#111111"/>'
+            '<text data-print-fill="white" x="50" y="25" fill="#ffffff">42</text>'
+            '</svg>'
+        )
+
+        self.assertRegex(rendered, r'<text\b[^>]*data-print-fill="white"[^>]*fill="#ffffff"[^>]*>42<')
 
     def test_generate_boundary_decoupling_figure_writes_combined_main_slot(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
