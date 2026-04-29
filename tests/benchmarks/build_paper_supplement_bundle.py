@@ -1975,16 +1975,16 @@ def svg_api_k_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         subtitle="正式拟合均值；单位接口耗时 k (us/次)，全局对数坐标；fsync/fdatasync 不表示远端对象持久化完成",
     )
     axis_y = margin_t - 26.0
-    lines.append(f'<line x1="{margin_l:.1f}" y1="{axis_y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{axis_y:.1f}" stroke="#bbbbbb" stroke-width="1"/>')
+    lines.append(f'<line x1="{margin_l:.1f}" y1="{axis_y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{axis_y:.1f}" stroke="#111111" stroke-width="2"/>')
     for tick in tick_values:
         x = global_x_for(tick)
         tick_label = format_log_tick(tick)
-        lines.append(f'<line x1="{x:.1f}" y1="{axis_y - 4.0:.1f}" x2="{x:.1f}" y2="{axis_y + 4.0:.1f}" stroke="#bbbbbb" stroke-width="1"/>')
-        lines.append(f'<text x="{x:.1f}" y="{axis_y - 8.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#64748b">{tick_label}</text>')
+        lines.append(f'<line x1="{x:.1f}" y1="{axis_y - 4.0:.1f}" x2="{x:.1f}" y2="{axis_y + 4.0:.1f}" stroke="#111111" stroke-width="2"/>')
+        lines.append(f'<text x="{x:.1f}" y="{axis_y - 8.0:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#111111">{tick_label}</text>')
     lines.append(f'<text x="{table_x:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">本地(us)</text>')
     lines.append(f'<text x="{table_x + 92:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">页池(us)</text>')
     lines.append(f'<text x="{table_x + 176:.1f}" y="{margin_t - 24:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">倍数</text>')
-    point_styles = {"native_posix": ("#111111", ""), "shm_only": ("#777777", ' stroke-dasharray="4 3"')}
+    point_styles = {"native_posix": "#111111", "shm_only": "#ffffff"}
     for index, api in enumerate(api_order):
         y = margin_t + index * row_h
         center_y = y + 14.0
@@ -1992,25 +1992,25 @@ def svg_api_k_vector_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         shm = grouped.get((api, "shm_only"), 0.0)
 
         lines.append(f'<text x="{margin_l - 18:.1f}" y="{center_y + 4:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" font-weight="600">{svg_escape(api)}</text>')
-        lines.append(f'<line x1="{margin_l:.1f}" y1="{center_y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{center_y:.1f}" stroke="#dddddd" stroke-width="1"/>')
+        lines.append(f'<line x1="{margin_l:.1f}" y1="{center_y:.1f}" x2="{margin_l + plot_w:.1f}" y2="{center_y:.1f}" stroke="#111111" stroke-width="2" stroke-dasharray="2 8"/>')
         point_positions: List[Tuple[str, float]] = []
         for backend in ("native_posix", "shm_only"):
             value = grouped.get((api, backend), 0.0)
             point_positions.append((backend, global_x_for(value)))
         if len(point_positions) == 2:
-            lines.append(f'<line x1="{point_positions[0][1]:.1f}" y1="{center_y:.1f}" x2="{point_positions[1][1]:.1f}" y2="{center_y:.1f}" stroke="#999999" stroke-width="1"/>')
+            lines.append(f'<line x1="{point_positions[0][1]:.1f}" y1="{center_y:.1f}" x2="{point_positions[1][1]:.1f}" y2="{center_y:.1f}" stroke="#111111" stroke-width="2"/>')
         for backend, x in point_positions:
-            color, dash = point_styles[backend]
-            lines.append(f'<circle cx="{x:.1f}" cy="{center_y:.1f}" r="5" fill="{color}" stroke="#111111"{dash}/>')
+            fill = point_styles[backend]
+            lines.append(f'<circle data-backend="{backend}" cx="{x:.1f}" cy="{center_y:.1f}" r="5" fill="{fill}" stroke="#111111" stroke-width="2"/>')
         lines.append(f'<text x="{table_x:.1f}" y="{center_y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_api_k_us(posix)}</text>')
         lines.append(f'<text x="{table_x + 92.0:.1f}" y="{center_y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_api_k_us(shm)}</text>')
         lines.append(f'<text x="{table_x + 176.0:.1f}" y="{center_y + 4.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_speedup(posix, shm)}</text>')
     legend_y = height - 28.0
-    lines.append(f'<circle cx="{margin_l:.1f}" cy="{legend_y - 4.0:.1f}" r="5" fill="#111111" stroke="#111111"/>')
+    lines.append(f'<circle data-backend="native_posix" cx="{margin_l:.1f}" cy="{legend_y - 4.0:.1f}" r="5" fill="#111111" stroke="#111111" stroke-width="2"/>')
     lines.append(f'<text x="{margin_l + 14.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{display_backend_label("native_posix")}</text>')
-    lines.append(f'<circle cx="{margin_l + 86.0:.1f}" cy="{legend_y - 4.0:.1f}" r="5" fill="#777777" stroke="#111111" stroke-dasharray="4 3"/>')
-    lines.append(f'<text x="{margin_l + 100.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{display_backend_label("shm_only")}</text>')
-    lines.append(f'<text x="{margin_l + 230.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">同步接口的完整确认成本见同步等待与耗时分解图</text>')
+    lines.append(f'<circle data-backend="shm_only" cx="{margin_l + 86.0:.1f}" cy="{legend_y - 4.0:.1f}" r="5" fill="#ffffff" stroke="#111111" stroke-width="2"/>')
+    lines.append(f'<text x="{margin_l + 100.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">{display_backend_label("shm_only")} 空心圆</text>')
+    lines.append(f'<text x="{margin_l + 264.0:.1f}" y="{legend_y:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}">同步接口的完整确认成本见同步等待与耗时分解图</text>')
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
@@ -2665,16 +2665,31 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         max_total = max(max_total, sum(values))
         parsed_rows.append((workload, backend, values))
     stage_labels = ("前台读写", "阶段等待", "对象完成", "后台排空")
-    fills = ("#111111", "#777777", "#bbbbbb", "#e5e5e5")
+    stage_ids = ("foreground", "stage_wait", "object_done", "drain")
+    stage_fills = ("#111111", "url(#stage-wait-hatch)", "url(#object-done-vstripe)", "url(#drain-crosshatch)")
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
+        '<defs>',
+        '<pattern id="stage-wait-hatch" patternUnits="userSpaceOnUse" width="8" height="8">',
+        '<rect width="8" height="8" fill="#ffffff"/>',
+        '<path d="M -2 8 L 8 -2 M 2 10 L 10 2" fill="none" stroke="#000000" stroke-width="2"/>',
+        '</pattern>',
+        '<pattern id="object-done-vstripe" patternUnits="userSpaceOnUse" width="8" height="8">',
+        '<rect width="8" height="8" fill="#ffffff"/>',
+        '<path d="M 2 0 L 2 8 M 6 0 L 6 8" fill="none" stroke="#000000" stroke-width="2"/>',
+        '</pattern>',
+        '<pattern id="drain-crosshatch" patternUnits="userSpaceOnUse" width="8" height="8">',
+        '<rect width="8" height="8" fill="#ffffff"/>',
+        '<path d="M 0 0 L 8 8 M 8 0 L 0 8" fill="none" stroke="#000000" stroke-width="2"/>',
+        '</pattern>',
+        '</defs>',
     ]
     append_svg_title_block(lines, width, "端到端耗时分解", subtitle="前台收益被哪些同步和后台成本吸收；按阶段汇总平均耗时，单位为秒")
     legend_x = margin_l
     for idx, label in enumerate(stage_labels):
         x = legend_x + idx * 128
-        lines.append(f'<rect x="{x:.1f}" y="76" width="18" height="12" fill="{fills[idx]}" stroke="#555555"/>')
+        lines.append(f'<rect data-stage="{stage_ids[idx]}" x="{x:.1f}" y="76" width="18" height="12" fill="{stage_fills[idx]}" stroke="#111111" stroke-width="2"/>')
         lines.append(f'<text x="{x + 26:.1f}" y="87" font-size="11" font-family="{BODY_FONT_FAMILY}">{svg_escape(label)}</text>')
     for idx, (workload, backend, values) in enumerate(parsed_rows):
         y = margin_t + idx * 44
@@ -2683,10 +2698,12 @@ def svg_residual_breakdown_figure(rows: Sequence[Tuple[Any, ...]]) -> str:
         x = margin_l
         for stage_idx, value in enumerate(values):
             w = (value / max_total) * plot_w
-            lines.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="24" fill="{fills[stage_idx]}" stroke="#555555" stroke-width="0.5"/>')
+            lines.append(f'<rect data-stage="{stage_ids[stage_idx]}" x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="24" fill="{stage_fills[stage_idx]}" stroke="#111111" stroke-width="2"/>')
             if w > 34:
-                text_fill = "#ffffff" if stage_idx < 2 else "#111111"
-                lines.append(f'<text x="{x + w/2:.1f}" y="{y + 16:.1f}" text-anchor="middle" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="{text_fill}">{format_svg_number(value)}</text>')
+                text_x = x + w - 5.0 if stage_idx == 0 else x + w / 2.0
+                text_anchor = "end" if stage_idx == 0 else "middle"
+                text_y = y - 4.0 if stage_idx == 0 else y + 16.0
+                lines.append(f'<text x="{text_x:.1f}" y="{text_y:.1f}" text-anchor="{text_anchor}" font-size="10" font-family="{BODY_FONT_FAMILY}" fill="#111111">{format_svg_number(value)}</text>')
             x += w
     lines.append("</svg>")
     return "\n".join(lines) + "\n"

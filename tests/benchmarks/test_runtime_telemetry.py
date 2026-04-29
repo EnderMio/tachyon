@@ -284,6 +284,18 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertIn(">1.9x<", rendered)
         self.assertIn(">44220.4x<", rendered)
 
+    def test_api_k_vector_figure_uses_solid_and_hollow_markers(self) -> None:
+        rows = [
+            ("native_posix", "write", 1.0, "r1", "logical_4k"),
+            ("shm_only", "write", 0.5, "r1", "logical_4k"),
+        ]
+
+        rendered = build_paper_supplement_bundle.svg_api_k_vector_figure(rows)
+
+        self.assertRegex(rendered, r'<circle\b[^>]*data-backend="native_posix"[^>]*fill="#111111"')
+        self.assertRegex(rendered, r'<circle\b[^>]*data-backend="shm_only"[^>]*fill="#ffffff"')
+        self.assertIn("空心圆", rendered)
+
     def test_core_architecture_figure_uses_gateway_language_not_legacy_or_posix(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
             output_dir = pathlib.Path(tmp_dir)
@@ -376,6 +388,23 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertNotIn("CFITSIO 创建", rendered)
         self.assertNotIn("小随机读写", rendered)
         self.assertNotIn("CFITSIO 更新", rendered)
+
+    def test_residual_breakdown_uses_black_white_stage_patterns(self) -> None:
+        rows = [
+            ("thesis:sequential", "shm_only", "1.0", "0.5", "0.5", "0.4", "0.3", "0.0", "0.2", "0.1", "", "", ""),
+            ("thesis:sequential", "tachyon", "1.0", "0.5", "0.5", "0.4", "0.3", "0.0", "0.2", "0.1", "", "", ""),
+        ]
+
+        rendered = build_paper_supplement_bundle.svg_residual_breakdown_figure(rows)
+
+        self.assertIn("<pattern", rendered)
+        self.assertIn('data-stage="foreground"', rendered)
+        self.assertIn('data-stage="stage_wait"', rendered)
+        self.assertIn('data-stage="object_done"', rendered)
+        self.assertIn('data-stage="drain"', rendered)
+        self.assertIn('fill="url(#stage-wait-hatch)"', rendered)
+        self.assertIn('fill="url(#object-done-vstripe)"', rendered)
+        self.assertIn('fill="url(#drain-crosshatch)"', rendered)
 
     def test_thesis_elapsed_figure_uses_readable_workload_names_and_per_row_scale(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
