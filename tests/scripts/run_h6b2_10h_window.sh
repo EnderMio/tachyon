@@ -164,6 +164,9 @@ ensure_output_root_not_memory_backed "${LOG_ROOT}"
 RUN_DIR="${LOG_ROOT}/${RUN_ID}"
 mkdir -p "${RUN_DIR}"
 ln -sfn "${RUN_DIR}" "${LOG_ROOT}/latest"
+TACHYON_LOCAL_WAL_PATH="${TACHYON_LOCAL_WAL_PATH:-${RUN_DIR}/tachyon_local_wal.bin}"
+TACHYON_MANIFEST_JOURNAL_PATH="${TACHYON_MANIFEST_JOURNAL_PATH:-${RUN_DIR}/tachyon_manifest_journal.bin}"
+export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH
 
 STDOUT_LOG="${RUN_DIR}/stdout.log"
 STDERR_LOG="${RUN_DIR}/stderr.log"
@@ -3898,6 +3901,8 @@ H6B2_RUN_PURPOSE=${RUN_PURPOSE}
 H6B2_START_UTC=${START_UTC}
 H6B2_END_UTC=${end_utc}
 H6B2_TARGET_SEC=${TARGET_SEC}
+H6B2_LOCAL_WAL_PATH=${TACHYON_LOCAL_WAL_PATH}
+H6B2_MANIFEST_JOURNAL_PATH=${TACHYON_MANIFEST_JOURNAL_PATH}
 H6B2_LONGRUN_RECOVERY_ENABLED=${LONGRUN_RECOVERY_ENABLE}
 H6B2_FAULT_INJECT_AT_SEC=${FAULT_INJECT_AT_SEC}
 H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SEC=${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC}
@@ -4072,6 +4077,8 @@ lock_timeout_or_fail_count=${LOCK_TIMEOUT_COUNT}
 lock_timeout_or_fail_rate_ppm=${lock_timeout_rate_ppm}
 file_close_precheck_fail_total_count=${FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT}
 file_close_precheck_fail_unresolved_count=${FILE_CLOSE_PRECHECK_FAIL_COUNT}
+local_wal_path=${TACHYON_LOCAL_WAL_PATH}
+manifest_journal_path=${TACHYON_MANIFEST_JOURNAL_PATH}
 bench_sample_count=${bench_count}
 bench_sample_source=${bench_source}
 bench_timeseries_file=${BENCH_TIMESERIES_FILE}

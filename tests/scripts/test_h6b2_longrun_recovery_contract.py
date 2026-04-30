@@ -46,6 +46,13 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         self.assertIn('export TACHYON_SHM_NAME="${single_shm_name}"\n  "${WORKER_BIN}"', self.script)
         self.assertIn('export TACHYON_SHM_NAME="${single_shm_name}"\n  "${WORKER_BIN}" > >(python3 -u "${COMPACT_LOG_FILTER_BIN}" --mode worker >>"${worker_log}")', self.script)
 
+    def test_local_durable_paths_are_scoped_to_run_dir(self) -> None:
+        self.assertIn('TACHYON_LOCAL_WAL_PATH="${TACHYON_LOCAL_WAL_PATH:-${RUN_DIR}/tachyon_local_wal.bin}"', self.script)
+        self.assertIn('TACHYON_MANIFEST_JOURNAL_PATH="${TACHYON_MANIFEST_JOURNAL_PATH:-${RUN_DIR}/tachyon_manifest_journal.bin}"', self.script)
+        self.assertIn('export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH', self.script)
+        self.assertIn("H6B2_LOCAL_WAL_PATH", self.script)
+        self.assertIn("H6B2_MANIFEST_JOURNAL_PATH", self.script)
+
     def test_bench_timeseries_is_not_gated_by_tail_latency_samples(self) -> None:
         self.assertIn("bench_timeseries_sample_count", self.script)
         self.assertIn("timeseries_sample_count=", self.script)
