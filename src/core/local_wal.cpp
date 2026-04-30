@@ -208,6 +208,28 @@ bool read_exact(int fd, void* data, size_t bytes) {
     return true;
 }
 
+bool read_exact_at(int fd, uint64_t offset, void* data, size_t bytes) {
+    auto* cursor = static_cast<uint8_t*>(data);
+    size_t read_bytes = 0;
+    while (read_bytes < bytes) {
+        const ssize_t rc = ::pread(fd,
+                                   cursor + read_bytes,
+                                   bytes - read_bytes,
+                                   static_cast<off_t>(offset + read_bytes));
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (rc == 0) {
+            return false;
+        }
+        read_bytes += static_cast<size_t>(rc);
+    }
+    return true;
+}
+
 std::string errno_message(const char* action) {
     return std::string(action) + ": " + std::strerror(errno);
 }
@@ -834,6 +856,70 @@ LoadResult load_durable_range_refs(const std::filesystem::path& wal_path,
         return io_error_result(errno_message("failed to close local wal after ref read"));
     }
     return result;
+}
+
+bool read_durable_range_ref(const std::filesystem::path& wal_path,
+                            const DurableRangeRef& ref,
+                            std::vector<char>* out_bytes,
+                            std::string* error) {
+    if (error) {
+        error->clear();
+    }
+    if (!out_bytes) {
+        if (error) {
+            *error = "local wal durable range output is null";
+        }
+        return false;
+    }
+    out_bytes->clear();
+    if (ref.wal_payload_length == 0) {
+        return true;
+    }
+    if (ref.wal_payload_length > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        if (error) {
+            *error = "local wal durable range length exceeds addressable memory";
+        }
+        return false;
+    }
+
+    uint64_t absolute_offset = 0;
+    if (ref.wal_record_offset > std::numeric_limits<uint64_t>::max() - ref.wal_payload_offset) {
+        if (error) {
+            *error = "local wal durable range offset overflow";
+        }
+        return false;
+    }
+    absolute_offset = ref.wal_record_offset + ref.wal_payload_offset;
+
+    const int fd = ::open(wal_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (error) {
+            *error = errno_message("failed to open local wal for durable range read");
+        }
+        return false;
+    }
+
+    out_bytes->assign(static_cast<size_t>(ref.wal_payload_length), 0);
+    const bool ok = read_exact_at(fd,
+                                  absolute_offset,
+                                  out_bytes->data(),
+                                  out_bytes->size());
+    const int close_rc = ::close(fd);
+    if (!ok) {
+        out_bytes->clear();
+        if (error) {
+            *error = errno_message("failed to read local wal durable range");
+        }
+        return false;
+    }
+    if (close_rc != 0) {
+        out_bytes->clear();
+        if (error) {
+            *error = errno_message("failed to close local wal after durable range read");
+        }
+        return false;
+    }
+    return true;
 }
 
 bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,

@@ -87,6 +87,11 @@ LoadResult load_replay_state(const std::filesystem::path& wal_path,
 LoadResult load_durable_range_refs(const std::filesystem::path& wal_path,
                                    std::vector<DurableRangeRef>* out_refs);
 
+bool read_durable_range_ref(const std::filesystem::path& wal_path,
+                            const DurableRangeRef& ref,
+                            std::vector<char>* out_bytes,
+                            std::string* error);
+
 bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,
                                           const SuperBlock* sb,
                                           FileMeta* metas,

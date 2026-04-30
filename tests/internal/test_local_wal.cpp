@@ -172,6 +172,45 @@ bool case_load_durable_range_refs_reconstructs_append_refs() {
            loaded_refs[1].write_epoch == append_result.refs[1].write_epoch;
 }
 
+bool case_read_durable_range_ref_reads_payload_bytes() {
+    const auto wal_path = make_unique_wal_path("read_ref_payload");
+    cleanup_file(wal_path);
+
+    std::string error;
+    tachyon::core::local_wal::AppendRequest request{};
+    request.file_id = 6;
+    request.tx_id = 44;
+    request.visible_file_size = 4;
+    request.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 0,
+        .write_epoch = 12,
+        .data = {'R', 'E', 'A', 'D'},
+    });
+
+    tachyon::core::local_wal::AppendResult append_result{};
+    if (!tachyon::core::local_wal::append_transaction(
+            wal_path,
+            request,
+            &append_result,
+            &error) ||
+        append_result.refs.size() != 1) {
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    std::vector<char> bytes;
+    const bool read_ok = tachyon::core::local_wal::read_durable_range_ref(
+        wal_path,
+        append_result.refs[0],
+        &bytes,
+        &error);
+    cleanup_file(wal_path);
+
+    return read_ok &&
+           error.empty() &&
+           std::string(bytes.begin(), bytes.end()) == "READ";
+}
+
 bool case_torn_tail_is_ignored() {
     const auto wal_path = make_unique_wal_path("torn_tail");
     cleanup_file(wal_path);
@@ -220,6 +259,10 @@ int main() {
     }
     if (!case_load_durable_range_refs_reconstructs_append_refs()) {
         std::cerr << "[FAIL] local WAL durable refs could not be reconstructed from file." << std::endl;
+        return 1;
+    }
+    if (!case_read_durable_range_ref_reads_payload_bytes()) {
+        std::cerr << "[FAIL] local WAL durable ref did not read payload bytes." << std::endl;
         return 1;
     }
     if (!case_torn_tail_is_ignored()) {
