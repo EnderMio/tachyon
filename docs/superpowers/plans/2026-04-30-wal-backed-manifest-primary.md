@@ -91,7 +91,6 @@ git commit -m "feat: return durable refs from local WAL append"
 **Files:**
 - Create: `src/worker/wal_reference_registry.hpp`
 - Create: `src/worker/wal_reference_registry.cpp`
-- Modify: `src/shim/shim.cpp`
 - Modify: `src/worker/local_durable_stage.hpp`
 - Modify: `src/worker/local_durable_stage.cpp`
 - Modify: `tests/CMakeLists.txt`
@@ -106,16 +105,16 @@ Expected: FAIL until publication consumes WAL refs.
 
 - [ ] **Step 2: Add registry interface**
 
-Implement a small thread-safe registry:
+Implement a thread-safe registry backed by incremental WAL file scanning, not a shim-process-only map:
 ```cpp
-void record_wal_ref(uint32_t meta_offset, uint64_t logical_offset, uint64_t logical_length, uint32_t write_epoch, const DurableRangeRef& ref);
+bool ingest_wal_refs_until_eof(const std::filesystem::path& wal_path, std::string* error);
 bool lookup_wal_ref(uint32_t meta_offset, uint64_t logical_offset, uint64_t logical_length, uint32_t write_epoch, DurableRangeRef* out);
 void clear_wal_refs_for_meta(uint32_t meta_offset);
 ```
 
-- [ ] **Step 3: Populate registry from shim**
+- [ ] **Step 3: Populate registry from WAL**
 
-After WAL append succeeds, record all returned refs by `meta_offset`. Keep local dirty pages marked durable only after the refs are recorded.
+Before worker publication snapshots resident WAL-durable pages, scan only WAL records appended since the last registry offset and record all returned refs by file id and logical range. This keeps the worker path cross-process and reconstructable from files after restart.
 
 - [ ] **Step 4: Publish WAL-backed extents**
 
@@ -128,7 +127,7 @@ Expected: PASS for the rewritten WAL-durable resident publication tests.
 
 Commit:
 ```bash
-git add src/worker/wal_reference_registry.hpp src/worker/wal_reference_registry.cpp src/shim/shim.cpp src/worker/local_durable_stage.hpp src/worker/local_durable_stage.cpp tests/CMakeLists.txt tests/internal/test_local_durable_state.cpp
+git add src/worker/wal_reference_registry.hpp src/worker/wal_reference_registry.cpp src/worker/local_durable_stage.hpp src/worker/local_durable_stage.cpp tests/CMakeLists.txt tests/internal/test_local_durable_state.cpp
 git commit -m "feat: publish WAL-backed local durable extents"
 ```
 
