@@ -269,6 +269,7 @@ add_executable(test_pressure_evict_telemetry
     ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/pressure_authority.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
 )
 target_link_libraries(test_pressure_evict_telemetry PRIVATE
@@ -363,6 +364,7 @@ add_executable(test_local_durable_state
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
 )
 target_link_libraries(test_local_durable_state PRIVATE
     tachyon_core
@@ -411,6 +413,7 @@ add_executable(test_closeout_dispatch_local_durable
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
 )
 target_link_libraries(test_closeout_dispatch_local_durable PRIVATE
     tachyon_core
@@ -490,6 +493,7 @@ add_executable(test_startup_recovery_local_durable
     ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/startup_recovery.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
 )
 target_link_libraries(test_startup_recovery_local_durable PRIVATE
     tachyon_core

@@ -82,6 +82,7 @@ add_executable(
     worker/startup_recovery.cpp
     worker/upload_pipeline.cpp
     worker/upload_telemetry.cpp
+    worker/wal_reference_registry.cpp
     worker/worker_file_locking.cpp
     worker/worker_main.cpp
     worker/worker_runtime_tuning.cpp

@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "core/local_wal.hpp"
 #include "worker/background_task_pool.hpp"
 
 class BackgroundTaskPool;
@@ -26,6 +27,8 @@ struct PreparedFileLocalDurableSpan {
     uint64_t file_offset{0};
     uint32_t write_epoch{0};
     std::vector<char> data;
+    bool has_wal_ref{false};
+    tachyon::core::local_wal::DurableRangeRef wal_ref{};
 };
 
 struct PreparedFileLocalDurableSnapshot {

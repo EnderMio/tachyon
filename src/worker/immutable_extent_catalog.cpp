@@ -735,6 +735,16 @@ bool ImmutableExtentCatalog::create_extent_aliases(
             alias.payload = request.payload;
             aliases.push_back(std::move(alias));
         }
+
+        auto& file_ids = file_extent_ids_[meta_offset];
+        file_ids.reserve(file_ids.size() + aliases.size());
+        auto& pending_records = deferred_journal_records_by_meta_offset_[meta_offset];
+        pending_records.reserve(pending_records.size() + aliases.size());
+        for (const ExtentEntry& alias : aliases) {
+            entries_by_id_[alias.record.extent_id] = alias;
+            file_ids.push_back(alias.record.extent_id);
+            pending_records.push_back(alias.record);
+        }
     }
 
     if (out_aliases) {
