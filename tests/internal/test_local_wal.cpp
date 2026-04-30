@@ -40,8 +40,9 @@ bool case_committed_transaction_survives_reload() {
         .data = {'H', 'E', 'L', 'L', 'O'},
     });
 
+    tachyon::core::local_wal::AppendResult append_result{};
     const bool append_ok =
-        tachyon::core::local_wal::append_transaction(wal_path, request, &error);
+        tachyon::core::local_wal::append_transaction(wal_path, request, &append_result, &error);
     if (!append_ok) {
         cleanup_file(wal_path);
         return false;
@@ -56,8 +57,64 @@ bool case_committed_transaction_survives_reload() {
            state.transactions[0].file_id == 7 &&
            state.transactions[0].tx_id == 11 &&
            state.transactions[0].writes.size() == 1 &&
+           append_result.refs.size() == 1 &&
+           append_result.refs[0].file_id == 7 &&
+           append_result.refs[0].tx_id == 11 &&
+           append_result.refs[0].wal_record_offset == 16 &&
+           append_result.refs[0].wal_payload_length == 5 &&
+           append_result.refs[0].logical_offset == 0 &&
+           append_result.refs[0].logical_length == 5 &&
+           append_result.refs[0].write_epoch == 3 &&
            std::string(state.transactions[0].writes[0].data.begin(),
                        state.transactions[0].writes[0].data.end()) == "HELLO";
+}
+
+bool case_append_result_reports_each_write_payload_ref() {
+    const auto wal_path = make_unique_wal_path("multi_ref");
+    cleanup_file(wal_path);
+
+    std::string error;
+    tachyon::core::local_wal::AppendRequest request{};
+    request.file_id = 9;
+    request.tx_id = 22;
+    request.visible_file_size = 12;
+    request.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 2,
+        .write_epoch = 4,
+        .data = {'A', 'B', 'C'},
+    });
+    request.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 8,
+        .write_epoch = 5,
+        .data = {'X', 'Y', 'Z', '!'},
+    });
+
+    tachyon::core::local_wal::AppendResult append_result{};
+    const bool append_ok =
+        tachyon::core::local_wal::append_transaction(wal_path, request, &append_result, &error);
+    cleanup_file(wal_path);
+    if (!append_ok || append_result.refs.size() != 2) {
+        return false;
+    }
+
+    const auto& first = append_result.refs[0];
+    const auto& second = append_result.refs[1];
+    return first.file_id == 9 &&
+           first.tx_id == 22 &&
+           first.wal_record_offset == 16 &&
+           first.wal_payload_offset == 32 + 24 + 16 &&
+           first.wal_payload_length == 3 &&
+           first.logical_offset == 2 &&
+           first.logical_length == 3 &&
+           first.write_epoch == 4 &&
+           second.file_id == 9 &&
+           second.tx_id == 22 &&
+           second.wal_record_offset == first.wal_record_offset &&
+           second.wal_payload_offset == first.wal_payload_offset + 3 + 16 &&
+           second.wal_payload_length == 4 &&
+           second.logical_offset == 8 &&
+           second.logical_length == 4 &&
+           second.write_epoch == 5;
 }
 
 bool case_torn_tail_is_ignored() {
@@ -100,6 +157,10 @@ bool case_torn_tail_is_ignored() {
 int main() {
     if (!case_committed_transaction_survives_reload()) {
         std::cerr << "[FAIL] committed local WAL transaction was not replayed." << std::endl;
+        return 1;
+    }
+    if (!case_append_result_reports_each_write_payload_ref()) {
+        std::cerr << "[FAIL] local WAL append did not return durable write refs." << std::endl;
         return 1;
     }
     if (!case_torn_tail_is_ignored()) {

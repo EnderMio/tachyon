@@ -225,6 +225,7 @@ std::string sanitize_shm_name(std::string value) {
 
 bool encode_transaction_payload(const AppendRequest& request,
                                 std::vector<uint8_t>* out_payload,
+                                std::vector<uint64_t>* out_write_payload_offsets,
                                 std::string* error) {
     if (!out_payload) {
         if (error) {
@@ -271,6 +272,10 @@ bool encode_transaction_payload(const AppendRequest& request,
 
     out_payload->clear();
     out_payload->reserve(payload_bytes);
+    if (out_write_payload_offsets) {
+        out_write_payload_offsets->clear();
+        out_write_payload_offsets->reserve(request.writes.size());
+    }
 
     const TxPrefix tx_prefix{
         .file_id = request.file_id,
@@ -286,6 +291,9 @@ bool encode_transaction_payload(const AppendRequest& request,
             .data_bytes = static_cast<uint32_t>(write.data.size()),
         };
         append_bytes(out_payload, prefix);
+        if (out_write_payload_offsets) {
+            out_write_payload_offsets->push_back(out_payload->size());
+        }
         append_raw_bytes(out_payload, write.data.data(), write.data.size());
     }
     return true;
@@ -379,9 +387,13 @@ std::filesystem::path default_local_wal_path(const std::string& shm_name) {
 
 bool append_transaction(const std::filesystem::path& wal_path,
                         const AppendRequest& request,
+                        AppendResult* out_result,
                         std::string* error) {
     if (error) {
         error->clear();
+    }
+    if (out_result) {
+        *out_result = AppendResult{};
     }
     std::error_code ec;
     const auto parent = wal_path.parent_path();
@@ -396,7 +408,14 @@ bool append_transaction(const std::filesystem::path& wal_path,
     }
 
     std::vector<uint8_t> payload;
-    if (!encode_transaction_payload(request, &payload, error)) {
+    std::vector<uint64_t> write_payload_offsets;
+    if (!encode_transaction_payload(request, &payload, &write_payload_offsets, error)) {
+        return false;
+    }
+    if (write_payload_offsets.size() != request.writes.size()) {
+        if (error) {
+            *error = "local wal write payload offset count mismatch";
+        }
         return false;
     }
 
@@ -481,6 +500,25 @@ bool append_transaction(const std::filesystem::path& wal_path,
             }
             break;
         }
+        if (out_result) {
+            out_result->wal_record_offset = static_cast<uint64_t>(record_offset);
+            out_result->refs.clear();
+            out_result->refs.reserve(request.writes.size());
+            for (size_t i = 0; i < request.writes.size(); ++i) {
+                const WriteRange& write = request.writes[i];
+                out_result->refs.push_back(DurableRangeRef{
+                    .file_id = request.file_id,
+                    .tx_id = request.tx_id,
+                    .wal_record_offset = static_cast<uint64_t>(record_offset),
+                    .wal_payload_offset =
+                        static_cast<uint64_t>(sizeof(RecordHeader)) + write_payload_offsets[i],
+                    .wal_payload_length = static_cast<uint64_t>(write.data.size()),
+                    .logical_offset = write.file_offset,
+                    .logical_length = static_cast<uint64_t>(write.data.size()),
+                    .write_epoch = write.write_epoch,
+                });
+            }
+        }
         ok = true;
     } while (false);
 
@@ -489,6 +527,12 @@ bool append_transaction(const std::filesystem::path& wal_path,
         *error = errno_message("failed to close local wal after append");
     }
     return ok;
+}
+
+bool append_transaction(const std::filesystem::path& wal_path,
+                        const AppendRequest& request,
+                        std::string* error) {
+    return append_transaction(wal_path, request, nullptr, error);
 }
 
 LoadResult load_replay_state(const std::filesystem::path& wal_path,

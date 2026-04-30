@@ -32,6 +32,22 @@ struct AppendRequest {
     std::vector<WriteRange> writes;
 };
 
+struct DurableRangeRef {
+    uint32_t file_id{0};
+    uint64_t tx_id{0};
+    uint64_t wal_record_offset{0};
+    uint64_t wal_payload_offset{0};
+    uint64_t wal_payload_length{0};
+    uint64_t logical_offset{0};
+    uint64_t logical_length{0};
+    uint32_t write_epoch{0};
+};
+
+struct AppendResult {
+    uint64_t wal_record_offset{0};
+    std::vector<DurableRangeRef> refs;
+};
+
 struct CommittedTransaction {
     uint32_t file_id{0};
     uint64_t tx_id{0};
@@ -55,6 +71,11 @@ struct ApplyResult {
 };
 
 std::filesystem::path default_local_wal_path(const std::string& shm_name);
+
+bool append_transaction(const std::filesystem::path& wal_path,
+                        const AppendRequest& request,
+                        AppendResult* out_result,
+                        std::string* error);
 
 bool append_transaction(const std::filesystem::path& wal_path,
                         const AppendRequest& request,
