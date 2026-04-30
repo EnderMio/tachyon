@@ -179,6 +179,66 @@ bool verify_clean_restart_chooses_last_durable_generation() {
            recovered.retired_extent_ids[0] == 999;
 }
 
+bool verify_wal_staged_extent_round_trips_source_metadata() {
+    const auto journal_path = make_unique_journal_path("wal_source_round_trip");
+    cleanup_file(journal_path);
+
+    ManifestStagedExtentRecord staged{};
+    staged.extent_id = 7001;
+    staged.logical_offset = 8192;
+    staged.logical_length = 1024;
+    staged.storage_offset = 8192;
+    staged.storage_length = 1024;
+    staged.source = ManifestExtentSource::WAL;
+    staged.source_offset = 200;
+    staged.source_length = 1024;
+    staged.wal_tx_id = 55;
+    staged.wal_record_offset = 128;
+    staged.wal_payload_offset = 72;
+    staged.wal_payload_length = 1024;
+    staged.write_epoch = 9;
+
+    std::string error;
+    if (!append_manifest_staged_extent(journal_path, staged, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestPublishedGenerationRecord gen{};
+    gen.meta_offset = 31;
+    gen.generation.generation = 56;
+    gen.generation.parent_generation = 55;
+    gen.visible_file_size = 9216;
+    gen.visible_extent_ids = {7001};
+    if (!append_manifest_published_generation(journal_path, gen, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestJournalRecoveryState recovered{};
+    const ManifestJournalLoadResult load_result =
+        load_manifest_recovery_state(journal_path, &recovered);
+    cleanup_file(journal_path);
+
+    const auto recovered_it = recovered.visible_heads_by_meta_offset.find(31);
+    if (load_result.status != ManifestJournalLoadStatus::OK ||
+        recovered_it == recovered.visible_heads_by_meta_offset.end() ||
+        recovered_it->second.visible_extents.size() != 1) {
+        return false;
+    }
+
+    const ManifestStagedExtentRecord& visible = recovered_it->second.visible_extents[0];
+    return visible.extent_id == 7001 &&
+           visible.source == ManifestExtentSource::WAL &&
+           visible.source_offset == 200 &&
+           visible.source_length == 1024 &&
+           visible.wal_tx_id == 55 &&
+           visible.wal_record_offset == 128 &&
+           visible.wal_payload_offset == 72 &&
+           visible.wal_payload_length == 1024 &&
+           visible.write_epoch == 9;
+}
+
 bool verify_torn_tail_keeps_previous_head_visible() {
     const auto journal_path = make_unique_journal_path("torn_tail");
     cleanup_file(journal_path);
@@ -496,6 +556,11 @@ int main() {
 
     if (!verify_clean_restart_chooses_last_durable_generation()) {
         std::cerr << "[FAIL] Expected restart recovery to select last durable generation." << std::endl;
+        return 1;
+    }
+
+    if (!verify_wal_staged_extent_round_trips_source_metadata()) {
+        std::cerr << "[FAIL] Expected WAL-backed staged extent metadata to round-trip." << std::endl;
         return 1;
     }
 

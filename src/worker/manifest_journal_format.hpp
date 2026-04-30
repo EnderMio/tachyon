@@ -7,7 +7,8 @@
 namespace tachyon::worker::manifest_journal {
 
 constexpr uint32_t kManifestJournalFileMagic = 0x4D4A4E4C;
-constexpr uint16_t kManifestJournalFormatVersion = 4;
+constexpr uint16_t kManifestJournalFormatVersion = 5;
+constexpr uint16_t kManifestJournalLegacyPayloadStoreFormatVersion = 4;
 constexpr uint32_t kManifestJournalRecordMagic = 0x4D4A5243;
 constexpr uint32_t kManifestJournalRecordFooterMagic = 0x4D4A464F;
 constexpr uint32_t kManifestJournalMaxPayloadBytes = 4U * 1024U * 1024U;
@@ -48,6 +49,25 @@ struct ManifestJournalStagedExtentPayload {
     uint64_t storage_length;
     uint64_t durable_payload_offset;
     uint64_t durable_payload_length;
+    uint16_t source;
+    uint16_t reserved0;
+    uint32_t write_epoch;
+    uint64_t source_offset;
+    uint64_t source_length;
+    uint64_t wal_tx_id;
+    uint64_t wal_record_offset;
+    uint64_t wal_payload_offset;
+    uint64_t wal_payload_length;
+};
+
+struct ManifestJournalLegacyStagedExtentPayload {
+    uint64_t extent_id;
+    uint64_t logical_offset;
+    uint64_t logical_length;
+    uint64_t storage_offset;
+    uint64_t storage_length;
+    uint64_t durable_payload_offset;
+    uint64_t durable_payload_length;
 };
 
 struct ManifestJournalPublishedGenerationPrefix {
@@ -62,7 +82,8 @@ struct ManifestJournalPublishedGenerationPrefix {
 static_assert(sizeof(ManifestJournalFileHeader) == 16);
 static_assert(sizeof(ManifestJournalRecordHeader) == 24);
 static_assert(sizeof(ManifestJournalRecordFooter) == 8);
-static_assert(sizeof(ManifestJournalStagedExtentPayload) == 56);
+static_assert(sizeof(ManifestJournalLegacyStagedExtentPayload) == 56);
+static_assert(sizeof(ManifestJournalStagedExtentPayload) == 112);
 static_assert(sizeof(ManifestJournalPublishedGenerationPrefix) == 40);
 
 }

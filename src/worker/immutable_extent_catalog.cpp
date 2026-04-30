@@ -132,6 +132,14 @@ bool ImmutableExtentCatalog::append_staged_records_to_journal(
         durable.storage_length = record.storage_length;
         durable.durable_payload_offset = record.durable_payload_offset;
         durable.durable_payload_length = record.durable_payload_length;
+        durable.source = normalize_manifest_extent_source(record.source);
+        durable.source_offset = record.source_offset;
+        durable.source_length = record.source_length;
+        durable.wal_tx_id = record.wal_tx_id;
+        durable.wal_record_offset = record.wal_record_offset;
+        durable.wal_payload_offset = record.wal_payload_offset;
+        durable.wal_payload_length = record.wal_payload_length;
+        durable.write_epoch = record.write_epoch;
         durable_records.push_back(durable);
     }
     if (!manifest_journal::append_manifest_staged_extents(journal_path_, durable_records, error)) {
@@ -478,6 +486,9 @@ bool ImmutableExtentCatalog::stage_extents_impl(
             staged.record.durable_payload_offset = pending_extent.durable_storage_offset;
             staged.record.durable_payload_length =
                 static_cast<uint64_t>(pending_extent.payload->size());
+            staged.record.source = ManifestExtentSource::PAYLOAD_STORE;
+            staged.record.source_offset = staged.record.durable_payload_offset;
+            staged.record.source_length = staged.record.durable_payload_length;
             staged.payload_offset = 0;
             staged.payload = pending_extent.payload;
 
@@ -561,6 +572,7 @@ bool ImmutableExtentCatalog::stage_extents_impl(
                 left.record.logical_length = logical_offset - entry_start;
                 left.record.storage_length = left.record.logical_length;
                 left.record.durable_payload_length = left.record.logical_length;
+                left.record.source_length = left.record.logical_length;
                 next_normalized.push_back(left);
                 records_to_append.push_back(left.record);
             }
@@ -575,6 +587,12 @@ bool ImmutableExtentCatalog::stage_extents_impl(
                 right.record.storage_length = right.record.logical_length;
                 right.record.durable_payload_offset = entry.record.durable_payload_offset + right_shift;
                 right.record.durable_payload_length = right.record.logical_length;
+                right.record.source_offset = entry.record.source_offset + right_shift;
+                right.record.source_length = right.record.logical_length;
+                if (right.record.source == ManifestExtentSource::WAL) {
+                    right.record.wal_payload_offset = entry.record.wal_payload_offset + right_shift;
+                    right.record.wal_payload_length = right.record.logical_length;
+                }
                 right.payload_offset = entry.payload_offset + right_shift;
                 if (keep_left) {
                     right.record.extent_id = allocate_extent_id_unlocked();
@@ -595,6 +613,9 @@ bool ImmutableExtentCatalog::stage_extents_impl(
         staged.record.storage_length = static_cast<uint64_t>(length);
         staged.record.durable_payload_offset = pending_extent.durable_storage_offset;
         staged.record.durable_payload_length = static_cast<uint64_t>(length);
+        staged.record.source = ManifestExtentSource::PAYLOAD_STORE;
+        staged.record.source_offset = staged.record.durable_payload_offset;
+        staged.record.source_length = staged.record.durable_payload_length;
         staged.payload_offset = 0;
         staged.payload = pending_extent.payload;
         next_normalized.push_back(staged);
@@ -676,15 +697,17 @@ bool ImmutableExtentCatalog::create_extent_aliases(
                 }
                 return false;
             }
-            if (!request.payload) {
+            const ManifestExtentSource source = normalize_manifest_extent_source(request.source);
+            if (source == ManifestExtentSource::PAYLOAD_STORE && !request.payload) {
                 if (error) {
                     *error = "immutable extent alias payload is null";
                 }
                 return false;
             }
-            if (request.payload_offset > request.payload->size() ||
-                request.logical_length >
-                    static_cast<uint64_t>(request.payload->size() - request.payload_offset)) {
+            if (source == ManifestExtentSource::PAYLOAD_STORE &&
+                (request.payload_offset > request.payload->size() ||
+                 request.logical_length >
+                     static_cast<uint64_t>(request.payload->size() - request.payload_offset))) {
                 if (error) {
                     *error = "immutable extent alias payload bounds invalid";
                 }
@@ -700,6 +723,14 @@ bool ImmutableExtentCatalog::create_extent_aliases(
             alias.record.storage_length = request.storage_length;
             alias.record.durable_payload_offset = request.durable_payload_offset;
             alias.record.durable_payload_length = request.durable_payload_length;
+            alias.record.source = source;
+            alias.record.source_offset = request.source_offset;
+            alias.record.source_length = request.source_length;
+            alias.record.wal_tx_id = request.wal_tx_id;
+            alias.record.wal_record_offset = request.wal_record_offset;
+            alias.record.wal_payload_offset = request.wal_payload_offset;
+            alias.record.wal_payload_length = request.wal_payload_length;
+            alias.record.write_epoch = request.write_epoch;
             alias.payload_offset = request.payload_offset;
             alias.payload = request.payload;
             aliases.push_back(std::move(alias));
@@ -873,11 +904,14 @@ bool ImmutableExtentCatalog::hydrate_extent_view(const ImmutableExtentRecord& re
     }
 
     std::shared_ptr<const std::vector<char>> payload;
-    if (!load_payload_bytes(record.durable_payload_offset,
-                            record.durable_payload_length,
-                            &payload,
-                            error)) {
-        return false;
+    const ManifestExtentSource source = normalize_manifest_extent_source(record.source);
+    if (source == ManifestExtentSource::PAYLOAD_STORE) {
+        if (!load_payload_bytes(record.durable_payload_offset,
+                                record.durable_payload_length,
+                                &payload,
+                                error)) {
+            return false;
+        }
     }
 
     out_extent->record = record;

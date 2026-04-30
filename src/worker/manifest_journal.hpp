@@ -11,8 +11,11 @@
 
 #include "core/layout.hpp"
 #include "worker/immutable_extent_catalog.hpp"
+#include "worker/manifest_extent_source.hpp"
 
 namespace tachyon::worker::manifest_journal {
+
+using tachyon::worker::ManifestExtentSource;
 
 enum class ManifestJournalLoadStatus : uint8_t {
     OK = 0,
@@ -28,6 +31,14 @@ struct ManifestStagedExtentRecord {
     uint64_t storage_length{0};
     uint64_t durable_payload_offset{0};
     uint64_t durable_payload_length{0};
+    ManifestExtentSource source{ManifestExtentSource::PAYLOAD_STORE};
+    uint64_t source_offset{0};
+    uint64_t source_length{0};
+    uint64_t wal_tx_id{0};
+    uint64_t wal_record_offset{0};
+    uint64_t wal_payload_offset{0};
+    uint64_t wal_payload_length{0};
+    uint32_t write_epoch{0};
 };
 
 struct ManifestPublishedGenerationRecord {
@@ -69,6 +80,14 @@ struct ManifestVisibleExtent {
     PublishedExtentRecord extent{};
     uint64_t durable_payload_offset{0};
     uint64_t durable_payload_length{0};
+    ManifestExtentSource source{ManifestExtentSource::PAYLOAD_STORE};
+    uint64_t source_offset{0};
+    uint64_t source_length{0};
+    uint64_t wal_tx_id{0};
+    uint64_t wal_record_offset{0};
+    uint64_t wal_payload_offset{0};
+    uint64_t wal_payload_length{0};
+    uint32_t write_epoch{0};
     uint64_t payload_offset{0};
     std::shared_ptr<const std::vector<char>> payload;
 };
@@ -86,6 +105,8 @@ enum class ManifestReadSource : uint8_t {
     EXTENT = 0,
     PERSISTED_BASE = 1,
     ZERO_FILL = 2,
+    PAYLOAD_STORE = EXTENT,
+    WAL = 3,
 };
 
 struct ManifestReadSegment {
@@ -93,6 +114,14 @@ struct ManifestReadSegment {
     uint64_t logical_offset{0};
     uint64_t logical_length{0};
     PublishedExtentRecord extent{};
+    ManifestExtentSource extent_source{ManifestExtentSource::PAYLOAD_STORE};
+    uint64_t source_offset{0};
+    uint64_t source_length{0};
+    uint64_t wal_tx_id{0};
+    uint64_t wal_record_offset{0};
+    uint64_t wal_payload_offset{0};
+    uint64_t wal_payload_length{0};
+    uint32_t write_epoch{0};
     uint64_t payload_offset{0};
     std::shared_ptr<const std::vector<char>> payload;
 };

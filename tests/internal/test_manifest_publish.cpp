@@ -225,6 +225,7 @@ bool case_publish_keeps_staged_extents_invisible_until_commit() {
            visible.visible_extents[0].extent.generation.generation == 1 &&
            visible.visible_extents[0].extent.logical_offset == 0 &&
            visible.visible_extents[0].extent.logical_length == 4 &&
+           visible.visible_extents[0].source == ManifestExtentSource::PAYLOAD_STORE &&
            visible_bytes(visible.visible_extents[0]) == "AAAA" &&
            staged_after_publish.empty();
 }

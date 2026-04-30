@@ -102,12 +102,17 @@ bool read_all_at(int fd, uint64_t offset, void* out, size_t size, std::string* e
     return true;
 }
 
+bool is_supported_file_format_version(uint16_t version) {
+    return version == kManifestJournalFormatVersion ||
+           version == kManifestJournalLegacyPayloadStoreFormatVersion;
+}
+
 bool validate_file_header(const ManifestJournalFileHeader& header, std::string* error) {
     if (header.magic != kManifestJournalFileMagic) {
         assign_error(error, "manifest journal file header magic mismatch");
         return false;
     }
-    if (header.version != kManifestJournalFormatVersion) {
+    if (!is_supported_file_format_version(header.version)) {
         assign_error(error, "manifest journal file header version mismatch");
         return false;
     }
@@ -159,7 +164,14 @@ bool load_or_init_file_header_for_append(int fd, std::string* error) {
     if (!read_all_at(fd, 0, &header, sizeof(header), error)) {
         return false;
     }
-    return validate_file_header(header, error);
+    if (!validate_file_header(header, error)) {
+        return false;
+    }
+    if (header.version != kManifestJournalFormatVersion) {
+        assign_error(error, "manifest journal append requires current file format version");
+        return false;
+    }
+    return true;
 }
 
 struct EncodedJournalRecord {
@@ -513,6 +525,14 @@ ManifestVisibleExtent build_visible_extent(const ImmutableExtentView& staged,
     visible.extent.storage_length = staged.record.storage_length;
     visible.durable_payload_offset = staged.record.durable_payload_offset;
     visible.durable_payload_length = staged.record.durable_payload_length;
+    visible.source = normalize_manifest_extent_source(staged.record.source);
+    visible.source_offset = staged.record.source_offset;
+    visible.source_length = staged.record.source_length;
+    visible.wal_tx_id = staged.record.wal_tx_id;
+    visible.wal_record_offset = staged.record.wal_record_offset;
+    visible.wal_payload_offset = staged.record.wal_payload_offset;
+    visible.wal_payload_length = staged.record.wal_payload_length;
+    visible.write_epoch = staged.record.write_epoch;
     visible.payload_offset = staged.payload_offset;
     visible.payload = staged.payload;
     return visible;
@@ -690,31 +710,48 @@ bool resolve_read_segments_for_visible_manifest(const ManifestVisibleHead& visib
         segment.logical_length = segment_end - segment_start;
 
         if (selected_extent) {
-            if (!selected_extent->payload) {
+            const ManifestExtentSource selected_source =
+                normalize_manifest_extent_source(selected_extent->source);
+            if (selected_source == ManifestExtentSource::PAYLOAD_STORE &&
+                !selected_extent->payload) {
                 assign_error(
                     error,
                     "manifest read selected extent has no immutable payload");
                 return false;
             }
 
-            segment.source = ManifestReadSource::EXTENT;
+            segment.source = selected_source == ManifestExtentSource::WAL
+                ? ManifestReadSource::WAL
+                : ManifestReadSource::PAYLOAD_STORE;
             segment.extent = selected_extent->extent;
+            segment.extent_source = selected_source;
+            segment.source_offset = selected_extent->source_offset;
+            segment.source_length = selected_extent->source_length;
+            segment.wal_tx_id = selected_extent->wal_tx_id;
+            segment.wal_record_offset = selected_extent->wal_record_offset;
+            segment.wal_payload_offset = selected_extent->wal_payload_offset;
+            segment.wal_payload_length = selected_extent->wal_payload_length;
+            segment.write_epoch = selected_extent->write_epoch;
             segment.payload = selected_extent->payload;
 
             const uint64_t logical_delta = segment_start - selected_extent->extent.logical_offset;
             if (!checked_add_u64(selected_extent->payload_offset,
-                                logical_delta,
-                                &segment.payload_offset)) {
+                                 logical_delta,
+                                 &segment.payload_offset)) {
                 assign_error(error, "manifest read payload offset overflow");
                 return false;
             }
 
-            const uint64_t payload_size = static_cast<uint64_t>(segment.payload->size());
-            uint64_t payload_end = 0;
-            if (!checked_add_u64(segment.payload_offset, segment.logical_length, &payload_end) ||
-                payload_end > payload_size) {
-                assign_error(error, "manifest read payload bounds exceeded");
-                return false;
+            if (selected_source == ManifestExtentSource::PAYLOAD_STORE) {
+                const uint64_t payload_size = static_cast<uint64_t>(segment.payload->size());
+                uint64_t payload_end = 0;
+                if (!checked_add_u64(segment.payload_offset,
+                                     segment.logical_length,
+                                     &payload_end) ||
+                    payload_end > payload_size) {
+                    assign_error(error, "manifest read payload bounds exceeded");
+                    return false;
+                }
             }
         } else {
             segment.source = visible_head.persisted_base_visible
@@ -766,9 +803,83 @@ bool encode_staged_extent_payload(const ManifestStagedExtentRecord& record,
     payload.storage_length = record.storage_length;
     payload.durable_payload_offset = record.durable_payload_offset;
     payload.durable_payload_length = record.durable_payload_length;
+    payload.source = static_cast<uint16_t>(normalize_manifest_extent_source(record.source));
+    payload.reserved0 = 0;
+    payload.write_epoch = record.write_epoch;
+    payload.source_offset = record.source_offset;
+    payload.source_length = record.source_length;
+    payload.wal_tx_id = record.wal_tx_id;
+    payload.wal_record_offset = record.wal_record_offset;
+    payload.wal_payload_offset = record.wal_payload_offset;
+    payload.wal_payload_length = record.wal_payload_length;
 
     encoded->assign(sizeof(payload), 0);
     std::memcpy(encoded->data(), &payload, sizeof(payload));
+    return true;
+}
+
+bool decode_staged_extent_payload(const std::vector<uint8_t>& payload,
+                                  ManifestStagedExtentRecord* out_record,
+                                  std::string* error) {
+    if (!out_record) {
+        assign_error(error, "manifest staged extent decode output is null");
+        return false;
+    }
+    if (payload.size() == sizeof(ManifestJournalLegacyStagedExtentPayload)) {
+        ManifestJournalLegacyStagedExtentPayload legacy{};
+        std::memcpy(&legacy, payload.data(), sizeof(legacy));
+        ManifestStagedExtentRecord staged{};
+        staged.extent_id = legacy.extent_id;
+        staged.logical_offset = legacy.logical_offset;
+        staged.logical_length = legacy.logical_length;
+        staged.storage_offset = legacy.storage_offset;
+        staged.storage_length = legacy.storage_length;
+        staged.durable_payload_offset = legacy.durable_payload_offset;
+        staged.durable_payload_length = legacy.durable_payload_length;
+        staged.source = ManifestExtentSource::PAYLOAD_STORE;
+        staged.source_offset = legacy.durable_payload_offset;
+        staged.source_length = legacy.durable_payload_length;
+        *out_record = staged;
+        return true;
+    }
+    if (payload.size() != sizeof(ManifestJournalStagedExtentPayload)) {
+        assign_error(error, "staged extent payload size mismatch");
+        return false;
+    }
+
+    ManifestJournalStagedExtentPayload staged_payload{};
+    std::memcpy(&staged_payload, payload.data(), sizeof(staged_payload));
+    if (staged_payload.reserved0 != 0) {
+        assign_error(error, "staged extent reserved field is non-zero");
+        return false;
+    }
+
+    const auto source = static_cast<ManifestExtentSource>(staged_payload.source);
+    if (source != ManifestExtentSource::PAYLOAD_STORE &&
+        source != ManifestExtentSource::WAL &&
+        source != ManifestExtentSource::PERSISTED_BASE &&
+        source != ManifestExtentSource::ZERO_FILL) {
+        assign_error(error, "staged extent source is invalid");
+        return false;
+    }
+
+    ManifestStagedExtentRecord staged{};
+    staged.extent_id = staged_payload.extent_id;
+    staged.logical_offset = staged_payload.logical_offset;
+    staged.logical_length = staged_payload.logical_length;
+    staged.storage_offset = staged_payload.storage_offset;
+    staged.storage_length = staged_payload.storage_length;
+    staged.durable_payload_offset = staged_payload.durable_payload_offset;
+    staged.durable_payload_length = staged_payload.durable_payload_length;
+    staged.source = source;
+    staged.source_offset = staged_payload.source_offset;
+    staged.source_length = staged_payload.source_length;
+    staged.wal_tx_id = staged_payload.wal_tx_id;
+    staged.wal_record_offset = staged_payload.wal_record_offset;
+    staged.wal_payload_offset = staged_payload.wal_payload_offset;
+    staged.wal_payload_length = staged_payload.wal_payload_length;
+    staged.write_epoch = staged_payload.write_epoch;
+    *out_record = staged;
     return true;
 }
 
@@ -888,7 +999,7 @@ ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::pa
                 result = corrupted_result("manifest journal record magic mismatch");
                 break;
             }
-            if (record_header.version != kManifestJournalFormatVersion) {
+            if (!is_supported_file_format_version(record_header.version)) {
                 result = corrupted_result("manifest journal record version mismatch");
                 break;
             }
@@ -954,22 +1065,11 @@ ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::pa
             }
 
             if (record_header.type == ManifestJournalRecordType::STAGED_EXTENT) {
-                if (payload.size() != sizeof(ManifestJournalStagedExtentPayload)) {
-                    result = corrupted_result("staged extent payload size mismatch");
+                ManifestStagedExtentRecord staged{};
+                if (!decode_staged_extent_payload(payload, &staged, &read_error)) {
+                    result = corrupted_result(read_error);
                     break;
                 }
-
-                ManifestJournalStagedExtentPayload staged_payload{};
-                std::memcpy(&staged_payload, payload.data(), sizeof(staged_payload));
-
-                ManifestStagedExtentRecord staged{};
-                staged.extent_id = staged_payload.extent_id;
-                staged.logical_offset = staged_payload.logical_offset;
-                staged.logical_length = staged_payload.logical_length;
-                staged.storage_offset = staged_payload.storage_offset;
-                staged.storage_length = staged_payload.storage_length;
-                staged.durable_payload_offset = staged_payload.durable_payload_offset;
-                staged.durable_payload_length = staged_payload.durable_payload_length;
                 staged_extents[staged.extent_id] = staged;
                 out_state->staged_extents_by_id[staged.extent_id] = staged;
             } else if (record_header.type == ManifestJournalRecordType::PUBLISHED_GENERATION) {
@@ -1126,6 +1226,14 @@ bool ManifestPublicationState::seed_visible_head(const ManifestRecoveredFileStat
         visible.extent.storage_length = extent.storage_length;
         visible.durable_payload_offset = extent.durable_payload_offset;
         visible.durable_payload_length = extent.durable_payload_length;
+        visible.source = normalize_manifest_extent_source(extent.source);
+        visible.source_offset = extent.source_offset;
+        visible.source_length = extent.source_length;
+        visible.wal_tx_id = extent.wal_tx_id;
+        visible.wal_record_offset = extent.wal_record_offset;
+        visible.wal_payload_offset = extent.wal_payload_offset;
+        visible.wal_payload_length = extent.wal_payload_length;
+        visible.write_epoch = extent.write_epoch;
         if (catalog_) {
             tachyon::worker::ImmutableExtentView hydrated{};
             std::string hydrate_error;
@@ -1139,12 +1247,20 @@ bool ManifestPublicationState::seed_visible_head(const ManifestRecoveredFileStat
                         .storage_length = extent.storage_length,
                         .durable_payload_offset = extent.durable_payload_offset,
                         .durable_payload_length = extent.durable_payload_length,
+                        .source = normalize_manifest_extent_source(extent.source),
+                        .source_offset = extent.source_offset,
+                        .source_length = extent.source_length,
+                        .wal_tx_id = extent.wal_tx_id,
+                        .wal_record_offset = extent.wal_record_offset,
+                        .wal_payload_offset = extent.wal_payload_offset,
+                        .wal_payload_length = extent.wal_payload_length,
+                        .write_epoch = extent.write_epoch,
                     },
                     &hydrated,
                     &hydrate_error)) {
                 visible.payload_offset = hydrated.payload_offset;
                 visible.payload = hydrated.payload;
-            } else {
+            } else if (visible.source == ManifestExtentSource::PAYLOAD_STORE) {
                 assign_error(
                     error,
                     "manifest bootstrap hydrate failed for extent_id=" +
@@ -1521,6 +1637,14 @@ bool ManifestPublicationState::publish(uint32_t meta_offset,
             .storage_length = staged_record.storage_length,
             .durable_payload_offset = staged_record.durable_payload_offset,
             .durable_payload_length = staged_record.durable_payload_length,
+            .source = normalize_manifest_extent_source(staged_record.source),
+            .source_offset = staged_record.source_offset,
+            .source_length = staged_record.source_length,
+            .wal_tx_id = staged_record.wal_tx_id,
+            .wal_record_offset = staged_record.wal_record_offset,
+            .wal_payload_offset = staged_record.wal_payload_offset,
+            .wal_payload_length = staged_record.wal_payload_length,
+            .write_epoch = staged_record.write_epoch,
         });
     }
     record.visible_extent_ids.reserve(staged_extents.size());
