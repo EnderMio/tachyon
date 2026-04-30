@@ -84,6 +84,9 @@ bool append_transaction(const std::filesystem::path& wal_path,
 LoadResult load_replay_state(const std::filesystem::path& wal_path,
                              ReplayState* out_state);
 
+LoadResult load_durable_range_refs(const std::filesystem::path& wal_path,
+                                   std::vector<DurableRangeRef>* out_refs);
+
 bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,
                                           const SuperBlock* sb,
                                           FileMeta* metas,

@@ -117,6 +117,61 @@ bool case_append_result_reports_each_write_payload_ref() {
            second.write_epoch == 5;
 }
 
+bool case_load_durable_range_refs_reconstructs_append_refs() {
+    const auto wal_path = make_unique_wal_path("load_refs");
+    cleanup_file(wal_path);
+
+    std::string error;
+    tachyon::core::local_wal::AppendRequest request{};
+    request.file_id = 4;
+    request.tx_id = 33;
+    request.visible_file_size = 16;
+    request.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 1,
+        .write_epoch = 6,
+        .data = {'R', 'E', 'F'},
+    });
+    request.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 10,
+        .write_epoch = 7,
+        .data = {'D', 'A', 'T', 'A'},
+    });
+
+    tachyon::core::local_wal::AppendResult append_result{};
+    if (!tachyon::core::local_wal::append_transaction(
+            wal_path,
+            request,
+            &append_result,
+            &error)) {
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    std::vector<tachyon::core::local_wal::DurableRangeRef> loaded_refs;
+    const auto load_result =
+        tachyon::core::local_wal::load_durable_range_refs(wal_path, &loaded_refs);
+    cleanup_file(wal_path);
+
+    return load_result.status == tachyon::core::local_wal::LoadStatus::OK &&
+           loaded_refs.size() == append_result.refs.size() &&
+           loaded_refs[0].file_id == append_result.refs[0].file_id &&
+           loaded_refs[0].tx_id == append_result.refs[0].tx_id &&
+           loaded_refs[0].wal_record_offset == append_result.refs[0].wal_record_offset &&
+           loaded_refs[0].wal_payload_offset == append_result.refs[0].wal_payload_offset &&
+           loaded_refs[0].wal_payload_length == append_result.refs[0].wal_payload_length &&
+           loaded_refs[0].logical_offset == append_result.refs[0].logical_offset &&
+           loaded_refs[0].logical_length == append_result.refs[0].logical_length &&
+           loaded_refs[0].write_epoch == append_result.refs[0].write_epoch &&
+           loaded_refs[1].file_id == append_result.refs[1].file_id &&
+           loaded_refs[1].tx_id == append_result.refs[1].tx_id &&
+           loaded_refs[1].wal_record_offset == append_result.refs[1].wal_record_offset &&
+           loaded_refs[1].wal_payload_offset == append_result.refs[1].wal_payload_offset &&
+           loaded_refs[1].wal_payload_length == append_result.refs[1].wal_payload_length &&
+           loaded_refs[1].logical_offset == append_result.refs[1].logical_offset &&
+           loaded_refs[1].logical_length == append_result.refs[1].logical_length &&
+           loaded_refs[1].write_epoch == append_result.refs[1].write_epoch;
+}
+
 bool case_torn_tail_is_ignored() {
     const auto wal_path = make_unique_wal_path("torn_tail");
     cleanup_file(wal_path);
@@ -161,6 +216,10 @@ int main() {
     }
     if (!case_append_result_reports_each_write_payload_ref()) {
         std::cerr << "[FAIL] local WAL append did not return durable write refs." << std::endl;
+        return 1;
+    }
+    if (!case_load_durable_range_refs_reconstructs_append_refs()) {
+        std::cerr << "[FAIL] local WAL durable refs could not be reconstructed from file." << std::endl;
         return 1;
     }
     if (!case_torn_tail_is_ignored()) {
