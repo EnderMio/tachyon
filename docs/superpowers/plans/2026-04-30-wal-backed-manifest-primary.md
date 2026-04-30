@@ -71,9 +71,9 @@ Expected: FAIL until the API returns references.
 
 Add `DurableRangeRef` and `AppendResult` to `local_wal.hpp`. Compute write payload offsets during encode and publish them only after the record write and `fdatasync()` succeed.
 
-- [ ] **Step 3: Store latest references in shim side table**
+- [ ] **Step 3: Keep append refs reconstructable**
 
-Add a process-local shim map keyed by `(FileMeta*, page_offset, file_offset, write_epoch)` and populate it after successful WAL append. This avoids changing `Page` ABI in the first milestone.
+Keep the returned refs as an append-call result for foreground tests and future direct callers, but do not make worker publication depend on process-local shim memory. Worker publication must reconstruct refs from the WAL file in Task 3.
 
 - [ ] **Step 4: Verify and commit**
 
