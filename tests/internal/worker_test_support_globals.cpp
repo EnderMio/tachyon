@@ -75,12 +75,30 @@ bool materialize_visible_manifest_segments(
     uint64_t,
     uint64_t,
     const PersistedBaseRangeReader&,
+    const WalRangeReader&,
     std::vector<char>* out_bytes,
     std::string*) {
     if (out_bytes) {
         out_bytes->clear();
     }
     return false;
+}
+
+bool materialize_visible_manifest_segments(
+    const std::vector<manifest_journal::ManifestReadSegment>& segments,
+    uint64_t requested_offset,
+    uint64_t requested_length,
+    const PersistedBaseRangeReader& persisted_base_reader,
+    std::vector<char>* out_bytes,
+    std::string* error) {
+    return materialize_visible_manifest_segments(
+        segments,
+        requested_offset,
+        requested_length,
+        persisted_base_reader,
+        nullptr,
+        out_bytes,
+        error);
 }
 
 }  // namespace tachyon::worker

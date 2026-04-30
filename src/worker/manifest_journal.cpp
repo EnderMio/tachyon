@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "core/local_wal.hpp"
 #include "worker/manifest_journal_format.hpp"
 
 namespace tachyon::worker::manifest_journal {
@@ -769,6 +770,148 @@ bool resolve_read_segments_for_visible_manifest(const ManifestVisibleHead& visib
         }
     }
 
+    return true;
+}
+
+bool validate_manifest_recovery_wal_references(
+    const ManifestJournalRecoveryState& recovery_state,
+    const std::filesystem::path& wal_path,
+    const ManifestRecoveryFileIdResolver& file_id_resolver,
+    std::string* error) {
+    if (error) {
+        error->clear();
+    }
+    if (!file_id_resolver) {
+        assign_error(error, "manifest WAL recovery validation needs a file id resolver");
+        return false;
+    }
+
+    std::vector<tachyon::core::local_wal::DurableRangeRef> refs;
+    const auto load_result =
+        tachyon::core::local_wal::load_durable_range_refs(wal_path, &refs);
+    if (load_result.status != tachyon::core::local_wal::LoadStatus::OK) {
+        assign_error(
+            error,
+            "manifest WAL recovery validation failed to load WAL refs path=" +
+                wal_path.string() +
+                " status=" + std::to_string(static_cast<uint32_t>(load_result.status)) +
+                " detail=" + load_result.message);
+        return false;
+    }
+
+    struct WalRefKey {
+        uint32_t file_id{0};
+        uint64_t tx_id{0};
+        uint64_t wal_record_offset{0};
+        uint64_t wal_payload_offset{0};
+        uint64_t wal_payload_length{0};
+        uint64_t logical_offset{0};
+        uint64_t logical_length{0};
+        uint32_t write_epoch{0};
+
+        bool operator==(const WalRefKey& other) const {
+            return file_id == other.file_id &&
+                   tx_id == other.tx_id &&
+                   wal_record_offset == other.wal_record_offset &&
+                   wal_payload_offset == other.wal_payload_offset &&
+                   wal_payload_length == other.wal_payload_length &&
+                   logical_offset == other.logical_offset &&
+                   logical_length == other.logical_length &&
+                   write_epoch == other.write_epoch;
+        }
+    };
+    struct WalRefKeyHash {
+        size_t operator()(const WalRefKey& key) const {
+            size_t value = static_cast<size_t>(key.file_id);
+            auto mix = [&value](uint64_t part) {
+                value ^= static_cast<size_t>(
+                    part + 0x9e3779b97f4a7c15ULL +
+                    (static_cast<uint64_t>(value) << 6U) +
+                    (static_cast<uint64_t>(value) >> 2U));
+            };
+            mix(key.tx_id);
+            mix(key.wal_record_offset);
+            mix(key.wal_payload_offset);
+            mix(key.wal_payload_length);
+            mix(key.logical_offset);
+            mix(key.logical_length);
+            mix(key.write_epoch);
+            return value;
+        }
+    };
+
+    std::unordered_set<WalRefKey, WalRefKeyHash> ref_keys;
+    ref_keys.reserve(refs.size());
+    for (const auto& ref : refs) {
+        ref_keys.insert(WalRefKey{
+            .file_id = ref.file_id,
+            .tx_id = ref.tx_id,
+            .wal_record_offset = ref.wal_record_offset,
+            .wal_payload_offset = ref.wal_payload_offset,
+            .wal_payload_length = ref.wal_payload_length,
+            .logical_offset = ref.logical_offset,
+            .logical_length = ref.logical_length,
+            .write_epoch = ref.write_epoch,
+        });
+    }
+
+    for (const auto& entry : recovery_state.visible_heads_by_meta_offset) {
+        const uint32_t meta_offset = entry.first;
+        const ManifestRecoveredFileState& recovered_head = entry.second;
+        for (const ManifestStagedExtentRecord& extent : recovered_head.visible_extents) {
+            if (normalize_manifest_extent_source(extent.source) != ManifestExtentSource::WAL) {
+                continue;
+            }
+            if (extent.logical_length == 0 ||
+                extent.wal_payload_length != extent.logical_length) {
+                assign_error(
+                    error,
+                    "manifest WAL recovery validation found invalid WAL extent length"
+                    " meta_offset=" + std::to_string(meta_offset) +
+                        " extent_id=" + std::to_string(extent.extent_id));
+                return false;
+            }
+
+            uint32_t file_id = 0;
+            std::string resolver_error;
+            if (!file_id_resolver(meta_offset, &file_id, &resolver_error)) {
+                assign_error(
+                    error,
+                    "manifest WAL recovery validation could not resolve file id"
+                    " meta_offset=" + std::to_string(meta_offset) +
+                        " extent_id=" + std::to_string(extent.extent_id) +
+                        " detail=" + resolver_error);
+                return false;
+            }
+
+            const WalRefKey expected{
+                .file_id = file_id,
+                .tx_id = extent.wal_tx_id,
+                .wal_record_offset = extent.wal_record_offset,
+                .wal_payload_offset = extent.wal_payload_offset,
+                .wal_payload_length = extent.wal_payload_length,
+                .logical_offset = extent.logical_offset,
+                .logical_length = extent.logical_length,
+                .write_epoch = extent.write_epoch,
+            };
+            if (ref_keys.find(expected) == ref_keys.end()) {
+                assign_error(
+                    error,
+                    "manifest WAL recovery validation missing WAL ref"
+                    " meta_offset=" + std::to_string(meta_offset) +
+                        " file_id=" + std::to_string(file_id) +
+                        " extent_id=" + std::to_string(extent.extent_id) +
+                        " tx_id=" + std::to_string(extent.wal_tx_id) +
+                        " logical_offset=" + std::to_string(extent.logical_offset) +
+                        " logical_length=" + std::to_string(extent.logical_length) +
+                        " write_epoch=" + std::to_string(extent.write_epoch) +
+                        " wal_record_offset=" + std::to_string(extent.wal_record_offset) +
+                        " wal_payload_offset=" + std::to_string(extent.wal_payload_offset) +
+                        " wal_payload_length=" + std::to_string(extent.wal_payload_length));
+                return false;
+            }
+        }
+    }
     return true;
 }
 

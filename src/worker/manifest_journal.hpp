@@ -136,6 +136,9 @@ using ManifestBudgetValidator = std::function<bool(const ManifestStageBudgetRese
 using ManifestJournalAppender = std::function<bool(const std::filesystem::path&,
                                                    const ManifestPublishedGenerationRecord&,
                                                    std::string*)>;
+using ManifestRecoveryFileIdResolver = std::function<bool(uint32_t meta_offset,
+                                                          uint32_t* out_file_id,
+                                                          std::string* error)>;
 
 class ManifestPublicationState {
 public:
@@ -216,5 +219,10 @@ bool append_manifest_published_generation(const std::filesystem::path& journal_p
 
 ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::path& journal_path,
                                                        ManifestJournalRecoveryState* out_state);
+
+bool validate_manifest_recovery_wal_references(const ManifestJournalRecoveryState& recovery_state,
+                                               const std::filesystem::path& wal_path,
+                                               const ManifestRecoveryFileIdResolver& file_id_resolver,
+                                               std::string* error);
 
 }
