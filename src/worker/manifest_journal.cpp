@@ -729,12 +729,17 @@ bool resolve_read_segments_for_visible_manifest(const ManifestVisibleHead& visib
             segment.source_length = selected_extent->source_length;
             segment.wal_tx_id = selected_extent->wal_tx_id;
             segment.wal_record_offset = selected_extent->wal_record_offset;
-            segment.wal_payload_offset = selected_extent->wal_payload_offset;
-            segment.wal_payload_length = selected_extent->wal_payload_length;
             segment.write_epoch = selected_extent->write_epoch;
             segment.payload = selected_extent->payload;
 
             const uint64_t logical_delta = segment_start - selected_extent->extent.logical_offset;
+            if (!checked_add_u64(selected_extent->wal_payload_offset,
+                                 logical_delta,
+                                 &segment.wal_payload_offset)) {
+                assign_error(error, "manifest read WAL payload offset overflow");
+                return false;
+            }
+            segment.wal_payload_length = segment.logical_length;
             if (!checked_add_u64(selected_extent->payload_offset,
                                  logical_delta,
                                  &segment.payload_offset)) {

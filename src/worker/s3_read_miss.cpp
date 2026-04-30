@@ -16,6 +16,7 @@
 
 #include "core/config.hpp"
 #include "core/file_crc32.hpp"
+#include "core/local_wal.hpp"
 #include "worker/manifest_publication_runtime.hpp"
 #include "worker/pressure_authority.hpp"
 #include "worker/shared_memory_owner.hpp"
@@ -549,6 +550,36 @@ void handle_read_miss(Aws::S3::S3Client& s3_client,
         if (segment.source ==
             tachyon::worker::manifest_journal::ManifestReadSource::ZERO_FILL) {
             std::memset(data_ptr + bytes_copied, 0, static_cast<size_t>(segment.logical_length));
+            bytes_copied += segment.logical_length;
+            continue;
+        }
+
+        if (segment.source ==
+            tachyon::worker::manifest_journal::ManifestReadSource::WAL) {
+            tachyon::core::local_wal::DurableRangeRef ref{};
+            ref.tx_id = segment.wal_tx_id;
+            ref.wal_record_offset = segment.wal_record_offset;
+            ref.wal_payload_offset = segment.wal_payload_offset;
+            ref.wal_payload_length = segment.logical_length;
+            ref.logical_offset = segment.logical_offset;
+            ref.logical_length = segment.logical_length;
+            ref.write_epoch = segment.write_epoch;
+            std::vector<char> wal_bytes;
+            std::string wal_error;
+            if (!tachyon::core::local_wal::read_durable_range_ref(
+                    TachyonConfig::Get().local_wal_path,
+                    ref,
+                    &wal_bytes,
+                    &wal_error) ||
+                wal_bytes.size() != static_cast<size_t>(segment.logical_length)) {
+                rollback_fetching_page("manifest_wal_read_failed");
+                release_reader_pin();
+                return;
+            }
+            std::memcpy(
+                data_ptr + bytes_copied,
+                wal_bytes.data(),
+                static_cast<size_t>(segment.logical_length));
             bytes_copied += segment.logical_length;
             continue;
         }

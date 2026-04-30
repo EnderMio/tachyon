@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -12,6 +13,7 @@
 #include <aws/s3/model/PutObjectRequest.h>
 
 #include "core/config.hpp"
+#include "core/local_wal.hpp"
 #include "core/layout.hpp"
 #include "core/shm_manager.hpp"
 #include "worker/active_mpu_runtime.hpp"
@@ -168,12 +170,43 @@ bool materialize_claimed_manifest(Aws::S3::S3Client& s3_client,
             read_error,
             nullptr);
     };
+    const auto wal_reader =
+        [](const tachyon::worker::manifest_journal::ManifestReadSegment& segment,
+           size_t length,
+        char* dst,
+        std::string* read_error) -> bool {
+        tachyon::core::local_wal::DurableRangeRef ref{};
+        ref.tx_id = segment.wal_tx_id;
+        ref.wal_record_offset = segment.wal_record_offset;
+        ref.wal_payload_offset = segment.wal_payload_offset;
+        ref.wal_payload_length = static_cast<uint64_t>(length);
+        ref.logical_offset = segment.logical_offset;
+        ref.logical_length = static_cast<uint64_t>(length);
+        ref.write_epoch = segment.write_epoch;
+        std::vector<char> bytes;
+        if (!tachyon::core::local_wal::read_durable_range_ref(
+                TachyonConfig::Get().local_wal_path,
+                ref,
+                &bytes,
+                read_error)) {
+            return false;
+        }
+        if (bytes.size() != length) {
+            if (read_error) {
+                *read_error = "remote closeout WAL read length mismatch";
+            }
+            return false;
+        }
+        std::memcpy(dst, bytes.data(), length);
+        return true;
+    };
 
     return tachyon::worker::materialize_visible_manifest_segments(
         segments,
         0,
         visible_head.visible_file_size,
         persisted_base_reader,
+        wal_reader,
         out_bytes,
         error);
 }
