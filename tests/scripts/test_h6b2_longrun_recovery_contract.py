@@ -52,11 +52,35 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         self.assertIn('export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH', self.script)
         self.assertIn("H6B2_LOCAL_WAL_PATH", self.script)
         self.assertIn("H6B2_MANIFEST_JOURNAL_PATH", self.script)
+        self.assertIn('MANIFEST_PAYLOAD_STORE_PATH="${TACHYON_MANIFEST_JOURNAL_PATH}.payload"', self.script)
+
+    def test_longrun_capacity_preflight_accounts_for_append_only_wal(self) -> None:
+        for snippet in (
+            'DURABLE_PREFLIGHT_HEADROOM_PCT="${H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT:-150}"',
+            'WAL_RETENTION_MODE="${H6B2_WAL_RETENTION_MODE:-append_only}"',
+            'durable_store_required_bytes()',
+            'longrun_durable_store_preflight()',
+            "DURABLE_PREFLIGHT_REASON='SKIPPED_NON_LONGRUN'",
+            "DURABLE_PREFLIGHT_REASON='duration_bench_requires_explicit_durable_capacity'",
+            "log '__H6B2_DURABLE_PREFLIGHT_OK=0'",
+            "log '__H6B2_DURABLE_PREFLIGHT_REASON=insufficient_durable_store_space'",
+            'log "__H6B2_DURABLE_PREFLIGHT_REQUIRED_BYTES=${DURABLE_PREFLIGHT_REQUIRED_BYTES}"',
+            'log "__H6B2_DURABLE_PREFLIGHT_AVAILABLE_BYTES=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}"',
+            'log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=longrun_durable_store_preflight',
+        ):
+            self.assertIn(snippet, self.script)
 
     def test_bench_timeseries_is_not_gated_by_tail_latency_samples(self) -> None:
         self.assertIn("bench_timeseries_sample_count", self.script)
         self.assertIn("timeseries_sample_count=", self.script)
         self.assertIn('if [[ "${timeseries_sample_count}" -gt 0 ]]; then', self.script)
+
+    def test_benchmark_samples_preserve_actual_accepted_write_bytes(self) -> None:
+        self.assertIn("accepted_payload_bytes", self.script)
+        self.assertIn("logical_write_bytes", self.script)
+        self.assertIn("H6B2_ACCEPTED_PAYLOAD_BYTES", self.script)
+        self.assertIn("bench_accepted_payload_bytes", self.script)
+        self.assertIn('sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 20', self.script)
 
     def test_single_session_target_requires_successful_round(self) -> None:
         self.assertIn('target_reached_without_successful_round', self.script)
@@ -78,6 +102,19 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
             "H6B2_LONGRUN_RECOVERY_ENABLED",
             "H6B2_FAULT_INJECT_AT_SEC",
             "H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SEC",
+            "H6B2_DURABLE_PREFLIGHT_OK",
+            "H6B2_DURABLE_PREFLIGHT_REASON",
+            "H6B2_DURABLE_PREFLIGHT_AVAILABLE_BYTES",
+            "H6B2_DURABLE_PREFLIGHT_REQUIRED_BYTES",
+            "H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES",
+            "H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT",
+            "H6B2_WAL_RETENTION_MODE",
+            "H6B2_WAL_BYTES",
+            "H6B2_MANIFEST_JOURNAL_BYTES",
+            "H6B2_MANIFEST_PAYLOAD_BYTES",
+            "H6B2_ACCEPTED_PAYLOAD_BYTES",
+            "H6B2_MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO",
+            "H6B2_DURABLE_STORE_SUMMARY",
             "H6B2_FAULT_RECOVERY_TIMELINE_FILE",
             "H6B2_FAULT_RECOVERY_EVENT_FILE",
             "H6B2_FAULT_RECOVERY_RESULT",

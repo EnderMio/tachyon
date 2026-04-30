@@ -124,6 +124,9 @@ PRESSURE_EVIDENCE_WINDOW_SEC="${H6B2_PRESSURE_EVIDENCE_WINDOW_SEC:-600}"
 LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC="${H6B2_LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC:-30}"
 LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC="${H6B2_LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC:-300}"
 SHM_PREFLIGHT_HEADROOM_PCT="${H6B2_SHM_PREFLIGHT_HEADROOM_PCT:-125}"
+DURABLE_PREFLIGHT_HEADROOM_PCT="${H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT:-150}"
+WAL_RETENTION_MODE="${H6B2_WAL_RETENTION_MODE:-append_only}"
+DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE="${H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES:-}"
 BUILD_DIR_RAW="${TACHYON_BUILD_DIR:-./build}"
 BUILD_DIR="$(resolve_path "${BUILD_DIR_RAW}")"
 RECOVER_BIN="${BUILD_DIR}/src/tachyon_recover"
@@ -146,6 +149,14 @@ if [[ -n "${SINGLE_SESSION_BENCH_DURATION_SEC}" ]] && ! [[ "${SINGLE_SESSION_BEN
   echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_DURATION_SEC must be a positive integer when set (got '${SINGLE_SESSION_BENCH_DURATION_SEC}')." >&2
   exit 2
 fi
+if ! [[ "${SINGLE_SESSION_BENCH_TOTAL_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_TOTAL_BYTES must be a positive integer (got '${SINGLE_SESSION_BENCH_TOTAL_BYTES}')." >&2
+  exit 2
+fi
+if [[ -n "${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}" ]] && ! [[ "${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_IO_SIZE_BYTES must be a positive integer when set (got '${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}')." >&2
+  exit 2
+fi
 if [[ -n "${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES}" ]] && ! [[ "${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
   echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES must be a positive integer when set (got '${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES}')." >&2
   exit 2
@@ -166,6 +177,7 @@ mkdir -p "${RUN_DIR}"
 ln -sfn "${RUN_DIR}" "${LOG_ROOT}/latest"
 TACHYON_LOCAL_WAL_PATH="${TACHYON_LOCAL_WAL_PATH:-${RUN_DIR}/tachyon_local_wal.bin}"
 TACHYON_MANIFEST_JOURNAL_PATH="${TACHYON_MANIFEST_JOURNAL_PATH:-${RUN_DIR}/tachyon_manifest_journal.bin}"
+MANIFEST_PAYLOAD_STORE_PATH="${TACHYON_MANIFEST_JOURNAL_PATH}.payload"
 export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH
 
 STDOUT_LOG="${RUN_DIR}/stdout.log"
@@ -261,6 +273,17 @@ FINAL_RECOMMENDATION='UNSET'
 ACTIVE_SINGLE_SESSION_SHM_NAME=''
 SINGLE_SESSION_SHM_CLEANUP_DONE=0
 HEARTBEAT_PID='UNSET'
+DURABLE_PREFLIGHT_OK=0
+DURABLE_PREFLIGHT_REASON='not_run'
+DURABLE_PREFLIGHT_AVAILABLE_BYTES=0
+DURABLE_PREFLIGHT_REQUIRED_BYTES=0
+DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=0
+WAL_BYTES=0
+MANIFEST_JOURNAL_BYTES=0
+MANIFEST_PAYLOAD_BYTES=0
+ACCEPTED_PAYLOAD_BYTES=0
+MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO='0.000000'
+DURABLE_STORE_SUMMARY='not_evaluated'
 RUNTIME_GUARD_ENABLED=0
 RUNTIME_GUARD_PID='UNSET'
 RUNTIME_GUARD_SAMPLE_COUNT=0
@@ -321,6 +344,11 @@ if [[ "${LONGRUN_RECOVERY_ENABLE}" != '0' && "${LONGRUN_RECOVERY_ENABLE}" != '1'
   exit 2
 fi
 
+if [[ "${WAL_RETENTION_MODE}" != 'append_only' && "${WAL_RETENTION_MODE}" != 'bounded' ]]; then
+  echo "[H6B2] ERROR: H6B2_WAL_RETENTION_MODE must be append_only or bounded (got '${WAL_RETENTION_MODE}')." >&2
+  exit 2
+fi
+
 if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
   if [[ "${EXEC_MODEL}" != 'single_session_soak' ]]; then
     echo "[H6B2] ERROR: longrun_recovery_requires_single_session_soak (H6B2_EXEC_MODEL='${EXEC_MODEL}')." >&2
@@ -339,6 +367,16 @@ fi
 
 if ! [[ "${PRESSURE_EVIDENCE_WINDOW_SEC}" =~ ^[1-9][0-9]*$ ]]; then
   echo "[H6B2] ERROR: H6B2_PRESSURE_EVIDENCE_WINDOW_SEC must be a positive integer (got '${PRESSURE_EVIDENCE_WINDOW_SEC}')." >&2
+  exit 2
+fi
+
+if ! [[ "${DURABLE_PREFLIGHT_HEADROOM_PCT}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT must be a positive integer (got '${DURABLE_PREFLIGHT_HEADROOM_PCT}')." >&2
+  exit 2
+fi
+
+if [[ -n "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE}" ]] && ! [[ "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE}" =~ ^[0-9]+$ ]]; then
+  echo "[H6B2] ERROR: H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES must be an unsigned integer when set (got '${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE}')." >&2
   exit 2
 fi
 
@@ -405,6 +443,233 @@ normalize_uint_token() {
     printf '%s
 ' "${value}"
   fi
+}
+
+round_up_div_u64() {
+  local numerator="$1"
+  local denominator="$2"
+  awk -v n="${numerator}" -v d="${denominator}" 'BEGIN {
+    if (n !~ /^[0-9]+$/ || d !~ /^[1-9][0-9]*$/) {
+      print 0;
+      exit;
+    }
+    printf "%.0f\n", int((n + d - 1) / d);
+  }'
+}
+
+mul_u64() {
+  local left="$1"
+  local right="$2"
+  awk -v l="${left}" -v r="${right}" 'BEGIN {
+    if (l !~ /^[0-9]+$/ || r !~ /^[0-9]+$/) {
+      print 0;
+      exit;
+    }
+    printf "%.0f\n", l * r;
+  }'
+}
+
+file_size_bytes() {
+  local path="$1"
+  if [[ ! -e "${path}" ]]; then
+    printf '%s\n' '0'
+    return 0
+  fi
+  stat -c '%s' "${path}" 2>/dev/null || printf '%s\n' '0'
+}
+
+df_available_bytes_for_path() {
+  local path="$1"
+  local existing_path
+  existing_path="${path}"
+  while [[ ! -e "${existing_path}" ]]; do
+    local parent
+    parent="$(dirname "${existing_path}")"
+    if [[ "${parent}" == "${existing_path}" ]]; then
+      break
+    fi
+    existing_path="${parent}"
+  done
+  df -Pk "${existing_path}" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%.0f\n", $4 * 1024 }'
+}
+
+bench_expected_write_bytes_per_round() {
+  local io_size block_count op_count read_pct steady_write_ops prefill_bytes steady_write_bytes total_write_bytes
+
+  case "${SINGLE_SESSION_BENCH_WORKLOAD}" in
+    sequential|w2_small_random_seek)
+      printf '%s\n' "${SINGLE_SESSION_BENCH_TOTAL_BYTES}"
+      return 0
+      ;;
+    random64k)
+      io_size="${SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-65536}"
+      block_count="$(round_up_div_u64 "${SINGLE_SESSION_BENCH_TOTAL_BYTES}" "${io_size}")"
+      op_count="$((SINGLE_SESSION_BENCH_TOTAL_BYTES / io_size))"
+      if (( op_count < 1 )); then
+        op_count=1
+      fi
+      prefill_bytes="$(mul_u64 "${block_count}" "${io_size}")"
+      steady_write_ops="$(((op_count + 1) / 2))"
+      steady_write_bytes="$(mul_u64 "${steady_write_ops}" "${io_size}")"
+      printf '%s\n' "$((prefill_bytes + steady_write_bytes))"
+      return 0
+      ;;
+    mixed)
+      io_size="${SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-65536}"
+      block_count="$(round_up_div_u64 "${SINGLE_SESSION_BENCH_TOTAL_BYTES}" "${io_size}")"
+      prefill_bytes="$(mul_u64 "${block_count}" "${io_size}")"
+      if [[ -n "${SINGLE_SESSION_BENCH_DURATION_SEC}" ]]; then
+        total_write_bytes="${SINGLE_SESSION_BENCH_TOTAL_BYTES}"
+      else
+        op_count="$((SINGLE_SESSION_BENCH_TOTAL_BYTES / io_size))"
+        if (( op_count < 1 )); then
+          op_count=1
+        fi
+        read_pct="${SINGLE_SESSION_BENCH_MIXED_READ_PCT:-25}"
+        if ! [[ "${read_pct}" =~ ^[0-9]+$ ]]; then
+          read_pct=25
+        fi
+        if (( read_pct > 100 )); then
+          read_pct=100
+        fi
+        steady_write_ops="$(((op_count * (100 - read_pct) + 99) / 100))"
+        steady_write_bytes="$(mul_u64 "${steady_write_ops}" "${io_size}")"
+        total_write_bytes="$((prefill_bytes + steady_write_bytes))"
+      fi
+      printf '%s\n' "${total_write_bytes}"
+      return 0
+      ;;
+    *)
+      printf '%s\n' "${SINGLE_SESSION_BENCH_TOTAL_BYTES}"
+      return 0
+      ;;
+  esac
+}
+
+durable_store_expected_accepted_bytes() {
+  if [[ -n "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE}" ]]; then
+    printf '%s\n' "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE}"
+    return 0
+  fi
+
+  if [[ "${SINGLE_SESSION_BENCH_ENABLE}" != '1' ]]; then
+    printf '%s\n' '0'
+    return 0
+  fi
+
+  if [[ -n "${SINGLE_SESSION_BENCH_DURATION_SEC}" && "${WAL_RETENTION_MODE}" == 'append_only' ]]; then
+    printf '%s\n' 'UNKNOWN'
+    return 0
+  fi
+
+  local per_round loop_interval estimated_rounds
+  per_round="$(bench_expected_write_bytes_per_round)"
+  loop_interval="${SINGLE_SESSION_LOOP_INTERVAL_SEC:-1}"
+  if ! [[ "${loop_interval}" =~ ^[1-9][0-9]*$ ]]; then
+    loop_interval=1
+  fi
+  estimated_rounds=$(((TARGET_SEC + loop_interval - 1) / loop_interval + 1))
+  if (( estimated_rounds < 1 )); then
+    estimated_rounds=1
+  fi
+  mul_u64 "${per_round}" "${estimated_rounds}"
+}
+
+durable_store_required_bytes() {
+  local expected_bytes="$1"
+  local headroom_pct="$2"
+  if [[ "${WAL_RETENTION_MODE}" == 'bounded' ]]; then
+    printf '%s\n' '0'
+    return 0
+  fi
+  awk -v expected="${expected_bytes}" -v pct="${headroom_pct}" 'BEGIN {
+    if (expected !~ /^[0-9]+$/ || pct !~ /^[1-9][0-9]*$/) {
+      print 0;
+      exit;
+    }
+    printf "%.0f\n", int((expected * pct + 99) / 100);
+  }'
+}
+
+longrun_durable_store_preflight() {
+  if [[ "${EXEC_MODEL}" != 'single_session_soak' || "${RUN_PURPOSE}" != 'terminal_long_window' ]]; then
+    DURABLE_PREFLIGHT_OK=1
+    DURABLE_PREFLIGHT_REASON='SKIPPED_NON_LONGRUN'
+    DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=0
+    DURABLE_PREFLIGHT_REQUIRED_BYTES=0
+    DURABLE_PREFLIGHT_AVAILABLE_BYTES="$(df_available_bytes_for_path "${RUN_DIR}")"
+    if [[ -z "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" ]] || ! [[ "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" =~ ^[0-9]+$ ]]; then
+      DURABLE_PREFLIGHT_AVAILABLE_BYTES=0
+    fi
+    log '__H6B2_DURABLE_PREFLIGHT_OK=1'
+    log '__H6B2_DURABLE_PREFLIGHT_REASON=SKIPPED_NON_LONGRUN'
+    return 0
+  fi
+
+  DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES="$(durable_store_expected_accepted_bytes)"
+  if [[ "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}" == 'UNKNOWN' ]]; then
+    DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=0
+    DURABLE_PREFLIGHT_REQUIRED_BYTES=0
+    DURABLE_PREFLIGHT_AVAILABLE_BYTES="$(df_available_bytes_for_path "${RUN_DIR}")"
+    if [[ -z "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" ]] || ! [[ "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" =~ ^[0-9]+$ ]]; then
+      DURABLE_PREFLIGHT_AVAILABLE_BYTES=0
+    fi
+    DURABLE_PREFLIGHT_OK=0
+    DURABLE_PREFLIGHT_REASON='duration_bench_requires_explicit_durable_capacity'
+    log '__H6B2_DURABLE_PREFLIGHT_OK=0'
+    log "__H6B2_DURABLE_PREFLIGHT_REASON=${DURABLE_PREFLIGHT_REASON}"
+    log '__SKIP_STEP=longrun_durable_store_preflight'
+    return 1
+  fi
+  DURABLE_PREFLIGHT_REQUIRED_BYTES="$(durable_store_required_bytes "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}" "${DURABLE_PREFLIGHT_HEADROOM_PCT}")"
+  DURABLE_PREFLIGHT_AVAILABLE_BYTES="$(df_available_bytes_for_path "${RUN_DIR}")"
+  if [[ -z "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" ]] || ! [[ "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" =~ ^[0-9]+$ ]]; then
+    DURABLE_PREFLIGHT_AVAILABLE_BYTES=0
+    DURABLE_PREFLIGHT_OK=0
+    DURABLE_PREFLIGHT_REASON='durable_store_df_unavailable'
+    log '__H6B2_DURABLE_PREFLIGHT_OK=0'
+    log "__H6B2_DURABLE_PREFLIGHT_REASON=${DURABLE_PREFLIGHT_REASON}"
+    return 1
+  fi
+
+  log "__H6B2_DURABLE_PREFLIGHT_WAL_RETENTION_MODE=${WAL_RETENTION_MODE}"
+  log "__H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}"
+  log "__H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT=${DURABLE_PREFLIGHT_HEADROOM_PCT}"
+  log "__H6B2_DURABLE_PREFLIGHT_REQUIRED_BYTES=${DURABLE_PREFLIGHT_REQUIRED_BYTES}"
+  log "__H6B2_DURABLE_PREFLIGHT_AVAILABLE_BYTES=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}"
+
+  if [[ "${WAL_RETENTION_MODE}" == 'append_only' ]] && (( DURABLE_PREFLIGHT_AVAILABLE_BYTES < DURABLE_PREFLIGHT_REQUIRED_BYTES )); then
+    DURABLE_PREFLIGHT_OK=0
+    DURABLE_PREFLIGHT_REASON='insufficient_durable_store_space'
+    ENOSPC_BLOCKED_ENV_HIT=1
+    log '__H6B2_DURABLE_PREFLIGHT_OK=0'
+    log '__H6B2_DURABLE_PREFLIGHT_REASON=insufficient_durable_store_space'
+    log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=longrun_durable_store_preflight available_bytes=${DURABLE_PREFLIGHT_AVAILABLE_BYTES} required_bytes=${DURABLE_PREFLIGHT_REQUIRED_BYTES} expected_accepted_bytes=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES} headroom_pct=${DURABLE_PREFLIGHT_HEADROOM_PCT}"
+    return 1
+  fi
+
+  DURABLE_PREFLIGHT_OK=1
+  DURABLE_PREFLIGHT_REASON='OK'
+  log '__H6B2_DURABLE_PREFLIGHT_OK=1'
+  log '__H6B2_DURABLE_PREFLIGHT_REASON=OK'
+  return 0
+}
+
+record_durable_store_evidence() {
+  WAL_BYTES="$(file_size_bytes "${TACHYON_LOCAL_WAL_PATH}")"
+  MANIFEST_JOURNAL_BYTES="$(file_size_bytes "${TACHYON_MANIFEST_JOURNAL_PATH}")"
+  MANIFEST_PAYLOAD_BYTES="$(file_size_bytes "${MANIFEST_PAYLOAD_STORE_PATH}")"
+  if [[ -z "${ACCEPTED_PAYLOAD_BYTES}" ]] || ! [[ "${ACCEPTED_PAYLOAD_BYTES}" =~ ^[0-9]+$ ]]; then
+    ACCEPTED_PAYLOAD_BYTES=0
+  fi
+  MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO="$(awk -v payload="${MANIFEST_PAYLOAD_BYTES}" -v accepted="${ACCEPTED_PAYLOAD_BYTES}" 'BEGIN {
+    if (accepted <= 0) {
+      printf "0.000000";
+    } else {
+      printf "%.6f", payload / accepted;
+    }
+  }')"
+  DURABLE_STORE_SUMMARY="wal_bytes=${WAL_BYTES};manifest_journal_bytes=${MANIFEST_JOURNAL_BYTES};manifest_payload_bytes=${MANIFEST_PAYLOAD_BYTES};accepted_payload_bytes=${ACCEPTED_PAYLOAD_BYTES};manifest_payload_to_accepted_ratio=${MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO};wal_retention_mode=${WAL_RETENTION_MODE};preflight_ok=${DURABLE_PREFLIGHT_OK};preflight_required_bytes=${DURABLE_PREFLIGHT_REQUIRED_BYTES};preflight_available_bytes=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}"
 }
 
 is_plain_float_token() {
@@ -1139,6 +1404,13 @@ SINK_PREFLIGHT_OK=${SINK_PREFLIGHT_OK}
 SINK_PREFLIGHT_REASON=${SINK_PREFLIGHT_REASON}
 STDOUT_SINK_TARGET=${STDOUT_SINK_TARGET}
 STDERR_SINK_TARGET=${STDERR_SINK_TARGET}
+DURABLE_PREFLIGHT_OK=${DURABLE_PREFLIGHT_OK}
+DURABLE_PREFLIGHT_REASON=${DURABLE_PREFLIGHT_REASON}
+DURABLE_PREFLIGHT_AVAILABLE_BYTES=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}
+DURABLE_PREFLIGHT_REQUIRED_BYTES=${DURABLE_PREFLIGHT_REQUIRED_BYTES}
+DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}
+DURABLE_PREFLIGHT_HEADROOM_PCT=${DURABLE_PREFLIGHT_HEADROOM_PCT}
+WAL_RETENTION_MODE=${WAL_RETENTION_MODE}
 FAULT_INJECTION_MODE=${FAULT_INJECT_MODE}
 FAULT_INJECTION_STATUS_FILE=${FAULT_INJECTION_STATUS_FILE}
 FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
@@ -2399,6 +2671,7 @@ collect_benchmark_samples() {
       mixed_read_verify_mismatches = "0";
       mixed_read_verify_sample_stride = "0";
       mixed_read_verify_expected_tag_bytes = "0";
+      accepted_payload_bytes = "0";
       for (i = 1; i <= NF; i++) {
         split($i, kv, "=");
         key = kv[1];
@@ -2422,9 +2695,10 @@ collect_benchmark_samples() {
         else if (key == "mixed_read_verify_mismatches") mixed_read_verify_mismatches = val;
         else if (key == "mixed_read_verify_sample_stride") mixed_read_verify_sample_stride = val;
         else if (key == "mixed_read_verify_expected_tag_bytes") mixed_read_verify_expected_tag_bytes = val;
+        else if (key == "accepted_payload_bytes" || key == "logical_write_bytes") accepted_payload_bytes = val;
       }
       if (read_mbps != "" && write_mbps != "" && read_iops != "" && write_iops != "") {
-        print read_mbps " " write_mbps " " read_iops " " write_iops " " write_p95_us " " write_p99_us " " read_p95_us " " read_p99_us " " fsync_p95_us " " fsync_p99_us " " seq_read_ops " " rand_read_ops " " hot_write_ops " " cold_write_ops " " mixed_read_verify_ok " " mixed_read_verify_samples " " mixed_read_verify_mismatches " " mixed_read_verify_sample_stride " " mixed_read_verify_expected_tag_bytes;
+        print read_mbps " " write_mbps " " read_iops " " write_iops " " write_p95_us " " write_p99_us " " read_p95_us " " read_p99_us " " fsync_p95_us " " fsync_p99_us " " seq_read_ops " " rand_read_ops " " hot_write_ops " " cold_write_ops " " mixed_read_verify_ok " " mixed_read_verify_samples " " mixed_read_verify_mismatches " " mixed_read_verify_sample_stride " " mixed_read_verify_expected_tag_bytes " " accepted_payload_bytes;
       }
     }
   ' "${stats_file}" "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
@@ -3254,11 +3528,11 @@ run_single_session_benchmark() {
   read_iops="$(awk -v ops="${read_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
   write_iops="$(awk -v ops="${write_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
 
-  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s seq_read_ops=%s rand_read_ops=%s hot_write_ops=%s cold_write_ops=%s mixed_read_verify_ok=%s mixed_read_verify_samples=%s mixed_read_verify_mismatches=%s mixed_read_verify_sample_stride=%s mixed_read_verify_expected_tag_bytes=%s\n' \
+  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s seq_read_ops=%s rand_read_ops=%s hot_write_ops=%s cold_write_ops=%s mixed_read_verify_ok=%s mixed_read_verify_samples=%s mixed_read_verify_mismatches=%s mixed_read_verify_sample_stride=%s mixed_read_verify_expected_tag_bytes=%s accepted_payload_bytes=%s logical_write_bytes=%s\n' \
     "${SINGLE_SESSION_BENCH_WORKLOAD}" "${read_mbps}" "${write_mbps}" "${read_iops}" "${write_iops}" \
     "${write_p95_us}" "${write_p99_us}" "${read_p95_us}" "${read_p99_us}" "${fsync_p95_us}" "${fsync_p99_us}" \
     "${throughput_mib}" "${transfer_bytes}" "${elapsed_seconds}" "${seq_read_ops}" "${rand_read_ops}" "${hot_write_ops}" "${cold_write_ops}" \
-    "${mixed_read_verify_ok}" "${mixed_read_verify_samples}" "${mixed_read_verify_mismatches}" "${mixed_read_verify_sample_stride}" "${mixed_read_verify_expected_tag_bytes}" \
+    "${mixed_read_verify_ok}" "${mixed_read_verify_samples}" "${mixed_read_verify_mismatches}" "${mixed_read_verify_sample_stride}" "${mixed_read_verify_expected_tag_bytes}" "${logical_write_bytes}" "${logical_write_bytes}" \
     >> "${bench_log}"
 
   log "round=${ROUND} single_session_bench source=single_session_bench count=1 throughput_mib_per_s=${throughput_mib} read_mbps=${read_mbps} write_mbps=${write_mbps} read_iops=${read_iops} write_iops=${write_iops} write_p99_us=${write_p99_us} read_p99_us=${read_p99_us} fsync_p99_us=${fsync_p99_us}"
@@ -3581,6 +3855,7 @@ finalize_and_exit() {
   local wait_p50 wait_p95 wait_p99 wait_p999 lock_timeout_rate_ppm
   local bench_read_mbps bench_write_mbps bench_read_iops bench_write_iops
   local bench_seq_read_ops_total bench_rand_read_ops_total bench_hot_write_ops_total bench_cold_write_ops_total
+  local bench_accepted_payload_bytes
   local bench_mixed_split_summary bench_mixed_read_verify_ok_total bench_mixed_read_verify_samples_total
   local bench_mixed_read_verify_mismatches_total bench_mixed_read_verify_sample_stride_max
   local bench_mixed_read_verify_expected_tag_bytes_max bench_correctness_summary bench_correctness_status
@@ -3637,6 +3912,9 @@ finalize_and_exit() {
   bench_mixed_read_verify_mismatches_total="$(sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 17)"
   bench_mixed_read_verify_sample_stride_max="$(max_from_bench_samples "${BENCH_SAMPLES_FILE}" 18)"
   bench_mixed_read_verify_expected_tag_bytes_max="$(max_from_bench_samples "${BENCH_SAMPLES_FILE}" 19)"
+  bench_accepted_payload_bytes="$(sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 20)"
+  ACCEPTED_PAYLOAD_BYTES="${bench_accepted_payload_bytes}"
+  record_durable_store_evidence
   bench_mixed_split_summary="seq_read_ops_total=${bench_seq_read_ops_total};rand_read_ops_total=${bench_rand_read_ops_total};hot_write_ops_total=${bench_hot_write_ops_total};cold_write_ops_total=${bench_cold_write_ops_total}"
   bench_correctness_status='insufficient_evidence'
   if (( bench_mixed_read_verify_mismatches_total > 0 )); then
@@ -3903,6 +4181,20 @@ H6B2_END_UTC=${end_utc}
 H6B2_TARGET_SEC=${TARGET_SEC}
 H6B2_LOCAL_WAL_PATH=${TACHYON_LOCAL_WAL_PATH}
 H6B2_MANIFEST_JOURNAL_PATH=${TACHYON_MANIFEST_JOURNAL_PATH}
+H6B2_MANIFEST_PAYLOAD_STORE_PATH=${MANIFEST_PAYLOAD_STORE_PATH}
+H6B2_DURABLE_PREFLIGHT_OK=${DURABLE_PREFLIGHT_OK}
+H6B2_DURABLE_PREFLIGHT_REASON=${DURABLE_PREFLIGHT_REASON}
+H6B2_DURABLE_PREFLIGHT_AVAILABLE_BYTES=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}
+H6B2_DURABLE_PREFLIGHT_REQUIRED_BYTES=${DURABLE_PREFLIGHT_REQUIRED_BYTES}
+H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}
+H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT=${DURABLE_PREFLIGHT_HEADROOM_PCT}
+H6B2_WAL_RETENTION_MODE=${WAL_RETENTION_MODE}
+H6B2_WAL_BYTES=${WAL_BYTES}
+H6B2_MANIFEST_JOURNAL_BYTES=${MANIFEST_JOURNAL_BYTES}
+H6B2_MANIFEST_PAYLOAD_BYTES=${MANIFEST_PAYLOAD_BYTES}
+H6B2_ACCEPTED_PAYLOAD_BYTES=${ACCEPTED_PAYLOAD_BYTES}
+H6B2_MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO=${MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO}
+H6B2_DURABLE_STORE_SUMMARY=${DURABLE_STORE_SUMMARY}
 H6B2_LONGRUN_RECOVERY_ENABLED=${LONGRUN_RECOVERY_ENABLE}
 H6B2_FAULT_INJECT_AT_SEC=${FAULT_INJECT_AT_SEC}
 H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SEC=${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC}
@@ -4079,6 +4371,20 @@ file_close_precheck_fail_total_count=${FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT}
 file_close_precheck_fail_unresolved_count=${FILE_CLOSE_PRECHECK_FAIL_COUNT}
 local_wal_path=${TACHYON_LOCAL_WAL_PATH}
 manifest_journal_path=${TACHYON_MANIFEST_JOURNAL_PATH}
+manifest_payload_store_path=${MANIFEST_PAYLOAD_STORE_PATH}
+durable_preflight_ok=${DURABLE_PREFLIGHT_OK}
+durable_preflight_reason=${DURABLE_PREFLIGHT_REASON}
+durable_preflight_available_bytes=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}
+durable_preflight_required_bytes=${DURABLE_PREFLIGHT_REQUIRED_BYTES}
+durable_preflight_expected_accepted_bytes=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}
+durable_preflight_headroom_pct=${DURABLE_PREFLIGHT_HEADROOM_PCT}
+wal_retention_mode=${WAL_RETENTION_MODE}
+wal_bytes=${WAL_BYTES}
+manifest_journal_bytes=${MANIFEST_JOURNAL_BYTES}
+manifest_payload_bytes=${MANIFEST_PAYLOAD_BYTES}
+accepted_payload_bytes=${ACCEPTED_PAYLOAD_BYTES}
+manifest_payload_to_accepted_ratio=${MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO}
+durable_store_summary=${DURABLE_STORE_SUMMARY}
 bench_sample_count=${bench_count}
 bench_sample_source=${bench_source}
 bench_timeseries_file=${BENCH_TIMESERIES_FILE}
@@ -4206,6 +4512,7 @@ EOF_DECISION
 
   printf 'BENCH_MIXED_SPLIT summary=%s\n' "${bench_mixed_split_summary}" >> "${SUMMARY_LOG}"
   printf 'BENCH_CORRECTNESS summary=%s\n' "${bench_correctness_summary}" >> "${SUMMARY_LOG}"
+  printf 'DURABLE_STORE summary=%s\n' "${DURABLE_STORE_SUMMARY}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_DIRTY_PINNED summary=%s\n' "${mechanism_dirty_pinned_summary}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_QUEUE_BACKPRESSURE summary=%s\n' "${mechanism_queue_backpressure_summary}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_CONSISTENCY summary=%s\n' "${mechanism_consistency_summary}" >> "${SUMMARY_LOG}"
@@ -4452,6 +4759,17 @@ if [[ "${guard_rc}" -ne 0 ]]; then
 fi
 
 write_status 'RUNNING' 'initialized'
+
+if ! longrun_durable_store_preflight; then
+  LAST_CASE='longrun_durable_store_preflight'
+  LAST_LOG="${TRACE_LOG}"
+  LAST_CLASS='BLOCKED_ENV'
+  LAST_RC=77
+  write_status 'RUNNING' 'durable_store_preflight_failed'
+  finalize_and_exit 'BLOCKED_ENV'
+  exit 77
+fi
+write_status 'RUNNING' 'durable_store_preflight_ok'
 
 if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]]; then
   write_pool_timeseries_shm_name "${TACHYON_SHM_NAME:-UNSET}"
