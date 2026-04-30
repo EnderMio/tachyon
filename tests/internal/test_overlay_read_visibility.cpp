@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <system_error>
@@ -108,6 +109,50 @@ bool materialize_read_result(const std::vector<ManifestReadSegment>& segments,
         total += segment.logical_length;
     }
     return total == request_length;
+}
+
+bool case_materialize_wal_segment_uses_wal_reader() {
+    ManifestReadSegment segment{};
+    segment.source = ManifestReadSource::WAL;
+    segment.extent_source = ManifestExtentSource::WAL;
+    segment.logical_offset = 4;
+    segment.logical_length = 3;
+    segment.wal_record_offset = 16;
+    segment.wal_payload_offset = 72;
+    segment.wal_payload_length = 3;
+    segment.write_epoch = 8;
+
+    std::vector<char> bytes;
+    std::string error;
+    bool saw_wal_ref = false;
+    const bool ok = tachyon::worker::materialize_visible_manifest_segments(
+        {segment},
+        4,
+        3,
+        nullptr,
+        [&](const ManifestReadSegment& wal_segment,
+            size_t length,
+            char* dst,
+            std::string* wal_error) -> bool {
+            saw_wal_ref =
+                wal_segment.source == ManifestReadSource::WAL &&
+                wal_segment.wal_record_offset == 16 &&
+                wal_segment.wal_payload_offset == 72 &&
+                wal_segment.wal_payload_length == 3 &&
+                length == 3;
+            std::memcpy(dst, "WAL", 3);
+            if (wal_error) {
+                wal_error->clear();
+            }
+            return true;
+        },
+        &bytes,
+        &error);
+
+    return ok &&
+           error.empty() &&
+           saw_wal_ref &&
+           std::string(bytes.begin(), bytes.end()) == "WAL";
 }
 
 bool case_read_miss_plan_requires_visible_publish() {
@@ -744,6 +789,10 @@ bool case_reader_pin_accounting_tracks_manifest_generation_lifecycle() {
 }
 
 int main() {
+    if (!case_materialize_wal_segment_uses_wal_reader()) {
+        std::cerr << "[FAIL] WAL manifest segment should materialize through WAL reader." << std::endl;
+        return 1;
+    }
     if (!case_read_miss_plan_requires_visible_publish()) {
         std::cerr << "[FAIL] READ_MISS planning should fail before a visible manifest generation is published."
                   << std::endl;
