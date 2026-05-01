@@ -148,6 +148,16 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         ):
             self.assertIn(snippet, self.script)
 
+    def test_mechanism_sampling_accepts_runtime_mechanism_v1_events(self) -> None:
+        for snippet in (
+            "mechanism_contract_grep_pattern()",
+            "runtime_mechanism_v1",
+            "bench_q3_v1",
+            'grep -hE "$(mechanism_contract_grep_pattern)"',
+            'grep -E "$(mechanism_contract_grep_pattern)"',
+        ):
+            self.assertIn(snippet, self.script)
+
 
 if __name__ == "__main__":
     unittest.main()

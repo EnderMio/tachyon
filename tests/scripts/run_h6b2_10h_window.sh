@@ -235,6 +235,10 @@ printf '%s\n' 'run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_sin
 : > "${FAULT_RECOVERY_EVENTS_FILE}"
 echo "$$" > "${PID_FILE}"
 
+mechanism_contract_grep_pattern() {
+  printf '%s\n' 'bench_q3_v1|runtime_mechanism_v1'
+}
+
 HEARTBEAT_INTERVAL_SEC="${H6B2_HEARTBEAT_INTERVAL_SEC:-5}"
 WATCHDOG_ENABLE="${H6B2_WATCHDOG_ENABLE:-1}"
 WATCHDOG_INTERVAL_SEC="${H6B2_WATCHDOG_INTERVAL_SEC:-5}"
@@ -3336,7 +3340,7 @@ append_runtime_guard_live_mechanism_sample() {
 
   : > "${RUNTIME_GUARD_MECHANISM_SAMPLE_FILE}"
   if (( total_lines >= start_line )); then
-    sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null | grep 'bench_q3_v1' >> "${RUNTIME_GUARD_MECHANISM_SAMPLE_FILE}" || true
+    sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null | grep -E "$(mechanism_contract_grep_pattern)" >> "${RUNTIME_GUARD_MECHANISM_SAMPLE_FILE}" || true
   fi
   RUNTIME_GUARD_MECHANISM_WORKER_LOG_LAST_LINE="${total_lines}"
 
@@ -3369,7 +3373,7 @@ collect_mechanism_samples() {
   shopt -u nullglob
 
   if [[ "${#round_case_logs[@]}" -gt 0 ]]; then
-    grep -h 'bench_q3_v1' "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
+    grep -hE "$(mechanism_contract_grep_pattern)" "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
   fi
 
   sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
@@ -3390,7 +3394,7 @@ collect_mechanism_samples() {
 
         : > "${sample_file}"
         if (( total_lines >= start_line )); then
-          sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null | grep 'bench_q3_v1' >> "${sample_file}" || true
+          sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null | grep -E "$(mechanism_contract_grep_pattern)" >> "${sample_file}" || true
         fi
 
         sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
