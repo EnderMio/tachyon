@@ -49,15 +49,28 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
     def test_local_durable_paths_are_scoped_to_run_dir(self) -> None:
         self.assertIn('TACHYON_LOCAL_WAL_PATH="${TACHYON_LOCAL_WAL_PATH:-${RUN_DIR}/tachyon_local_wal.bin}"', self.script)
         self.assertIn('TACHYON_MANIFEST_JOURNAL_PATH="${TACHYON_MANIFEST_JOURNAL_PATH:-${RUN_DIR}/tachyon_manifest_journal.bin}"', self.script)
-        self.assertIn('export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH TACHYON_LOCAL_WAL_RETENTION_MODE', self.script)
+        self.assertIn('export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH TACHYON_LOCAL_WAL_RETENTION_MODE TACHYON_LOCAL_WAL_SEGMENT_BYTES', self.script)
         self.assertIn("H6B2_LOCAL_WAL_PATH", self.script)
         self.assertIn("H6B2_MANIFEST_JOURNAL_PATH", self.script)
         self.assertIn('MANIFEST_PAYLOAD_STORE_PATH="${TACHYON_MANIFEST_JOURNAL_PATH}.payload"', self.script)
 
-    def test_longrun_capacity_preflight_accounts_for_append_only_wal(self) -> None:
+    def test_longrun_defaults_to_segmented_bounded_wal_retention(self) -> None:
+        for snippet in (
+            'WAL_RETENTION_MODE="${H6B2_WAL_RETENTION_MODE:-bounded}"',
+            'LOCAL_WAL_SEGMENT_BYTES="${TACHYON_LOCAL_WAL_SEGMENT_BYTES:-${H6B2_LOCAL_WAL_SEGMENT_BYTES:-67108864}}"',
+            'TACHYON_LOCAL_WAL_SEGMENT_BYTES="${LOCAL_WAL_SEGMENT_BYTES}"',
+            "bounded_wal_retention_requires_segment_bytes",
+            "TACHYON_LOCAL_WAL_SEGMENT_BYTES must be an integer greater than 16 when H6B2_WAL_RETENTION_MODE=bounded",
+            "TACHYON_LOCAL_WAL_SEGMENT_BYTES <= 16",
+            "H6B2_LOCAL_WAL_SEGMENT_BYTES",
+            "H6B2_WAL_SEGMENT_BYTES",
+            "local_wal_segment_bytes=${TACHYON_LOCAL_WAL_SEGMENT_BYTES}",
+        ):
+            self.assertIn(snippet, self.script)
+
+    def test_longrun_capacity_preflight_accounts_for_explicit_append_only_wal(self) -> None:
         for snippet in (
             'DURABLE_PREFLIGHT_HEADROOM_PCT="${H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT:-150}"',
-            'WAL_RETENTION_MODE="${H6B2_WAL_RETENTION_MODE:-append_only}"',
             'durable_store_required_bytes()',
             'longrun_durable_store_preflight()',
             "DURABLE_PREFLIGHT_REASON='SKIPPED_NON_LONGRUN'",
@@ -109,6 +122,7 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
             "H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES",
             "H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT",
             "H6B2_WAL_RETENTION_MODE",
+            "H6B2_WAL_SEGMENT_BYTES",
             "H6B2_WAL_BYTES",
             "H6B2_WAL_LOGICAL_BYTES",
             "H6B2_WAL_ALLOCATED_BYTES",
