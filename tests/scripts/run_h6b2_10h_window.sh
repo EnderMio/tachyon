@@ -229,7 +229,7 @@ touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
   "${POOL_TIMESERIES_LOG}"
 printf '%s\n' 'round,sample_epoch,sample_utc,source,write_p95_us,write_p99_us,read_p95_us,read_p99_us,fsync_p95_us,fsync_p99_us' > "${TAIL_LATENCY_TIMESERIES_FILE}"
 printf '%s\n' 'run_id,round,sample_epoch,sample_utc,elapsed_sec,elapsed_hours,workload,read_mbps,write_mbps,read_iops,write_iops,throughput_mib_per_s,elapsed_seconds,source_log' > "${BENCH_TIMESERIES_FILE}"
-printf '%s\n' 'round,sample_epoch,sample_utc,source,event_read_miss_total,range_get_requests,range_get_bytes,range_get_avg_bytes,mpu_queue_depth_samples,mpu_queue_depth_sum,mpu_queue_depth_peak,backpressure_gate_state,file_pending_remote_commit_pages,file_pinned_pages,mpu_queue_pending,mpu_queue_inflight,mpu_queue_pending_peak,mpu_queue_inflight_peak,mpu_queue_depth_nonzero_samples,mpu_queue_depth_ge_2_samples,mpu_queue_depth_ge_4_samples,backpressure_high_pages,backpressure_low_pages,backpressure_notify_open_total,backpressure_enter_throttled_total,backpressure_exit_throttled_total,backpressure_wait_wakeup_total,backpressure_wait_timeout_total,event_write_total,event_fsync_total,event_close_total,upload_part_requests,write_amplification,emergency_finalize_total,read_miss_pool_pending,read_miss_pool_inflight,read_miss_pool_pending_peak,read_miss_pool_inflight_peak,dispatcher_fsync_wait_pending_ms_max,dispatcher_fsync_total_ms_max,dispatcher_file_close_wait_pending_ms_max,dispatcher_file_close_total_ms_max,dispatcher_eviction_pressure_ms_max,reason_tag,dirty_write_amplification,remote_closeout_queue_observed,remote_closeout_queue_pending,remote_closeout_queue_inflight,remote_closeout_queue_pending_peak,remote_closeout_queue_inflight_peak,remote_closeout_queue_depth_samples,remote_closeout_queue_depth_sum,remote_closeout_queue_depth_nonzero_samples,remote_closeout_queue_depth_ge_2_samples,remote_closeout_queue_depth_ge_4_samples,remote_closeout_queue_depth_peak' > "${MECHANISM_TIMESERIES_FILE}"
+printf '%s\n' 'round,sample_epoch,sample_utc,source,event_read_miss_total,range_get_requests,range_get_bytes,range_get_avg_bytes,mpu_queue_depth_samples,mpu_queue_depth_sum,mpu_queue_depth_peak,backpressure_gate_state,file_pending_remote_commit_pages,file_pinned_pages,mpu_queue_pending,mpu_queue_inflight,mpu_queue_pending_peak,mpu_queue_inflight_peak,mpu_queue_depth_nonzero_samples,mpu_queue_depth_ge_2_samples,mpu_queue_depth_ge_4_samples,backpressure_high_pages,backpressure_low_pages,backpressure_notify_open_total,backpressure_enter_throttled_total,backpressure_exit_throttled_total,backpressure_wait_wakeup_total,backpressure_wait_timeout_total,event_write_total,event_fsync_total,event_close_total,upload_part_requests,write_amplification,emergency_finalize_total,read_miss_pool_pending,read_miss_pool_inflight,read_miss_pool_pending_peak,read_miss_pool_inflight_peak,dispatcher_fsync_wait_pending_ms_max,dispatcher_fsync_total_ms_max,dispatcher_file_close_wait_pending_ms_max,dispatcher_file_close_total_ms_max,dispatcher_eviction_pressure_ms_max,reason_tag,dirty_write_amplification,remote_closeout_queue_observed,remote_closeout_queue_pending,remote_closeout_queue_inflight,remote_closeout_queue_pending_peak,remote_closeout_queue_inflight_peak,remote_closeout_queue_depth_samples,remote_closeout_queue_depth_sum,remote_closeout_queue_depth_nonzero_samples,remote_closeout_queue_depth_ge_2_samples,remote_closeout_queue_depth_ge_4_samples,remote_closeout_queue_depth_peak,local_durable_bytes,local_durable_extent_count,manifest_visible_generation,manifest_retained_wal_ref_count,wal_segment_count,wal_logical_bytes,wal_allocated_bytes,wal_segments_examined,wal_segments_removed,wal_bytes_removed,wal_active_segment_base_offset,wal_protected_ref_count,wal_pending_ref_count' > "${MECHANISM_TIMESERIES_FILE}"
 printf '%s\n' 'sample_epoch,sample_utc,pool_sample_epoch,pool_sample_utc,mechanism_round,mechanism_sample_epoch,mechanism_sample_utc,mechanism_reason_tag,guard_enabled,inputs_ready,free_pages,mpu_queue_pending,write_amplification,dirty_write_amplification,upload_part_requests_delta,emergency_finalize_total_delta,range_get_requests_delta,worker_backpressure_enter_delta,worker_backpressure_timeout_delta,bench_backpressure_enter_delta,bench_backpressure_timeout_delta,abnormal_sample,consecutive_abnormal_samples,triggered,reason' > "${RUNTIME_GUARD_TIMESERIES_FILE}"
 printf '%s\n' 'run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail' > "${FAULT_RECOVERY_TIMELINE_FILE}"
 : > "${FAULT_RECOVERY_EVENTS_FILE}"
@@ -1926,9 +1926,22 @@ record_mechanism_timeseries_summary() {
   MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_WAIT_PENDING_MS="$(awk -F ',' 'NR > 1 && $41 ~ /^[0-9]+$/ { if ($41 > max_value) { max_value = $41 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
   MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_TOTAL_MS="$(awk -F ',' 'NR > 1 && $42 ~ /^[0-9]+$/ { if ($42 > max_value) { max_value = $42 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
   MECHANISM_TIMESERIES_MAX_DISPATCHER_EVICTION_PRESSURE_MS="$(awk -F ',' 'NR > 1 && $43 ~ /^[0-9]+$/ { if ($43 > max_value) { max_value = $43 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_BYTES="$(awk -F ',' 'NR > 1 && $57 ~ /^[0-9]+$/ { if ($57 > max_value) { max_value = $57 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_EXTENT_COUNT="$(awk -F ',' 'NR > 1 && $58 ~ /^[0-9]+$/ { if ($58 > max_value) { max_value = $58 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_MANIFEST_VISIBLE_GENERATION="$(awk -F ',' 'NR > 1 && $59 ~ /^[0-9]+$/ { if ($59 > max_value) { max_value = $59 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_MANIFEST_RETAINED_WAL_REF_COUNT="$(awk -F ',' 'NR > 1 && $60 ~ /^[0-9]+$/ { if ($60 > max_value) { max_value = $60 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_SEGMENT_COUNT="$(awk -F ',' 'NR > 1 && $61 ~ /^[0-9]+$/ { if ($61 > max_value) { max_value = $61 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_LOGICAL_BYTES="$(awk -F ',' 'NR > 1 && $62 ~ /^[0-9]+$/ { if ($62 > max_value) { max_value = $62 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_ALLOCATED_BYTES="$(awk -F ',' 'NR > 1 && $63 ~ /^[0-9]+$/ { if ($63 > max_value) { max_value = $63 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_EXAMINED="$(awk -F ',' 'NR > 1 && $64 ~ /^[0-9]+$/ { if ($64 > max_value) { max_value = $64 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_REMOVED="$(awk -F ',' 'NR > 1 && $65 ~ /^[0-9]+$/ { if ($65 > max_value) { max_value = $65 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_BYTES_REMOVED="$(awk -F ',' 'NR > 1 && $66 ~ /^[0-9]+$/ { if ($66 > max_value) { max_value = $66 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_ACTIVE_SEGMENT_BASE_OFFSET="$(awk -F ',' 'NR > 1 && $67 ~ /^[0-9]+$/ { if ($67 > max_value) { max_value = $67 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_PROTECTED_REF_COUNT="$(awk -F ',' 'NR > 1 && $68 ~ /^[0-9]+$/ { if ($68 > max_value) { max_value = $68 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_PENDING_REF_COUNT="$(awk -F ',' 'NR > 1 && $69 ~ /^[0-9]+$/ { if ($69 > max_value) { max_value = $69 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
   MECHANISM_TIMESERIES_LAST_GATE_STATE="$(awk -F ',' 'NR > 1 { last_gate_state = $12 } END { if (last_gate_state == "") { last_gate_state = "NA" } print last_gate_state }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
 
-  printf 'MECHANISM_TIMESERIES path=%s samples=%s max_event_read_miss_total=%s max_range_get_requests=%s max_range_get_bytes=%s max_range_get_avg_bytes=%s max_mpu_queue_depth_samples=%s max_mpu_queue_depth_sum=%s max_mpu_queue_depth_peak=%s max_file_pending_remote_commit_pages=%s max_file_pinned_pages=%s max_mpu_queue_pending=%s max_mpu_queue_inflight=%s max_mpu_queue_pending_peak=%s max_mpu_queue_inflight_peak=%s max_mpu_queue_depth_nonzero_samples=%s max_mpu_queue_depth_ge_2_samples=%s max_mpu_queue_depth_ge_4_samples=%s max_backpressure_notify_open_total=%s max_backpressure_enter_throttled_total=%s max_backpressure_exit_throttled_total=%s max_backpressure_wait_wakeup_total=%s max_backpressure_wait_timeout_total=%s max_upload_part_requests=%s max_write_amplification=%s max_dirty_write_amplification=%s max_emergency_finalize_total=%s max_read_miss_pool_pending=%s max_read_miss_pool_inflight=%s max_read_miss_pool_pending_peak=%s max_read_miss_pool_inflight_peak=%s max_dispatcher_fsync_wait_pending_ms=%s max_dispatcher_fsync_total_ms=%s max_dispatcher_file_close_wait_pending_ms=%s max_dispatcher_file_close_total_ms=%s max_dispatcher_eviction_pressure_ms=%s last_gate_state=%s last_source=%s\n' \
+  printf 'MECHANISM_TIMESERIES path=%s samples=%s max_event_read_miss_total=%s max_range_get_requests=%s max_range_get_bytes=%s max_range_get_avg_bytes=%s max_mpu_queue_depth_samples=%s max_mpu_queue_depth_sum=%s max_mpu_queue_depth_peak=%s max_file_pending_remote_commit_pages=%s max_file_pinned_pages=%s max_mpu_queue_pending=%s max_mpu_queue_inflight=%s max_mpu_queue_pending_peak=%s max_mpu_queue_inflight_peak=%s max_mpu_queue_depth_nonzero_samples=%s max_mpu_queue_depth_ge_2_samples=%s max_mpu_queue_depth_ge_4_samples=%s max_backpressure_notify_open_total=%s max_backpressure_enter_throttled_total=%s max_backpressure_exit_throttled_total=%s max_backpressure_wait_wakeup_total=%s max_backpressure_wait_timeout_total=%s max_upload_part_requests=%s max_write_amplification=%s max_dirty_write_amplification=%s max_emergency_finalize_total=%s max_read_miss_pool_pending=%s max_read_miss_pool_inflight=%s max_read_miss_pool_pending_peak=%s max_read_miss_pool_inflight_peak=%s max_dispatcher_fsync_wait_pending_ms=%s max_dispatcher_fsync_total_ms=%s max_dispatcher_file_close_wait_pending_ms=%s max_dispatcher_file_close_total_ms=%s max_dispatcher_eviction_pressure_ms=%s max_local_durable_bytes=%s max_local_durable_extent_count=%s max_manifest_visible_generation=%s max_manifest_retained_wal_ref_count=%s max_wal_segment_count=%s max_wal_logical_bytes=%s max_wal_allocated_bytes=%s max_wal_segments_examined=%s max_wal_segments_removed=%s max_wal_bytes_removed=%s max_wal_active_segment_base_offset=%s max_wal_protected_ref_count=%s max_wal_pending_ref_count=%s last_gate_state=%s last_source=%s\n' \
     "${MECHANISM_TIMESERIES_FILE}" "${MECHANISM_TIMESERIES_SAMPLE_COUNT}" \
     "${MECHANISM_TIMESERIES_MAX_EVENT_READ_MISS_TOTAL}" "${MECHANISM_TIMESERIES_MAX_RANGE_GET_REQUESTS}" \
     "${MECHANISM_TIMESERIES_MAX_RANGE_GET_BYTES}" "${MECHANISM_TIMESERIES_MAX_RANGE_GET_AVG_BYTES}" \
@@ -1947,6 +1960,13 @@ record_mechanism_timeseries_summary() {
     "${MECHANISM_TIMESERIES_MAX_DISPATCHER_FSYNC_WAIT_PENDING_MS}" "${MECHANISM_TIMESERIES_MAX_DISPATCHER_FSYNC_TOTAL_MS}" \
     "${MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_WAIT_PENDING_MS}" "${MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_TOTAL_MS}" \
     "${MECHANISM_TIMESERIES_MAX_DISPATCHER_EVICTION_PRESSURE_MS}" \
+    "${MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_BYTES}" "${MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_EXTENT_COUNT}" \
+    "${MECHANISM_TIMESERIES_MAX_MANIFEST_VISIBLE_GENERATION}" "${MECHANISM_TIMESERIES_MAX_MANIFEST_RETAINED_WAL_REF_COUNT}" \
+    "${MECHANISM_TIMESERIES_MAX_WAL_SEGMENT_COUNT}" "${MECHANISM_TIMESERIES_MAX_WAL_LOGICAL_BYTES}" \
+    "${MECHANISM_TIMESERIES_MAX_WAL_ALLOCATED_BYTES}" "${MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_EXAMINED}" \
+    "${MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_REMOVED}" "${MECHANISM_TIMESERIES_MAX_WAL_BYTES_REMOVED}" \
+    "${MECHANISM_TIMESERIES_MAX_WAL_ACTIVE_SEGMENT_BASE_OFFSET}" "${MECHANISM_TIMESERIES_MAX_WAL_PROTECTED_REF_COUNT}" \
+    "${MECHANISM_TIMESERIES_MAX_WAL_PENDING_REF_COUNT}" \
     "${MECHANISM_TIMESERIES_LAST_GATE_STATE}" \
     "${LAST_MECHANISM_SAMPLE_SOURCE:-none}" >> "${SUMMARY_LOG}"
   log "mechanism_timeseries_summary path=${MECHANISM_TIMESERIES_FILE} samples=${MECHANISM_TIMESERIES_SAMPLE_COUNT}"
@@ -3225,6 +3245,10 @@ append_mechanism_timeseries_row_from_line() {
   local remote_closeout_queue_depth_samples remote_closeout_queue_depth_sum
   local remote_closeout_queue_depth_nonzero_samples remote_closeout_queue_depth_ge_2_samples
   local remote_closeout_queue_depth_ge_4_samples remote_closeout_queue_depth_peak
+  local local_durable_bytes local_durable_extent_count manifest_visible_generation
+  local manifest_retained_wal_ref_count wal_segment_count wal_logical_bytes wal_allocated_bytes
+  local wal_segments_examined wal_segments_removed wal_bytes_removed wal_active_segment_base_offset
+  local wal_protected_ref_count wal_pending_ref_count
   local -a mechanism_fields
 
   if [[ -z "${mechanism_line}" ]] || [[ -z "${source_tag}" ]]; then
@@ -3283,6 +3307,19 @@ append_mechanism_timeseries_row_from_line() {
   remote_closeout_queue_depth_ge_2_samples="$(kv_line_metric "${mechanism_line}" 'remote_closeout_queue_depth_ge_2_samples' '0')"
   remote_closeout_queue_depth_ge_4_samples="$(kv_line_metric "${mechanism_line}" 'remote_closeout_queue_depth_ge_4_samples' '0')"
   remote_closeout_queue_depth_peak="$(kv_line_metric "${mechanism_line}" 'remote_closeout_queue_depth_peak' '0')"
+  local_durable_bytes="$(kv_line_metric "${mechanism_line}" 'local_durable_bytes' '0')"
+  local_durable_extent_count="$(kv_line_metric "${mechanism_line}" 'local_durable_extent_count' '0')"
+  manifest_visible_generation="$(kv_line_metric "${mechanism_line}" 'manifest_visible_generation' '0')"
+  manifest_retained_wal_ref_count="$(kv_line_metric "${mechanism_line}" 'manifest_retained_wal_ref_count' '0')"
+  wal_segment_count="$(kv_line_metric "${mechanism_line}" 'wal_segment_count' '0')"
+  wal_logical_bytes="$(kv_line_metric "${mechanism_line}" 'wal_logical_bytes' '0')"
+  wal_allocated_bytes="$(kv_line_metric "${mechanism_line}" 'wal_allocated_bytes' '0')"
+  wal_segments_examined="$(kv_line_metric "${mechanism_line}" 'wal_segments_examined' '0')"
+  wal_segments_removed="$(kv_line_metric "${mechanism_line}" 'wal_segments_removed' '0')"
+  wal_bytes_removed="$(kv_line_metric "${mechanism_line}" 'wal_bytes_removed' '0')"
+  wal_active_segment_base_offset="$(kv_line_metric "${mechanism_line}" 'wal_active_segment_base_offset' '0')"
+  wal_protected_ref_count="$(kv_line_metric "${mechanism_line}" 'wal_protected_ref_count' '0')"
+  wal_pending_ref_count="$(kv_line_metric "${mechanism_line}" 'wal_pending_ref_count' '0')"
 
   if [[ "${range_get_requests}" =~ ^[0-9]+$ ]] && (( range_get_requests > 0 )) && [[ "${range_get_bytes}" =~ ^[0-9]+$ ]]; then
     range_get_avg_bytes="$(awk -v total_bytes="${range_get_bytes}" -v request_count="${range_get_requests}" 'BEGIN { printf "%.3f", total_bytes / request_count }')"
@@ -3313,6 +3350,11 @@ append_mechanism_timeseries_row_from_line() {
     "${remote_closeout_queue_depth_samples}" "${remote_closeout_queue_depth_sum}"
     "${remote_closeout_queue_depth_nonzero_samples}" "${remote_closeout_queue_depth_ge_2_samples}"
     "${remote_closeout_queue_depth_ge_4_samples}" "${remote_closeout_queue_depth_peak}"
+    "${local_durable_bytes}" "${local_durable_extent_count}" "${manifest_visible_generation}"
+    "${manifest_retained_wal_ref_count}" "${wal_segment_count}" "${wal_logical_bytes}"
+    "${wal_allocated_bytes}" "${wal_segments_examined}" "${wal_segments_removed}"
+    "${wal_bytes_removed}" "${wal_active_segment_base_offset}" "${wal_protected_ref_count}"
+    "${wal_pending_ref_count}"
   )
   printf '%s\n' "$(IFS=,; printf '%s' "${mechanism_fields[*]}")" >> "${MECHANISM_TIMESERIES_FILE}"
 }
@@ -4571,6 +4613,19 @@ mechanism_timeseries_max_dispatcher_fsync_total_ms=${MECHANISM_TIMESERIES_MAX_DI
 mechanism_timeseries_max_dispatcher_file_close_wait_pending_ms=${MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_WAIT_PENDING_MS}
 mechanism_timeseries_max_dispatcher_file_close_total_ms=${MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_TOTAL_MS}
 mechanism_timeseries_max_dispatcher_eviction_pressure_ms=${MECHANISM_TIMESERIES_MAX_DISPATCHER_EVICTION_PRESSURE_MS}
+mechanism_timeseries_max_local_durable_bytes=${MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_BYTES}
+mechanism_timeseries_max_local_durable_extent_count=${MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_EXTENT_COUNT}
+mechanism_timeseries_max_manifest_visible_generation=${MECHANISM_TIMESERIES_MAX_MANIFEST_VISIBLE_GENERATION}
+mechanism_timeseries_max_manifest_retained_wal_ref_count=${MECHANISM_TIMESERIES_MAX_MANIFEST_RETAINED_WAL_REF_COUNT}
+mechanism_timeseries_max_wal_segment_count=${MECHANISM_TIMESERIES_MAX_WAL_SEGMENT_COUNT}
+mechanism_timeseries_max_wal_logical_bytes=${MECHANISM_TIMESERIES_MAX_WAL_LOGICAL_BYTES}
+mechanism_timeseries_max_wal_allocated_bytes=${MECHANISM_TIMESERIES_MAX_WAL_ALLOCATED_BYTES}
+mechanism_timeseries_max_wal_segments_examined=${MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_EXAMINED}
+mechanism_timeseries_max_wal_segments_removed=${MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_REMOVED}
+mechanism_timeseries_max_wal_bytes_removed=${MECHANISM_TIMESERIES_MAX_WAL_BYTES_REMOVED}
+mechanism_timeseries_max_wal_active_segment_base_offset=${MECHANISM_TIMESERIES_MAX_WAL_ACTIVE_SEGMENT_BASE_OFFSET}
+mechanism_timeseries_max_wal_protected_ref_count=${MECHANISM_TIMESERIES_MAX_WAL_PROTECTED_REF_COUNT}
+mechanism_timeseries_max_wal_pending_ref_count=${MECHANISM_TIMESERIES_MAX_WAL_PENDING_REF_COUNT}
 mechanism_timeseries_last_gate_state=${MECHANISM_TIMESERIES_LAST_GATE_STATE}
 mechanism_dirty_pinned_summary=${mechanism_dirty_pinned_summary}
 mechanism_queue_backpressure_summary=${mechanism_queue_backpressure_summary}

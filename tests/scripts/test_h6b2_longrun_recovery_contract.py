@@ -158,6 +158,21 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         ):
             self.assertIn(snippet, self.script)
 
+    def test_mechanism_timeseries_carries_runtime_durable_fields(self) -> None:
+        for snippet in (
+            "local_durable_bytes",
+            "manifest_visible_generation",
+            "wal_logical_bytes",
+            "wal_allocated_bytes",
+            "wal_segments_removed",
+            "MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_BYTES",
+            "MECHANISM_TIMESERIES_MAX_WAL_ALLOCATED_BYTES",
+            "mechanism_timeseries_max_wal_segments_removed",
+            "kv_line_metric \"${mechanism_line}\" 'local_durable_bytes' '0'",
+            "kv_line_metric \"${mechanism_line}\" 'wal_allocated_bytes' '0'",
+        ):
+            self.assertIn(snippet, self.script)
+
 
 if __name__ == "__main__":
     unittest.main()
