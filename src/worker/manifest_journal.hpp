@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/local_wal.hpp"
 #include "core/layout.hpp"
 #include "worker/immutable_extent_catalog.hpp"
 #include "worker/manifest_extent_source.hpp"
@@ -165,6 +166,8 @@ public:
                                            std::string* error = nullptr);
     void release_remote_closeout_generation(uint64_t generation);
     ManifestReaderPinAccounting reader_pin_accounting() const;
+    void collect_retained_wal_refs(
+        std::vector<tachyon::core::local_wal::DurableRangeRef>* out_refs) const;
 
     bool publish(uint32_t meta_offset,
                  const ManifestGenerationId& generation,

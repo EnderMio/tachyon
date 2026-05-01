@@ -11,6 +11,7 @@
 
 #include <unistd.h>
 
+#include "core/local_wal.hpp"
 #include "core/layout.hpp"
 #include "worker/manifest_publication_runtime.hpp"
 #include "worker/manifest_journal.hpp"
@@ -51,6 +52,50 @@ bool stage_literal(ImmutableExtentCatalog& catalog,
         payload.size(),
         out_extent_id,
         &error);
+}
+
+bool create_wal_alias(ImmutableExtentCatalog& catalog,
+                      uint32_t meta_offset,
+                      uint64_t logical_offset,
+                      uint64_t length,
+                      uint64_t tx_id,
+                      uint64_t wal_record_offset,
+                      uint64_t wal_payload_offset,
+                      uint32_t write_epoch,
+                      uint64_t* out_extent_id) {
+    std::vector<ImmutableExtentView> aliases;
+    std::string error;
+    if (!catalog.create_extent_aliases(
+            meta_offset,
+            {tachyon::worker::ImmutableExtentAliasRequest{
+                .logical_offset = logical_offset,
+                .logical_length = length,
+                .storage_offset = logical_offset,
+                .storage_length = length,
+                .durable_payload_offset = wal_record_offset + wal_payload_offset,
+                .durable_payload_length = length,
+                .source = ManifestExtentSource::WAL,
+                .source_offset = wal_record_offset + wal_payload_offset,
+                .source_length = length,
+                .wal_tx_id = tx_id,
+                .wal_record_offset = wal_record_offset,
+                .wal_payload_offset = wal_payload_offset,
+                .wal_payload_length = length,
+                .write_epoch = write_epoch,
+                .payload_offset = 0,
+                .payload = nullptr,
+            }},
+            &aliases,
+            &error)) {
+        return false;
+    }
+    if (aliases.size() != 1) {
+        return false;
+    }
+    if (out_extent_id) {
+        *out_extent_id = aliases.front().record.extent_id;
+    }
+    return true;
 }
 
 std::string visible_bytes(const ManifestVisibleExtent& extent) {
@@ -918,6 +963,120 @@ bool case_pinned_visible_generation_is_pruned_after_unpin() {
     return ok;
 }
 
+bool case_collect_retained_wal_refs_includes_current_and_pinned_generations() {
+    const auto journal_path = make_unique_catalog_journal_path("retained_wal_refs");
+    cleanup_file(journal_path);
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationState publication(journal_path, &catalog);
+    std::string error;
+
+    uint64_t extent_v1 = 0;
+    if (!create_wal_alias(
+            catalog,
+            66,
+            0,
+            4,
+            401,
+            16,
+            72,
+            1,
+            &extent_v1)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    (void)extent_v1;
+    if (!publication.publish(
+            66,
+            ManifestGenerationId{1, 0},
+            4,
+            ManifestStageBudgetReservation{4, 4, 1, 1, 0, 0},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    uint64_t pin_v1 = 0;
+    if (!publication.pin_visible_generation(&pin_v1, nullptr)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    uint64_t extent_v2 = 0;
+    if (!create_wal_alias(
+            catalog,
+            66,
+            0,
+            4,
+            402,
+            160,
+            72,
+            2,
+            &extent_v2)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+    (void)extent_v2;
+    if (!publication.publish(
+            66,
+            ManifestGenerationId{2, 1},
+            4,
+            ManifestStageBudgetReservation{4, 4, 1, 1, 1, 1},
+            &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    std::vector<tachyon::core::local_wal::DurableRangeRef> retained_refs;
+    publication.collect_retained_wal_refs(&retained_refs);
+    const bool found_v1 = std::any_of(
+        retained_refs.begin(),
+        retained_refs.end(),
+        [](const auto& ref) {
+            return ref.tx_id == 401 &&
+                   ref.wal_record_offset == 16 &&
+                   ref.wal_payload_offset == 72 &&
+                   ref.wal_payload_length == 4 &&
+                   ref.logical_offset == 0 &&
+                   ref.logical_length == 4 &&
+                   ref.write_epoch == 1;
+        });
+    const bool found_v2 = std::any_of(
+        retained_refs.begin(),
+        retained_refs.end(),
+        [](const auto& ref) {
+            return ref.tx_id == 402 &&
+                   ref.wal_record_offset == 160 &&
+                   ref.wal_payload_offset == 72 &&
+                   ref.wal_payload_length == 4 &&
+                   ref.logical_offset == 0 &&
+                   ref.logical_length == 4 &&
+                   ref.write_epoch == 2;
+        });
+
+    publication.unpin_visible_generation(pin_v1, nullptr);
+    retained_refs.clear();
+    publication.collect_retained_wal_refs(&retained_refs);
+    const bool v1_pruned = std::none_of(
+        retained_refs.begin(),
+        retained_refs.end(),
+        [](const auto& ref) {
+            return ref.tx_id == 401;
+        });
+    const bool v2_retained_after_unpin = std::any_of(
+        retained_refs.begin(),
+        retained_refs.end(),
+        [](const auto& ref) {
+            return ref.tx_id == 402;
+        });
+
+    cleanup_file(journal_path);
+    return found_v1 &&
+           found_v2 &&
+           v1_pruned &&
+           v2_retained_after_unpin;
+}
+
 }
 
 int main() {
@@ -978,6 +1137,11 @@ int main() {
     }
     if (!case_pinned_visible_generation_is_pruned_after_unpin()) {
         std::cerr << "[FAIL] pinned manifest generations should be pruned after the reader unpins."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_collect_retained_wal_refs_includes_current_and_pinned_generations()) {
+        std::cerr << "[FAIL] retained manifest WAL refs should include current and pinned generations."
                   << std::endl;
         return 1;
     }

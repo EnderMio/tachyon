@@ -1683,6 +1683,111 @@ ManifestReaderPinAccounting ManifestPublicationState::reader_pin_accounting() co
     return build_reader_pin_accounting_unlocked();
 }
 
+void ManifestPublicationState::collect_retained_wal_refs(
+    std::vector<tachyon::core::local_wal::DurableRangeRef>* out_refs) const {
+    if (!out_refs) {
+        return;
+    }
+    out_refs->clear();
+
+    std::lock_guard<std::mutex> guard(reader_pin_mutex_);
+    struct RefKey {
+        uint64_t tx_id{0};
+        uint64_t wal_record_offset{0};
+        uint64_t wal_payload_offset{0};
+        uint64_t wal_payload_length{0};
+        uint64_t logical_offset{0};
+        uint64_t logical_length{0};
+        uint32_t write_epoch{0};
+
+        bool operator==(const RefKey& other) const {
+            return tx_id == other.tx_id &&
+                   wal_record_offset == other.wal_record_offset &&
+                   wal_payload_offset == other.wal_payload_offset &&
+                   wal_payload_length == other.wal_payload_length &&
+                   logical_offset == other.logical_offset &&
+                   logical_length == other.logical_length &&
+                   write_epoch == other.write_epoch;
+        }
+    };
+    struct RefKeyHash {
+        size_t operator()(const RefKey& key) const {
+            size_t value = static_cast<size_t>(key.tx_id);
+            auto mix = [&value](uint64_t part) {
+                value ^= static_cast<size_t>(
+                    part + 0x9e3779b97f4a7c15ULL +
+                    (static_cast<uint64_t>(value) << 6U) +
+                    (static_cast<uint64_t>(value) >> 2U));
+            };
+            mix(key.wal_record_offset);
+            mix(key.wal_payload_offset);
+            mix(key.wal_payload_length);
+            mix(key.logical_offset);
+            mix(key.logical_length);
+            mix(key.write_epoch);
+            return value;
+        }
+    };
+
+    std::unordered_set<RefKey, RefKeyHash> seen;
+    auto collect_head = [&](const ManifestVisibleHead& head) {
+        for (const ManifestVisibleExtent& extent : head.visible_extents) {
+            if (normalize_manifest_extent_source(extent.source) != ManifestExtentSource::WAL ||
+                extent.wal_payload_length == 0) {
+                continue;
+            }
+            const RefKey key{
+                .tx_id = extent.wal_tx_id,
+                .wal_record_offset = extent.wal_record_offset,
+                .wal_payload_offset = extent.wal_payload_offset,
+                .wal_payload_length = extent.wal_payload_length,
+                .logical_offset = extent.extent.logical_offset,
+                .logical_length = extent.extent.logical_length,
+                .write_epoch = extent.write_epoch,
+            };
+            if (!seen.insert(key).second) {
+                continue;
+            }
+            out_refs->push_back(tachyon::core::local_wal::DurableRangeRef{
+                .file_id = 0,
+                .tx_id = extent.wal_tx_id,
+                .wal_record_offset = extent.wal_record_offset,
+                .wal_payload_offset = extent.wal_payload_offset,
+                .wal_payload_length = extent.wal_payload_length,
+                .logical_offset = extent.extent.logical_offset,
+                .logical_length = extent.extent.logical_length,
+                .write_epoch = extent.write_epoch,
+            });
+        }
+    };
+
+    if (visible_head_.has_visible_generation) {
+        collect_head(visible_head_);
+    }
+    for (const auto& entry : reader_pins_by_generation_) {
+        if (entry.second == 0 ||
+            (visible_head_.has_visible_generation &&
+             entry.first == visible_head_.generation.generation)) {
+            continue;
+        }
+        const auto generation_it = visible_generations_.find(entry.first);
+        if (generation_it != visible_generations_.end()) {
+            collect_head(generation_it->second);
+        }
+    }
+    for (const auto& entry : remote_closeout_retains_by_generation_) {
+        if (entry.second == 0 ||
+            (visible_head_.has_visible_generation &&
+             entry.first == visible_head_.generation.generation)) {
+            continue;
+        }
+        const auto generation_it = visible_generations_.find(entry.first);
+        if (generation_it != visible_generations_.end()) {
+            collect_head(generation_it->second);
+        }
+    }
+}
+
 bool ManifestPublicationState::publish(uint32_t meta_offset,
                                        const ManifestGenerationId& generation,
                                        uint64_t visible_file_size,
