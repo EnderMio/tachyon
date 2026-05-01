@@ -479,6 +479,23 @@ uint64_t worker_lock_owner_session_id(const SuperBlock* sb) {
     return session_id ^ kWorkerPerFileOwnerTag;
 }
 
+uint64_t resolve_worker_startup_session_id(bool is_creator,
+                                           uint64_t existing_session_id,
+                                           uint64_t generated_session_id) {
+    if (is_creator || existing_session_id == 0) {
+        return generated_session_id;
+    }
+    return existing_session_id;
+}
+
+void mark_worker_startup_syncing_after_owner_claim(SuperBlock* sb) {
+    if (!sb) {
+        return;
+    }
+    sb->last_error.store(static_cast<uint32_t>(TachyonError::NONE), std::memory_order_release);
+    sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
+}
+
 bool file_contains_page(SharedMemoryManager& shm,
                         const SuperBlock* sb,
                         const FileMeta* meta,

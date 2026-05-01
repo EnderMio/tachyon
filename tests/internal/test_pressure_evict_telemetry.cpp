@@ -60,9 +60,53 @@ bool case_notify_open_records_effective_pool_evict_rate() {
                        "adaptive_uploaded_clean") == 0;
 }
 
+bool case_recovery_reopens_stale_throttled_gate_when_pressure_is_resolved() {
+    reset_evict_state();
+
+    SuperBlock sb{};
+    sb.page_size = 4 * 1024 * 1024;
+    sb.total_pages = 128;
+    sb.used_pages = 0;
+    sb.backpressure_high_watermark_pages.store(4, std::memory_order_release);
+    sb.backpressure_low_watermark_pages.store(2, std::memory_order_release);
+    sb.backpressure_gate_state.store(BackpressureGateState::THROTTLED, std::memory_order_release);
+    sb.backpressure_wakeup_seq.store(0, std::memory_order_release);
+    initialize_pressure_authority_state(&sb.pressure_authority);
+
+    maybe_begin_pressure_authority_throttled_episode(&sb, "restart_stale_gate");
+    const uint64_t notify_before =
+        g_bench_q3_backpressure_notify_open_total.load(std::memory_order_acquire);
+
+    if (!maybe_reopen_backpressure_gate_if_pressure_resolved(
+            &sb,
+            nullptr,
+            "restart_pressure_resolved")) {
+        return false;
+    }
+
+    const PressureAuthoritySnapshot authority = read_pressure_authority_snapshot(&sb);
+    const uint64_t notify_after =
+        g_bench_q3_backpressure_notify_open_total.load(std::memory_order_acquire);
+
+    return sb.backpressure_gate_state.load(std::memory_order_acquire) ==
+               BackpressureGateState::OPEN &&
+           sb.backpressure_wakeup_seq.load(std::memory_order_acquire) == 1 &&
+           notify_after == notify_before + 1 &&
+           authority.phase == PressureAuthorityPhase::TERMINAL &&
+           authority.terminal_outcome == PressureAuthorityTerminalOutcome::OPEN &&
+           authority.episode_id == 1;
+}
+
 }  // namespace
 
 int main() {
+    if (!case_recovery_reopens_stale_throttled_gate_when_pressure_is_resolved()) {
+        std::cerr << "[FAIL] restart recovery left a stale THROTTLED gate closed after "
+                     "pool pressure had already cleared."
+                  << std::endl;
+        return 1;
+    }
+
     if (!case_notify_open_records_effective_pool_evict_rate()) {
         std::cerr << "[FAIL] pressure evict telemetry did not record gate episode pages, "
                      "duration, and mu_evict."

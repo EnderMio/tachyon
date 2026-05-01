@@ -105,14 +105,17 @@ EXEC_MODEL="${H6B2_EXEC_MODEL:-single_session_soak}" # short_matrix_loop|single_
 SINGLE_SESSION_CASE_TIMEOUT="${H6B2_SINGLE_SESSION_CASE_TIMEOUT:-240}"
 SINGLE_SESSION_LOOP_INTERVAL_SEC="${H6B2_SINGLE_SESSION_LOOP_INTERVAL_SEC:-10}"
 SINGLE_SESSION_BENCH_ENABLE="${H6B2_SINGLE_SESSION_BENCH_ENABLE:-1}"
-SINGLE_SESSION_BENCH_TIMEOUT="${H6B2_SINGLE_SESSION_BENCH_TIMEOUT:-120}"
+SINGLE_SESSION_BENCH_TIMEOUT="${H6B2_SINGLE_SESSION_BENCH_TIMEOUT:-}"
 SINGLE_SESSION_BENCH_TOTAL_BYTES="${H6B2_SINGLE_SESSION_BENCH_TOTAL_BYTES:-8388608}"
-SINGLE_SESSION_BENCH_WORKLOAD="${H6B2_SINGLE_SESSION_BENCH_WORKLOAD:-sequential}"
+SINGLE_SESSION_BENCH_WORKLOAD="${H6B2_SINGLE_SESSION_BENCH_WORKLOAD:-mixed}"
 SINGLE_SESSION_BENCH_IO_SIZE_BYTES="${H6B2_SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-}"
 SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES="${H6B2_SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES:-}"
 SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS="${H6B2_SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS:-}"
 SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC="${H6B2_SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC:-0}"
+SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS="${H6B2_SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS:-}"
+SINGLE_SESSION_BENCH_OP_SLEEP_US="${H6B2_SINGLE_SESSION_BENCH_OP_SLEEP_US:-}"
 SINGLE_SESSION_BENCH_DURATION_SEC="${H6B2_SINGLE_SESSION_BENCH_DURATION_SEC:-}"
+SINGLE_SESSION_THROUGHPUT_SAMPLE_INTERVAL_MS="${H6B2_SINGLE_SESSION_THROUGHPUT_SAMPLE_INTERVAL_MS:-1000}"
 SINGLE_SESSION_BENCH_MIXED_READ_PCT="${H6B2_SINGLE_SESSION_BENCH_MIXED_READ_PCT:-}"
 SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT="${H6B2_SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT:-}"
 SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT="${H6B2_SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT:-}"
@@ -123,6 +126,7 @@ FAULT_INJECT_AT_SEC="${H6B2_FAULT_INJECT_AT_SEC:-21600}"
 PRESSURE_EVIDENCE_WINDOW_SEC="${H6B2_PRESSURE_EVIDENCE_WINDOW_SEC:-600}"
 LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC="${H6B2_LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC:-30}"
 LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC="${H6B2_LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC:-300}"
+BP_WAIT_TIMEOUT_MS="${H6B2_BP_WAIT_TIMEOUT_MS:-30000}"
 SHM_PREFLIGHT_HEADROOM_PCT="${H6B2_SHM_PREFLIGHT_HEADROOM_PCT:-125}"
 BUILD_DIR_RAW="${TACHYON_BUILD_DIR:-./build}"
 BUILD_DIR="$(resolve_path "${BUILD_DIR_RAW}")"
@@ -152,6 +156,14 @@ if [[ -n "${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES}" ]] && ! [[ "${SINGLE_SE
 fi
 if [[ -n "${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS}" ]] && ! [[ "${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS}" =~ ^[0-9]+$ ]]; then
   echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS must be a non-negative integer when set (got '${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS}')." >&2
+  exit 2
+fi
+if [[ -n "${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS}" ]] && ! [[ "${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS}" =~ ^[0-9]+$ ]]; then
+  echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS must be a non-negative integer when set (got '${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS}')." >&2
+  exit 2
+fi
+if [[ -n "${SINGLE_SESSION_BENCH_OP_SLEEP_US}" ]] && ! [[ "${SINGLE_SESSION_BENCH_OP_SLEEP_US}" =~ ^[0-9]+$ ]]; then
+  echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_OP_SLEEP_US must be a non-negative integer when set (got '${SINGLE_SESSION_BENCH_OP_SLEEP_US}')." >&2
   exit 2
 fi
 if [[ "${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC}" != "0" && "${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC}" != "1" ]]; then
@@ -248,8 +260,9 @@ LONGRUN_RECOVERY_DURATION_SEC=0
 LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC=0
 LONGRUN_RECOVERY_OWNER_SESSION_BEFORE='NA'
 LONGRUN_RECOVERY_OWNER_SESSION_AFTER='NA'
-LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS=0
-LONGRUN_RECOVERY_COMPLETED_ROUND=0
+LONGRUN_RECOVERY_WORKER_PID_BEFORE='NA'
+LONGRUN_RECOVERY_WORKER_PID_AFTER='NA'
+LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT=0
 LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART=0
 LONGRUN_RECOVERY_RECOVER_OK=0
 LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS='not_evaluated'
@@ -321,6 +334,11 @@ if [[ "${LONGRUN_RECOVERY_ENABLE}" != '0' && "${LONGRUN_RECOVERY_ENABLE}" != '1'
   exit 2
 fi
 
+if ! [[ "${TARGET_SEC}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_TARGET_SEC must be a positive integer (got '${TARGET_SEC}')." >&2
+  exit 2
+fi
+
 if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
   if [[ "${EXEC_MODEL}" != 'single_session_soak' ]]; then
     echo "[H6B2] ERROR: longrun_recovery_requires_single_session_soak (H6B2_EXEC_MODEL='${EXEC_MODEL}')." >&2
@@ -330,10 +348,41 @@ if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
     echo "[H6B2] ERROR: H6B2_LONGRUN_RECOVERY_ENABLE=1 must use H6B2_FAULT_INJECT_MODE=none; old kill_worker fault injection remains fail-fast." >&2
     exit 2
   fi
+  if [[ "${SINGLE_SESSION_BENCH_WORKLOAD}" != 'mixed' ]]; then
+    echo "[H6B2] ERROR: H6B2_LONGRUN_RECOVERY_ENABLE=1 requires H6B2_SINGLE_SESSION_BENCH_WORKLOAD=mixed for continuous duration and throughput samples." >&2
+    exit 2
+  fi
+fi
+
+if [[ -z "${SINGLE_SESSION_BENCH_TIMEOUT}" ]]; then
+  if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
+    SINGLE_SESSION_BENCH_TIMEOUT=$((TARGET_SEC + LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC + 120))
+  else
+    SINGLE_SESSION_BENCH_TIMEOUT=120
+  fi
+fi
+
+if ! [[ "${SINGLE_SESSION_BENCH_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_TIMEOUT must be a positive integer (got '${SINGLE_SESSION_BENCH_TIMEOUT}')." >&2
+  exit 2
+fi
+
+if ! [[ "${SINGLE_SESSION_THROUGHPUT_SAMPLE_INTERVAL_MS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_THROUGHPUT_SAMPLE_INTERVAL_MS must be a positive integer (got '${SINGLE_SESSION_THROUGHPUT_SAMPLE_INTERVAL_MS}')." >&2
+  exit 2
+fi
+
+if ! [[ "${BP_WAIT_TIMEOUT_MS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_BP_WAIT_TIMEOUT_MS must be a positive integer (got '${BP_WAIT_TIMEOUT_MS}')." >&2
+  exit 2
 fi
 
 if ! [[ "${FAULT_INJECT_AT_SEC}" =~ ^[1-9][0-9]*$ ]]; then
   echo "[H6B2] ERROR: H6B2_FAULT_INJECT_AT_SEC must be a positive integer (got '${FAULT_INJECT_AT_SEC}')." >&2
+  exit 2
+fi
+if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]] && (( FAULT_INJECT_AT_SEC >= TARGET_SEC )); then
+  echo "[H6B2] ERROR: H6B2_FAULT_INJECT_AT_SEC must be less than H6B2_TARGET_SEC for a single continuous recovery run." >&2
   exit 2
 fi
 
@@ -854,6 +903,9 @@ append_runtime_guard_sample() {
   worker_bp_enter_delta="$(runtime_guard_counter_delta "${worker_bp_enter_total}" "${RUNTIME_GUARD_LAST_WORKER_BP_ENTER_TOTAL}")"
   worker_bp_timeout_delta="$(runtime_guard_counter_delta "${worker_bp_timeout_total}" "${RUNTIME_GUARD_LAST_WORKER_BP_TIMEOUT_TOTAL}")"
   bench_log="${RUN_DIR}/round_${ROUND}_single_session_bench.log"
+  if [[ -f "${RUN_DIR}/round_${ROUND}_single_session_continuous_bench.log" ]]; then
+    bench_log="${RUN_DIR}/round_${ROUND}_single_session_continuous_bench.log"
+  fi
   bench_bp_enter_count="$(runtime_guard_log_line_count "${bench_log}" '\[Shim\]\[Backpressure\].*event=enter_throttled')"
   bench_bp_timeout_count="$(runtime_guard_log_line_count "${bench_log}" '\[Shim\]\[Backpressure\].*event=timeout|benchmark: Connection timed out')"
   bench_bp_enter_delta="$(runtime_guard_counter_delta "${bench_bp_enter_count}" "${RUNTIME_GUARD_LAST_BENCH_BP_ENTER_COUNT}")"
@@ -1804,6 +1856,7 @@ restart_longrun_worker_and_wait_ready() {
   "${WORKER_BIN}" > >(python3 -u "${COMPACT_LOG_FILTER_BIN}" --mode worker >>"${worker_log}") 2>&1 &
   new_worker_pid="$!"
   WORKER_PID="${new_worker_pid}"
+  LONGRUN_RECOVERY_WORKER_PID_AFTER="${new_worker_pid}"
   WORKER_EXIT_REASON='RUNNING'
   printf '%s\n' "${new_worker_pid}" > "${WORKER_PID_FILE}"
   write_fault_injection_status
@@ -1823,16 +1876,13 @@ restart_longrun_worker_and_wait_ready() {
   return 0
 }
 
-perform_longrun_recovery_if_due() {
-  local elapsed="$1"
+perform_longrun_recovery_now() {
+  local _elapsed="$1"
   local worker_log="$2"
   local single_shm_name="$3"
   local old_worker_pid snapshot_file kill_wait_start now_epoch
 
   if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_TRIGGERED == 1 )); then
-    return 0
-  fi
-  if (( elapsed < FAULT_INJECT_AT_SEC )); then
     return 0
   fi
 
@@ -1843,6 +1893,7 @@ perform_longrun_recovery_if_due() {
   LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC=$((LONGRUN_RECOVERY_START_EPOCH - START_EPOCH))
   LONGRUN_RECOVERY_LAST_EVENT_EPOCH=0
   old_worker_pid="${WORKER_PID}"
+  LONGRUN_RECOVERY_WORKER_PID_BEFORE="${old_worker_pid}"
   snapshot_file="${RUN_DIR}/longrun_before_fault.json"
   LONGRUN_RECOVERY_OWNER_SESSION_BEFORE="$(current_owner_session "${snapshot_file}")"
   emit_fault_recovery_event 'fault_inject_start' 'fault' 'kill_worker_for_recover_and_continue' "${old_worker_pid}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
@@ -1888,7 +1939,6 @@ perform_longrun_recovery_if_due() {
   fi
 
   LONGRUN_RECOVERY_COMPLETED=1
-  LONGRUN_RECOVERY_COMPLETED_ROUND="${ROUND}"
   LONGRUN_RECOVERY_RESULT='RECOVERED'
   LONGRUN_RECOVERY_REASON='recovered_and_continued'
   now_epoch="$(date +%s)"
@@ -1897,12 +1947,86 @@ perform_longrun_recovery_if_due() {
   return 0
 }
 
+perform_longrun_recovery_if_due() {
+  local elapsed="$1"
+  local worker_log="$2"
+  local single_shm_name="$3"
+
+  if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_TRIGGERED == 1 )); then
+    return 0
+  fi
+  if (( elapsed < FAULT_INJECT_AT_SEC )); then
+    return 0
+  fi
+  perform_longrun_recovery_now "${elapsed}" "${worker_log}" "${single_shm_name}"
+}
+
 single_session_worker_alive() {
   local worker_pid="$1"
   if [[ -z "${worker_pid}" ]] || ! [[ "${worker_pid}" =~ ^[0-9]+$ ]]; then
     return 1
   fi
   kill -0 "${worker_pid}" >/dev/null 2>&1
+}
+
+single_session_benchmark_alive() {
+  local bench_pid="$1"
+  if [[ -z "${bench_pid}" ]] || ! [[ "${bench_pid}" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  kill -0 "${bench_pid}" >/dev/null 2>&1
+}
+
+sleep_until_fault_inject_at_sec() {
+  local bench_pid="$1"
+  local now_epoch elapsed sleep_for
+
+  while true; do
+    if ! single_session_benchmark_alive "${bench_pid}"; then
+      LONGRUN_RECOVERY_RESULT='FAILED'
+      LONGRUN_RECOVERY_REASON='continuous_benchmark_exited_before_fault_injection'
+      LAST_CASE='single_session_continuous_bench'
+      LAST_LOG="${RUN_DIR}/round_${ROUND}_single_session_continuous_bench.log"
+      LAST_CLASS='CASE_FAIL'
+      LAST_RC=1
+      return 1
+    fi
+
+    now_epoch="$(date +%s)"
+    elapsed=$((now_epoch - START_EPOCH))
+    if (( elapsed >= FAULT_INJECT_AT_SEC )); then
+      return 0
+    fi
+    sleep_for=$((FAULT_INJECT_AT_SEC - elapsed))
+    if (( sleep_for > 1 )); then
+      sleep_for=1
+    fi
+    sleep "${sleep_for}"
+  done
+}
+
+perform_longrun_recovery_during_continuous_benchmark() {
+  local bench_pid="$1"
+  local worker_log="$2"
+  local single_shm_name="$3"
+  local now_epoch elapsed
+
+  if ! sleep_until_fault_inject_at_sec "${bench_pid}"; then
+    log "single_session continuous benchmark ended before fault injection elapsed_target_sec=${FAULT_INJECT_AT_SEC}"
+    return 1
+  fi
+  if ! single_session_benchmark_alive "${bench_pid}"; then
+    LONGRUN_RECOVERY_RESULT='FAILED'
+    LONGRUN_RECOVERY_REASON='continuous_benchmark_exited_before_fault_injection'
+    LAST_CASE='single_session_continuous_bench'
+    LAST_LOG="${RUN_DIR}/round_${ROUND}_single_session_continuous_bench.log"
+    LAST_CLASS='CASE_FAIL'
+    LAST_RC=1
+    return 1
+  fi
+  now_epoch="$(date +%s)"
+  elapsed=$((now_epoch - START_EPOCH))
+  perform_longrun_recovery_now "${elapsed}" "${worker_log}" "${single_shm_name}"
 }
 
 allow_watchdog_fault_capture() {
@@ -3031,8 +3155,9 @@ wait_for_worker_ready_single_session() {
   local worker_pid="$1"
   local worker_log="$2"
   local timeout_s="${3:-15}"
-  local start_ts now elapsed stats state shm_name shm_path
+  local start_ts now elapsed state owner_pid snapshot_file shm_name shm_path
   start_ts="$(date +%s)"
+  snapshot_file="${RUN_DIR}/single_session_ready_stats.json"
   shm_name="${TACHYON_SHM_NAME:-}"
   shm_path=''
   if [[ -n "${shm_name}" ]]; then
@@ -3051,79 +3176,21 @@ wait_for_worker_ready_single_session() {
       continue
     fi
 
-    timeout 10 bash -lc "set +e; cd '${ROOT_DIR}' && source tachyon.env >/dev/null 2>&1 && '${RECOVER_BIN}' stats" > "${RUN_DIR}/single_session_ready_stats.out" 2>&1
-    stats="$(cat "${RUN_DIR}/single_session_ready_stats.out" 2>/dev/null || true)"
-    state="$(printf '%s\n' "${stats}" \
-      | sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' \
-      | sed -n 's/.*System State:[[:space:]]*\([A-Z_][A-Z_]*\).*/\1/p' \
-      | tail -n1)"
-    if [[ "${state}" == 'READY' ]]; then
+    capture_longrun_stats_json "${snapshot_file}" "${shm_name}" || true
+    state="$(stats_json_value "${snapshot_file}" 'system_state.name' 'NA')"
+    owner_pid="$(stats_json_value "${snapshot_file}" 'owner.pid' 'NA')"
+    if [[ "${state}" == 'READY' && "${owner_pid}" == "${worker_pid}" ]]; then
       return 0
     fi
 
     now="$(date +%s)"
     elapsed=$((now - start_ts))
     if (( elapsed >= timeout_s )); then
-      log "single_session READY timeout after ${timeout_s}s"
+      log "single_session READY timeout after ${timeout_s}s state=${state} owner_pid=${owner_pid} expected_worker_pid=${worker_pid}"
       return 1
     fi
     sleep 0.2
   done
-}
-
-append_real_time_throughput_bucket() {
-  local bucket_start_sec="$1"
-  local bucket_end_sec="$2"
-  local completed_mib="$3"
-  local workload="$4"
-  local source_round="$5"
-  local source_log="$6"
-  local bucket_mid_sec elapsed_hours throughput_mib_per_s
-
-  if (( bucket_end_sec <= bucket_start_sec )); then
-    return 0
-  fi
-  bucket_mid_sec="$(awk -v start="${bucket_start_sec}" -v end="${bucket_end_sec}" 'BEGIN { printf "%.6f", (start + end) / 2.0 }')"
-  elapsed_hours="$(awk -v sec="${bucket_mid_sec}" 'BEGIN { printf "%.6f", sec / 3600.0 }')"
-  throughput_mib_per_s="$(awk -v mib="${completed_mib}" -v start="${bucket_start_sec}" -v end="${bucket_end_sec}" 'BEGIN { duration = end - start; if (duration <= 0) { printf "0.000000" } else { printf "%.6f", mib / duration } }')"
-  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-    "${RUN_ID}" "${bucket_start_sec}" "${bucket_end_sec}" "${bucket_mid_sec}" "${elapsed_hours}" \
-    "${workload}" "${completed_mib}" "${throughput_mib_per_s}" "${source_round}" "${source_log}" \
-    >> "${REAL_TIME_THROUGHPUT_FILE}"
-}
-
-append_real_time_throughput_buckets() {
-  local bench_start_epoch="$1"
-  local bench_end_epoch="$2"
-  local transfer_bytes="$3"
-  local workload="$4"
-  local source_round="$5"
-  local source_log="$6"
-  local start_sec end_sec gap_sec bucket_sec duration_sec completed_mib_per_bucket
-
-  start_sec=$((bench_start_epoch - START_EPOCH))
-  end_sec=$((bench_end_epoch - START_EPOCH))
-  if (( start_sec < 0 )); then
-    start_sec=0
-  fi
-  if (( end_sec <= start_sec )); then
-    end_sec=$((start_sec + 1))
-  fi
-
-  gap_sec="${LAST_REAL_TIME_THROUGHPUT_END_SEC:-0}"
-  while (( gap_sec < start_sec )); do
-    append_real_time_throughput_bucket "${gap_sec}" "$((gap_sec + 1))" "0.000000" "${workload}" "gap" "no_completed_work"
-    gap_sec=$((gap_sec + 1))
-  done
-
-  duration_sec=$((end_sec - start_sec))
-  completed_mib_per_bucket="$(awk -v bytes="${transfer_bytes}" -v duration="${duration_sec}" 'BEGIN { if (duration <= 0) { printf "0.000000" } else { printf "%.6f", (bytes / 1048576.0) / duration } }')"
-  bucket_sec="${start_sec}"
-  while (( bucket_sec < end_sec )); do
-    append_real_time_throughput_bucket "${bucket_sec}" "$((bucket_sec + 1))" "${completed_mib_per_bucket}" "${workload}" "${source_round}" "${source_log}"
-    bucket_sec=$((bucket_sec + 1))
-  done
-  LAST_REAL_TIME_THROUGHPUT_END_SEC="${end_sec}"
 }
 
 run_single_session_benchmark() {
@@ -3151,6 +3218,12 @@ run_single_session_benchmark() {
   fi
   if [[ -n "${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS}" ]]; then
     bench_cmd+=(--prefill-fsync-interval-ops "${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS}")
+  fi
+  if [[ -n "${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS}" ]]; then
+    bench_cmd+=(--fsync-interval-ops "${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS}")
+  fi
+  if [[ -n "${SINGLE_SESSION_BENCH_OP_SLEEP_US}" ]]; then
+    bench_cmd+=(--op-sleep-us "${SINGLE_SESSION_BENCH_OP_SLEEP_US}")
   fi
   if [[ "${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC}" == "1" ]]; then
     bench_cmd+=(--skip-prefill-final-fsync)
@@ -3255,8 +3328,173 @@ run_single_session_benchmark() {
     "${mixed_read_verify_ok}" "${mixed_read_verify_samples}" "${mixed_read_verify_mismatches}" "${mixed_read_verify_sample_stride}" "${mixed_read_verify_expected_tag_bytes}" \
     >> "${bench_log}"
 
-  append_real_time_throughput_buckets "${bench_start_epoch}" "${bench_end_epoch}" "${transfer_bytes}" "${SINGLE_SESSION_BENCH_WORKLOAD}" "${ROUND}" "${bench_log}"
   log "round=${ROUND} single_session_bench source=single_session_bench count=1 throughput_mib_per_s=${throughput_mib} read_mbps=${read_mbps} write_mbps=${write_mbps} read_iops=${read_iops} write_iops=${write_iops} write_p99_us=${write_p99_us} read_p99_us=${read_p99_us} fsync_p99_us=${fsync_p99_us}"
+  return 0
+}
+
+run_single_session_continuous_recovery_benchmark() {
+  local single_shm_name="$1"
+  local worker_log="$2"
+  local bench_log="${RUN_DIR}/round_${ROUND}_single_session_continuous_bench.log"
+  local bench_target_file bench_rc result_line bench_pid
+  local throughput_mib elapsed_seconds transfer_bytes logical_write_bytes read_bytes
+  local write_ops read_ops seq_read_ops rand_read_ops hot_write_ops cold_write_ops
+  local mixed_read_verify_ok mixed_read_verify_samples mixed_read_verify_mismatches
+  local mixed_read_verify_sample_stride mixed_read_verify_expected_tag_bytes
+  local read_mbps write_mbps read_iops write_iops
+  local write_p95_us write_p99_us read_p95_us read_p99_us fsync_p95_us fsync_p99_us
+  local -a bench_cmd
+
+  bench_target_file="/tachyon/h6b2_continuous_bench_${RUN_ID}.dat"
+  : > "${bench_log}"
+  LAST_CASE='single_session_continuous_bench'
+  LAST_LOG="${bench_log}"
+  LAST_CLASS='RUNNING'
+  LAST_RC='NA'
+
+  bench_cmd=("${BENCH_BIN}" "${bench_target_file}" "${SINGLE_SESSION_BENCH_WORKLOAD}" "${SINGLE_SESSION_BENCH_TOTAL_BYTES}" "${ROUND}")
+  bench_cmd+=("--duration-seconds" "${TARGET_SEC}")
+  bench_cmd+=("--throughput-csv-path" "${REAL_TIME_THROUGHPUT_FILE}")
+  bench_cmd+=("--throughput-sample-interval-ms" "${SINGLE_SESSION_THROUGHPUT_SAMPLE_INTERVAL_MS}")
+  bench_cmd+=("--throughput-start-epoch-sec" "${START_EPOCH}")
+  bench_cmd+=("--throughput-run-id" "${RUN_ID}")
+  bench_cmd+=("--throughput-source-round" "single_run")
+  bench_cmd+=("--throughput-source-log" "${bench_log}")
+  if [[ -n "${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}" ]]; then
+    bench_cmd+=(--io-size-bytes "${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}")
+  fi
+  if [[ -n "${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES}" ]]; then
+    bench_cmd+=(--prefill-io-size-bytes "${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES}")
+  fi
+  if [[ -n "${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS}" ]]; then
+    bench_cmd+=(--prefill-fsync-interval-ops "${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS}")
+  fi
+  if [[ -n "${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS}" ]]; then
+    bench_cmd+=(--fsync-interval-ops "${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS}")
+  fi
+  if [[ -n "${SINGLE_SESSION_BENCH_OP_SLEEP_US}" ]]; then
+    bench_cmd+=(--op-sleep-us "${SINGLE_SESSION_BENCH_OP_SLEEP_US}")
+  fi
+  if [[ "${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC}" == "1" ]]; then
+    bench_cmd+=(--skip-prefill-final-fsync)
+  fi
+  if [[ -n "${SINGLE_SESSION_BENCH_MIXED_READ_PCT}" ]]; then
+    bench_cmd+=(--mixed-read-pct "${SINGLE_SESSION_BENCH_MIXED_READ_PCT}")
+  fi
+  if [[ -n "${SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT}" ]]; then
+    bench_cmd+=(--mixed-seq-read-pct "${SINGLE_SESSION_BENCH_MIXED_SEQ_READ_PCT}")
+  fi
+  if [[ -n "${SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT}" ]]; then
+    bench_cmd+=(--mixed-hot-write-pct "${SINGLE_SESSION_BENCH_MIXED_HOT_WRITE_PCT}")
+  fi
+  if [[ -n "${SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES}" ]]; then
+    bench_cmd+=(--mixed-hot-region-bytes "${SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES}")
+  fi
+
+  log "round=${ROUND} single_session_continuous_bench start duration_sec=${TARGET_SEC} timeout_sec=${SINGLE_SESSION_BENCH_TIMEOUT}"
+  (
+    set -u -o pipefail
+    set +e
+    cd "${ROOT_DIR}"
+    source tachyon.env >/dev/null 2>&1
+    export TACHYON_BUILD_DIR="${BUILD_DIR}"
+    export LD_PRELOAD="${SHIM_LIB}"
+    export TACHYON_SHM_NAME="${single_shm_name}"
+    export TACHYON_BP_WAIT_TIMEOUT_MS="${BP_WAIT_TIMEOUT_MS}"
+    timeout "${SINGLE_SESSION_BENCH_TIMEOUT}" "${bench_cmd[@]}" &
+    bench_child_pid="$!"
+    wait "${bench_child_pid}"
+  ) > >(python3 -u "${COMPACT_LOG_FILTER_BIN}" --mode bench >"${bench_log}") 2>&1 &
+  bench_pid="$!"
+
+  if ! perform_longrun_recovery_during_continuous_benchmark "${bench_pid}" "${worker_log}" "${single_shm_name}"; then
+    terminate_pid_and_children "${bench_pid}" 'single_session_continuous_bench' 2
+    wait "${bench_pid}" 2>/dev/null || true
+    return 1
+  fi
+
+  wait "${bench_pid}"
+  bench_rc=$?
+  if [[ "${bench_rc}" -ne 0 ]]; then
+    LAST_RC="${bench_rc}"
+    LAST_CLASS="$(classify_failure "${bench_rc}" "${bench_log}")"
+    log "round=${ROUND} single_session_continuous_bench rc=${bench_rc} status=failed class=${LAST_CLASS}"
+    return "${bench_rc}"
+  fi
+
+  result_line="$(grep '^RESULT ' "${bench_log}" 2>/dev/null | tail -n1)"
+  if [[ -z "${result_line}" ]]; then
+    LAST_RC=1
+    LAST_CLASS='CASE_FAIL'
+    log "round=${ROUND} single_session_continuous_bench rc=0 status=missing_result_line"
+    return 1
+  fi
+
+  throughput_mib="$(normalize_float_token "$(extract_result_token "${result_line}" 'throughput_mib_per_s')")"
+  elapsed_seconds="$(normalize_float_token "$(extract_result_token "${result_line}" 'elapsed_seconds')")"
+  transfer_bytes="$(normalize_uint_token "$(extract_result_token "${result_line}" 'transfer_bytes')")"
+  logical_write_bytes="$(normalize_uint_token "$(extract_result_token "${result_line}" 'logical_write_bytes')")"
+  write_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'write_ops')")"
+  read_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'read_ops')")"
+  seq_read_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'seq_read_ops')")"
+  rand_read_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'rand_read_ops')")"
+  hot_write_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'hot_write_ops')")"
+  cold_write_ops="$(normalize_uint_token "$(extract_result_token "${result_line}" 'cold_write_ops')")"
+  write_p95_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'write_p95_us')")"
+  write_p99_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'write_p99_us')")"
+  read_p95_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'read_p95_us')")"
+  read_p99_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'read_p99_us')")"
+  fsync_p95_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'fsync_p95_us')")"
+  fsync_p99_us="$(normalize_float_token "$(extract_result_token "${result_line}" 'fsync_p99_us')")"
+  mixed_read_verify_ok="$(normalize_uint_token "$(extract_result_token "${result_line}" 'mixed_read_verify_ok')")"
+  mixed_read_verify_samples="$(normalize_uint_token "$(extract_result_token "${result_line}" 'mixed_read_verify_samples')")"
+  mixed_read_verify_mismatches="$(normalize_uint_token "$(extract_result_token "${result_line}" 'mixed_read_verify_mismatches')")"
+  mixed_read_verify_sample_stride="$(normalize_uint_token "$(extract_result_token "${result_line}" 'mixed_read_verify_sample_stride')")"
+  mixed_read_verify_expected_tag_bytes="$(normalize_uint_token "$(extract_result_token "${result_line}" 'mixed_read_verify_expected_tag_bytes')")"
+
+  if ! is_plain_float_token "${throughput_mib}" || \
+     ! is_plain_float_token "${elapsed_seconds}" || \
+     ! [[ "${transfer_bytes}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${logical_write_bytes}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${write_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${read_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${seq_read_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${rand_read_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${hot_write_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${cold_write_ops}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${mixed_read_verify_ok}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${mixed_read_verify_samples}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${mixed_read_verify_mismatches}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${mixed_read_verify_sample_stride}" =~ ^[0-9]+$ ]] || \
+     ! [[ "${mixed_read_verify_expected_tag_bytes}" =~ ^[0-9]+$ ]] || \
+     ! is_plain_float_token "${write_p95_us}" || \
+     ! is_plain_float_token "${write_p99_us}" || \
+     ! is_plain_float_token "${read_p95_us}" || \
+     ! is_plain_float_token "${read_p99_us}" || \
+     ! is_plain_float_token "${fsync_p95_us}" || \
+     ! is_plain_float_token "${fsync_p99_us}"; then
+    LAST_RC=1
+    LAST_CLASS='CASE_FAIL'
+    log "round=${ROUND} single_session_continuous_bench rc=0 status=invalid_result_tokens line='${result_line}'"
+    return 1
+  fi
+
+  read_bytes="$(awk -v total="${transfer_bytes}" -v written="${logical_write_bytes}" 'BEGIN{value = total - written; if (value < 0) value = 0; printf "%.0f", value}')"
+  read_mbps="$(awk -v b="${read_bytes}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", (b / 1048576.0) / e }}')"
+  write_mbps="$(awk -v b="${logical_write_bytes}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", (b / 1048576.0) / e }}')"
+  read_iops="$(awk -v ops="${read_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
+  write_iops="$(awk -v ops="${write_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
+
+  printf 'bench_v1 source=single_session_continuous_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s seq_read_ops=%s rand_read_ops=%s hot_write_ops=%s cold_write_ops=%s mixed_read_verify_ok=%s mixed_read_verify_samples=%s mixed_read_verify_mismatches=%s mixed_read_verify_sample_stride=%s mixed_read_verify_expected_tag_bytes=%s\n' \
+    "${SINGLE_SESSION_BENCH_WORKLOAD}" "${read_mbps}" "${write_mbps}" "${read_iops}" "${write_iops}" \
+    "${write_p95_us}" "${write_p99_us}" "${read_p95_us}" "${read_p99_us}" "${fsync_p95_us}" "${fsync_p99_us}" \
+    "${throughput_mib}" "${transfer_bytes}" "${elapsed_seconds}" "${seq_read_ops}" "${rand_read_ops}" "${hot_write_ops}" "${cold_write_ops}" \
+    "${mixed_read_verify_ok}" "${mixed_read_verify_samples}" "${mixed_read_verify_mismatches}" "${mixed_read_verify_sample_stride}" "${mixed_read_verify_expected_tag_bytes}" \
+    >> "${bench_log}"
+
+  LAST_RC=0
+  LAST_CLASS='OK'
+  log "round=${ROUND} single_session_continuous_bench source=single_session_continuous_bench count=1 throughput_mib_per_s=${throughput_mib} read_mbps=${read_mbps} write_mbps=${write_mbps} read_iops=${read_iops} write_iops=${write_iops} write_p99_us=${write_p99_us} read_p99_us=${read_p99_us} fsync_p99_us=${fsync_p99_us}"
   return 0
 }
 
@@ -3340,6 +3578,54 @@ run_single_session_soak() {
   start_runtime_guard_sidecar
   launch_fault_injector
 
+  if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
+    ROUND=1
+    write_status 'RUNNING' "round=${ROUND}:single_session:continuous_bench_start"
+    emit_tmp_usage_markers "single_session_continuous_bench"
+    if run_single_session_continuous_recovery_benchmark "${single_shm_name}" "${worker_log}"; then
+      echo "ROUND=${ROUND} CASE=single_session_continuous_bench ATTEMPT=1 RC=0 CLASS=OK LOG=${RUN_DIR}/round_${ROUND}_single_session_continuous_bench.log" >> "${SUMMARY_LOG}"
+      PASS_ROUNDS=1
+      FINAL_SUCCESS_ROUND=1
+      collect_wait_samples
+      collect_round_lock_health
+      collect_benchmark_samples
+      collect_mechanism_samples
+      sync_runtime_guard_state
+      if [[ "${RUNTIME_GUARD_TRIGGERED}" == '1' ]]; then
+        mark_runtime_guard_blocked_env
+        echo "ROUND=${ROUND} CASE=runtime_guard ATTEMPT=1 RC=77 CLASS=BLOCKED_ENV LOG=${RUNTIME_GUARD_TIMESERIES_FILE}" >> "${SUMMARY_LOG}"
+        kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
+        wait "${WORKER_PID}" 2>/dev/null || true
+        return 1
+      fi
+      write_status 'RUNNING' "round=${ROUND}:single_session:continuous_bench_done"
+      WORKER_EXIT_REASON='NORMAL_COMPLETION'
+      write_fault_injection_status
+      kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
+      wait "${WORKER_PID}" 2>/dev/null || true
+      return 0
+    fi
+
+    bench_rc=$?
+    sync_runtime_guard_state
+    if [[ "${RUNTIME_GUARD_TRIGGERED}" == '1' ]]; then
+      mark_runtime_guard_blocked_env
+      echo "ROUND=${ROUND} CASE=runtime_guard ATTEMPT=1 RC=77 CLASS=BLOCKED_ENV LOG=${RUNTIME_GUARD_TIMESERIES_FILE}" >> "${SUMMARY_LOG}"
+    else
+      LAST_RC="${bench_rc}"
+      if [[ "${LAST_CLASS}" == 'RUNNING' || -z "${LAST_CLASS}" ]]; then
+        LAST_CLASS="$(classify_failure "${bench_rc}" "${RUN_DIR}/round_${ROUND}_single_session_continuous_bench.log")"
+      fi
+      echo "ROUND=${ROUND} CASE=single_session_continuous_bench ATTEMPT=1 RC=${bench_rc} CLASS=${LAST_CLASS} LOG=${RUN_DIR}/round_${ROUND}_single_session_continuous_bench.log" >> "${SUMMARY_LOG}"
+    fi
+    FAIL_ROUNDS=1
+    CASE_FAILURES=$((CASE_FAILURES + 1))
+    write_status 'RUNNING' "round=${ROUND}:single_session:continuous_bench_failed:${LAST_CLASS}"
+    kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
+    wait "${WORKER_PID}" 2>/dev/null || true
+    return 1
+  fi
+
   while true; do
     local now_epoch elapsed target_reached round_ok
     now_epoch="$(date +%s)"
@@ -3350,11 +3636,8 @@ run_single_session_soak() {
     fi
 
     if (( target_reached == 1 && PASS_ROUNDS > 0 )); then
-      if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_COMPLETED == 1 && LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS > 0 )); then
-        FINAL_SUCCESS_ROUND=1
-        break
-      fi
-      log "target_reached_without_single_run_recovery_evidence elapsed_sec=${elapsed} pass_rounds=${PASS_ROUNDS} recovery_triggered=${LONGRUN_RECOVERY_TRIGGERED} recovery_completed=${LONGRUN_RECOVERY_COMPLETED} post_recovery_rounds=${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}"
+      FINAL_SUCCESS_ROUND=1
+      break
     elif (( target_reached == 1 )); then
       LAST_CASE='single_session_target'
       LAST_LOG="${SUMMARY_LOG}"
@@ -3509,29 +3792,11 @@ run_single_session_soak() {
       log "round=${ROUND} model=single_session_soak result=PASS"
       now_epoch="$(date +%s)"
       elapsed=$((now_epoch - START_EPOCH))
-      if ! perform_longrun_recovery_if_due "${elapsed}" "${worker_log}" "${single_shm_name}"; then
-        write_status 'RUNNING' "round=${ROUND}:single_session:longrun_recovery_failed:${LONGRUN_RECOVERY_REASON}"
-        if [[ "${LAST_CLASS}" == 'BLOCKED_ENV' ]]; then
-          kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
-          wait "${WORKER_PID}" 2>/dev/null || true
-          return 1
-        fi
-        kill -9 "${WORKER_PID}" >/dev/null 2>&1 || true
-        wait "${WORKER_PID}" 2>/dev/null || true
-        return 1
-      fi
       worker_pid="${WORKER_PID}"
-      if (( LONGRUN_RECOVERY_COMPLETED == 1 && ROUND > LONGRUN_RECOVERY_COMPLETED_ROUND )); then
-        LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS=$((LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS + 1))
-      fi
       now_epoch="$(date +%s)"
       elapsed=$((now_epoch - START_EPOCH))
       if (( elapsed >= TARGET_SEC )); then
-        if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_COMPLETED == 1 && LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS > 0 )); then
-          FINAL_SUCCESS_ROUND=1
-        else
-          log "target_reached_without_single_run_recovery_evidence elapsed_sec=${elapsed} pass_rounds=${PASS_ROUNDS} recovery_triggered=${LONGRUN_RECOVERY_TRIGGERED} recovery_completed=${LONGRUN_RECOVERY_COMPLETED} post_recovery_rounds=${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}"
-        fi
+        FINAL_SUCCESS_ROUND=1
       fi
     else
       FAIL_ROUNDS=$((FAIL_ROUNDS + 1))
@@ -3588,7 +3853,8 @@ finalize_and_exit() {
   local pressure_gate_throttled_count pressure_enter_total pressure_exit_total pressure_wait_wakeup_total pressure_wait_timeout_total
   local pressure_queue_pending_max pressure_queue_inflight_max pressure_gate_state pressure_throttled_seen pressure_signal_seen pressure_bounded_terminal
   local pressure_before_summary pressure_after_summary pressure_fault_elapsed_sec pressure_after_start_sec pressure_before_start_sec pressure_before_end_sec pressure_after_end_sec
-  local real_time_throughput_count recovery_timeline_count recovery_events_count owner_session_switched
+  local real_time_throughput_count recovery_timeline_count recovery_events_count worker_pid_switched
+  local post_recovery_throughput_sample_count
   local longrun_recovery_missing_items longrun_recovery_contract_hit
 
   if (( FINALIZE_DONE == 1 )); then
@@ -3762,6 +4028,22 @@ finalize_and_exit() {
   pressure_after_end_sec=$((pressure_after_start_sec + PRESSURE_EVIDENCE_WINDOW_SEC))
   pressure_before_summary="$(pressure_window_signal_summary "${pressure_before_start_sec}" "${pressure_before_end_sec}")"
   pressure_after_summary="$(pressure_window_signal_summary "${pressure_after_start_sec}" "${pressure_after_end_sec}")"
+  post_recovery_throughput_sample_count="$(awk -F ',' -v start="${pressure_after_start_sec}" '
+    NR > 1 {
+      bucket_mid = $4 + 0;
+      throughput = $8 + 0;
+      if (bucket_mid >= start && throughput > 0) {
+        count++;
+      }
+    }
+    END {
+      print count + 0;
+    }
+  ' "${REAL_TIME_THROUGHPUT_FILE}" 2>/dev/null)"
+  if [[ -z "${post_recovery_throughput_sample_count}" ]] || ! [[ "${post_recovery_throughput_sample_count}" =~ ^[0-9]+$ ]]; then
+    post_recovery_throughput_sample_count=0
+  fi
+  LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT="${post_recovery_throughput_sample_count}"
   PRESSURE_EVIDENCE_BEFORE_FAULT_OK="$(printf '%s\n' "${pressure_before_summary}" | sed -n 's/^ok=\([01]\).*/\1/p')"
   PRESSURE_EVIDENCE_AFTER_RECOVERY_OK="$(printf '%s\n' "${pressure_after_summary}" | sed -n 's/^ok=\([01]\).*/\1/p')"
   if [[ -z "${PRESSURE_EVIDENCE_BEFORE_FAULT_OK}" ]]; then
@@ -3772,9 +4054,9 @@ finalize_and_exit() {
   fi
   PRESSURE_EVIDENCE_SUMMARY="before:${pressure_before_summary}|after:${pressure_after_summary}"
 
-  owner_session_switched=0
-  if [[ "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}" != 'NA' && "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}" != 'NA' && "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}" != "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}" ]]; then
-    owner_session_switched=1
+  worker_pid_switched=0
+  if [[ "${LONGRUN_RECOVERY_WORKER_PID_BEFORE}" != 'NA' && "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" != 'NA' && "${LONGRUN_RECOVERY_WORKER_PID_BEFORE}" != "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" ]]; then
+    worker_pid_switched=1
   fi
   longrun_recovery_missing_items='NONE'
   if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
@@ -3802,18 +4084,18 @@ finalize_and_exit() {
         longrun_recovery_missing_items="${longrun_recovery_missing_items},worker_ready_after_recovery"
       fi
     fi
-    if (( owner_session_switched != 1 )); then
+    if (( worker_pid_switched != 1 )); then
       if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
-        longrun_recovery_missing_items='owner_session_switch'
+        longrun_recovery_missing_items='worker_pid_switch'
       else
-        longrun_recovery_missing_items="${longrun_recovery_missing_items},owner_session_switch"
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},worker_pid_switch"
       fi
     fi
-    if (( LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS <= 0 )); then
+    if (( LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT <= 0 )); then
       if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
-        longrun_recovery_missing_items='post_recovery_round'
+        longrun_recovery_missing_items='post_recovery_throughput'
       else
-        longrun_recovery_missing_items="${longrun_recovery_missing_items},post_recovery_round"
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},post_recovery_throughput"
       fi
     fi
     if (( real_time_throughput_count <= 0 )); then
@@ -3874,7 +4156,7 @@ finalize_and_exit() {
   SINGLE_RUN_RECOVERY_EVIDENCE_OK=0
   if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]] && \
      (( LONGRUN_RECOVERY_TRIGGERED == 1 && LONGRUN_RECOVERY_COMPLETED == 1 && LONGRUN_RECOVERY_RECOVER_OK == 1 && LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART == 1 )) && \
-     (( owner_session_switched == 1 && LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS > 0 && real_time_throughput_count > 0 && recovery_timeline_count > 0 && recovery_events_count > 0 )) && \
+     (( worker_pid_switched == 1 && LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT > 0 && real_time_throughput_count > 0 && recovery_timeline_count > 0 && recovery_events_count > 0 )) && \
      (( POOL_TIMESERIES_SAMPLE_COUNT > 0 && MECHANISM_TIMESERIES_SAMPLE_COUNT > 0 && PRESSURE_EVIDENCE_BEFORE_FAULT_OK == 1 && PRESSURE_EVIDENCE_AFTER_RECOVERY_OK == 1 )); then
     SINGLE_RUN_RECOVERY_EVIDENCE_OK=1
   fi
@@ -3907,8 +4189,11 @@ H6B2_BENCH_IO_SIZE_BYTES=${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}
 H6B2_BENCH_PREFILL_IO_SIZE_BYTES=${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES}
 H6B2_BENCH_PREFILL_FSYNC_INTERVAL_OPS=${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS}
 H6B2_BENCH_SKIP_PREFILL_FINAL_FSYNC=${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC}
+H6B2_BENCH_FSYNC_INTERVAL_OPS=${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS}
+H6B2_BENCH_OP_SLEEP_US=${SINGLE_SESSION_BENCH_OP_SLEEP_US}
 H6B2_BENCH_DURATION_SEC=${SINGLE_SESSION_BENCH_DURATION_SEC}
 H6B2_BENCH_TIMEOUT_SEC=${SINGLE_SESSION_BENCH_TIMEOUT}
+H6B2_BP_WAIT_TIMEOUT_MS=${BP_WAIT_TIMEOUT_MS}
 H6B2_WINDOW_DURATION_SEC=${duration}
 H6B2_WINDOW_OK=$([[ "${duration}" -ge "${TARGET_SEC}" ]] && echo 1 || echo 0)
 H6B2_TOTAL_ROUNDS=${ROUND}
@@ -3981,8 +4266,10 @@ H6B2_FAULT_RECOVERY_DURATION_SEC=${LONGRUN_RECOVERY_DURATION_SEC}
 H6B2_FAULT_RECOVERY_TAKEOVER_WAIT_SEC=${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}
 H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE=${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}
 H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER=${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}
-H6B2_FAULT_RECOVERY_OWNER_SESSION_SWITCHED=${owner_session_switched}
-H6B2_POST_RECOVERY_ROUNDS=${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}
+H6B2_FAULT_RECOVERY_WORKER_PID_BEFORE=${LONGRUN_RECOVERY_WORKER_PID_BEFORE}
+H6B2_FAULT_RECOVERY_WORKER_PID_AFTER=${LONGRUN_RECOVERY_WORKER_PID_AFTER}
+H6B2_FAULT_RECOVERY_WORKER_PID_SWITCHED=${worker_pid_switched}
+H6B2_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT=${LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT}
 H6B2_LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS=${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS}
 H6B2_PRESSURE_EVIDENCE_BEFORE_FAULT_OK=${PRESSURE_EVIDENCE_BEFORE_FAULT_OK}
 H6B2_PRESSURE_EVIDENCE_AFTER_RECOVERY_OK=${PRESSURE_EVIDENCE_AFTER_RECOVERY_OK}
@@ -4115,7 +4402,9 @@ fault_recovery_duration_sec=${LONGRUN_RECOVERY_DURATION_SEC}
 fault_recovery_takeover_wait_sec=${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}
 fault_recovery_owner_session_before=${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}
 fault_recovery_owner_session_after=${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}
-post_recovery_rounds=${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}
+fault_recovery_worker_pid_before=${LONGRUN_RECOVERY_WORKER_PID_BEFORE}
+fault_recovery_worker_pid_after=${LONGRUN_RECOVERY_WORKER_PID_AFTER}
+post_recovery_throughput_sample_count=${LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT}
 longrun_recovery_missing=${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS}
 pressure_evidence_before_fault_ok=${PRESSURE_EVIDENCE_BEFORE_FAULT_OK}
 pressure_evidence_after_recovery_ok=${PRESSURE_EVIDENCE_AFTER_RECOVERY_OK}
@@ -4210,11 +4499,12 @@ EOF_DECISION
     "${evidence_status}" "${evidence_missing_items}" "${base_recommendation}" "${effective_recommendation}" >> "${SUMMARY_LOG}"
   printf 'PRESSURE_EVIDENCE_GATE summary=override=%s;reason=%s;throttled_count=%s;enter_total=%s;exit_total=%s;wait_timeout_total=%s;last_gate_state=%s\n' \
     "${pressure_evidence_override}" "${pressure_evidence_override_reason}" "${pressure_gate_throttled_count}" "${pressure_enter_total}" "${pressure_exit_total}" "${pressure_wait_timeout_total}" "${pressure_gate_state}" >> "${SUMMARY_LOG}"
-  printf 'LONGRUN_RECOVERY summary=enabled=%s;triggered=%s;completed=%s;result=%s;duration_sec=%s;takeover_wait_sec=%s;owner_before=%s;owner_after=%s;owner_switched=%s;post_recovery_rounds=%s;evidence_ok=%s\n' \
+  printf 'LONGRUN_RECOVERY summary=enabled=%s;triggered=%s;completed=%s;result=%s;duration_sec=%s;takeover_wait_sec=%s;session_before=%s;session_after=%s;worker_pid_before=%s;worker_pid_after=%s;worker_pid_switched=%s;post_recovery_throughput_samples=%s;evidence_ok=%s\n' \
     "${LONGRUN_RECOVERY_ENABLE}" "${LONGRUN_RECOVERY_TRIGGERED}" "${LONGRUN_RECOVERY_COMPLETED}" "${LONGRUN_RECOVERY_RESULT}" \
     "${LONGRUN_RECOVERY_DURATION_SEC}" "${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}" \
     "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}" "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}" \
-    "${owner_session_switched}" "${LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS}" "${SINGLE_RUN_RECOVERY_EVIDENCE_OK}" >> "${SUMMARY_LOG}"
+    "${LONGRUN_RECOVERY_WORKER_PID_BEFORE}" "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" \
+    "${worker_pid_switched}" "${LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT}" "${SINGLE_RUN_RECOVERY_EVIDENCE_OK}" >> "${SUMMARY_LOG}"
   if (( longrun_recovery_contract_hit == 1 )); then
     printf 'LONGRUN_RECOVERY_GATE summary=longrun_recovery_contract_incomplete;longrun_recovery_missing=%s;recommendation=%s\n' \
       "${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS}" "${effective_recommendation}" >> "${SUMMARY_LOG}"
@@ -4355,7 +4645,6 @@ export TACHYON_LOCK_OBS_ENABLE=1
 
 START_EPOCH="$(date +%s)"
 START_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-LAST_REAL_TIME_THROUGHPUT_END_SEC=0
 
 ROUND=0
 PASS_ROUNDS=0
@@ -4438,7 +4727,7 @@ LAST_CLASS='INIT'
 LAST_LOG='NA'
 LAST_EVENT='initialized'
 
-log "run_id=${RUN_ID} target_sec=${TARGET_SEC} case_set=${CASE_SET} case_attempts=${CASE_MAX_ATTEMPTS} exec_model=${EXEC_MODEL} bench_workload=${SINGLE_SESSION_BENCH_WORKLOAD} bench_total_bytes=${SINGLE_SESSION_BENCH_TOTAL_BYTES} bench_io_size_bytes=${SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-NA} bench_prefill_io_size_bytes=${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES:-NA} bench_prefill_fsync_interval_ops=${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS:-default} bench_skip_prefill_final_fsync=${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC} bench_duration_sec=${SINGLE_SESSION_BENCH_DURATION_SEC:-NA} bench_timeout_sec=${SINGLE_SESSION_BENCH_TIMEOUT}"
+log "run_id=${RUN_ID} target_sec=${TARGET_SEC} case_set=${CASE_SET} case_attempts=${CASE_MAX_ATTEMPTS} exec_model=${EXEC_MODEL} bench_workload=${SINGLE_SESSION_BENCH_WORKLOAD} bench_total_bytes=${SINGLE_SESSION_BENCH_TOTAL_BYTES} bench_io_size_bytes=${SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-NA} bench_prefill_io_size_bytes=${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES:-NA} bench_prefill_fsync_interval_ops=${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS:-default} bench_fsync_interval_ops=${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS:-default} bench_op_sleep_us=${SINGLE_SESSION_BENCH_OP_SLEEP_US:-0} bench_skip_prefill_final_fsync=${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC} bench_duration_sec=${SINGLE_SESSION_BENCH_DURATION_SEC:-NA} bench_timeout_sec=${SINGLE_SESSION_BENCH_TIMEOUT} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS}"
 log "run_dir=${RUN_DIR}"
 
 guard_exec_model_contract

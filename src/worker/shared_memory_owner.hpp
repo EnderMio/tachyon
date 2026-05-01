@@ -73,6 +73,10 @@ uint32_t count_file_pending_remote_commit_pages(SharedMemoryManager& shm,
                                                 const SuperBlock* sb,
                                                 FileMeta* meta);
 uint32_t count_file_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta);
+uint64_t resolve_worker_startup_session_id(bool is_creator,
+                                           uint64_t existing_session_id,
+                                           uint64_t generated_session_id);
+void mark_worker_startup_syncing_after_owner_claim(SuperBlock* sb);
 uint64_t worker_lock_owner_session_id(const SuperBlock* sb);
 bool file_contains_page(SharedMemoryManager& shm,
                         const SuperBlock* sb,

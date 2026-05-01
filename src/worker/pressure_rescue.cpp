@@ -965,6 +965,16 @@ void maybe_run_adaptive_eviction(Aws::S3::S3Client& s3_client,
         emergency_state.initialized = true;
         snapshot_adaptive_eviction_state(emergency_state, free_pages, pool_stats);
     }
+
+    if (gate_throttled &&
+        maybe_reopen_backpressure_gate_if_pressure_resolved(
+            sb,
+            &mpu_ctx,
+            "adaptive_pressure_resolved")) {
+        reset_adaptive_eviction_episode(emergency_state, free_pages, pool_stats);
+        return;
+    }
+
     const double free_ratio = static_cast<double>(free_pages) / static_cast<double>(total_pages);
     if (!within_pressure_window &&
         free_ratio > worker_eviction_trigger_free_ratio() &&

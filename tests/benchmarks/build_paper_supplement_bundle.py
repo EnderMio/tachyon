@@ -8712,13 +8712,20 @@ def validate_single_run_longrun_recovery_dir(
     owner_after = decision.get("H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER", "").strip()
     if not owner_before or not owner_after or owner_before == "NA" or owner_after == "NA":
         reasons.append("owner session fields must be present")
-    elif owner_before == owner_after:
-        reasons.append("owner session must change after recovery")
 
-    if _kv_int(decision, "H6B2_POST_RECOVERY_ROUNDS") is None:
-        reasons.append("H6B2_POST_RECOVERY_ROUNDS missing or invalid")
-    elif (_kv_int(decision, "H6B2_POST_RECOVERY_ROUNDS") or 0) <= 0:
-        reasons.append("H6B2_POST_RECOVERY_ROUNDS must be positive")
+    worker_before = _kv_int(decision, "H6B2_FAULT_RECOVERY_WORKER_PID_BEFORE")
+    worker_after = _kv_int(decision, "H6B2_FAULT_RECOVERY_WORKER_PID_AFTER")
+    if worker_before is None or worker_after is None:
+        reasons.append("worker PID fields must be present")
+    elif worker_before == worker_after:
+        reasons.append("worker PID must change after recovery")
+    if decision.get("H6B2_FAULT_RECOVERY_WORKER_PID_SWITCHED") != "1":
+        reasons.append("H6B2_FAULT_RECOVERY_WORKER_PID_SWITCHED must be 1")
+
+    if _kv_int(decision, "H6B2_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT") is None:
+        reasons.append("H6B2_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT missing or invalid")
+    elif (_kv_int(decision, "H6B2_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT") or 0) <= 0:
+        reasons.append("H6B2_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT must be positive")
 
     throughput_rows = read_csv_rows(run_dir / "real_time_throughput.csv") if (run_dir / "real_time_throughput.csv").is_file() else []
     timeline_rows = read_csv_rows(run_dir / "fault_recovery_timeline.csv") if (run_dir / "fault_recovery_timeline.csv").is_file() else []
@@ -8939,10 +8946,13 @@ def svg_f26_single_run_longrun_recovery(
         lines.append(f'<circle cx="{x:.1f}" cy="{base_y:.1f}" r="7" fill="{color}"/>')
         label_y = base_y + event_label_offsets[idx % len(event_label_offsets)]
         lines.append(f'<text x="{x:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}" fill="{color}">{svg_escape(label)}</text>')
+    owner_before = decision.get("H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE", "NA")
+    owner_after = decision.get("H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER", "NA")
     owner_note = (
-        f"owner session {decision.get('H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE', 'NA')} -> "
-        f"{decision.get('H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER', 'NA')}；"
-        f"post-recovery rounds={decision.get('H6B2_POST_RECOVERY_ROUNDS', 'NA')}"
+        f"worker PID {decision.get('H6B2_FAULT_RECOVERY_WORKER_PID_BEFORE', 'NA')} -> "
+        f"{decision.get('H6B2_FAULT_RECOVERY_WORKER_PID_AFTER', 'NA')}; "
+        f"{'owner session retained=' + owner_before if owner_before == owner_after else 'owner session ' + owner_before + ' -> ' + owner_after}; "
+        f"post-recovery samples={decision.get('H6B2_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT', 'NA')}"
     )
     lines.append(f'<text x="{plot_left:.1f}" y="{height - 30:.1f}" font-size="13" font-family="{BODY_FONT_FAMILY}" fill="#475569">{svg_escape(owner_note)}</text>')
     lines.append("</svg>")

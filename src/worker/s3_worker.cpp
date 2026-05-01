@@ -176,6 +176,7 @@ int tachyon_worker_main() {
             Aws::ShutdownAPI(options);
             return 1;
         }
+        mark_worker_startup_syncing_after_owner_claim(sb);
         SharedMemoryOwnerHeartbeatLoop owner_heartbeat_loop(sb, self_pid, self_start_time_ticks);
 
         // =========================================================
@@ -184,7 +185,10 @@ int tachyon_worker_main() {
         std::random_device rd;
         std::mt19937_64 gen(rd());
         std::uniform_int_distribution<uint64_t> dis;
-        uint64_t new_session_id = dis(gen);
+        uint64_t generated_session_id = dis(gen);
+        while (generated_session_id == 0) {
+            generated_session_id = dis(gen);
+        }
 
         // =========================================================
         // 2. 状态与锁的强制重置 (Crash Recovery Logic)
@@ -218,13 +222,17 @@ int tachyon_worker_main() {
             // }
         }
 
-        // 更新 Epoch (使所有旧 Shim Handle 失效)
-        sb->session_id.store(new_session_id, std::memory_order_release);
-        std::cout << "[Worker] New Session ID: " << new_session_id << std::endl;
+        const uint64_t previous_session_id = sb->session_id.load(std::memory_order_acquire);
+        const uint64_t startup_session_id = resolve_worker_startup_session_id(
+            shm.is_creator(),
+            previous_session_id,
+            generated_session_id);
 
-        // 重置状态机
-        sb->last_error.store(static_cast<uint32_t>(TachyonError::NONE), std::memory_order_release);
-        sb->state.store(SharedMemoryState::SYNCING, std::memory_order_release);
+        sb->session_id.store(startup_session_id, std::memory_order_release);
+        std::cout << "[Worker] Startup Session ID: " << startup_session_id
+                  << " source="
+                  << ((shm.is_creator() || previous_session_id == 0) ? "generated" : "preserved")
+                  << " previous_session_id=" << previous_session_id << std::endl;
 
         // 实例化 Allocator 用于回收内存
         PageAllocator allocator(shm.get_base());

@@ -37,8 +37,11 @@ def write_single_run_recovery_fixture(root: pathlib.Path, *, valid: bool = True)
                 "H6B2_FAULT_RECOVERY_DURATION_SEC=8.5",
                 "H6B2_FAULT_RECOVERY_TAKEOVER_WAIT_SEC=5.0",
                 "H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE=101",
-                "H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER=102",
-                "H6B2_POST_RECOVERY_ROUNDS=3",
+                "H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER=101",
+                "H6B2_FAULT_RECOVERY_WORKER_PID_BEFORE=123",
+                "H6B2_FAULT_RECOVERY_WORKER_PID_AFTER=456",
+                "H6B2_FAULT_RECOVERY_WORKER_PID_SWITCHED=1",
+                "H6B2_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT=120",
                 "H6B2_PRESSURE_EVIDENCE_BEFORE_FAULT_OK=1",
                 "H6B2_PRESSURE_EVIDENCE_AFTER_RECOVERY_OK=1",
                 "H6B2_PRESSURE_EVIDENCE_WINDOW_SEC=600",
@@ -70,7 +73,7 @@ def write_single_run_recovery_fixture(root: pathlib.Path, *, valid: bool = True)
         "run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail\n"
         "h6b2_fixture,fault_inject_start,fault,1777528800,2026-04-30T06:00:00Z,21600,,0,123,101,kill_worker\n"
         "h6b2_fixture,recover_done,recover,1777528808,2026-04-30T06:00:08Z,21608,8,8,123,101,recover-orphans\n"
-        "h6b2_fixture,worker_ready_after_recovery,restart,1777528810,2026-04-30T06:00:10Z,21610,2,10,456,102,READY\n",
+        "h6b2_fixture,worker_ready_after_recovery,restart,1777528810,2026-04-30T06:00:10Z,21610,2,10,456,101,READY\n",
         encoding="utf-8",
     )
     return run_dir
@@ -94,7 +97,7 @@ def write_single_run_recovery_smoke_fixture(root: pathlib.Path) -> pathlib.Path:
         "run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail\n"
         "h6b2_fixture,fault_inject_start,fault,1777507320,2026-04-30T00:02:00Z,120,,0,123,101,kill_worker\n"
         "h6b2_fixture,recover_done,recover,1777507328,2026-04-30T00:02:08Z,128,8,8,123,101,recover-orphans\n"
-        "h6b2_fixture,worker_ready_after_recovery,restart,1777507330,2026-04-30T00:02:10Z,130,2,10,456,102,READY\n",
+        "h6b2_fixture,worker_ready_after_recovery,restart,1777507330,2026-04-30T00:02:10Z,130,2,10,456,101,READY\n",
         encoding="utf-8",
     )
     return run_dir
@@ -161,6 +164,8 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn("12 小时", svg)
             self.assertIn("故障注入", svg)
             self.assertIn("恢复", svg)
+            self.assertIn("worker PID 123 -&gt; 456", svg)
+            self.assertIn("owner session retained=101", svg)
             self.assertIn("已用页", svg)
             self.assertNotIn("故障前窗口 OK", svg)
 

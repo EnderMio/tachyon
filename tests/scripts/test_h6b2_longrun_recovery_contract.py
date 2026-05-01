@@ -56,11 +56,31 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
 
     def test_real_time_throughput_is_not_round_completion_series(self) -> None:
         self.assertIn("real_time_throughput_count", self.script)
-        self.assertIn("append_real_time_throughput_buckets", self.script)
+        self.assertIn("--throughput-csv-path", self.script)
+        self.assertIn("--throughput-start-epoch-sec", self.script)
+        self.assertIn("--throughput-run-id", self.script)
+        self.assertIn("--op-sleep-us", self.script)
         self.assertIn("completed_mib,throughput_mib_per_s", self.script)
+        self.assertIn("run_single_session_continuous_recovery_benchmark", self.script)
+        self.assertNotIn("append_real_time_throughput_buckets", self.script)
         self.assertNotIn("timeseries_sample_file=", self.script)
 
-    def test_single_session_target_requires_successful_round(self) -> None:
+    def test_longrun_recovery_runs_one_continuous_benchmark_process(self) -> None:
+        self.assertIn("run_single_session_continuous_recovery_benchmark", self.script)
+        self.assertIn('bench_cmd+=("--duration-seconds" "${TARGET_SEC}")', self.script)
+        self.assertIn('timeout "${SINGLE_SESSION_BENCH_TIMEOUT}" "${bench_cmd[@]}" &', self.script)
+        self.assertIn("bench_pid=", self.script)
+        self.assertIn("wait \"${bench_pid}\"", self.script)
+        self.assertIn("single_session_continuous_bench", self.script)
+
+    def test_longrun_recovery_fault_injection_runs_while_benchmark_is_alive(self) -> None:
+        self.assertIn("perform_longrun_recovery_during_continuous_benchmark", self.script)
+        self.assertIn("sleep_until_fault_inject_at_sec", self.script)
+        self.assertIn("single_session_benchmark_alive", self.script)
+        self.assertIn('if ! single_session_benchmark_alive "${bench_pid}"; then', self.script)
+        self.assertIn("continuous_benchmark_exited_before_fault_injection", self.script)
+
+    def test_single_session_target_requires_successful_round_for_non_recovery_mode(self) -> None:
         self.assertIn('target_reached_without_successful_round', self.script)
         self.assertNotIn('if (( target_reached == 1 )); then\n      FINAL_SUCCESS_ROUND=1\n      break\n    fi', self.script)
 
@@ -87,7 +107,10 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
             "H6B2_FAULT_RECOVERY_TAKEOVER_WAIT_SEC",
             "H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE",
             "H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER",
-            "H6B2_POST_RECOVERY_ROUNDS",
+            "H6B2_FAULT_RECOVERY_WORKER_PID_BEFORE",
+            "H6B2_FAULT_RECOVERY_WORKER_PID_AFTER",
+            "H6B2_FAULT_RECOVERY_WORKER_PID_SWITCHED",
+            "H6B2_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT",
             "H6B2_REAL_TIME_THROUGHPUT_FILE",
             "H6B2_REAL_TIME_THROUGHPUT_SAMPLE_COUNT",
             "H6B2_PRESSURE_EVIDENCE_BEFORE_FAULT_OK",
@@ -97,6 +120,26 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
             "H6B2_SINGLE_RUN_RECOVERY_EVIDENCE_OK",
         ):
             self.assertIn(key, self.script)
+
+    def test_recovery_gate_uses_worker_pid_switch_not_session_switch(self) -> None:
+        self.assertIn("worker_pid_switched", self.script)
+        self.assertIn("worker_pid_switch", self.script)
+        self.assertIn("H6B2_FAULT_RECOVERY_WORKER_PID_SWITCHED", self.script)
+        self.assertNotIn("owner_session_switch", self.script)
+        self.assertNotIn("owner_session_switched == 1", self.script)
+
+    def test_worker_ready_wait_requires_new_owner_pid(self) -> None:
+        self.assertIn("single_session_ready_stats.json", self.script)
+        self.assertIn("owner_pid=", self.script)
+        self.assertIn("stats_json_value \"${snapshot_file}\" 'owner.pid' 'NA'", self.script)
+        self.assertIn('if [[ "${state}" == \'READY\' && "${owner_pid}" == "${worker_pid}" ]]; then', self.script)
+
+    def test_continuous_recovery_exports_backpressure_wait_timeout(self) -> None:
+        self.assertIn('BP_WAIT_TIMEOUT_MS="${H6B2_BP_WAIT_TIMEOUT_MS:-30000}"', self.script)
+        self.assertIn("H6B2_BP_WAIT_TIMEOUT_MS must be a positive integer", self.script)
+        self.assertIn('export TACHYON_BP_WAIT_TIMEOUT_MS="${BP_WAIT_TIMEOUT_MS}"', self.script)
+        self.assertIn('bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS}', self.script)
+        self.assertIn("H6B2_BP_WAIT_TIMEOUT_MS=${BP_WAIT_TIMEOUT_MS}", self.script)
 
 
 if __name__ == "__main__":

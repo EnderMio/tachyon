@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -7,10 +8,12 @@
 #include <cstring>
 #include <cerrno>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -37,6 +40,7 @@ enum class Workload {
 };
 
 class BenchRuntimeTelemetry;
+class BenchThroughputSampler;
 
 struct BenchOptions {
     uint64_t fsync_interval_ops = 0;
@@ -54,6 +58,13 @@ struct BenchOptions {
     std::string golden_path;
     std::string telemetry_events_path;
     uint64_t telemetry_window_ops = 256;
+    std::string throughput_csv_path;
+    uint64_t throughput_sample_interval_ms = 1000;
+    uint64_t throughput_start_epoch_sec = 0;
+    std::string throughput_run_id;
+    std::string throughput_source_round = "single_run";
+    std::string throughput_source_log;
+    uint64_t op_sleep_us = 0;
 };
 
 struct LatencyPercentiles {
@@ -118,6 +129,7 @@ struct BenchMetrics {
     std::vector<double> read_latencies_us;
     std::vector<double> fsync_latencies_us;
     BenchRuntimeTelemetry* runtime_telemetry = nullptr;
+    BenchThroughputSampler* throughput_sampler = nullptr;
 };
 
 struct TraceOp {
@@ -195,6 +207,11 @@ std::string trim_copy(const std::string& input) {
 uint64_t monotonic_timestamp_ns() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+}
+
+double system_epoch_seconds() {
+    return std::chrono::duration<double>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 std::string json_escape(const std::string& value) {
@@ -633,6 +650,125 @@ private:
     std::vector<double> window_fsync_latencies_us_;
 };
 
+class BenchThroughputSampler {
+public:
+    bool open(const BenchOptions& options, const std::string& workload) {
+        if (options.throughput_csv_path.empty()) {
+            return true;
+        }
+        stream_.open(options.throughput_csv_path, std::ios::out | std::ios::trunc);
+        if (!stream_.is_open()) {
+            return false;
+        }
+        enabled_ = true;
+        workload_ = workload;
+        run_id_ = options.throughput_run_id;
+        source_round_ = options.throughput_source_round.empty() ? "single_run" : options.throughput_source_round;
+        source_log_ = options.throughput_source_log;
+        interval_ms_ = std::max<uint64_t>(1, options.throughput_sample_interval_ms);
+        configured_start_epoch_sec_ = options.throughput_start_epoch_sec;
+        stream_ << "run_id,bucket_start_sec,bucket_end_sec,bucket_mid_sec,elapsed_hours,workload,"
+                << "completed_mib,throughput_mib_per_s,source_round,source_log\n";
+        stream_.flush();
+        return true;
+    }
+
+    bool enabled() const {
+        return enabled_;
+    }
+
+    void start() {
+        if (!enabled() || running_.load(std::memory_order_acquire)) {
+            return;
+        }
+        const double now = system_epoch_seconds();
+        zero_epoch_sec_ = configured_start_epoch_sec_ > 0
+            ? static_cast<double>(configured_start_epoch_sec_)
+            : now;
+        last_sample_epoch_sec_ = now;
+        last_completed_bytes_ = completed_bytes_.load(std::memory_order_relaxed);
+        running_.store(true, std::memory_order_release);
+        worker_ = std::thread([this]() { this->run_loop(); });
+    }
+
+    void stop() {
+        if (!enabled()) {
+            return;
+        }
+        if (running_.exchange(false, std::memory_order_acq_rel)) {
+            if (worker_.joinable()) {
+                worker_.join();
+            }
+            emit_sample(system_epoch_seconds());
+        }
+        stream_.flush();
+    }
+
+    void add_completed_bytes(uint64_t bytes) {
+        if (!enabled()) {
+            return;
+        }
+        completed_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+private:
+    void run_loop() {
+        const auto interval = std::chrono::milliseconds(interval_ms_);
+        while (running_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(interval);
+            emit_sample(system_epoch_seconds());
+        }
+    }
+
+    void emit_sample(double now_epoch_sec) {
+        if (!enabled() || now_epoch_sec <= last_sample_epoch_sec_) {
+            return;
+        }
+        const uint64_t completed = completed_bytes_.load(std::memory_order_relaxed);
+        const uint64_t delta = completed >= last_completed_bytes_
+            ? completed - last_completed_bytes_
+            : 0;
+        const double bucket_start_sec = last_sample_epoch_sec_ - zero_epoch_sec_;
+        const double bucket_end_sec = now_epoch_sec - zero_epoch_sec_;
+        const double bucket_mid_sec = (bucket_start_sec + bucket_end_sec) / 2.0;
+        const double duration_sec = bucket_end_sec - bucket_start_sec;
+        const double completed_mib = static_cast<double>(delta) / (1024.0 * 1024.0);
+        const double throughput_mib_per_s = duration_sec > 0.0 ? completed_mib / duration_sec : 0.0;
+        const double elapsed_hours = bucket_mid_sec / 3600.0;
+
+        stream_ << run_id_ << ","
+                << std::fixed << std::setprecision(6)
+                << bucket_start_sec << ","
+                << bucket_end_sec << ","
+                << bucket_mid_sec << ","
+                << elapsed_hours << ","
+                << workload_ << ","
+                << completed_mib << ","
+                << throughput_mib_per_s << ","
+                << source_round_ << ","
+                << source_log_
+                << "\n";
+        stream_.flush();
+        last_sample_epoch_sec_ = now_epoch_sec;
+        last_completed_bytes_ = completed;
+    }
+
+    bool enabled_ = false;
+    std::ofstream stream_;
+    std::string workload_;
+    std::string run_id_;
+    std::string source_round_;
+    std::string source_log_;
+    uint64_t interval_ms_ = 1000;
+    uint64_t configured_start_epoch_sec_ = 0;
+    double zero_epoch_sec_ = 0.0;
+    double last_sample_epoch_sec_ = 0.0;
+    uint64_t last_completed_bytes_ = 0;
+    std::atomic<uint64_t> completed_bytes_{0};
+    std::atomic<bool> running_{false};
+    std::thread worker_;
+};
+
 bool timed_write_full(int fd, const char* data, size_t bytes, BenchMetrics* metrics) {
     const auto start = Clock::now();
     const bool ok = write_full(fd, data, bytes);
@@ -646,6 +782,9 @@ bool timed_write_full(int fd, const char* data, size_t bytes, BenchMetrics* metr
     metrics->logical_write_bytes += static_cast<uint64_t>(bytes);
     if (metrics->runtime_telemetry != nullptr) {
         metrics->runtime_telemetry->record_write(static_cast<uint64_t>(bytes), micros_between(start, end), *metrics);
+    }
+    if (metrics->throughput_sampler != nullptr) {
+        metrics->throughput_sampler->add_completed_bytes(static_cast<uint64_t>(bytes));
     }
     return true;
 }
@@ -662,6 +801,9 @@ bool timed_read_full(int fd, char* data, size_t bytes, BenchMetrics* metrics) {
     metrics->read_ops += 1;
     if (metrics->runtime_telemetry != nullptr) {
         metrics->runtime_telemetry->record_read(static_cast<uint64_t>(bytes), micros_between(start, end), *metrics);
+    }
+    if (metrics->throughput_sampler != nullptr) {
+        metrics->throughput_sampler->add_completed_bytes(static_cast<uint64_t>(bytes));
     }
     return true;
 }
@@ -1249,9 +1391,25 @@ bool run_mixed(int fd,
     uint64_t seq_read_cursor = 0;
     uint64_t writes_since_fsync = 0;
     uint64_t completed_ops = 0;
+    BenchThroughputSampler throughput_sampler;
+    if (!options.throughput_csv_path.empty()) {
+        if (!throughput_sampler.open(options, "mixed")) {
+            std::cerr << "Error: failed to open throughput csv path: "
+                      << options.throughput_csv_path << std::endl;
+            return false;
+        }
+        out->throughput_sampler = &throughput_sampler;
+    }
+    auto stop_throughput_sampler = [&]() {
+        if (out->throughput_sampler != nullptr) {
+            throughput_sampler.stop();
+            out->throughput_sampler = nullptr;
+        }
+    };
 
     const auto t0 = Clock::now();
     telemetry_phase_start(out, "steady_state");
+    throughput_sampler.start();
     while (true) {
         if (options.duration_seconds > 0) {
             if (completed_ops > 0 &&
@@ -1285,12 +1443,14 @@ bool run_mixed(int fd,
         const uint64_t offset = block_idx * static_cast<uint64_t>(block_buf.size());
         if (!seek_to(fd, offset)) {
             log_mixed_failure(*out, "seek", completed_ops, transfer, block_idx, offset, writes_since_fsync, errno);
+            stop_throughput_sampler();
             return false;
         }
 
         if (is_read) {
             if (!timed_read_full(fd, block_buf.data(), block_buf.size(), out)) {
                 log_mixed_failure(*out, "read", completed_ops, transfer, block_idx, offset, writes_since_fsync, errno);
+                stop_throughput_sampler();
                 return false;
             }
             if (used_seq_read) {
@@ -1305,6 +1465,7 @@ bool run_mixed(int fd,
                 if (!verify_expected_block(block_buf, &expected_block, expected_tag)) {
                     set_mixed_read_verify_failure(out, "mixed_read_data_mismatch", block_idx, expected_tag);
                     log_mixed_failure(*out, "verify", completed_ops, transfer, block_idx, offset, writes_since_fsync, 0);
+                    stop_throughput_sampler();
                     return false;
                 }
             }
@@ -1319,19 +1480,25 @@ bool run_mixed(int fd,
             fill_block_pattern(block_buf, expected_tag);
             if (!timed_write_full(fd, block_buf.data(), block_buf.size(), out)) {
                 log_mixed_failure(*out, "write", completed_ops, transfer, block_idx, offset, writes_since_fsync, errno);
+                stop_throughput_sampler();
                 return false;
             }
             expected_tags[static_cast<size_t>(block_idx)] = expected_tag;
             writes_since_fsync += 1;
             if (!maybe_run_periodic_fsync(fd, &writes_since_fsync, options, out)) {
                 log_mixed_failure(*out, "periodic_fsync", completed_ops, transfer, block_idx, offset, writes_since_fsync, errno);
+                stop_throughput_sampler();
                 return false;
             }
         }
 
         transfer += static_cast<uint64_t>(block_buf.size());
         completed_ops += 1;
+        if (options.op_sleep_us > 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(options.op_sleep_us));
+        }
     }
+    stop_throughput_sampler();
     telemetry_phase_end(out, "steady_state");
 
     out->op_count = completed_ops;
@@ -1344,6 +1511,7 @@ bool run_mixed(int fd,
 
     if (!flush_remaining_writes(fd, writes_since_fsync, out->write_ops, options, out)) {
         log_mixed_failure(*out, "flush_remaining_writes", completed_ops, transfer, 0, 0, writes_since_fsync, errno);
+        stop_throughput_sampler();
         return false;
     }
 
@@ -1600,6 +1768,67 @@ bool parse_options(int start_index, int argc, char** argv, BenchOptions* options
             ++i;
             continue;
         }
+        if (arg == "--throughput-csv-path") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --throughput-csv-path requires a file path" << std::endl;
+                return false;
+            }
+            options->throughput_csv_path = argv[i + 1];
+            ++i;
+            continue;
+        }
+        if (arg == "--throughput-sample-interval-ms") {
+            if (i + 1 >= argc || !parse_uint64_arg(argv[i + 1], &options->throughput_sample_interval_ms) ||
+                options->throughput_sample_interval_ms == 0) {
+                std::cerr << "Error: --throughput-sample-interval-ms requires a positive integer value" << std::endl;
+                return false;
+            }
+            ++i;
+            continue;
+        }
+        if (arg == "--throughput-start-epoch-sec") {
+            if (i + 1 >= argc || !parse_uint64_arg(argv[i + 1], &options->throughput_start_epoch_sec)) {
+                std::cerr << "Error: --throughput-start-epoch-sec requires an unsigned integer value" << std::endl;
+                return false;
+            }
+            ++i;
+            continue;
+        }
+        if (arg == "--throughput-run-id") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --throughput-run-id requires a value" << std::endl;
+                return false;
+            }
+            options->throughput_run_id = argv[i + 1];
+            ++i;
+            continue;
+        }
+        if (arg == "--throughput-source-round") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --throughput-source-round requires a value" << std::endl;
+                return false;
+            }
+            options->throughput_source_round = argv[i + 1];
+            ++i;
+            continue;
+        }
+        if (arg == "--throughput-source-log") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --throughput-source-log requires a file path" << std::endl;
+                return false;
+            }
+            options->throughput_source_log = argv[i + 1];
+            ++i;
+            continue;
+        }
+        if (arg == "--op-sleep-us") {
+            if (i + 1 >= argc || !parse_uint64_arg(argv[i + 1], &options->op_sleep_us)) {
+                std::cerr << "Error: --op-sleep-us requires an unsigned integer value" << std::endl;
+                return false;
+            }
+            ++i;
+            continue;
+        }
         std::cerr << "Error: unknown option: " << arg << std::endl;
         return false;
     }
@@ -1616,6 +1845,10 @@ void print_usage(const char* prog) {
               << " [--skip-prefill-final-fsync] [--duration-seconds N] [--skip-final-fsync]"
               << " [--trace-path PATH] [--golden-path PATH]"
               << " [--telemetry-events-path PATH] [--telemetry-window-ops N]"
+              << " [--throughput-csv-path PATH] [--throughput-sample-interval-ms N]"
+              << " [--throughput-start-epoch-sec N] [--throughput-run-id ID]"
+              << " [--throughput-source-round LABEL] [--throughput-source-log PATH]"
+              << " [--op-sleep-us N]"
               << std::endl;
 }
 

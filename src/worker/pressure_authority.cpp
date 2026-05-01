@@ -328,6 +328,28 @@ void maybe_publish_pressure_authority_open(SuperBlock* sb, const char* source_ta
               << std::endl;
 }
 
+bool maybe_reopen_backpressure_gate_if_pressure_resolved(SuperBlock* sb,
+                                                         MPURuntimeContext* mpu_ctx,
+                                                         const char* source_tag) {
+    if (!sb) {
+        return false;
+    }
+
+    const BackpressureSnapshot snapshot = read_backpressure_snapshot(sb);
+    if (snapshot.gate_state != BackpressureGateState::THROTTLED) {
+        return false;
+    }
+
+    const uint32_t used_pages = read_used_pages_with_allocator_lock(sb);
+    if (used_pages >= snapshot.low_watermark_pages) {
+        return false;
+    }
+
+    maybe_notify_backpressure_gate_open(sb, mpu_ctx, source_tag);
+    return sb->backpressure_gate_state.load(std::memory_order_acquire) ==
+           BackpressureGateState::OPEN;
+}
+
 void maybe_notify_backpressure_gate_open(SuperBlock* sb,
                                          MPURuntimeContext* mpu_ctx,
                                          const char* source_tag) {

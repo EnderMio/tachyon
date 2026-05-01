@@ -164,6 +164,17 @@ target_link_libraries(test_shm_only_publish_result_ack PRIVATE
 target_include_directories(test_shm_only_publish_result_ack PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_shm_only_publish_result_ack COMMAND test_shm_only_publish_result_ack)
 
+add_executable(test_worker_session_lifecycle
+    internal/test_worker_session_lifecycle.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+)
+target_link_libraries(test_worker_session_lifecycle PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_worker_session_lifecycle PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_worker_session_lifecycle COMMAND test_worker_session_lifecycle)
+
 add_executable(test_manifest_barrier_ack
     internal/test_manifest_barrier_ack.cpp
 )

@@ -139,6 +139,9 @@ void initialize_bench_q3_backpressure_observer(const SuperBlock* sb);
 void observe_bench_q3_backpressure(const SuperBlock* sb);
 void maybe_begin_pressure_authority_throttled_episode(SuperBlock* sb, const char* source_tag);
 void maybe_publish_pressure_authority_open(SuperBlock* sb, const char* source_tag);
+bool maybe_reopen_backpressure_gate_if_pressure_resolved(SuperBlock* sb,
+                                                         MPURuntimeContext* mpu_ctx,
+                                                         const char* source_tag);
 void maybe_notify_backpressure_gate_open(SuperBlock* sb,
                                          MPURuntimeContext* mpu_ctx,
                                          const char* source_tag);
