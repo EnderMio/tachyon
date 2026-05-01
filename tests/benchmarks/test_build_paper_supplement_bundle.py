@@ -169,6 +169,21 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn("已用页", svg)
             self.assertNotIn("故障前窗口 OK", svg)
 
+    def test_single_run_recovery_resource_panel_shows_watermarks_and_gate_activity(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            output_dir = root / "bundle"
+
+            bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            self.assertIn("页池局部水位与门控活动", svg)
+            self.assertIn("High watermark", svg)
+            self.assertIn("Low watermark", svg)
+            self.assertIn("背压活动", svg)
+            self.assertIn("后台排空", svg)
+
     def test_parse_args_accepts_single_run_recovery_dir(self) -> None:
         args = bundle.parse_args(["--single-run-longrun-recovery-dir", "/tmp/h6b2-run"])
 
