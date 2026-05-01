@@ -169,6 +169,49 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn("已用页", svg)
             self.assertNotIn("故障前窗口 OK", svg)
 
+    def test_single_run_recovery_svg_renders_multiple_fault_recovery_cycles(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            decision_path = run_dir / "decision.out"
+            decision_text = decision_path.read_text(encoding="utf-8")
+            decision_text += "\n".join(
+                [
+                    "H6B2_FAULT_INJECT_AT_SECS=10800,21600,32400",
+                    "H6B2_FAULT_INJECTION_COUNT=3",
+                    "H6B2_FAULT_RECOVERY_COMPLETED_COUNT=3",
+                    "H6B2_FAULT_RECOVERY_RECOVER_OK_COUNT=3",
+                    "H6B2_FAULT_RECOVERY_WORKER_READY_COUNT=3",
+                    "H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SECS=10800,21600,32400",
+                    "H6B2_FAULT_RECOVERY_DURATION_SECS=7,8,7",
+                    "H6B2_FAULT_RECOVERY_TAKEOVER_WAIT_SECS=5,5,4",
+                    "",
+                ]
+            )
+            decision_path.write_text(decision_text, encoding="utf-8")
+            (run_dir / "fault_recovery_timeline.csv").write_text(
+                "run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail\n"
+                "h6b2_fixture,fault_inject_start,fault,1777518000,2026-04-30T03:00:00Z,10800,,0,123,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777518007,2026-04-30T03:00:07Z,10807,7,7,123,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777518009,2026-04-30T03:00:09Z,10809,2,9,456,101,READY\n"
+                "h6b2_fixture,fault_inject_start,fault,1777528800,2026-04-30T06:00:00Z,21600,10791,0,456,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777528808,2026-04-30T06:00:08Z,21608,8,8,456,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777528810,2026-04-30T06:00:10Z,21610,2,10,789,101,READY\n"
+                "h6b2_fixture,fault_inject_start,fault,1777539600,2026-04-30T09:00:00Z,32400,10790,0,789,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777539607,2026-04-30T09:00:07Z,32407,7,7,789,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777539609,2026-04-30T09:00:09Z,32409,2,9,987,101,READY\n",
+                encoding="utf-8",
+            )
+            output_dir = root / "bundle"
+
+            produced = bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            self.assertEqual(produced, ["figures/f26_single_run_longrun_recovery.svg"])
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            self.assertIn("fault injections=3", svg)
+            self.assertIn("故障注入 #3", svg)
+            self.assertEqual(svg.count("<circle "), 9)
+
     def test_single_run_recovery_resource_panel_shows_watermarks_and_gate_activity(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
             root = pathlib.Path(tmp)

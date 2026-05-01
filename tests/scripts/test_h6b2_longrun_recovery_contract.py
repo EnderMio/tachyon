@@ -80,6 +80,36 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         self.assertIn('if ! single_session_benchmark_alive "${bench_pid}"; then', self.script)
         self.assertIn("continuous_benchmark_exited_before_fault_injection", self.script)
 
+    def test_longrun_recovery_supports_multiple_scheduled_faults(self) -> None:
+        self.assertIn("H6B2_FAULT_INJECT_AT_SECS", self.script)
+        self.assertIn("parse_fault_inject_schedule", self.script)
+        self.assertIn("FAULT_INJECT_SCHEDULE_CSV", self.script)
+        self.assertIn("FAULT_INJECT_COUNT", self.script)
+        self.assertIn("LONGRUN_RECOVERY_TRIGGERED_COUNT", self.script)
+        self.assertIn("LONGRUN_RECOVERY_COMPLETED_COUNT", self.script)
+        self.assertIn("LONGRUN_RECOVERY_RECOVER_OK_COUNT", self.script)
+        self.assertIn("LONGRUN_RECOVERY_WORKER_READY_COUNT", self.script)
+        self.assertIn("perform_next_longrun_recovery_if_due", self.script)
+        self.assertIn("while (( LONGRUN_RECOVERY_TRIGGERED_COUNT < FAULT_INJECT_COUNT ))", self.script)
+        self.assertIn("TARGET_SEC + (FAULT_INJECT_COUNT * LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC) + 120", self.script)
+
+    def test_fault_schedule_target_bound_is_scoped_to_longrun_recovery(self) -> None:
+        self.assertIn('local enforce_target_bound="${3:-0}"', self.script)
+        self.assertIn('if (( enforce_target_bound == 1 && token >= target_sec )); then', self.script)
+        self.assertIn('parse_fault_inject_schedule "${FAULT_INJECT_AT_SECS_RAW}" "${TARGET_SEC}" "${LONGRUN_RECOVERY_ENABLE}"', self.script)
+
+    def test_12h_longrun_recovery_defaults_to_three_faults(self) -> None:
+        self.assertIn('if [[ -z "${H6B2_FAULT_INJECT_AT_SECS+x}" && -z "${H6B2_FAULT_INJECT_AT_SEC+x}" ]] && (( TARGET_SEC >= 43200 )) && [[ "${LONGRUN_RECOVERY_ENABLE}" == \'1\' ]]; then', self.script)
+        self.assertIn("FAULT_INJECT_AT_SECS_RAW='10800,21600,32400'", self.script)
+
+    def test_12h_longrun_recovery_has_disk_free_preflight(self) -> None:
+        self.assertIn('MIN_FREE_GIB="${H6B2_MIN_FREE_GIB:-}"', self.script)
+        self.assertIn('if [[ -z "${MIN_FREE_GIB}" ]] && (( TARGET_SEC >= 43200 )) && [[ "${LONGRUN_RECOVERY_ENABLE}" == \'1\' ]]; then', self.script)
+        self.assertIn('MIN_FREE_GIB=24', self.script)
+        self.assertIn("run_disk_space_preflight", self.script)
+        self.assertIn("H6B2_DISK_PREFLIGHT_OK=${DISK_PREFLIGHT_OK}", self.script)
+        self.assertIn("H6B2_DISK_PREFLIGHT_REQUIRED_KB=${DISK_PREFLIGHT_REQUIRED_KB}", self.script)
+
     def test_single_session_target_requires_successful_round_for_non_recovery_mode(self) -> None:
         self.assertIn('target_reached_without_successful_round', self.script)
         self.assertNotIn('if (( target_reached == 1 )); then\n      FINAL_SUCCESS_ROUND=1\n      break\n    fi', self.script)
@@ -92,19 +122,28 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
 
     def test_pressure_windows_use_actual_fault_elapsed_time(self) -> None:
         self.assertIn("H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SEC", self.script)
-        self.assertIn('LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC=$((LONGRUN_RECOVERY_START_EPOCH - START_EPOCH))', self.script)
-        self.assertIn('pressure_fault_elapsed_sec="${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC}"', self.script)
+        self.assertIn('LONGRUN_RECOVERY_FIRST_TRIGGER_ELAPSED_SEC=$((LONGRUN_RECOVERY_START_EPOCH - START_EPOCH))', self.script)
+        self.assertIn('pressure_fault_elapsed_sec="${LONGRUN_RECOVERY_FIRST_TRIGGER_ELAPSED_SEC}"', self.script)
+        self.assertIn('LONGRUN_RECOVERY_LAST_RECOVERY_DONE_ELAPSED_SEC', self.script)
 
     def test_decision_file_exposes_single_run_evidence_keys(self) -> None:
         for key in (
             "H6B2_LONGRUN_RECOVERY_ENABLED",
             "H6B2_FAULT_INJECT_AT_SEC",
+            "H6B2_FAULT_INJECT_AT_SECS",
+            "H6B2_FAULT_INJECTION_COUNT",
+            "H6B2_FAULT_RECOVERY_COMPLETED_COUNT",
+            "H6B2_FAULT_RECOVERY_RECOVER_OK_COUNT",
+            "H6B2_FAULT_RECOVERY_WORKER_READY_COUNT",
             "H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SEC",
+            "H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SECS",
             "H6B2_FAULT_RECOVERY_TIMELINE_FILE",
             "H6B2_FAULT_RECOVERY_EVENT_FILE",
             "H6B2_FAULT_RECOVERY_RESULT",
             "H6B2_FAULT_RECOVERY_DURATION_SEC",
+            "H6B2_FAULT_RECOVERY_DURATION_SECS",
             "H6B2_FAULT_RECOVERY_TAKEOVER_WAIT_SEC",
+            "H6B2_FAULT_RECOVERY_TAKEOVER_WAIT_SECS",
             "H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE",
             "H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER",
             "H6B2_FAULT_RECOVERY_WORKER_PID_BEFORE",

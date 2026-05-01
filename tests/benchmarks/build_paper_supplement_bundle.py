@@ -8672,6 +8672,36 @@ def _kv_int(values: Dict[str, str], key: str) -> Optional[int]:
         return None
 
 
+def _kv_int_list(values: Dict[str, str], key: str) -> List[int]:
+    raw_value = values.get(key)
+    if raw_value is None:
+        return []
+    parsed: List[int] = []
+    for token in re.split(r"[\s,;]+", str(raw_value).strip()):
+        if not token:
+            continue
+        try:
+            parsed.append(int(token))
+        except Exception:
+            return []
+    return parsed
+
+
+def _kv_float_list(values: Dict[str, str], key: str) -> List[float]:
+    raw_value = values.get(key)
+    if raw_value is None:
+        return []
+    parsed: List[float] = []
+    for token in re.split(r"[\s,;]+", str(raw_value).strip()):
+        if not token:
+            continue
+        try:
+            parsed.append(float(token))
+        except Exception:
+            return []
+    return parsed
+
+
 def validate_single_run_longrun_recovery_dir(
     run_dir: pathlib.Path,
     *,
@@ -8702,11 +8732,21 @@ def validate_single_run_longrun_recovery_dir(
     elif not allow_smoke and target_sec < 43200:
         reasons.append("H6B2_TARGET_SEC must be at least 43200")
 
-    fault_at_sec = _kv_int(decision, "H6B2_FAULT_INJECT_AT_SEC")
-    if fault_at_sec is None:
-        reasons.append("H6B2_FAULT_INJECT_AT_SEC missing or invalid")
-    elif not allow_smoke and fault_at_sec != 21600:
-        reasons.append("H6B2_FAULT_INJECT_AT_SEC must be 21600")
+    fault_times = _kv_int_list(decision, "H6B2_FAULT_INJECT_AT_SECS")
+    if not fault_times:
+        fault_at_sec = _kv_int(decision, "H6B2_FAULT_INJECT_AT_SEC")
+        if fault_at_sec is not None:
+            fault_times = [fault_at_sec]
+    if not fault_times:
+        reasons.append("H6B2_FAULT_INJECT_AT_SEC or H6B2_FAULT_INJECT_AT_SECS missing or invalid")
+    elif any(value <= 0 for value in fault_times):
+        reasons.append("fault inject times must be positive")
+    elif target_sec is not None and any(value >= target_sec for value in fault_times):
+        reasons.append("fault inject times must be less than H6B2_TARGET_SEC")
+    elif not allow_smoke and len(fault_times) == 1 and fault_times[0] != 21600:
+        reasons.append("single H6B2_FAULT_INJECT_AT_SEC must be 21600")
+    elif not allow_smoke and len(fault_times) > 1 and 21600 not in fault_times:
+        reasons.append("multi-fault H6B2_FAULT_INJECT_AT_SECS must include 21600")
 
     owner_before = decision.get("H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE", "").strip()
     owner_after = decision.get("H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER", "").strip()
@@ -8734,10 +8774,16 @@ def validate_single_run_longrun_recovery_dir(
     if not timeline_rows:
         reasons.append("fault_recovery_timeline.csv must contain recovery events")
     else:
-        events = {str(row.get("event") or "") for row in timeline_rows}
+        expected_fault_count = _kv_int(decision, "H6B2_FAULT_INJECTION_COUNT") or len(fault_times) or 1
+        event_counts: Dict[str, int] = defaultdict(int)
+        for row in timeline_rows:
+            event_counts[str(row.get("event") or "")] += 1
+        events = set(event_counts)
         for event in ("fault_inject_start", "recover_done", "worker_ready_after_recovery"):
             if event not in events:
                 reasons.append(f"fault_recovery_timeline.csv missing event: {event}")
+            elif event_counts[event] < expected_fault_count:
+                reasons.append(f"fault_recovery_timeline.csv must contain {expected_fault_count} {event} events")
 
     return not reasons, reasons, decision
 
@@ -8792,7 +8838,18 @@ def svg_f26_single_run_longrun_recovery(
     hours = [_single_run_float(row, "elapsed_hours") for row in throughput_rows]
     throughputs = [_single_run_float(row, "throughput_mib_per_s") for row in throughput_rows]
     target_sec = _kv_int(decision, "H6B2_TARGET_SEC")
-    timeline_by_event = {str(row.get("event") or ""): row for row in timeline_rows}
+    timeline_events_by_name: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    for row in timeline_rows:
+        timeline_events_by_name[str(row.get("event") or "")].append(row)
+    timeline_by_event = {event_name: rows[0] for event_name, rows in timeline_events_by_name.items() if rows}
+    fault_event_rows = timeline_events_by_name.get("fault_inject_start", [])
+    recover_event_rows = timeline_events_by_name.get("recover_done", [])
+    ready_event_rows = timeline_events_by_name.get("worker_ready_after_recovery", [])
+    fault_injection_count = max(
+        _kv_int(decision, "H6B2_FAULT_INJECTION_COUNT") or 0,
+        len(fault_event_rows),
+        1,
+    )
     max_elapsed_sec = max([float(target_sec or 0), *elapsed_secs, 1.0])
     max_hour = max([12.0, *hours])
     if allow_smoke:
@@ -8872,13 +8929,19 @@ def svg_f26_single_run_longrun_recovery(
     def polygon(points: Sequence[Tuple[float, float]]) -> str:
         return " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
 
+    fault_times_from_decision = _kv_int_list(decision, "H6B2_FAULT_INJECT_AT_SECS")
     fault_sec = (
         optional_float(timeline_by_event.get("fault_inject_start", {}).get("elapsed_sec"))
-        or float(_kv_int(decision, "H6B2_FAULT_INJECT_AT_SEC") or 21600)
+        or float((fault_times_from_decision or [_kv_int(decision, "H6B2_FAULT_INJECT_AT_SEC") or 21600])[0])
     )
-    recovery_duration = optional_float(decision.get("H6B2_FAULT_RECOVERY_DURATION_SEC")) or 0.0
+    recovery_duration_values = _kv_float_list(decision, "H6B2_FAULT_RECOVERY_DURATION_SECS")
+    recovery_duration = (
+        max(recovery_duration_values)
+        if recovery_duration_values
+        else (optional_float(decision.get("H6B2_FAULT_RECOVERY_DURATION_SEC")) or 0.0)
+    )
     recovery_done_sec = (
-        optional_float(timeline_by_event.get("recover_done", {}).get("elapsed_sec"))
+        optional_float((recover_event_rows[-1] if recover_event_rows else {}).get("elapsed_sec"))
         or fault_sec + recovery_duration
     )
     start_epoch = _single_run_start_epoch(timeline_rows)
@@ -8989,11 +9052,16 @@ def svg_f26_single_run_longrun_recovery(
         for label, color, dasharray, points, _mode in activity_raw_series:
             scaled = [(event_axis_value(elapsed_sec), (value / max_activity) * activity_scale) for elapsed_sec, value in points]
             activity_series.append((label, color, dasharray, scaled))
-    recovery_events = [
-        ("故障注入", "fault_inject_start", "#b91c1c"),
-        ("恢复完成", "recover_done", "#0f766e"),
-        ("READY", "worker_ready_after_recovery", "#1d4ed8"),
-    ]
+    recovery_event_rows: List[Tuple[str, Dict[str, str], str]] = []
+    for event_rows, base_label, color in (
+        (fault_event_rows, "故障注入", "#b91c1c"),
+        (recover_event_rows, "恢复完成", "#0f766e"),
+        (ready_event_rows, "READY", "#1d4ed8"),
+    ):
+        for idx, row in enumerate(event_rows, start=1):
+            label = f"{base_label} #{idx}" if fault_injection_count > 1 else base_label
+            recovery_event_rows.append((label, row, color))
+    recovery_event_rows.sort(key=lambda item: _single_run_float(item[1], "elapsed_sec"))
 
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
@@ -9003,7 +9071,11 @@ def svg_f26_single_run_longrun_recovery(
         lines,
         width,
         "单次连续长稳态与恢复",
-        subtitle=f"{window_label}；恢复耗时 {format_svg_number(recovery_duration)} s；来源 {pathlib.Path(decision.get('H6B2_RUN_ID', 'run')).name}",
+        subtitle=(
+            f"{window_label}；fault injections={fault_injection_count}；"
+            f"最大恢复耗时 {format_svg_number(recovery_duration)} s；"
+            f"来源 {pathlib.Path(decision.get('H6B2_RUN_ID', 'run')).name}"
+        ),
     )
 
     for panel_top, title in (
@@ -9094,7 +9166,16 @@ def svg_f26_single_run_longrun_recovery(
         f'{svg_escape("背压活动/后台排空按窗口聚合并归一化显示")}</text>'
     )
 
-    for idx, (elapsed_sec, label, color) in enumerate(((fault_sec, "故障注入", "#b91c1c"), (recovery_done_sec, "恢复完成", "#0f766e"))):
+    vertical_event_rows: List[Tuple[float, str, str]] = []
+    for idx, row in enumerate(fault_event_rows, start=1):
+        label = f"故障 #{idx}" if fault_injection_count > 1 else "故障注入"
+        vertical_event_rows.append((_single_run_float(row, "elapsed_sec"), label, "#b91c1c"))
+    for idx, row in enumerate(recover_event_rows, start=1):
+        label = f"恢复 #{idx}" if fault_injection_count > 1 else "恢复完成"
+        vertical_event_rows.append((_single_run_float(row, "elapsed_sec"), label, "#0f766e"))
+    if not vertical_event_rows:
+        vertical_event_rows = [(fault_sec, "故障注入", "#b91c1c"), (recovery_done_sec, "恢复完成", "#0f766e")]
+    for idx, (elapsed_sec, label, color) in enumerate(sorted(vertical_event_rows)):
         x = map_x(event_axis_value(elapsed_sec))
         for panel_top in (throughput_top, resource_top, recovery_top):
             lines.append(f'<line x1="{x:.1f}" y1="{panel_top:.1f}" x2="{x:.1f}" y2="{panel_top + panel_h:.1f}" stroke="{color}" stroke-width="1.6" stroke-dasharray="6 4"/>')
@@ -9104,10 +9185,7 @@ def svg_f26_single_run_longrun_recovery(
     base_y = recovery_top + panel_h / 2.0
     lines.append(f'<line x1="{plot_left:.1f}" y1="{base_y:.1f}" x2="{plot_right:.1f}" y2="{base_y:.1f}" stroke="#94a3b8" stroke-width="2"/>')
     event_label_offsets = (-36.0, 34.0, -60.0)
-    for idx, (label, event, color) in enumerate(recovery_events):
-        row = timeline_by_event.get(event)
-        if row is None:
-            continue
+    for idx, (label, row, color) in enumerate(recovery_event_rows):
         elapsed_sec = _single_run_float(row, "elapsed_sec")
         x = map_x(event_axis_value(elapsed_sec))
         lines.append(f'<circle cx="{x:.1f}" cy="{base_y:.1f}" r="7" fill="{color}"/>')
@@ -9116,6 +9194,7 @@ def svg_f26_single_run_longrun_recovery(
     owner_before = decision.get("H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE", "NA")
     owner_after = decision.get("H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER", "NA")
     owner_note = (
+        f"fault injections={fault_injection_count}; "
         f"worker PID {decision.get('H6B2_FAULT_RECOVERY_WORKER_PID_BEFORE', 'NA')} -> "
         f"{decision.get('H6B2_FAULT_RECOVERY_WORKER_PID_AFTER', 'NA')}; "
         f"{'owner session retained=' + owner_before if owner_before == owner_after else 'owner session ' + owner_before + ' -> ' + owner_after}; "

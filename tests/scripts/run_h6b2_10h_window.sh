@@ -92,6 +92,42 @@ PY
   esac
 }
 
+parse_fault_inject_schedule() {
+  local raw="$1"
+  local target_sec="$2"
+  local enforce_target_bound="${3:-0}"
+  local normalized_raw token previous
+  local -a values
+
+  normalized_raw="${raw//,/ }"
+  normalized_raw="${normalized_raw//;/ }"
+  if [[ -z "${normalized_raw//[[:space:]]/}" ]]; then
+    echo "[H6B2] ERROR: H6B2_FAULT_INJECT_AT_SECS must contain at least one positive integer." >&2
+    return 2
+  fi
+
+  previous=0
+  values=()
+  for token in ${normalized_raw}; do
+    if ! [[ "${token}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "[H6B2] ERROR: H6B2_FAULT_INJECT_AT_SECS contains invalid value '${token}'." >&2
+      return 2
+    fi
+    if (( enforce_target_bound == 1 && token >= target_sec )); then
+      echo "[H6B2] ERROR: every H6B2_FAULT_INJECT_AT_SECS value must be less than H6B2_TARGET_SEC (got ${token} >= ${target_sec})." >&2
+      return 2
+    fi
+    if (( token <= previous )); then
+      echo "[H6B2] ERROR: H6B2_FAULT_INJECT_AT_SECS must be strictly increasing." >&2
+      return 2
+    fi
+    values+=("${token}")
+    previous="${token}"
+  done
+
+  (IFS=,; printf '%s\n' "${values[*]}")
+}
+
 TARGET_SEC="${H6B2_TARGET_SEC:-36000}"
 CASE_MAX_ATTEMPTS="${H6B2_CASE_MAX_ATTEMPTS:-3}"
 ROUND_COOLDOWN_SEC="${H6B2_ROUND_COOLDOWN_SEC:-2}"
@@ -123,10 +159,25 @@ SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES="${H6B2_SINGLE_SESSION_BENCH_MIXED_H
 FAULT_INJECT_MODE="${H6B2_FAULT_INJECT_MODE:-none}" # none|kill_worker
 LONGRUN_RECOVERY_ENABLE="${H6B2_LONGRUN_RECOVERY_ENABLE:-0}" # 0|1
 FAULT_INJECT_AT_SEC="${H6B2_FAULT_INJECT_AT_SEC:-21600}"
+if [[ -z "${H6B2_FAULT_INJECT_AT_SECS+x}" && -z "${H6B2_FAULT_INJECT_AT_SEC+x}" ]] && (( TARGET_SEC >= 43200 )) && [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
+  FAULT_INJECT_AT_SECS_RAW='10800,21600,32400'
+else
+  FAULT_INJECT_AT_SECS_RAW="${H6B2_FAULT_INJECT_AT_SECS:-${FAULT_INJECT_AT_SEC}}"
+fi
+FAULT_INJECT_SCHEDULE_CSV=''
+FAULT_INJECT_COUNT=0
+FAULT_INJECT_SCHEDULE=()
 PRESSURE_EVIDENCE_WINDOW_SEC="${H6B2_PRESSURE_EVIDENCE_WINDOW_SEC:-600}"
 LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC="${H6B2_LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC:-30}"
 LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC="${H6B2_LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC:-300}"
 BP_WAIT_TIMEOUT_MS="${H6B2_BP_WAIT_TIMEOUT_MS:-30000}"
+MIN_FREE_GIB="${H6B2_MIN_FREE_GIB:-}"
+if [[ -z "${MIN_FREE_GIB}" ]] && (( TARGET_SEC >= 43200 )) && [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
+  MIN_FREE_GIB=24
+fi
+if [[ -z "${MIN_FREE_GIB}" ]]; then
+  MIN_FREE_GIB=0
+fi
 SHM_PREFLIGHT_HEADROOM_PCT="${H6B2_SHM_PREFLIGHT_HEADROOM_PCT:-125}"
 BUILD_DIR_RAW="${TACHYON_BUILD_DIR:-./build}"
 BUILD_DIR="$(resolve_path "${BUILD_DIR_RAW}")"
@@ -242,6 +293,12 @@ STDOUT_SINK_TARGET='UNKNOWN'
 STDERR_SINK_TARGET='UNKNOWN'
 SINK_PREFLIGHT_OK=0
 SINK_PREFLIGHT_REASON='UNSET'
+DISK_PREFLIGHT_OK=0
+DISK_PREFLIGHT_REASON='UNSET'
+DISK_PREFLIGHT_REQUIRED_KB=0
+DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB=0
+DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB=0
+DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB=0
 WORKER_PID='UNSET'
 WORKER_EXIT_REASON='NOT_STARTED'
 FAULT_INJECTION_REQUESTED=0
@@ -251,13 +308,23 @@ FAULT_INJECTION_RESULT='DISABLED'
 FAULT_INJECTION_REASON='not_requested'
 LONGRUN_RECOVERY_TRIGGERED=0
 LONGRUN_RECOVERY_COMPLETED=0
+LONGRUN_RECOVERY_TRIGGERED_COUNT=0
+LONGRUN_RECOVERY_COMPLETED_COUNT=0
+LONGRUN_RECOVERY_RECOVER_OK_COUNT=0
+LONGRUN_RECOVERY_WORKER_READY_COUNT=0
+LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT=0
 LONGRUN_RECOVERY_RESULT='DISABLED'
 LONGRUN_RECOVERY_REASON='not_enabled'
 LONGRUN_RECOVERY_START_EPOCH=0
 LONGRUN_RECOVERY_LAST_EVENT_EPOCH=0
 LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC=0
+LONGRUN_RECOVERY_FIRST_TRIGGER_ELAPSED_SEC=0
+LONGRUN_RECOVERY_LAST_RECOVERY_DONE_ELAPSED_SEC=0
+LONGRUN_RECOVERY_TRIGGER_ELAPSED_SECS=''
 LONGRUN_RECOVERY_DURATION_SEC=0
+LONGRUN_RECOVERY_DURATION_SECS=''
 LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC=0
+LONGRUN_RECOVERY_TAKEOVER_WAIT_SECS=''
 LONGRUN_RECOVERY_OWNER_SESSION_BEFORE='NA'
 LONGRUN_RECOVERY_OWNER_SESSION_AFTER='NA'
 LONGRUN_RECOVERY_WORKER_PID_BEFORE='NA'
@@ -354,19 +421,6 @@ if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
   fi
 fi
 
-if [[ -z "${SINGLE_SESSION_BENCH_TIMEOUT}" ]]; then
-  if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
-    SINGLE_SESSION_BENCH_TIMEOUT=$((TARGET_SEC + LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC + 120))
-  else
-    SINGLE_SESSION_BENCH_TIMEOUT=120
-  fi
-fi
-
-if ! [[ "${SINGLE_SESSION_BENCH_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
-  echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_TIMEOUT must be a positive integer (got '${SINGLE_SESSION_BENCH_TIMEOUT}')." >&2
-  exit 2
-fi
-
 if ! [[ "${SINGLE_SESSION_THROUGHPUT_SAMPLE_INTERVAL_MS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_THROUGHPUT_SAMPLE_INTERVAL_MS must be a positive integer (got '${SINGLE_SESSION_THROUGHPUT_SAMPLE_INTERVAL_MS}')." >&2
   exit 2
@@ -376,13 +430,42 @@ if ! [[ "${BP_WAIT_TIMEOUT_MS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "[H6B2] ERROR: H6B2_BP_WAIT_TIMEOUT_MS must be a positive integer (got '${BP_WAIT_TIMEOUT_MS}')." >&2
   exit 2
 fi
+if ! [[ "${MIN_FREE_GIB}" =~ ^[0-9]+$ ]]; then
+  echo "[H6B2] ERROR: H6B2_MIN_FREE_GIB must be a non-negative integer (got '${MIN_FREE_GIB}')." >&2
+  exit 2
+fi
 
 if ! [[ "${FAULT_INJECT_AT_SEC}" =~ ^[1-9][0-9]*$ ]]; then
   echo "[H6B2] ERROR: H6B2_FAULT_INJECT_AT_SEC must be a positive integer (got '${FAULT_INJECT_AT_SEC}')." >&2
   exit 2
 fi
-if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]] && (( FAULT_INJECT_AT_SEC >= TARGET_SEC )); then
-  echo "[H6B2] ERROR: H6B2_FAULT_INJECT_AT_SEC must be less than H6B2_TARGET_SEC for a single continuous recovery run." >&2
+FAULT_INJECT_SCHEDULE_CSV="$(parse_fault_inject_schedule "${FAULT_INJECT_AT_SECS_RAW}" "${TARGET_SEC}" "${LONGRUN_RECOVERY_ENABLE}")"
+parse_schedule_rc=$?
+if [[ "${parse_schedule_rc}" -ne 0 ]]; then
+  exit "${parse_schedule_rc}"
+fi
+IFS=',' read -r -a FAULT_INJECT_SCHEDULE <<< "${FAULT_INJECT_SCHEDULE_CSV}"
+FAULT_INJECT_COUNT="${#FAULT_INJECT_SCHEDULE[@]}"
+if (( FAULT_INJECT_COUNT <= 0 )); then
+  echo "[H6B2] ERROR: H6B2_FAULT_INJECT_AT_SECS produced an empty schedule." >&2
+  exit 2
+fi
+FAULT_INJECT_AT_SEC="${FAULT_INJECT_SCHEDULE[0]}"
+if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] && (( FAULT_INJECT_COUNT != 1 )); then
+  echo "[H6B2] ERROR: multiple H6B2_FAULT_INJECT_AT_SECS values require H6B2_LONGRUN_RECOVERY_ENABLE=1." >&2
+  exit 2
+fi
+
+if [[ -z "${SINGLE_SESSION_BENCH_TIMEOUT}" ]]; then
+  if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
+    SINGLE_SESSION_BENCH_TIMEOUT=$((TARGET_SEC + (FAULT_INJECT_COUNT * LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC) + 120))
+  else
+    SINGLE_SESSION_BENCH_TIMEOUT=120
+  fi
+fi
+
+if ! [[ "${SINGLE_SESSION_BENCH_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_TIMEOUT must be a positive integer (got '${SINGLE_SESSION_BENCH_TIMEOUT}')." >&2
   exit 2
 fi
 
@@ -1191,6 +1274,12 @@ SINK_PREFLIGHT_OK=${SINK_PREFLIGHT_OK}
 SINK_PREFLIGHT_REASON=${SINK_PREFLIGHT_REASON}
 STDOUT_SINK_TARGET=${STDOUT_SINK_TARGET}
 STDERR_SINK_TARGET=${STDERR_SINK_TARGET}
+DISK_PREFLIGHT_OK=${DISK_PREFLIGHT_OK}
+DISK_PREFLIGHT_REASON=${DISK_PREFLIGHT_REASON}
+DISK_PREFLIGHT_REQUIRED_KB=${DISK_PREFLIGHT_REQUIRED_KB}
+DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB=${DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB}
+DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB=${DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB}
+DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB=${DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB}
 FAULT_INJECTION_MODE=${FAULT_INJECT_MODE}
 FAULT_INJECTION_STATUS_FILE=${FAULT_INJECTION_STATUS_FILE}
 FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
@@ -1786,6 +1875,16 @@ emit_fault_recovery_event() {
     "${worker_pid_value}" "${owner_session_value}" "${escaped_detail}" >> "${FAULT_RECOVERY_EVENTS_FILE}"
 }
 
+append_csv_value() {
+  local current="$1"
+  local value="$2"
+  if [[ -z "${current}" || "${current}" == 'NA' ]]; then
+    printf '%s\n' "${value}"
+  else
+    printf '%s,%s\n' "${current}" "${value}"
+  fi
+}
+
 wait_for_longrun_owner_takeover() {
   local start_epoch now_epoch elapsed snapshot_file takeover_eligible owner_status heartbeat_age threshold
   snapshot_file="${RUN_DIR}/longrun_owner_takeover_wait.json"
@@ -1881,22 +1980,30 @@ perform_longrun_recovery_now() {
   local worker_log="$2"
   local single_shm_name="$3"
   local old_worker_pid snapshot_file kill_wait_start now_epoch
+  local recovery_index scheduled_sec duration_sec
 
-  if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_TRIGGERED == 1 )); then
+  if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_TRIGGERED_COUNT >= FAULT_INJECT_COUNT )); then
     return 0
   fi
 
+  recovery_index=$((LONGRUN_RECOVERY_TRIGGERED_COUNT + 1))
+  scheduled_sec="${FAULT_INJECT_SCHEDULE[$LONGRUN_RECOVERY_TRIGGERED_COUNT]}"
   LONGRUN_RECOVERY_TRIGGERED=1
+  LONGRUN_RECOVERY_TRIGGERED_COUNT=$((LONGRUN_RECOVERY_TRIGGERED_COUNT + 1))
   LONGRUN_RECOVERY_RESULT='RUNNING'
   LONGRUN_RECOVERY_REASON='running'
   LONGRUN_RECOVERY_START_EPOCH="$(date +%s)"
-  LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC=$((LONGRUN_RECOVERY_START_EPOCH - START_EPOCH))
+  if (( LONGRUN_RECOVERY_FIRST_TRIGGER_ELAPSED_SEC <= 0 )); then
+    LONGRUN_RECOVERY_FIRST_TRIGGER_ELAPSED_SEC=$((LONGRUN_RECOVERY_START_EPOCH - START_EPOCH))
+    LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC="${LONGRUN_RECOVERY_FIRST_TRIGGER_ELAPSED_SEC}"
+  fi
+  LONGRUN_RECOVERY_TRIGGER_ELAPSED_SECS="$(append_csv_value "${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SECS}" "$((LONGRUN_RECOVERY_START_EPOCH - START_EPOCH))")"
   LONGRUN_RECOVERY_LAST_EVENT_EPOCH=0
   old_worker_pid="${WORKER_PID}"
   LONGRUN_RECOVERY_WORKER_PID_BEFORE="${old_worker_pid}"
   snapshot_file="${RUN_DIR}/longrun_before_fault.json"
   LONGRUN_RECOVERY_OWNER_SESSION_BEFORE="$(current_owner_session "${snapshot_file}")"
-  emit_fault_recovery_event 'fault_inject_start' 'fault' 'kill_worker_for_recover_and_continue' "${old_worker_pid}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
+  emit_fault_recovery_event 'fault_inject_start' 'fault' "kill_worker_for_recover_and_continue index=${recovery_index};scheduled_sec=${scheduled_sec}" "${old_worker_pid}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
   kill -9 "${old_worker_pid}" >/dev/null 2>&1 || true
   kill_wait_start="$(date +%s)"
   while kill -0 "${old_worker_pid}" >/dev/null 2>&1; do
@@ -1911,7 +2018,7 @@ perform_longrun_recovery_now() {
   FAULT_INJECTION_TRIGGERED=1
   FAULT_INJECTION_PHASE='LONGRUN_RECOVERY'
   FAULT_INJECTION_RESULT='KILLED'
-  FAULT_INJECTION_REASON='longrun_recovery_kill_worker'
+  FAULT_INJECTION_REASON="longrun_recovery_kill_worker_index_${recovery_index}_scheduled_${scheduled_sec}"
   WORKER_EXIT_REASON='LONGRUN_RECOVERY_FAULT_INJECTED'
   write_fault_injection_status
   emit_fault_recovery_event 'fault_inject_done' 'fault' 'worker_killed' "${old_worker_pid}" "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}"
@@ -1930,6 +2037,7 @@ perform_longrun_recovery_now() {
     LAST_RC=1
     return 1
   fi
+  LONGRUN_RECOVERY_RECOVER_OK_COUNT=$((LONGRUN_RECOVERY_RECOVER_OK_COUNT + 1))
   if ! restart_longrun_worker_and_wait_ready "${worker_log}" "${single_shm_name}"; then
     LAST_CASE='longrun_recovery_worker_restart'
     LAST_LOG="${worker_log}"
@@ -1937,28 +2045,47 @@ perform_longrun_recovery_now() {
     LAST_RC=1
     return 1
   fi
+  LONGRUN_RECOVERY_WORKER_READY_COUNT=$((LONGRUN_RECOVERY_WORKER_READY_COUNT + 1))
+  if [[ "${old_worker_pid}" != "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" ]]; then
+    LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT=$((LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT + 1))
+  fi
 
-  LONGRUN_RECOVERY_COMPLETED=1
+  LONGRUN_RECOVERY_COMPLETED_COUNT=$((LONGRUN_RECOVERY_COMPLETED_COUNT + 1))
   LONGRUN_RECOVERY_RESULT='RECOVERED'
   LONGRUN_RECOVERY_REASON='recovered_and_continued'
   now_epoch="$(date +%s)"
-  LONGRUN_RECOVERY_DURATION_SEC=$((now_epoch - LONGRUN_RECOVERY_START_EPOCH))
+  duration_sec=$((now_epoch - LONGRUN_RECOVERY_START_EPOCH))
+  LONGRUN_RECOVERY_DURATION_SEC="${duration_sec}"
+  LONGRUN_RECOVERY_DURATION_SECS="$(append_csv_value "${LONGRUN_RECOVERY_DURATION_SECS}" "${duration_sec}")"
+  LONGRUN_RECOVERY_TAKEOVER_WAIT_SECS="$(append_csv_value "${LONGRUN_RECOVERY_TAKEOVER_WAIT_SECS}" "${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}")"
+  LONGRUN_RECOVERY_LAST_RECOVERY_DONE_ELAPSED_SEC=$((now_epoch - START_EPOCH))
+  if (( LONGRUN_RECOVERY_COMPLETED_COUNT >= FAULT_INJECT_COUNT )); then
+    LONGRUN_RECOVERY_COMPLETED=1
+    LONGRUN_RECOVERY_RECOVER_OK=1
+    LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART=1
+  fi
   emit_fault_recovery_event 'fault_recovery_done' 'done' "${LONGRUN_RECOVERY_REASON}" "${WORKER_PID}" "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}"
   return 0
 }
 
-perform_longrun_recovery_if_due() {
+perform_next_longrun_recovery_if_due() {
   local elapsed="$1"
   local worker_log="$2"
   local single_shm_name="$3"
+  local next_fault_sec
 
-  if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_TRIGGERED == 1 )); then
+  if [[ "${LONGRUN_RECOVERY_ENABLE}" != '1' ]] || (( LONGRUN_RECOVERY_TRIGGERED_COUNT >= FAULT_INJECT_COUNT )); then
     return 0
   fi
-  if (( elapsed < FAULT_INJECT_AT_SEC )); then
+  next_fault_sec="${FAULT_INJECT_SCHEDULE[$LONGRUN_RECOVERY_TRIGGERED_COUNT]}"
+  if (( elapsed < next_fault_sec )); then
     return 0
   fi
   perform_longrun_recovery_now "${elapsed}" "${worker_log}" "${single_shm_name}"
+}
+
+perform_longrun_recovery_if_due() {
+  perform_next_longrun_recovery_if_due "$@"
 }
 
 single_session_worker_alive() {
@@ -1979,7 +2106,12 @@ single_session_benchmark_alive() {
 
 sleep_until_fault_inject_at_sec() {
   local bench_pid="$1"
-  local now_epoch elapsed sleep_for
+  local now_epoch elapsed sleep_for next_fault_sec
+
+  if (( LONGRUN_RECOVERY_TRIGGERED_COUNT >= FAULT_INJECT_COUNT )); then
+    return 0
+  fi
+  next_fault_sec="${FAULT_INJECT_SCHEDULE[$LONGRUN_RECOVERY_TRIGGERED_COUNT]}"
 
   while true; do
     if ! single_session_benchmark_alive "${bench_pid}"; then
@@ -1994,10 +2126,10 @@ sleep_until_fault_inject_at_sec() {
 
     now_epoch="$(date +%s)"
     elapsed=$((now_epoch - START_EPOCH))
-    if (( elapsed >= FAULT_INJECT_AT_SEC )); then
+    if (( elapsed >= next_fault_sec )); then
       return 0
     fi
-    sleep_for=$((FAULT_INJECT_AT_SEC - elapsed))
+    sleep_for=$((next_fault_sec - elapsed))
     if (( sleep_for > 1 )); then
       sleep_for=1
     fi
@@ -2011,22 +2143,27 @@ perform_longrun_recovery_during_continuous_benchmark() {
   local single_shm_name="$3"
   local now_epoch elapsed
 
-  if ! sleep_until_fault_inject_at_sec "${bench_pid}"; then
-    log "single_session continuous benchmark ended before fault injection elapsed_target_sec=${FAULT_INJECT_AT_SEC}"
-    return 1
-  fi
-  if ! single_session_benchmark_alive "${bench_pid}"; then
-    LONGRUN_RECOVERY_RESULT='FAILED'
-    LONGRUN_RECOVERY_REASON='continuous_benchmark_exited_before_fault_injection'
-    LAST_CASE='single_session_continuous_bench'
-    LAST_LOG="${RUN_DIR}/round_${ROUND}_single_session_continuous_bench.log"
-    LAST_CLASS='CASE_FAIL'
-    LAST_RC=1
-    return 1
-  fi
-  now_epoch="$(date +%s)"
-  elapsed=$((now_epoch - START_EPOCH))
-  perform_longrun_recovery_now "${elapsed}" "${worker_log}" "${single_shm_name}"
+  while (( LONGRUN_RECOVERY_TRIGGERED_COUNT < FAULT_INJECT_COUNT )); do
+    if ! sleep_until_fault_inject_at_sec "${bench_pid}"; then
+      log "single_session continuous benchmark ended before fault injection elapsed_target_sec=${FAULT_INJECT_SCHEDULE[$LONGRUN_RECOVERY_TRIGGERED_COUNT]}"
+      return 1
+    fi
+    if ! single_session_benchmark_alive "${bench_pid}"; then
+      LONGRUN_RECOVERY_RESULT='FAILED'
+      LONGRUN_RECOVERY_REASON='continuous_benchmark_exited_before_fault_injection'
+      LAST_CASE='single_session_continuous_bench'
+      LAST_LOG="${RUN_DIR}/round_${ROUND}_single_session_continuous_bench.log"
+      LAST_CLASS='CASE_FAIL'
+      LAST_RC=1
+      return 1
+    fi
+    now_epoch="$(date +%s)"
+    elapsed=$((now_epoch - START_EPOCH))
+    if ! perform_next_longrun_recovery_if_due "${elapsed}" "${worker_log}" "${single_shm_name}"; then
+      return 1
+    fi
+  done
+  return 0
 }
 
 allow_watchdog_fault_capture() {
@@ -2090,6 +2227,95 @@ emit_tmp_usage_markers() {
   recovery_kb="$(safe_du_kb /tmp/tachyon_recovery_auto)"
   log_root_kb="$(safe_du_kb "${LOG_ROOT}")"
   log "__TMP_USAGE_MARKER tag=${tag} tmp_use_pct=${tmp_use_pct} recovery_auto_kb=${recovery_kb} h6b2_log_root_kb=${log_root_kb}"
+}
+
+path_dirname() {
+  local path="$1"
+  if [[ "${path}" == */* ]]; then
+    local dir="${path%/*}"
+    if [[ -z "${dir}" ]]; then
+      dir='/'
+    fi
+    printf '%s\n' "${dir}"
+  else
+    printf '%s\n' '.'
+  fi
+}
+
+disk_free_kb_for_path() {
+  local path="$1"
+  df -Pk "${path}" 2>/dev/null | awk 'NR==2 { print $4 }'
+}
+
+run_disk_space_preflight() {
+  local local_wal_dir manifest_dir label available
+  local_wal_dir="$(path_dirname "${TACHYON_LOCAL_WAL_PATH}")"
+  manifest_dir="$(path_dirname "${TACHYON_MANIFEST_JOURNAL_PATH}")"
+  DISK_PREFLIGHT_REQUIRED_KB=$((MIN_FREE_GIB * 1024 * 1024))
+  DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB="$(disk_free_kb_for_path "${LOG_ROOT}")"
+  DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB="$(disk_free_kb_for_path "${local_wal_dir}")"
+  DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB="$(disk_free_kb_for_path "${manifest_dir}")"
+
+  if (( DISK_PREFLIGHT_REQUIRED_KB <= 0 )); then
+    DISK_PREFLIGHT_OK=1
+    DISK_PREFLIGHT_REASON='disabled'
+    log "disk_preflight status=disabled min_free_gib=${MIN_FREE_GIB} log_root_avail_kb=${DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB:-NA}"
+    return 0
+  fi
+
+  for label in LOG_ROOT LOCAL_WAL MANIFEST; do
+    case "${label}" in
+      LOG_ROOT) available="${DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB}" ;;
+      LOCAL_WAL) available="${DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB}" ;;
+      MANIFEST) available="${DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB}" ;;
+    esac
+    if [[ -z "${available}" ]] || ! [[ "${available}" =~ ^[0-9]+$ ]]; then
+      DISK_PREFLIGHT_OK=0
+      DISK_PREFLIGHT_REASON="${label}_df_unavailable"
+      log "disk_preflight status=blocked reason=${DISK_PREFLIGHT_REASON} required_kb=${DISK_PREFLIGHT_REQUIRED_KB}"
+      return 77
+    fi
+    if (( available < DISK_PREFLIGHT_REQUIRED_KB )); then
+      DISK_PREFLIGHT_OK=0
+      DISK_PREFLIGHT_REASON="insufficient_${label}_free_space"
+      ENOSPC_BLOCKED_ENV_HIT=1
+      log "disk_preflight status=blocked reason=${DISK_PREFLIGHT_REASON} available_kb=${available} required_kb=${DISK_PREFLIGHT_REQUIRED_KB}"
+      return 77
+    fi
+  done
+
+  DISK_PREFLIGHT_OK=1
+  DISK_PREFLIGHT_REASON='OK'
+  log "disk_preflight status=ok min_free_gib=${MIN_FREE_GIB} required_kb=${DISK_PREFLIGHT_REQUIRED_KB} log_root_avail_kb=${DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB} local_wal_avail_kb=${DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB} manifest_avail_kb=${DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB}"
+  return 0
+}
+
+write_disk_preflight_blocked_decision() {
+  cat > "${DECISION_FILE}" <<EOF_DISK_FAIL
+H6B2_RUN_ID=${RUN_ID}
+H6B2_EXEC_MODEL=${EXEC_MODEL}
+H6B2_RUN_PURPOSE=${RUN_PURPOSE}
+H6B2_TARGET_SEC=${TARGET_SEC}
+H6B2_LONGRUN_RECOVERY_ENABLED=${LONGRUN_RECOVERY_ENABLE}
+H6B2_FAULT_INJECT_AT_SEC=${FAULT_INJECT_AT_SEC}
+H6B2_FAULT_INJECT_AT_SECS=${FAULT_INJECT_SCHEDULE_CSV}
+H6B2_FAULT_INJECTION_COUNT=${FAULT_INJECT_COUNT}
+H6B2_DISK_PREFLIGHT_OK=${DISK_PREFLIGHT_OK}
+H6B2_DISK_PREFLIGHT_REASON=${DISK_PREFLIGHT_REASON}
+H6B2_DISK_PREFLIGHT_MIN_FREE_GIB=${MIN_FREE_GIB}
+H6B2_DISK_PREFLIGHT_REQUIRED_KB=${DISK_PREFLIGHT_REQUIRED_KB}
+H6B2_DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB=${DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB}
+H6B2_DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB=${DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB}
+H6B2_DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB=${DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB}
+H6B2_RECOMMENDATION=BLOCKED_ENV
+disk_preflight_ok=${DISK_PREFLIGHT_OK}
+disk_preflight_reason=${DISK_PREFLIGHT_REASON}
+disk_preflight_min_free_gib=${MIN_FREE_GIB}
+disk_preflight_required_kb=${DISK_PREFLIGHT_REQUIRED_KB}
+disk_preflight_log_root_available_kb=${DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB}
+disk_preflight_local_wal_available_kb=${DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB}
+disk_preflight_manifest_available_kb=${DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB}
+EOF_DISK_FAIL
 }
 
 write_status() {
@@ -4012,7 +4238,7 @@ finalize_and_exit() {
     fi
   fi
 
-  pressure_fault_elapsed_sec="${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC}"
+  pressure_fault_elapsed_sec="${LONGRUN_RECOVERY_FIRST_TRIGGER_ELAPSED_SEC}"
   if (( pressure_fault_elapsed_sec <= 0 )); then
     pressure_fault_elapsed_sec="${FAULT_INJECT_AT_SEC}"
   fi
@@ -4022,7 +4248,9 @@ finalize_and_exit() {
   fi
   pressure_before_end_sec="${pressure_fault_elapsed_sec}"
   pressure_after_start_sec="${pressure_fault_elapsed_sec}"
-  if (( LONGRUN_RECOVERY_DURATION_SEC > 0 )); then
+  if (( LONGRUN_RECOVERY_LAST_RECOVERY_DONE_ELAPSED_SEC > 0 )); then
+    pressure_after_start_sec="${LONGRUN_RECOVERY_LAST_RECOVERY_DONE_ELAPSED_SEC}"
+  elif (( LONGRUN_RECOVERY_DURATION_SEC > 0 )); then
     pressure_after_start_sec=$((pressure_fault_elapsed_sec + LONGRUN_RECOVERY_DURATION_SEC))
   fi
   pressure_after_end_sec=$((pressure_after_start_sec + PRESSURE_EVIDENCE_WINDOW_SEC))
@@ -4055,36 +4283,38 @@ finalize_and_exit() {
   PRESSURE_EVIDENCE_SUMMARY="before:${pressure_before_summary}|after:${pressure_after_summary}"
 
   worker_pid_switched=0
-  if [[ "${LONGRUN_RECOVERY_WORKER_PID_BEFORE}" != 'NA' && "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" != 'NA' && "${LONGRUN_RECOVERY_WORKER_PID_BEFORE}" != "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" ]]; then
+  if (( LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT >= FAULT_INJECT_COUNT )); then
+    worker_pid_switched=1
+  elif (( FAULT_INJECT_COUNT == 1 )) && [[ "${LONGRUN_RECOVERY_WORKER_PID_BEFORE}" != 'NA' && "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" != 'NA' && "${LONGRUN_RECOVERY_WORKER_PID_BEFORE}" != "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" ]]; then
     worker_pid_switched=1
   fi
   longrun_recovery_missing_items='NONE'
   if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
-    if (( LONGRUN_RECOVERY_TRIGGERED != 1 )); then
+    if (( LONGRUN_RECOVERY_TRIGGERED_COUNT < FAULT_INJECT_COUNT )); then
       longrun_recovery_missing_items='fault_injection'
     fi
-    if (( LONGRUN_RECOVERY_COMPLETED != 1 )); then
+    if (( LONGRUN_RECOVERY_COMPLETED_COUNT < FAULT_INJECT_COUNT )); then
       if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
         longrun_recovery_missing_items='recovery_complete'
       else
         longrun_recovery_missing_items="${longrun_recovery_missing_items},recovery_complete"
       fi
     fi
-    if (( LONGRUN_RECOVERY_RECOVER_OK != 1 )); then
+    if (( LONGRUN_RECOVERY_RECOVER_OK_COUNT < FAULT_INJECT_COUNT )); then
       if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
         longrun_recovery_missing_items='recover_orphans'
       else
         longrun_recovery_missing_items="${longrun_recovery_missing_items},recover_orphans"
       fi
     fi
-    if (( LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART != 1 )); then
+    if (( LONGRUN_RECOVERY_WORKER_READY_COUNT < FAULT_INJECT_COUNT )); then
       if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
         longrun_recovery_missing_items='worker_ready_after_recovery'
       else
         longrun_recovery_missing_items="${longrun_recovery_missing_items},worker_ready_after_recovery"
       fi
     fi
-    if (( worker_pid_switched != 1 )); then
+    if (( LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT < FAULT_INJECT_COUNT )); then
       if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
         longrun_recovery_missing_items='worker_pid_switch'
       else
@@ -4155,8 +4385,8 @@ finalize_and_exit() {
   fi
   SINGLE_RUN_RECOVERY_EVIDENCE_OK=0
   if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]] && \
-     (( LONGRUN_RECOVERY_TRIGGERED == 1 && LONGRUN_RECOVERY_COMPLETED == 1 && LONGRUN_RECOVERY_RECOVER_OK == 1 && LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART == 1 )) && \
-     (( worker_pid_switched == 1 && LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT > 0 && real_time_throughput_count > 0 && recovery_timeline_count > 0 && recovery_events_count > 0 )) && \
+     (( LONGRUN_RECOVERY_TRIGGERED_COUNT == FAULT_INJECT_COUNT && LONGRUN_RECOVERY_COMPLETED_COUNT == FAULT_INJECT_COUNT && LONGRUN_RECOVERY_RECOVER_OK_COUNT == FAULT_INJECT_COUNT && LONGRUN_RECOVERY_WORKER_READY_COUNT == FAULT_INJECT_COUNT )) && \
+     (( LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT == FAULT_INJECT_COUNT && LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT > 0 && real_time_throughput_count > 0 && recovery_timeline_count > 0 && recovery_events_count > 0 )) && \
      (( POOL_TIMESERIES_SAMPLE_COUNT > 0 && MECHANISM_TIMESERIES_SAMPLE_COUNT > 0 && PRESSURE_EVIDENCE_BEFORE_FAULT_OK == 1 && PRESSURE_EVIDENCE_AFTER_RECOVERY_OK == 1 )); then
     SINGLE_RUN_RECOVERY_EVIDENCE_OK=1
   fi
@@ -4180,9 +4410,19 @@ H6B2_END_UTC=${end_utc}
 H6B2_TARGET_SEC=${TARGET_SEC}
 H6B2_LOCAL_WAL_PATH=${TACHYON_LOCAL_WAL_PATH}
 H6B2_MANIFEST_JOURNAL_PATH=${TACHYON_MANIFEST_JOURNAL_PATH}
+H6B2_DISK_PREFLIGHT_OK=${DISK_PREFLIGHT_OK}
+H6B2_DISK_PREFLIGHT_REASON=${DISK_PREFLIGHT_REASON}
+H6B2_DISK_PREFLIGHT_MIN_FREE_GIB=${MIN_FREE_GIB}
+H6B2_DISK_PREFLIGHT_REQUIRED_KB=${DISK_PREFLIGHT_REQUIRED_KB}
+H6B2_DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB=${DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB}
+H6B2_DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB=${DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB}
+H6B2_DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB=${DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB}
 H6B2_LONGRUN_RECOVERY_ENABLED=${LONGRUN_RECOVERY_ENABLE}
 H6B2_FAULT_INJECT_AT_SEC=${FAULT_INJECT_AT_SEC}
+H6B2_FAULT_INJECT_AT_SECS=${FAULT_INJECT_SCHEDULE_CSV}
+H6B2_FAULT_INJECTION_COUNT=${FAULT_INJECT_COUNT}
 H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SEC=${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC}
+H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SECS=${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SECS}
 H6B2_BENCH_WORKLOAD=${SINGLE_SESSION_BENCH_WORKLOAD}
 H6B2_BENCH_TOTAL_BYTES=${SINGLE_SESSION_BENCH_TOTAL_BYTES}
 H6B2_BENCH_IO_SIZE_BYTES=${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}
@@ -4263,12 +4503,18 @@ H6B2_FAULT_RECOVERY_JSON_EVENT_COUNT=${recovery_events_count}
 H6B2_FAULT_RECOVERY_RESULT=${LONGRUN_RECOVERY_RESULT}
 H6B2_FAULT_RECOVERY_REASON=${LONGRUN_RECOVERY_REASON}
 H6B2_FAULT_RECOVERY_DURATION_SEC=${LONGRUN_RECOVERY_DURATION_SEC}
+H6B2_FAULT_RECOVERY_DURATION_SECS=${LONGRUN_RECOVERY_DURATION_SECS}
 H6B2_FAULT_RECOVERY_TAKEOVER_WAIT_SEC=${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}
+H6B2_FAULT_RECOVERY_TAKEOVER_WAIT_SECS=${LONGRUN_RECOVERY_TAKEOVER_WAIT_SECS}
+H6B2_FAULT_RECOVERY_COMPLETED_COUNT=${LONGRUN_RECOVERY_COMPLETED_COUNT}
+H6B2_FAULT_RECOVERY_RECOVER_OK_COUNT=${LONGRUN_RECOVERY_RECOVER_OK_COUNT}
+H6B2_FAULT_RECOVERY_WORKER_READY_COUNT=${LONGRUN_RECOVERY_WORKER_READY_COUNT}
 H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE=${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}
 H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER=${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}
 H6B2_FAULT_RECOVERY_WORKER_PID_BEFORE=${LONGRUN_RECOVERY_WORKER_PID_BEFORE}
 H6B2_FAULT_RECOVERY_WORKER_PID_AFTER=${LONGRUN_RECOVERY_WORKER_PID_AFTER}
 H6B2_FAULT_RECOVERY_WORKER_PID_SWITCHED=${worker_pid_switched}
+H6B2_FAULT_RECOVERY_WORKER_PID_SWITCHED_COUNT=${LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT}
 H6B2_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT=${LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT}
 H6B2_LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS=${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS}
 H6B2_PRESSURE_EVIDENCE_BEFORE_FAULT_OK=${PRESSURE_EVIDENCE_BEFORE_FAULT_OK}
@@ -4394,16 +4640,25 @@ evidence_missing=${evidence_missing_hit}
 evidence_missing_items=${evidence_missing_items}
 longrun_recovery_enabled=${LONGRUN_RECOVERY_ENABLE}
 fault_inject_at_sec=${FAULT_INJECT_AT_SEC}
+fault_inject_at_secs=${FAULT_INJECT_SCHEDULE_CSV}
+fault_injection_count=${FAULT_INJECT_COUNT}
 fault_recovery_trigger_elapsed_sec=${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SEC}
+fault_recovery_trigger_elapsed_secs=${LONGRUN_RECOVERY_TRIGGER_ELAPSED_SECS}
 fault_recovery_timeline_file=${FAULT_RECOVERY_TIMELINE_FILE}
 fault_recovery_event_file=${FAULT_RECOVERY_EVENTS_FILE}
 fault_recovery_result=${LONGRUN_RECOVERY_RESULT}
 fault_recovery_duration_sec=${LONGRUN_RECOVERY_DURATION_SEC}
+fault_recovery_duration_secs=${LONGRUN_RECOVERY_DURATION_SECS}
 fault_recovery_takeover_wait_sec=${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}
+fault_recovery_takeover_wait_secs=${LONGRUN_RECOVERY_TAKEOVER_WAIT_SECS}
+fault_recovery_completed_count=${LONGRUN_RECOVERY_COMPLETED_COUNT}
+fault_recovery_recover_ok_count=${LONGRUN_RECOVERY_RECOVER_OK_COUNT}
+fault_recovery_worker_ready_count=${LONGRUN_RECOVERY_WORKER_READY_COUNT}
 fault_recovery_owner_session_before=${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}
 fault_recovery_owner_session_after=${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}
 fault_recovery_worker_pid_before=${LONGRUN_RECOVERY_WORKER_PID_BEFORE}
 fault_recovery_worker_pid_after=${LONGRUN_RECOVERY_WORKER_PID_AFTER}
+fault_recovery_worker_pid_switched_count=${LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT}
 post_recovery_throughput_sample_count=${LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT}
 longrun_recovery_missing=${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS}
 pressure_evidence_before_fault_ok=${PRESSURE_EVIDENCE_BEFORE_FAULT_OK}
@@ -4499,12 +4754,13 @@ EOF_DECISION
     "${evidence_status}" "${evidence_missing_items}" "${base_recommendation}" "${effective_recommendation}" >> "${SUMMARY_LOG}"
   printf 'PRESSURE_EVIDENCE_GATE summary=override=%s;reason=%s;throttled_count=%s;enter_total=%s;exit_total=%s;wait_timeout_total=%s;last_gate_state=%s\n' \
     "${pressure_evidence_override}" "${pressure_evidence_override_reason}" "${pressure_gate_throttled_count}" "${pressure_enter_total}" "${pressure_exit_total}" "${pressure_wait_timeout_total}" "${pressure_gate_state}" >> "${SUMMARY_LOG}"
-  printf 'LONGRUN_RECOVERY summary=enabled=%s;triggered=%s;completed=%s;result=%s;duration_sec=%s;takeover_wait_sec=%s;session_before=%s;session_after=%s;worker_pid_before=%s;worker_pid_after=%s;worker_pid_switched=%s;post_recovery_throughput_samples=%s;evidence_ok=%s\n' \
-    "${LONGRUN_RECOVERY_ENABLE}" "${LONGRUN_RECOVERY_TRIGGERED}" "${LONGRUN_RECOVERY_COMPLETED}" "${LONGRUN_RECOVERY_RESULT}" \
-    "${LONGRUN_RECOVERY_DURATION_SEC}" "${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}" \
+  printf 'LONGRUN_RECOVERY summary=enabled=%s;triggered=%s;completed=%s;fault_count=%s;triggered_count=%s;completed_count=%s;result=%s;duration_sec=%s;duration_secs=%s;takeover_wait_sec=%s;takeover_wait_secs=%s;session_before=%s;session_after=%s;worker_pid_before=%s;worker_pid_after=%s;worker_pid_switched=%s;worker_pid_switched_count=%s;post_recovery_throughput_samples=%s;evidence_ok=%s\n' \
+    "${LONGRUN_RECOVERY_ENABLE}" "${LONGRUN_RECOVERY_TRIGGERED}" "${LONGRUN_RECOVERY_COMPLETED}" "${FAULT_INJECT_COUNT}" "${LONGRUN_RECOVERY_TRIGGERED_COUNT}" "${LONGRUN_RECOVERY_COMPLETED_COUNT}" "${LONGRUN_RECOVERY_RESULT}" \
+    "${LONGRUN_RECOVERY_DURATION_SEC}" "${LONGRUN_RECOVERY_DURATION_SECS}" \
+    "${LONGRUN_RECOVERY_TAKEOVER_WAIT_SEC}" "${LONGRUN_RECOVERY_TAKEOVER_WAIT_SECS}" \
     "${LONGRUN_RECOVERY_OWNER_SESSION_BEFORE}" "${LONGRUN_RECOVERY_OWNER_SESSION_AFTER}" \
     "${LONGRUN_RECOVERY_WORKER_PID_BEFORE}" "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" \
-    "${worker_pid_switched}" "${LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT}" "${SINGLE_RUN_RECOVERY_EVIDENCE_OK}" >> "${SUMMARY_LOG}"
+    "${worker_pid_switched}" "${LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT}" "${LONGRUN_RECOVERY_POST_RECOVERY_THROUGHPUT_SAMPLE_COUNT}" "${SINGLE_RUN_RECOVERY_EVIDENCE_OK}" >> "${SUMMARY_LOG}"
   if (( longrun_recovery_contract_hit == 1 )); then
     printf 'LONGRUN_RECOVERY_GATE summary=longrun_recovery_contract_incomplete;longrun_recovery_missing=%s;recommendation=%s\n' \
       "${LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS}" "${effective_recommendation}" >> "${SUMMARY_LOG}"
@@ -4617,6 +4873,13 @@ fi
 attach_launch_sinks
 log "sink_preflight_ok stdout_target=${STDOUT_SINK_TARGET} stderr_target=${STDERR_SINK_TARGET}"
 write_bootstrap_status 'PRECHECK' 'sink_preflight_ok'
+if ! run_disk_space_preflight; then
+  write_disk_preflight_blocked_decision
+  write_bootstrap_status 'BLOCKED_ENV' 'disk_preflight_failed'
+  echo "[H6B2] ERROR: disk preflight failed reason=${DISK_PREFLIGHT_REASON} required_kb=${DISK_PREFLIGHT_REQUIRED_KB} log_root_available_kb=${DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB} local_wal_available_kb=${DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB} manifest_available_kb=${DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB}" >&2
+  exit 77
+fi
+write_bootstrap_status 'PRECHECK' 'disk_preflight_ok'
 start_heartbeat_sidecar
 write_bootstrap_status 'PRECHECK' 'heartbeat_started'
 launch_watchdog
@@ -4727,7 +4990,7 @@ LAST_CLASS='INIT'
 LAST_LOG='NA'
 LAST_EVENT='initialized'
 
-log "run_id=${RUN_ID} target_sec=${TARGET_SEC} case_set=${CASE_SET} case_attempts=${CASE_MAX_ATTEMPTS} exec_model=${EXEC_MODEL} bench_workload=${SINGLE_SESSION_BENCH_WORKLOAD} bench_total_bytes=${SINGLE_SESSION_BENCH_TOTAL_BYTES} bench_io_size_bytes=${SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-NA} bench_prefill_io_size_bytes=${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES:-NA} bench_prefill_fsync_interval_ops=${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS:-default} bench_fsync_interval_ops=${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS:-default} bench_op_sleep_us=${SINGLE_SESSION_BENCH_OP_SLEEP_US:-0} bench_skip_prefill_final_fsync=${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC} bench_duration_sec=${SINGLE_SESSION_BENCH_DURATION_SEC:-NA} bench_timeout_sec=${SINGLE_SESSION_BENCH_TIMEOUT} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS}"
+log "run_id=${RUN_ID} target_sec=${TARGET_SEC} case_set=${CASE_SET} case_attempts=${CASE_MAX_ATTEMPTS} exec_model=${EXEC_MODEL} bench_workload=${SINGLE_SESSION_BENCH_WORKLOAD} bench_total_bytes=${SINGLE_SESSION_BENCH_TOTAL_BYTES} bench_io_size_bytes=${SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-NA} bench_prefill_io_size_bytes=${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES:-NA} bench_prefill_fsync_interval_ops=${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS:-default} bench_fsync_interval_ops=${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS:-default} bench_op_sleep_us=${SINGLE_SESSION_BENCH_OP_SLEEP_US:-0} bench_skip_prefill_final_fsync=${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC} bench_duration_sec=${SINGLE_SESSION_BENCH_DURATION_SEC:-NA} bench_timeout_sec=${SINGLE_SESSION_BENCH_TIMEOUT} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS} fault_inject_schedule=${FAULT_INJECT_SCHEDULE_CSV}"
 log "run_dir=${RUN_DIR}"
 
 guard_exec_model_contract
