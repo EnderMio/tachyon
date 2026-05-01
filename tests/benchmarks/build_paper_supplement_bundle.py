@@ -8818,7 +8818,47 @@ def svg_f26_single_run_longrun_recovery(
 
         def event_axis_value(elapsed_sec: float) -> float:
             return elapsed_sec / 3600.0
-    max_tp = max([1.0, *throughputs]) * 1.15
+    aggregation_basis_sec = float(target_sec or max_elapsed_sec)
+    aggregation_window_sec = 30 if aggregation_basis_sec <= 3600 else 60
+    aggregation_label = f"{aggregation_window_sec}s"
+
+    def aggregate_window_stats(points: Sequence[Tuple[float, float]]) -> List[Tuple[float, float, float, float]]:
+        buckets: Dict[int, List[float]] = defaultdict(list)
+        for elapsed_sec, value in points:
+            if elapsed_sec < 0:
+                continue
+            bucket_idx = int(elapsed_sec // aggregation_window_sec)
+            buckets[bucket_idx].append(value)
+        aggregated: List[Tuple[float, float, float, float]] = []
+        for bucket_idx in sorted(buckets):
+            values = buckets[bucket_idx]
+            if not values:
+                continue
+            bucket_mid_sec = min((bucket_idx + 0.5) * aggregation_window_sec, max_elapsed_sec)
+            aggregated.append((bucket_mid_sec, min(values), fmean(values), max(values)))
+        return aggregated
+
+    def aggregate_window_sum(points: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+        buckets: Dict[int, float] = defaultdict(float)
+        for elapsed_sec, value in points:
+            if elapsed_sec < 0:
+                continue
+            bucket_idx = int(elapsed_sec // aggregation_window_sec)
+            buckets[bucket_idx] += value
+        return [
+            (min((bucket_idx + 0.5) * aggregation_window_sec, max_elapsed_sec), value)
+            for bucket_idx, value in sorted(buckets.items())
+        ]
+
+    def aggregate_window_mean(points: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+        return [(mid_sec, mean_value) for mid_sec, _min_value, mean_value, _max_value in aggregate_window_stats(points)]
+
+    throughput_samples = [(_single_run_elapsed_sec(row), _single_run_float(row, "throughput_mib_per_s")) for row in throughput_rows]
+    throughput_mean_points = [
+        (event_axis_value(elapsed_sec), value)
+        for elapsed_sec, value in aggregate_window_mean(throughput_samples)
+    ]
+    max_tp = max([1.0, *throughputs, *[value for _, value in throughput_mean_points]]) * 1.15
 
     def map_x(value: float) -> float:
         return plot_left + (value / x_domain) * plot_w
@@ -8827,6 +8867,9 @@ def svg_f26_single_run_longrun_recovery(
         return panel_top + panel_h - (value / y_max) * panel_h
 
     def polyline(points: Sequence[Tuple[float, float]]) -> str:
+        return " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+
+    def polygon(points: Sequence[Tuple[float, float]]) -> str:
         return " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
 
     fault_sec = (
@@ -8838,13 +8881,6 @@ def svg_f26_single_run_longrun_recovery(
         optional_float(timeline_by_event.get("recover_done", {}).get("elapsed_sec"))
         or fault_sec + recovery_duration
     )
-    throughput_points = [
-        (
-            map_x(_single_run_elapsed_sec(row) if allow_smoke else _single_run_float(row, "elapsed_hours")),
-            map_y(_single_run_float(row, "throughput_mib_per_s"), throughput_top, max_tp),
-        )
-        for row in throughput_rows
-    ]
     start_epoch = _single_run_start_epoch(timeline_rows)
 
     def resource_elapsed(row: Dict[str, str]) -> Optional[float]:
@@ -8879,7 +8915,7 @@ def svg_f26_single_run_longrun_recovery(
             else:
                 delta = max(0.0, current - previous)
             previous = current
-            points.append((event_axis_value(elapsed), delta))
+            points.append((elapsed, delta))
         return points
 
     def direct_sum_points(rows: Sequence[Dict[str, str]], keys: Sequence[str]) -> List[Tuple[float, float]]:
@@ -8891,57 +8927,67 @@ def svg_f26_single_run_longrun_recovery(
             value = 0.0
             for key in keys:
                 value += optional_float(row.get(key)) or 0.0
-            points.append((event_axis_value(elapsed), value))
+            points.append((elapsed, value))
         return points
 
-    resource_series: List[Tuple[str, str, List[Tuple[float, float]]]] = []
-    for label, color, rows, key in (
-        ("已用页", "#111827", pool_rows, "used_pages"),
-        ("脏页", "#525252", pool_rows, "dirty_pages"),
-        ("队列待处理", "#8a8a8a", mechanism_rows, "mpu_queue_pending"),
-    ):
-        points: List[Tuple[float, float]] = []
-        for row in rows:
-            elapsed = resource_elapsed(row)
-            if elapsed is None:
-                continue
-            points.append((event_axis_value(elapsed), _single_run_float(row, key)))
-        if points:
-            resource_series.append((label, color, points))
+    used_page_samples: List[Tuple[float, float]] = []
+    dirty_page_samples: List[Tuple[float, float]] = []
+    for row in pool_rows:
+        elapsed = resource_elapsed(row)
+        if elapsed is None:
+            continue
+        used_page_samples.append((elapsed, _single_run_float(row, "used_pages")))
+        dirty_page_samples.append((elapsed, _single_run_float(row, "dirty_pages")))
+    used_page_envelope = aggregate_window_stats(used_page_samples)
+    used_page_mean_points = [(event_axis_value(mid_sec), mean_value) for mid_sec, _min_value, mean_value, _max_value in used_page_envelope]
+    dirty_page_mean_points = [
+        (event_axis_value(elapsed_sec), value)
+        for elapsed_sec, value in aggregate_window_mean(dirty_page_samples)
+    ]
     high_watermark = common_positive_float(pool_rows, "backpressure_high_pages")
     low_watermark = common_positive_float(pool_rows, "backpressure_low_pages")
     max_resource = max(
         [
             1.0,
-            *((value for _, _, points in resource_series for _, value in points)),
+            *((max_value for _mid_sec, _min_value, _mean_value, max_value in used_page_envelope)),
+            *((value for _, value in dirty_page_mean_points)),
             high_watermark or 0.0,
             low_watermark or 0.0,
         ]
     ) * 1.15
-    activity_raw_series: List[Tuple[str, str, str, List[Tuple[float, float]]]] = [
-        ("背压活动", "#111827", "4 3", cumulative_delta_points(mechanism_rows, "backpressure_enter_throttled_total")),
+    activity_raw_series: List[Tuple[str, str, str, List[Tuple[float, float]], str]] = [
+        (
+            "背压活动",
+            "#111827",
+            "4 3",
+            aggregate_window_sum(cumulative_delta_points(mechanism_rows, "backpressure_enter_throttled_total")),
+            "sum",
+        ),
         (
             "后台排空",
             "#737373",
             "2 3",
-            direct_sum_points(
-                mechanism_rows,
-                (
-                    "remote_closeout_queue_inflight",
-                    "remote_closeout_queue_pending",
-                    "upload_part_requests",
-                ),
+            aggregate_window_mean(
+                direct_sum_points(
+                    mechanism_rows,
+                    (
+                        "remote_closeout_queue_inflight",
+                        "remote_closeout_queue_pending",
+                        "upload_part_requests",
+                    ),
+                )
             ),
+            "mean",
         ),
     ]
     max_activity = max(
-        [0.0, *[value for _, _, _, points in activity_raw_series for _, value in points]]
+        [0.0, *[value for _, _, _, points, _mode in activity_raw_series for _, value in points]]
     )
     activity_series: List[Tuple[str, str, str, List[Tuple[float, float]]]] = []
     if max_activity > 0:
         activity_scale = max_resource * 0.35
-        for label, color, dasharray, points in activity_raw_series:
-            scaled = [(x, (value / max_activity) * activity_scale) for x, value in points]
+        for label, color, dasharray, points, _mode in activity_raw_series:
+            scaled = [(event_axis_value(elapsed_sec), (value / max_activity) * activity_scale) for elapsed_sec, value in points]
             activity_series.append((label, color, dasharray, scaled))
     recovery_events = [
         ("故障注入", "fault_inject_start", "#b91c1c"),
@@ -8979,10 +9025,11 @@ def svg_f26_single_run_longrun_recovery(
         y = map_y(tick_value, throughput_top, max_tp)
         lines.append(f'<text x="{plot_left - 10:.1f}" y="{y + 4:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_svg_number(tick_value)}</text>')
         lines.append(f'<line x1="{plot_left:.1f}" y1="{y:.1f}" x2="{plot_right:.1f}" y2="{y:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
-    if len(throughput_points) >= 2:
-        lines.append(f'<polyline points="{polyline(throughput_points)}" fill="none" stroke="#111827" stroke-width="2.4"/>')
-    for x, y in throughput_points:
-        lines.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#111827"/>')
+    throughput_mapped = [(map_x(x), map_y(value, throughput_top, max_tp)) for x, value in throughput_mean_points]
+    if len(throughput_mapped) >= 2:
+        lines.append(f'<polyline points="{polyline(throughput_mapped)}" fill="none" stroke="#111827" stroke-width="2.6"/>')
+    lines.append(f'<line x1="{plot_left + 14.0:.1f}" y1="{throughput_top + 18.0:.1f}" x2="{plot_left + 40.0:.1f}" y2="{throughput_top + 18.0:.1f}" stroke="#111827" stroke-width="2.6"/>')
+    lines.append(f'<text x="{plot_left + 48.0:.1f}" y="{throughput_top + 22.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}" fill="#0f172a">{aggregation_label} moving average</text>')
 
     for tick_value in (0, max_resource / 2.0, max_resource):
         y = map_y(tick_value, resource_top, max_resource)
@@ -8997,25 +9044,54 @@ def svg_f26_single_run_longrun_recovery(
         y = map_y(value, resource_top, max_resource)
         lines.append(f'<line x1="{plot_left:.1f}" y1="{y:.1f}" x2="{plot_right:.1f}" y2="{y:.1f}" stroke="{color}" stroke-width="1.5" stroke-dasharray="6 4"/>')
         lines.append(f'<text x="{plot_right - 8.0:.1f}" y="{y - 6.0:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}" fill="{color}">{svg_escape(label)}={format_svg_number(value)}</text>')
+    if len(used_page_envelope) >= 2:
+        upper_points = [
+            (map_x(event_axis_value(mid_sec)), map_y(max_value, resource_top, max_resource))
+            for mid_sec, _min_value, _mean_value, max_value in used_page_envelope
+        ]
+        lower_points = [
+            (map_x(event_axis_value(mid_sec)), map_y(min_value, resource_top, max_resource))
+            for mid_sec, min_value, _mean_value, _max_value in reversed(used_page_envelope)
+        ]
+        lines.append(
+            f'<polygon points="{polygon([*upper_points, *lower_points])}" fill="#111827" '
+            f'fill-opacity="0.18" stroke="none"/>'
+        )
+    used_page_mean_mapped = [(map_x(x), map_y(value, resource_top, max_resource)) for x, value in used_page_mean_points]
+    if len(used_page_mean_mapped) >= 2:
+        lines.append(f'<polyline points="{polyline(used_page_mean_mapped)}" fill="none" stroke="#111827" stroke-width="1.6"/>')
+    dirty_page_mean_mapped = [(map_x(x), map_y(value, resource_top, max_resource)) for x, value in dirty_page_mean_points]
+    if len(dirty_page_mean_mapped) >= 2:
+        lines.append(f'<polyline points="{polyline(dirty_page_mean_mapped)}" fill="none" stroke="#737373" stroke-width="0.7" stroke-opacity="0.55"/>')
     legend_x = plot_left + 14.0
     legend_y = resource_top + 20.0
-    legend_items: List[Tuple[str, str, str, List[Tuple[float, float]]]] = [
-        (label, color, "", points) for label, color, points in resource_series
-    ] + activity_series
-    for idx, (label, color, dasharray, points) in enumerate(legend_items):
-        item_x = legend_x + idx * 132.0
-        dash_attr = f' stroke-dasharray="{dasharray}"' if dasharray else ""
-        lines.append(f'<line x1="{item_x:.1f}" y1="{legend_y:.1f}" x2="{item_x + 20.0:.1f}" y2="{legend_y:.1f}" stroke="{color}" stroke-width="2.2"/>')
-        lines.append(f'<text x="{item_x + 26.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}" fill="#0f172a">{svg_escape(label)}</text>')
+    legend_items: List[Tuple[str, str, str]] = [
+        ("已用页均值", "#111827", ""),
+        (f"{aggregation_label} min-max envelope", "#111827", "fill"),
+        ("脏页均值", "#737373", ""),
+        (f"{aggregation_label} activity rate", "#525252", "area"),
+    ]
+    for idx, (label, color, kind) in enumerate(legend_items):
+        item_x = legend_x + idx * 190.0
+        if kind == "fill":
+            lines.append(f'<rect x="{item_x:.1f}" y="{legend_y - 7.0:.1f}" width="22" height="10" fill="{color}" fill-opacity="0.18"/>')
+        elif kind == "area":
+            lines.append(f'<rect x="{item_x:.1f}" y="{legend_y - 7.0:.1f}" width="22" height="10" fill="{color}" fill-opacity="0.14"/>')
+        else:
+            lines.append(f'<line x1="{item_x:.1f}" y1="{legend_y:.1f}" x2="{item_x + 22.0:.1f}" y2="{legend_y:.1f}" stroke="{color}" stroke-width="1.8"/>')
+        lines.append(f'<text x="{item_x + 28.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}" fill="#0f172a">{svg_escape(label)}</text>')
+    for idx, (label, color, dasharray, points) in enumerate(activity_series):
         mapped = [(map_x(x), map_y(value, resource_top, max_resource)) for x, value in points]
         if len(mapped) >= 2:
-            lines.append(f'<polyline points="{polyline(mapped)}" fill="none" stroke="{color}" stroke-width="2.0"{dash_attr}/>')
-        for x, y in mapped:
-            lines.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="{color}"/>')
+            baseline = map_y(0.0, resource_top, max_resource)
+            area_points = [(mapped[0][0], baseline), *mapped, (mapped[-1][0], baseline)]
+            opacity = "0.16" if idx == 0 else "0.11"
+            lines.append(f'<polygon points="{polygon(area_points)}" fill="{color}" fill-opacity="{opacity}" stroke="none"/>')
+            lines.append(f'<polyline points="{polyline(mapped)}" fill="none" stroke="{color}" stroke-width="0.8" stroke-opacity="0.65" stroke-dasharray="{dasharray}"/>')
     lines.append(
         f'<text x="{plot_right:.1f}" y="{resource_top + panel_h + 38.0:.1f}" text-anchor="end" '
         f'font-size="11" font-family="{BODY_FONT_FAMILY}" fill="#64748b">'
-        f'{svg_escape("背压活动/后台排空为归一化辅助线")}</text>'
+        f'{svg_escape("背压活动/后台排空按窗口聚合并归一化显示")}</text>'
     )
 
     for idx, (elapsed_sec, label, color) in enumerate(((fault_sec, "故障注入", "#b91c1c"), (recovery_done_sec, "恢复完成", "#0f766e"))):

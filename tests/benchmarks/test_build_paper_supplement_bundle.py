@@ -184,6 +184,21 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn("背压活动", svg)
             self.assertIn("后台排空", svg)
 
+    def test_single_run_recovery_svg_uses_window_aggregation_without_raw_sample_markers(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            output_dir = root / "bundle"
+
+            bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            self.assertIn("60s moving average", svg)
+            self.assertIn("60s min-max envelope", svg)
+            self.assertIn("60s activity rate", svg)
+            self.assertIn("fill-opacity=", svg)
+            self.assertLessEqual(svg.count("<circle "), 3)
+
     def test_parse_args_accepts_single_run_recovery_dir(self) -> None:
         args = bundle.parse_args(["--single-run-longrun-recovery-dir", "/tmp/h6b2-run"])
 
@@ -222,6 +237,37 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn("5m", svg)
             self.assertIn("0</text>", svg)
             self.assertNotIn("12 小时高压窗口", svg)
+
+    def test_single_run_recovery_one_hour_target_keeps_30s_aggregation_when_samples_overshoot(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            decision_path = run_dir / "decision.out"
+            decision_text = decision_path.read_text(encoding="utf-8")
+            decision_text = decision_text.replace("H6B2_TARGET_SEC=43200", "H6B2_TARGET_SEC=3600")
+            decision_text = decision_text.replace("H6B2_FAULT_INJECT_AT_SEC=21600", "H6B2_FAULT_INJECT_AT_SEC=1800")
+            decision_path.write_text(decision_text, encoding="utf-8")
+            (run_dir / "real_time_throughput.csv").write_text(
+                "run_id,bucket_start_sec,bucket_end_sec,bucket_mid_sec,elapsed_hours,workload,completed_mib,throughput_mib_per_s,source_round,source_log\n"
+                "h6b2_fixture,0,1,0.5,0.000139,mixed,1,1,1,round_1.log\n"
+                "h6b2_fixture,1800,1801,1800.5,0.500139,mixed,0,0,1,fault_window\n"
+                "h6b2_fixture,3604,3605,3604.5,1.001250,mixed,1,1,1,round_1.log\n",
+                encoding="utf-8",
+            )
+            (run_dir / "fault_recovery_timeline.csv").write_text(
+                "run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail\n"
+                "h6b2_fixture,fault_inject_start,fault,1777509000,2026-04-30T00:30:00Z,1800,,0,123,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777509023,2026-04-30T00:30:23Z,1823,23,23,123,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777509023,2026-04-30T00:30:23Z,1823,0,23,456,101,READY\n",
+                encoding="utf-8",
+            )
+            output_dir = root / "bundle"
+
+            bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir, allow_smoke=True)
+
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            self.assertIn("30s moving average", svg)
+            self.assertNotIn("60s moving average", svg)
 
     def test_t6_performance_evidence_uses_repeat30_w2_dropcache_thesis_suite(self) -> None:
         rows = bundle.build_t6_rows(pathlib.Path("/missing-ke6"), pathlib.Path("/missing-fluctuation"))
