@@ -49,7 +49,7 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
     def test_local_durable_paths_are_scoped_to_run_dir(self) -> None:
         self.assertIn('TACHYON_LOCAL_WAL_PATH="${TACHYON_LOCAL_WAL_PATH:-${RUN_DIR}/tachyon_local_wal.bin}"', self.script)
         self.assertIn('TACHYON_MANIFEST_JOURNAL_PATH="${TACHYON_MANIFEST_JOURNAL_PATH:-${RUN_DIR}/tachyon_manifest_journal.bin}"', self.script)
-        self.assertIn('export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH', self.script)
+        self.assertIn('export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH TACHYON_LOCAL_WAL_RETENTION_MODE', self.script)
         self.assertIn("H6B2_LOCAL_WAL_PATH", self.script)
         self.assertIn("H6B2_MANIFEST_JOURNAL_PATH", self.script)
         self.assertIn('MANIFEST_PAYLOAD_STORE_PATH="${TACHYON_MANIFEST_JOURNAL_PATH}.payload"', self.script)
@@ -110,6 +110,8 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
             "H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT",
             "H6B2_WAL_RETENTION_MODE",
             "H6B2_WAL_BYTES",
+            "H6B2_WAL_LOGICAL_BYTES",
+            "H6B2_WAL_ALLOCATED_BYTES",
             "H6B2_MANIFEST_JOURNAL_BYTES",
             "H6B2_MANIFEST_PAYLOAD_BYTES",
             "H6B2_ACCEPTED_PAYLOAD_BYTES",
@@ -131,6 +133,20 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
             "H6B2_SINGLE_RUN_RECOVERY_EVIDENCE_OK",
         ):
             self.assertIn(key, self.script)
+
+    def test_bounded_wal_evidence_is_segment_aware(self) -> None:
+        for snippet in (
+            'TACHYON_LOCAL_WAL_RETENTION_MODE="${WAL_RETENTION_MODE}"',
+            "wal_segment_allocated_bytes()",
+            "wal_segment_logical_bytes()",
+            'WAL_ALLOCATED_BYTES="$(wal_segment_allocated_bytes "${TACHYON_LOCAL_WAL_PATH}")"',
+            'WAL_LOGICAL_BYTES="$(wal_segment_logical_bytes "${TACHYON_LOCAL_WAL_PATH}")"',
+            "wal_logical_bytes=${WAL_LOGICAL_BYTES}",
+            "wal_allocated_bytes=${WAL_ALLOCATED_BYTES}",
+            "H6B2_WAL_LOGICAL_BYTES=${WAL_LOGICAL_BYTES}",
+            "H6B2_WAL_ALLOCATED_BYTES=${WAL_ALLOCATED_BYTES}",
+        ):
+            self.assertIn(snippet, self.script)
 
 
 if __name__ == "__main__":

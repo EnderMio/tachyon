@@ -178,7 +178,8 @@ ln -sfn "${RUN_DIR}" "${LOG_ROOT}/latest"
 TACHYON_LOCAL_WAL_PATH="${TACHYON_LOCAL_WAL_PATH:-${RUN_DIR}/tachyon_local_wal.bin}"
 TACHYON_MANIFEST_JOURNAL_PATH="${TACHYON_MANIFEST_JOURNAL_PATH:-${RUN_DIR}/tachyon_manifest_journal.bin}"
 MANIFEST_PAYLOAD_STORE_PATH="${TACHYON_MANIFEST_JOURNAL_PATH}.payload"
-export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH
+TACHYON_LOCAL_WAL_RETENTION_MODE="${WAL_RETENTION_MODE}"
+export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH TACHYON_LOCAL_WAL_RETENTION_MODE
 
 STDOUT_LOG="${RUN_DIR}/stdout.log"
 STDERR_LOG="${RUN_DIR}/stderr.log"
@@ -279,6 +280,8 @@ DURABLE_PREFLIGHT_AVAILABLE_BYTES=0
 DURABLE_PREFLIGHT_REQUIRED_BYTES=0
 DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=0
 WAL_BYTES=0
+WAL_LOGICAL_BYTES=0
+WAL_ALLOCATED_BYTES=0
 MANIFEST_JOURNAL_BYTES=0
 MANIFEST_PAYLOAD_BYTES=0
 ACCEPTED_PAYLOAD_BYTES=0
@@ -478,6 +481,64 @@ file_size_bytes() {
   stat -c '%s' "${path}" 2>/dev/null || printf '%s\n' '0'
 }
 
+wal_segment_allocated_bytes() {
+  local wal_path="$1"
+  local parent prefix total size
+  total=0
+  if [[ -e "${wal_path}" ]]; then
+    size="$(file_size_bytes "${wal_path}")"
+    if [[ "${size}" =~ ^[0-9]+$ ]]; then
+      total=$((total + size))
+    fi
+  fi
+
+  parent="$(dirname "${wal_path}")"
+  prefix="$(basename "${wal_path}").seg."
+  if [[ -d "${parent}" ]]; then
+    while IFS= read -r segment_path; do
+      [[ -n "${segment_path}" ]] || continue
+      size="$(file_size_bytes "${segment_path}")"
+      if [[ "${size}" =~ ^[0-9]+$ ]]; then
+        total=$((total + size))
+      fi
+    done < <(find "${parent}" -maxdepth 1 -type f -name "${prefix}*" 2>/dev/null | sort)
+  fi
+  printf '%s\n' "${total}"
+}
+
+wal_segment_logical_bytes() {
+  local wal_path="$1"
+  python3 - "${wal_path}" <<'PY'
+import pathlib
+import re
+import sys
+
+wal_path = pathlib.Path(sys.argv[1])
+parent = wal_path.parent if str(wal_path.parent) else pathlib.Path(".")
+prefix = wal_path.name + ".seg."
+segments = []
+if wal_path.exists():
+    try:
+        segments.append((0, wal_path.stat().st_size))
+    except OSError:
+        pass
+if parent.exists():
+    pattern = re.compile(r"^" + re.escape(prefix) + r"([1-9][0-9]*)$")
+    for child in parent.iterdir():
+        match = pattern.match(child.name)
+        if not match:
+            continue
+        try:
+            segments.append((int(match.group(1)), child.stat().st_size))
+        except OSError:
+            continue
+logical = 0
+for base, size in segments:
+    logical = max(logical, base + size)
+print(logical)
+PY
+}
+
 df_available_bytes_for_path() {
   local path="$1"
   local existing_path
@@ -656,7 +717,9 @@ longrun_durable_store_preflight() {
 }
 
 record_durable_store_evidence() {
-  WAL_BYTES="$(file_size_bytes "${TACHYON_LOCAL_WAL_PATH}")"
+  WAL_ALLOCATED_BYTES="$(wal_segment_allocated_bytes "${TACHYON_LOCAL_WAL_PATH}")"
+  WAL_LOGICAL_BYTES="$(wal_segment_logical_bytes "${TACHYON_LOCAL_WAL_PATH}")"
+  WAL_BYTES="${WAL_ALLOCATED_BYTES}"
   MANIFEST_JOURNAL_BYTES="$(file_size_bytes "${TACHYON_MANIFEST_JOURNAL_PATH}")"
   MANIFEST_PAYLOAD_BYTES="$(file_size_bytes "${MANIFEST_PAYLOAD_STORE_PATH}")"
   if [[ -z "${ACCEPTED_PAYLOAD_BYTES}" ]] || ! [[ "${ACCEPTED_PAYLOAD_BYTES}" =~ ^[0-9]+$ ]]; then
@@ -669,7 +732,7 @@ record_durable_store_evidence() {
       printf "%.6f", payload / accepted;
     }
   }')"
-  DURABLE_STORE_SUMMARY="wal_bytes=${WAL_BYTES};manifest_journal_bytes=${MANIFEST_JOURNAL_BYTES};manifest_payload_bytes=${MANIFEST_PAYLOAD_BYTES};accepted_payload_bytes=${ACCEPTED_PAYLOAD_BYTES};manifest_payload_to_accepted_ratio=${MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO};wal_retention_mode=${WAL_RETENTION_MODE};preflight_ok=${DURABLE_PREFLIGHT_OK};preflight_required_bytes=${DURABLE_PREFLIGHT_REQUIRED_BYTES};preflight_available_bytes=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}"
+  DURABLE_STORE_SUMMARY="wal_bytes=${WAL_BYTES};wal_logical_bytes=${WAL_LOGICAL_BYTES};wal_allocated_bytes=${WAL_ALLOCATED_BYTES};manifest_journal_bytes=${MANIFEST_JOURNAL_BYTES};manifest_payload_bytes=${MANIFEST_PAYLOAD_BYTES};accepted_payload_bytes=${ACCEPTED_PAYLOAD_BYTES};manifest_payload_to_accepted_ratio=${MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO};wal_retention_mode=${WAL_RETENTION_MODE};preflight_ok=${DURABLE_PREFLIGHT_OK};preflight_required_bytes=${DURABLE_PREFLIGHT_REQUIRED_BYTES};preflight_available_bytes=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}"
 }
 
 is_plain_float_token() {
@@ -4190,6 +4253,8 @@ H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=${DURABLE_PREFLIGHT_EXPECTED_ACCE
 H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT=${DURABLE_PREFLIGHT_HEADROOM_PCT}
 H6B2_WAL_RETENTION_MODE=${WAL_RETENTION_MODE}
 H6B2_WAL_BYTES=${WAL_BYTES}
+H6B2_WAL_LOGICAL_BYTES=${WAL_LOGICAL_BYTES}
+H6B2_WAL_ALLOCATED_BYTES=${WAL_ALLOCATED_BYTES}
 H6B2_MANIFEST_JOURNAL_BYTES=${MANIFEST_JOURNAL_BYTES}
 H6B2_MANIFEST_PAYLOAD_BYTES=${MANIFEST_PAYLOAD_BYTES}
 H6B2_ACCEPTED_PAYLOAD_BYTES=${ACCEPTED_PAYLOAD_BYTES}
@@ -4380,6 +4445,8 @@ durable_preflight_expected_accepted_bytes=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_
 durable_preflight_headroom_pct=${DURABLE_PREFLIGHT_HEADROOM_PCT}
 wal_retention_mode=${WAL_RETENTION_MODE}
 wal_bytes=${WAL_BYTES}
+wal_logical_bytes=${WAL_LOGICAL_BYTES}
+wal_allocated_bytes=${WAL_ALLOCATED_BYTES}
 manifest_journal_bytes=${MANIFEST_JOURNAL_BYTES}
 manifest_payload_bytes=${MANIFEST_PAYLOAD_BYTES}
 accepted_payload_bytes=${ACCEPTED_PAYLOAD_BYTES}
