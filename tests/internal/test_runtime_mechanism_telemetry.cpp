@@ -2,7 +2,7 @@
 #include <sstream>
 #include <string>
 
-#include "worker/upload_telemetry.hpp"
+#include "worker/runtime_mechanism_telemetry.hpp"
 
 namespace {
 
@@ -11,7 +11,7 @@ bool contains(const std::string& haystack, const char* needle) {
 }
 
 bool case_runtime_mechanism_event_carries_local_durable_and_wal_metrics() {
-    BenchQ3MechanismSnapshot mechanism{};
+    RuntimeMechanismSnapshot mechanism{};
     mechanism.pool_total_pages = 255;
     mechanism.pool_used_pages = 16;
     mechanism.pool_free_pages = 239;

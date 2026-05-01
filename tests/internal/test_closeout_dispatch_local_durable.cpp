@@ -438,11 +438,6 @@ bool upload_file_to_s3(Aws::S3::S3Client&,
     return false;
 }
 
-std::atomic<uint64_t> g_bench_q3_dispatcher_fsync_wait_pending_ms_max{0};
-std::atomic<uint64_t> g_bench_q3_dispatcher_fsync_total_ms_max{0};
-std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_wait_pending_ms_max{0};
-std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_total_ms_max{0};
-
 bool cleanup_terminal_failed_active_mpu_state(MPURuntimeContext&, uint32_t, const char*) {
     return false;
 }

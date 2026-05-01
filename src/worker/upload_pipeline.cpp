@@ -33,7 +33,7 @@
 #include "worker/mpu_part_upload.hpp"
 #include "worker/page_cache_state.hpp"
 #include "worker/page_stream.hpp"
-#include "worker/pressure_authority.hpp"
+#include "worker/runtime_mechanism_snapshot.hpp"
 #include "worker/shared_memory_owner.hpp"
 #include "worker/upload_telemetry.hpp"
 #include "worker/worker_file_locking.hpp"
@@ -445,7 +445,7 @@ bool schedule_file_local_durable_work(SharedMemoryManager& shm,
     BenchQ3UploadCounters local_bench_q3;
     local_bench_q3.retry_max = bench_q3_retry_max();
     auto capture_mechanism_snapshot = [&]() {
-        return capture_bench_q3_mechanism_snapshot(shm, sb, meta, nullptr);
+        return capture_runtime_mechanism_snapshot(shm, sb, meta, nullptr, nullptr);
     };
     PerFileRWLockTable lock_table(shm.get_base());
     const std::string obs_path = meta->filename;
@@ -619,7 +619,7 @@ bool upload_file_to_s3(Aws::S3::S3Client& s3_client,
     std::shared_ptr<std::mutex> upload_lock = get_or_create_upload_lock(mpu_ctx, meta_offset);
     std::lock_guard<std::mutex> upload_guard(*upload_lock);
     auto capture_mechanism_snapshot = [&]() {
-        return capture_bench_q3_mechanism_snapshot(shm, sb, meta, mpu_part_pool);
+        return capture_runtime_mechanism_snapshot(shm, sb, meta, mpu_part_pool, nullptr);
     };
 
     PerFileRWLockTable lock_table(shm.get_base());

@@ -21,7 +21,7 @@
 #include "worker/manifest_publication_runtime.hpp"
 #include "worker/manifest_range_materialization.hpp"
 #include "worker/mpu_part_upload.hpp"
-#include "worker/pressure_authority.hpp"
+#include "worker/runtime_mechanism_snapshot.hpp"
 #include "worker/shared_memory_owner.hpp"
 #include "worker/upload_telemetry.hpp"
 
@@ -40,11 +40,11 @@ std::shared_ptr<Aws::IOStream> make_body_stream(const std::vector<char>& bytes) 
     return body;
 }
 
-BenchQ3MechanismSnapshot capture_remote_closeout_mechanism_snapshot(SharedMemoryManager& shm,
-                                                                   const SuperBlock* sb,
-                                                                   FileMeta* meta,
-                                                                   BackgroundTaskPool& remote_closeout_pool) {
-    return capture_bench_q3_mechanism_snapshot(shm, sb, meta, nullptr, &remote_closeout_pool);
+RuntimeMechanismSnapshot capture_remote_closeout_mechanism_snapshot(SharedMemoryManager& shm,
+                                                                    const SuperBlock* sb,
+                                                                    FileMeta* meta,
+                                                                    BackgroundTaskPool& remote_closeout_pool) {
+    return capture_runtime_mechanism_snapshot(shm, sb, meta, nullptr, &remote_closeout_pool);
 }
 
 void emit_remote_closeout_bench_q3(std::ostream& os,
@@ -84,7 +84,7 @@ void emit_remote_closeout_drain_sample(std::ostream& os,
     const char* filename = (meta && meta->filename[0] != '\0') ? meta->filename : "";
     const char* key_name = (filename[0] == '/') ? filename + 1 : filename;
     BenchQ3UploadCounters counters;
-    BenchQ3MechanismSnapshot mechanism =
+    RuntimeMechanismSnapshot mechanism =
         capture_remote_closeout_mechanism_snapshot(shm, sb, meta, remote_closeout_pool);
     if (mechanism.remote_closeout_queue_inflight > 0) {
         mechanism.remote_closeout_queue_inflight -= 1;
