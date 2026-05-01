@@ -1180,6 +1180,50 @@ bool prune_reclaimable_segments(const std::filesystem::path& wal_path,
     return true;
 }
 
+bool read_segment_stats(const std::filesystem::path& wal_path,
+                        SegmentStats* out_stats,
+                        std::string* error) {
+    if (error) {
+        error->clear();
+    }
+    if (out_stats) {
+        *out_stats = SegmentStats{};
+    }
+    if (!out_stats) {
+        if (error) {
+            *error = "local wal segment stats output is null";
+        }
+        return false;
+    }
+
+    std::vector<WalSegment> segments;
+    if (!enumerate_wal_segments(wal_path, &segments, error)) {
+        return false;
+    }
+
+    SegmentStats stats{};
+    stats.segment_count = static_cast<uint64_t>(segments.size());
+    for (const WalSegment& segment : segments) {
+        if (stats.allocated_bytes <= std::numeric_limits<uint64_t>::max() - segment.size_bytes) {
+            stats.allocated_bytes += segment.size_bytes;
+        } else {
+            stats.allocated_bytes = std::numeric_limits<uint64_t>::max();
+        }
+
+        uint64_t segment_end = 0;
+        if (!checked_add_u64(segment.base_offset, segment.size_bytes, &segment_end)) {
+            segment_end = std::numeric_limits<uint64_t>::max();
+        }
+        stats.logical_bytes = std::max(stats.logical_bytes, segment_end);
+    }
+    if (!segments.empty()) {
+        stats.active_segment_base_offset = segments.back().base_offset;
+    }
+
+    *out_stats = stats;
+    return true;
+}
+
 bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,
                                           const SuperBlock* sb,
                                           FileMeta* metas,

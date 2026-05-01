@@ -458,6 +458,75 @@ bool case_prune_keeps_protected_old_segment() {
            std::string(first_bytes.begin(), first_bytes.end()) == std::string(32, 'E');
 }
 
+bool case_segment_stats_report_allocated_bytes_and_logical_high_watermark() {
+    ScopedEnvVar segment_limit("TACHYON_LOCAL_WAL_SEGMENT_BYTES", "160");
+    const auto wal_path = make_unique_wal_path("segment_stats");
+    cleanup_wal_files(wal_path);
+
+    std::string error;
+    tachyon::core::local_wal::AppendRequest first{};
+    first.file_id = 13;
+    first.tx_id = 401;
+    first.visible_file_size = 32;
+    first.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 0,
+        .write_epoch = 1,
+        .data = std::vector<char>(32, 'G'),
+    });
+
+    tachyon::core::local_wal::AppendRequest second{};
+    second.file_id = 13;
+    second.tx_id = 402;
+    second.visible_file_size = 64;
+    second.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 32,
+        .write_epoch = 2,
+        .data = std::vector<char>(32, 'H'),
+    });
+
+    tachyon::core::local_wal::AppendResult first_append{};
+    tachyon::core::local_wal::AppendResult second_append{};
+    if (!tachyon::core::local_wal::append_transaction(wal_path, first, &first_append, &error) ||
+        !tachyon::core::local_wal::append_transaction(wal_path, second, &second_append, &error) ||
+        first_append.refs.empty() ||
+        second_append.refs.empty()) {
+        cleanup_wal_files(wal_path);
+        return false;
+    }
+
+    tachyon::core::local_wal::SegmentStats before_prune{};
+    if (!tachyon::core::local_wal::read_segment_stats(wal_path, &before_prune, &error)) {
+        cleanup_wal_files(wal_path);
+        return false;
+    }
+
+    tachyon::core::local_wal::RetentionResult prune{};
+    if (!tachyon::core::local_wal::prune_reclaimable_segments(
+            wal_path,
+            {second_append.refs[0]},
+            &prune,
+            &error)) {
+        cleanup_wal_files(wal_path);
+        return false;
+    }
+
+    tachyon::core::local_wal::SegmentStats after_prune{};
+    const bool stats_ok =
+        tachyon::core::local_wal::read_segment_stats(wal_path, &after_prune, &error);
+    cleanup_wal_files(wal_path);
+
+    return stats_ok &&
+           before_prune.segment_count == 2 &&
+           before_prune.allocated_bytes == 272 &&
+           before_prune.logical_bytes == 272 &&
+           before_prune.active_segment_base_offset == 136 &&
+           prune.segments_removed == 1 &&
+           after_prune.segment_count == 1 &&
+           after_prune.allocated_bytes == 136 &&
+           after_prune.logical_bytes == before_prune.logical_bytes &&
+           after_prune.active_segment_base_offset == before_prune.active_segment_base_offset;
+}
+
 bool case_torn_tail_is_ignored() {
     const auto wal_path = make_unique_wal_path("torn_tail");
     cleanup_file(wal_path);
@@ -522,6 +591,11 @@ int main() {
     }
     if (!case_prune_keeps_protected_old_segment()) {
         std::cerr << "[FAIL] local WAL retention removed a protected old segment." << std::endl;
+        return 1;
+    }
+    if (!case_segment_stats_report_allocated_bytes_and_logical_high_watermark()) {
+        std::cerr << "[FAIL] local WAL segment stats did not report allocated bytes and high watermark."
+                  << std::endl;
         return 1;
     }
     if (!case_torn_tail_is_ignored()) {
