@@ -69,6 +69,39 @@ struct ScopedEnvVar {
     std::string old_value_;
 };
 
+struct ScopedUnsetEnvVar {
+    explicit ScopedUnsetEnvVar(const char* key) : key_(key) {
+        const char* existing = std::getenv(key_);
+        if (existing) {
+            had_existing_ = true;
+            old_value_ = existing;
+            ::unsetenv(key_);
+        }
+    }
+
+    ~ScopedUnsetEnvVar() {
+        if (had_existing_) {
+            ::setenv(key_, old_value_.c_str(), 1);
+        }
+    }
+
+    const char* key_;
+    bool had_existing_{false};
+    std::string old_value_;
+};
+
+bool case_bounded_retention_mode_uses_default_segment_size() {
+    ScopedEnvVar retention_mode("TACHYON_LOCAL_WAL_RETENTION_MODE", "bounded");
+    ScopedUnsetEnvVar segment_limit("TACHYON_LOCAL_WAL_SEGMENT_BYTES");
+    return tachyon::core::local_wal::effective_segment_bytes() == 64ULL * 1024ULL * 1024ULL;
+}
+
+bool case_append_only_without_segment_override_stays_unsegmented() {
+    ScopedEnvVar retention_mode("TACHYON_LOCAL_WAL_RETENTION_MODE", "append_only");
+    ScopedUnsetEnvVar segment_limit("TACHYON_LOCAL_WAL_SEGMENT_BYTES");
+    return tachyon::core::local_wal::effective_segment_bytes() == 0;
+}
+
 bool case_committed_transaction_survives_reload() {
     const auto wal_path = make_unique_wal_path("committed_reload");
     cleanup_file(wal_path);
@@ -565,6 +598,15 @@ bool case_torn_tail_is_ignored() {
 }  // namespace
 
 int main() {
+    if (!case_bounded_retention_mode_uses_default_segment_size()) {
+        std::cerr << "[FAIL] bounded WAL retention mode did not use a core default segment size."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_append_only_without_segment_override_stays_unsegmented()) {
+        std::cerr << "[FAIL] append-only WAL unexpectedly used a default segment size." << std::endl;
+        return 1;
+    }
     if (!case_committed_transaction_survives_reload()) {
         std::cerr << "[FAIL] committed local WAL transaction was not replayed." << std::endl;
         return 1;

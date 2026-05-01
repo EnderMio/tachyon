@@ -27,6 +27,7 @@ constexpr uint32_t kFileVersion = 1;
 constexpr uint64_t kRecordMagic = 0x5441434852454331ULL;  // "TACHREC1"
 constexpr uint64_t kFooterMagic = 0x54414348464F4F31ULL;  // "TACHFOO1"
 constexpr uint32_t kCommittedTxRecordType = 1;
+constexpr uint64_t kDefaultBoundedSegmentBytes = 64ULL * 1024ULL * 1024ULL;
 
 struct FileHeader {
     uint64_t magic;
@@ -378,7 +379,10 @@ bool enumerate_wal_segments(const std::filesystem::path& wal_path,
 uint64_t configured_wal_segment_bytes() {
     const char* raw = std::getenv("TACHYON_LOCAL_WAL_SEGMENT_BYTES");
     if (!raw || raw[0] == '\0') {
-        return 0;
+        const char* retention_mode = std::getenv("TACHYON_LOCAL_WAL_RETENTION_MODE");
+        return retention_mode && std::string(retention_mode) == "bounded"
+                   ? kDefaultBoundedSegmentBytes
+                   : 0;
     }
     char* end = nullptr;
     errno = 0;
@@ -1222,6 +1226,10 @@ bool read_segment_stats(const std::filesystem::path& wal_path,
 
     *out_stats = stats;
     return true;
+}
+
+uint64_t effective_segment_bytes() {
+    return configured_wal_segment_bytes();
 }
 
 bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,

@@ -115,6 +115,8 @@ bool read_segment_stats(const std::filesystem::path& wal_path,
                         SegmentStats* out_stats,
                         std::string* error);
 
+uint64_t effective_segment_bytes();
+
 bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,
                                           const SuperBlock* sb,
                                           FileMeta* metas,
