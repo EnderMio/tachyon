@@ -177,7 +177,7 @@ STATUS_FILE="${RUN_DIR}/status.env"
 DECISION_FILE="${RUN_DIR}/decision.out"
 WAIT_SAMPLES_FILE="${RUN_DIR}/lock_wait_samples_ms.log"
 BENCH_SAMPLES_FILE="${RUN_DIR}/bench_samples.log"
-BENCH_TIMESERIES_FILE="${RUN_DIR}/bench_timeseries.csv"
+REAL_TIME_THROUGHPUT_FILE="${RUN_DIR}/real_time_throughput.csv"
 TAIL_LATENCY_TIMESERIES_FILE="${RUN_DIR}/tail_latency_timeseries.csv"
 MECHANISM_TIMESERIES_FILE="${RUN_DIR}/mechanism_timeseries.csv"
 POOL_TIMESERIES_FILE="${RUN_DIR}/pool_timeseries.csv"
@@ -215,7 +215,7 @@ touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
   "${FAULT_INJECTION_LOG}" "${FAULT_INJECTION_STATUS_FILE}" \
   "${POOL_TIMESERIES_LOG}"
 printf '%s\n' 'round,sample_epoch,sample_utc,source,write_p95_us,write_p99_us,read_p95_us,read_p99_us,fsync_p95_us,fsync_p99_us' > "${TAIL_LATENCY_TIMESERIES_FILE}"
-printf '%s\n' 'run_id,round,sample_epoch,sample_utc,elapsed_sec,elapsed_hours,workload,read_mbps,write_mbps,read_iops,write_iops,throughput_mib_per_s,elapsed_seconds,source_log' > "${BENCH_TIMESERIES_FILE}"
+printf '%s\n' 'run_id,bucket_start_sec,bucket_end_sec,bucket_mid_sec,elapsed_hours,workload,completed_mib,throughput_mib_per_s,source_round,source_log' > "${REAL_TIME_THROUGHPUT_FILE}"
 printf '%s\n' 'round,sample_epoch,sample_utc,source,event_read_miss_total,range_get_requests,range_get_bytes,range_get_avg_bytes,mpu_queue_depth_samples,mpu_queue_depth_sum,mpu_queue_depth_peak,backpressure_gate_state,file_pending_remote_commit_pages,file_pinned_pages,mpu_queue_pending,mpu_queue_inflight,mpu_queue_pending_peak,mpu_queue_inflight_peak,mpu_queue_depth_nonzero_samples,mpu_queue_depth_ge_2_samples,mpu_queue_depth_ge_4_samples,backpressure_high_pages,backpressure_low_pages,backpressure_notify_open_total,backpressure_enter_throttled_total,backpressure_exit_throttled_total,backpressure_wait_wakeup_total,backpressure_wait_timeout_total,event_write_total,event_fsync_total,event_close_total,upload_part_requests,write_amplification,emergency_finalize_total,read_miss_pool_pending,read_miss_pool_inflight,read_miss_pool_pending_peak,read_miss_pool_inflight_peak,dispatcher_fsync_wait_pending_ms_max,dispatcher_fsync_total_ms_max,dispatcher_file_close_wait_pending_ms_max,dispatcher_file_close_total_ms_max,dispatcher_eviction_pressure_ms_max,reason_tag,dirty_write_amplification,remote_closeout_queue_observed,remote_closeout_queue_pending,remote_closeout_queue_inflight,remote_closeout_queue_pending_peak,remote_closeout_queue_inflight_peak,remote_closeout_queue_depth_samples,remote_closeout_queue_depth_sum,remote_closeout_queue_depth_nonzero_samples,remote_closeout_queue_depth_ge_2_samples,remote_closeout_queue_depth_ge_4_samples,remote_closeout_queue_depth_peak' > "${MECHANISM_TIMESERIES_FILE}"
 printf '%s\n' 'sample_epoch,sample_utc,pool_sample_epoch,pool_sample_utc,mechanism_round,mechanism_sample_epoch,mechanism_sample_utc,mechanism_reason_tag,guard_enabled,inputs_ready,free_pages,mpu_queue_pending,write_amplification,dirty_write_amplification,upload_part_requests_delta,emergency_finalize_total_delta,range_get_requests_delta,worker_backpressure_enter_delta,worker_backpressure_timeout_delta,bench_backpressure_enter_delta,bench_backpressure_timeout_delta,abnormal_sample,consecutive_abnormal_samples,triggered,reason' > "${RUNTIME_GUARD_TIMESERIES_FILE}"
 printf '%s\n' 'run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail' > "${FAULT_RECOVERY_TIMELINE_FILE}"
@@ -2359,16 +2359,14 @@ collect_round_lock_health() {
 }
 
 collect_benchmark_samples() {
-  local stats_file sample_file timeseries_sample_file sample_count source_tag tail_sample_count timeseries_sample_count sample_epoch sample_utc
+  local stats_file sample_file sample_count source_tag tail_sample_count sample_epoch sample_utc
   local elapsed_sec elapsed_hours
   local -a round_case_logs
 
   stats_file="${RUN_DIR}/round_${ROUND}_recover_stats.out"
   sample_file="${RUN_DIR}/round_${ROUND}_bench_samples.out"
-  timeseries_sample_file="${RUN_DIR}/round_${ROUND}_bench_timeseries.out"
   source_tag='stats_and_case_logs'
   : > "${sample_file}"
-  : > "${timeseries_sample_file}"
 
   shopt -s nullglob
   round_case_logs=("${RUN_DIR}"/round_"${ROUND}"_*.log)
@@ -2429,55 +2427,9 @@ collect_benchmark_samples() {
     }
   ' "${stats_file}" "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
 
-  awk -v workload_default="${SINGLE_SESSION_BENCH_WORKLOAD}" '
-    function clean(v) {
-      gsub(/[^0-9.]/, "", v);
-      return v;
-    }
-    {
-      workload = workload_default;
-      read_mbps = "";
-      write_mbps = "";
-      read_iops = "";
-      write_iops = "";
-      throughput = "";
-      elapsed_seconds = "";
-      for (i = 1; i <= NF; i++) {
-        split($i, kv, "=");
-        key = kv[1];
-        val = kv[2];
-        numeric = clean(val);
-        if (key == "workload" && val != "") workload = val;
-        else if (key == "bench_read_mbps" || key == "read_mbps") read_mbps = numeric;
-        else if (key == "bench_write_mbps" || key == "write_mbps") write_mbps = numeric;
-        else if (key == "bench_read_iops" || key == "read_iops") read_iops = numeric;
-        else if (key == "bench_write_iops" || key == "write_iops") write_iops = numeric;
-        else if (key == "throughput_mib_per_s") throughput = numeric;
-        else if (key == "elapsed_seconds") elapsed_seconds = numeric;
-      }
-      if (read_mbps != "" && write_mbps != "" && read_iops != "" && write_iops != "") {
-        if (throughput == "") {
-          throughput = sprintf("%.6f", read_mbps + write_mbps);
-        }
-        if (elapsed_seconds == "") {
-          elapsed_seconds = "NA";
-        }
-        print workload " " read_mbps " " write_mbps " " read_iops " " write_iops " " throughput " " elapsed_seconds " " FILENAME;
-      }
-    }
-  ' "${stats_file}" "${round_case_logs[@]}" 2>/dev/null >> "${timeseries_sample_file}" || true
-
   sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
-  timeseries_sample_count="$(awk '
-    NF >= 8 && $2 ~ /^[0-9]+([.][0-9]+)?$/ && $3 ~ /^[0-9]+([.][0-9]+)?$/ && $4 ~ /^[0-9]+([.][0-9]+)?$/ && $5 ~ /^[0-9]+([.][0-9]+)?$/ {
-      count++;
-    }
-    END {
-      print count + 0;
-    }
-  ' "${timeseries_sample_file}" 2>/dev/null)"
   tail_sample_count=0
-  if [[ "${sample_count}" -eq 0 && "${timeseries_sample_count}" -eq 0 ]]; then
+  if [[ "${sample_count}" -eq 0 ]]; then
     source_tag='none'
   fi
   if [[ "${sample_count}" -gt 0 ]]; then
@@ -2505,23 +2457,7 @@ collect_benchmark_samples() {
       ' "${sample_file}" >> "${TAIL_LATENCY_TIMESERIES_FILE}"
     fi
   fi
-  if [[ "${timeseries_sample_count}" -gt 0 ]]; then
-    sample_epoch="$(date +%s)"
-    sample_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    elapsed_sec=$((sample_epoch - START_EPOCH))
-    elapsed_hours="$(awk -v sec="${elapsed_sec}" 'BEGIN { printf "%.6f", sec / 3600.0 }')"
-    awk -v run_id="${RUN_ID}" -v round="${ROUND}" -v sample_epoch="${sample_epoch}" -v sample_utc="${sample_utc}" \
-        -v elapsed_sec="${elapsed_sec}" -v elapsed_hours="${elapsed_hours}" '
-      BEGIN {
-        OFS = ",";
-      }
-      NF >= 8 && $2 ~ /^[0-9]+([.][0-9]+)?$/ && $3 ~ /^[0-9]+([.][0-9]+)?$/ && $4 ~ /^[0-9]+([.][0-9]+)?$/ && $5 ~ /^[0-9]+([.][0-9]+)?$/ {
-        print run_id, round, sample_epoch, sample_utc, elapsed_sec, elapsed_hours, $1, $2, $3, $4, $5, $6, $7, $8;
-      }
-    ' "${timeseries_sample_file}" >> "${BENCH_TIMESERIES_FILE}"
-  fi
   log "round=${ROUND} bench_samples source=${source_tag} count=${sample_count}"
-  log "round=${ROUND} bench_timeseries source=${source_tag} count=${timeseries_sample_count}"
   log "round=${ROUND} tail_latency_timeseries source=${source_tag} count=${tail_sample_count}"
 
   LAST_BENCH_SAMPLE_SOURCE="${source_tag}"
@@ -3135,10 +3071,66 @@ wait_for_worker_ready_single_session() {
   done
 }
 
+append_real_time_throughput_bucket() {
+  local bucket_start_sec="$1"
+  local bucket_end_sec="$2"
+  local completed_mib="$3"
+  local workload="$4"
+  local source_round="$5"
+  local source_log="$6"
+  local bucket_mid_sec elapsed_hours throughput_mib_per_s
+
+  if (( bucket_end_sec <= bucket_start_sec )); then
+    return 0
+  fi
+  bucket_mid_sec="$(awk -v start="${bucket_start_sec}" -v end="${bucket_end_sec}" 'BEGIN { printf "%.6f", (start + end) / 2.0 }')"
+  elapsed_hours="$(awk -v sec="${bucket_mid_sec}" 'BEGIN { printf "%.6f", sec / 3600.0 }')"
+  throughput_mib_per_s="$(awk -v mib="${completed_mib}" -v start="${bucket_start_sec}" -v end="${bucket_end_sec}" 'BEGIN { duration = end - start; if (duration <= 0) { printf "0.000000" } else { printf "%.6f", mib / duration } }')"
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    "${RUN_ID}" "${bucket_start_sec}" "${bucket_end_sec}" "${bucket_mid_sec}" "${elapsed_hours}" \
+    "${workload}" "${completed_mib}" "${throughput_mib_per_s}" "${source_round}" "${source_log}" \
+    >> "${REAL_TIME_THROUGHPUT_FILE}"
+}
+
+append_real_time_throughput_buckets() {
+  local bench_start_epoch="$1"
+  local bench_end_epoch="$2"
+  local transfer_bytes="$3"
+  local workload="$4"
+  local source_round="$5"
+  local source_log="$6"
+  local start_sec end_sec gap_sec bucket_sec duration_sec completed_mib_per_bucket
+
+  start_sec=$((bench_start_epoch - START_EPOCH))
+  end_sec=$((bench_end_epoch - START_EPOCH))
+  if (( start_sec < 0 )); then
+    start_sec=0
+  fi
+  if (( end_sec <= start_sec )); then
+    end_sec=$((start_sec + 1))
+  fi
+
+  gap_sec="${LAST_REAL_TIME_THROUGHPUT_END_SEC:-0}"
+  while (( gap_sec < start_sec )); do
+    append_real_time_throughput_bucket "${gap_sec}" "$((gap_sec + 1))" "0.000000" "${workload}" "gap" "no_completed_work"
+    gap_sec=$((gap_sec + 1))
+  done
+
+  duration_sec=$((end_sec - start_sec))
+  completed_mib_per_bucket="$(awk -v bytes="${transfer_bytes}" -v duration="${duration_sec}" 'BEGIN { if (duration <= 0) { printf "0.000000" } else { printf "%.6f", (bytes / 1048576.0) / duration } }')"
+  bucket_sec="${start_sec}"
+  while (( bucket_sec < end_sec )); do
+    append_real_time_throughput_bucket "${bucket_sec}" "$((bucket_sec + 1))" "${completed_mib_per_bucket}" "${workload}" "${source_round}" "${source_log}"
+    bucket_sec=$((bucket_sec + 1))
+  done
+  LAST_REAL_TIME_THROUGHPUT_END_SEC="${end_sec}"
+}
+
 run_single_session_benchmark() {
   local single_shm_name="$1"
   local bench_log="$2"
   local bench_target_file bench_rc result_line
+  local bench_start_epoch bench_end_epoch
   local throughput_mib elapsed_seconds transfer_bytes logical_write_bytes read_bytes
   local write_ops read_ops seq_read_ops rand_read_ops hot_write_ops cold_write_ops
   local mixed_read_verify_ok mixed_read_verify_samples mixed_read_verify_mismatches
@@ -3179,6 +3171,7 @@ run_single_session_benchmark() {
     bench_cmd+=(--mixed-hot-region-bytes "${SINGLE_SESSION_BENCH_MIXED_HOT_REGION_BYTES}")
   fi
 
+  bench_start_epoch="$(date +%s)"
   (
     set -u -o pipefail
     set +e
@@ -3190,6 +3183,7 @@ run_single_session_benchmark() {
     timeout "${SINGLE_SESSION_BENCH_TIMEOUT}" "${bench_cmd[@]}"
   ) > >(python3 -u "${COMPACT_LOG_FILTER_BIN}" --mode bench >"${bench_log}") 2>&1
   bench_rc=$?
+  bench_end_epoch="$(date +%s)"
   if [[ "${bench_rc}" -ne 0 ]]; then
     log "round=${ROUND} single_session_bench source=single_session_bench rc=${bench_rc} status=failed"
     return "${bench_rc}"
@@ -3261,6 +3255,7 @@ run_single_session_benchmark() {
     "${mixed_read_verify_ok}" "${mixed_read_verify_samples}" "${mixed_read_verify_mismatches}" "${mixed_read_verify_sample_stride}" "${mixed_read_verify_expected_tag_bytes}" \
     >> "${bench_log}"
 
+  append_real_time_throughput_buckets "${bench_start_epoch}" "${bench_end_epoch}" "${transfer_bytes}" "${SINGLE_SESSION_BENCH_WORKLOAD}" "${ROUND}" "${bench_log}"
   log "round=${ROUND} single_session_bench source=single_session_bench count=1 throughput_mib_per_s=${throughput_mib} read_mbps=${read_mbps} write_mbps=${write_mbps} read_iops=${read_iops} write_iops=${write_iops} write_p99_us=${write_p99_us} read_p99_us=${read_p99_us} fsync_p99_us=${fsync_p99_us}"
   return 0
 }
@@ -3593,7 +3588,7 @@ finalize_and_exit() {
   local pressure_gate_throttled_count pressure_enter_total pressure_exit_total pressure_wait_wakeup_total pressure_wait_timeout_total
   local pressure_queue_pending_max pressure_queue_inflight_max pressure_gate_state pressure_throttled_seen pressure_signal_seen pressure_bounded_terminal
   local pressure_before_summary pressure_after_summary pressure_fault_elapsed_sec pressure_after_start_sec pressure_before_start_sec pressure_before_end_sec pressure_after_end_sec
-  local bench_timeseries_count recovery_timeline_count recovery_events_count owner_session_switched
+  local real_time_throughput_count recovery_timeline_count recovery_events_count owner_session_switched
   local longrun_recovery_missing_items longrun_recovery_contract_hit
 
   if (( FINALIZE_DONE == 1 )); then
@@ -3616,7 +3611,7 @@ finalize_and_exit() {
   duration=$((end_epoch - START_EPOCH))
   wait_count="$(wc -l < "${WAIT_SAMPLES_FILE}" | tr -d ' ')"
   bench_count="$(wc -l < "${BENCH_SAMPLES_FILE}" | tr -d ' ')"
-  bench_timeseries_count="$(awk -F ',' 'NR > 1 { count++ } END { print count + 0 }' "${BENCH_TIMESERIES_FILE}" 2>/dev/null)"
+  real_time_throughput_count="$(awk -F ',' 'NR > 1 { count++ } END { print count + 0 }' "${REAL_TIME_THROUGHPUT_FILE}" 2>/dev/null)"
   recovery_timeline_count="$(awk -F ',' 'NR > 1 { count++ } END { print count + 0 }' "${FAULT_RECOVERY_TIMELINE_FILE}" 2>/dev/null)"
   recovery_events_count="$(wc -l < "${FAULT_RECOVERY_EVENTS_FILE}" 2>/dev/null | tr -d ' ')"
   tail_latency_count="$(awk -F ',' 'NR > 1 { count++ } END { print count + 0 }' "${TAIL_LATENCY_TIMESERIES_FILE}" 2>/dev/null)"
@@ -3821,11 +3816,11 @@ finalize_and_exit() {
         longrun_recovery_missing_items="${longrun_recovery_missing_items},post_recovery_round"
       fi
     fi
-    if (( bench_timeseries_count <= 0 )); then
+    if (( real_time_throughput_count <= 0 )); then
       if [[ "${longrun_recovery_missing_items}" == 'NONE' ]]; then
-        longrun_recovery_missing_items='bench_timeseries'
+        longrun_recovery_missing_items='real_time_throughput'
       else
-        longrun_recovery_missing_items="${longrun_recovery_missing_items},bench_timeseries"
+        longrun_recovery_missing_items="${longrun_recovery_missing_items},real_time_throughput"
       fi
     fi
     if (( recovery_timeline_count <= 0 )); then
@@ -3879,7 +3874,7 @@ finalize_and_exit() {
   SINGLE_RUN_RECOVERY_EVIDENCE_OK=0
   if [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]] && \
      (( LONGRUN_RECOVERY_TRIGGERED == 1 && LONGRUN_RECOVERY_COMPLETED == 1 && LONGRUN_RECOVERY_RECOVER_OK == 1 && LONGRUN_RECOVERY_WORKER_READY_AFTER_RESTART == 1 )) && \
-     (( owner_session_switched == 1 && LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS > 0 && bench_timeseries_count > 0 && recovery_timeline_count > 0 && recovery_events_count > 0 )) && \
+     (( owner_session_switched == 1 && LONGRUN_RECOVERY_POST_RECOVERY_ROUNDS > 0 && real_time_throughput_count > 0 && recovery_timeline_count > 0 && recovery_events_count > 0 )) && \
      (( POOL_TIMESERIES_SAMPLE_COUNT > 0 && MECHANISM_TIMESERIES_SAMPLE_COUNT > 0 && PRESSURE_EVIDENCE_BEFORE_FAULT_OK == 1 && PRESSURE_EVIDENCE_AFTER_RECOVERY_OK == 1 )); then
     SINGLE_RUN_RECOVERY_EVIDENCE_OK=1
   fi
@@ -3940,8 +3935,8 @@ H6B2_BENCH_READ_MBPS=${bench_read_mbps}
 H6B2_BENCH_WRITE_MBPS=${bench_write_mbps}
 H6B2_BENCH_READ_IOPS=${bench_read_iops}
 H6B2_BENCH_WRITE_IOPS=${bench_write_iops}
-H6B2_BENCH_TIMESERIES_FILE=${BENCH_TIMESERIES_FILE}
-H6B2_BENCH_TIMESERIES_SAMPLE_COUNT=${bench_timeseries_count}
+H6B2_REAL_TIME_THROUGHPUT_FILE=${REAL_TIME_THROUGHPUT_FILE}
+H6B2_REAL_TIME_THROUGHPUT_SAMPLE_COUNT=${real_time_throughput_count}
 H6B2_BENCH_SEQ_READ_OPS_TOTAL=${bench_seq_read_ops_total}
 H6B2_BENCH_RAND_READ_OPS_TOTAL=${bench_rand_read_ops_total}
 H6B2_BENCH_HOT_WRITE_OPS_TOTAL=${bench_hot_write_ops_total}
@@ -4081,8 +4076,8 @@ local_wal_path=${TACHYON_LOCAL_WAL_PATH}
 manifest_journal_path=${TACHYON_MANIFEST_JOURNAL_PATH}
 bench_sample_count=${bench_count}
 bench_sample_source=${bench_source}
-bench_timeseries_file=${BENCH_TIMESERIES_FILE}
-bench_timeseries_sample_count=${bench_timeseries_count}
+real_time_throughput_file=${REAL_TIME_THROUGHPUT_FILE}
+real_time_throughput_sample_count=${real_time_throughput_count}
 bench_read_mbps=${bench_read_mbps}
 bench_write_mbps=${bench_write_mbps}
 bench_read_iops=${bench_read_iops}
@@ -4234,7 +4229,7 @@ EOF_DECISION
   log "final_gate_evidence status=${evidence_status} missing=${evidence_missing_items} base_recommendation=${base_recommendation} recommendation=${effective_recommendation}"
   log "final_gate_runtime_guard summary=${runtime_guard_summary}"
   log "completed run_id=${RUN_ID} model=${EXEC_MODEL} duration_sec=${duration} recommendation=${effective_recommendation}"
-  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} bench_timeseries=${BENCH_TIMESERIES_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE} mechanism=${MECHANISM_TIMESERIES_FILE} runtime_guard=${RUNTIME_GUARD_FILE} runtime_guard_timeseries=${RUNTIME_GUARD_TIMESERIES_FILE} fault_timeline=${FAULT_RECOVERY_TIMELINE_FILE} fault_events=${FAULT_RECOVERY_EVENTS_FILE}"
+  log "artifacts: status=${STATUS_FILE} decision=${DECISION_FILE} summary=${SUMMARY_LOG} trace=${TRACE_LOG} stdout=${STDOUT_LOG} stderr=${STDERR_LOG} heartbeat=${HEARTBEAT_LOG} watchdog=${WATCHDOG_STATUS_FILE} real_time_throughput=${REAL_TIME_THROUGHPUT_FILE} tail_latency=${TAIL_LATENCY_TIMESERIES_FILE} mechanism=${MECHANISM_TIMESERIES_FILE} runtime_guard=${RUNTIME_GUARD_FILE} runtime_guard_timeseries=${RUNTIME_GUARD_TIMESERIES_FILE} fault_timeline=${FAULT_RECOVERY_TIMELINE_FILE} fault_events=${FAULT_RECOVERY_EVENTS_FILE}"
 }
 
 abort_handler() {
@@ -4360,6 +4355,7 @@ export TACHYON_LOCK_OBS_ENABLE=1
 
 START_EPOCH="$(date +%s)"
 START_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+LAST_REAL_TIME_THROUGHPUT_END_SEC=0
 
 ROUND=0
 PASS_ROUNDS=0

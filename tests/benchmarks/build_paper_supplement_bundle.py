@@ -8655,7 +8655,7 @@ def resolve_single_run_longrun_recovery_dir(cli_value: Optional[pathlib.Path]) -
 
 SINGLE_RUN_LONGRUN_RECOVERY_REQUIRED_FILES: Sequence[str] = (
     "decision.out",
-    "bench_timeseries.csv",
+    "real_time_throughput.csv",
     "pool_timeseries.csv",
     "mechanism_timeseries.csv",
     "fault_recovery_timeline.csv",
@@ -8720,10 +8720,10 @@ def validate_single_run_longrun_recovery_dir(
     elif (_kv_int(decision, "H6B2_POST_RECOVERY_ROUNDS") or 0) <= 0:
         reasons.append("H6B2_POST_RECOVERY_ROUNDS must be positive")
 
-    bench_rows = read_csv_rows(run_dir / "bench_timeseries.csv") if (run_dir / "bench_timeseries.csv").is_file() else []
+    throughput_rows = read_csv_rows(run_dir / "real_time_throughput.csv") if (run_dir / "real_time_throughput.csv").is_file() else []
     timeline_rows = read_csv_rows(run_dir / "fault_recovery_timeline.csv") if (run_dir / "fault_recovery_timeline.csv").is_file() else []
-    if not bench_rows:
-        reasons.append("bench_timeseries.csv must contain at least one sample")
+    if not throughput_rows:
+        reasons.append("real_time_throughput.csv must contain at least one sample")
     if not timeline_rows:
         reasons.append("fault_recovery_timeline.csv must contain recovery events")
     else:
@@ -8742,8 +8742,27 @@ def _single_run_float(row: Dict[str, str], key: str, fallback: float = 0.0) -> f
         return fallback
 
 
+def _single_run_elapsed_sec(row: Dict[str, str]) -> float:
+    if str(row.get("bucket_mid_sec", "")).strip():
+        return _single_run_float(row, "bucket_mid_sec")
+    if str(row.get("elapsed_sec", "")).strip():
+        return _single_run_float(row, "elapsed_sec")
+    return 0.0
+
+
+def _single_run_start_epoch(timeline_rows: Sequence[Dict[str, str]]) -> Optional[float]:
+    for row in timeline_rows:
+        event_epoch = optional_float(row.get("event_epoch"))
+        elapsed_sec = optional_float(row.get("elapsed_sec"))
+        if event_epoch is not None and elapsed_sec is not None:
+            return event_epoch - elapsed_sec
+    return None
+
+
 def svg_f26_single_run_longrun_recovery(
-    bench_rows: Sequence[Dict[str, str]],
+    throughput_rows: Sequence[Dict[str, str]],
+    pool_rows: Sequence[Dict[str, str]],
+    mechanism_rows: Sequence[Dict[str, str]],
     timeline_rows: Sequence[Dict[str, str]],
     decision: Dict[str, str],
     *,
@@ -8762,9 +8781,9 @@ def svg_f26_single_run_longrun_recovery(
     throughput_top = top
     resource_top = throughput_top + panel_h + panel_gap
     recovery_top = resource_top + panel_h + panel_gap
-    elapsed_secs = [_single_run_float(row, "elapsed_sec") for row in bench_rows]
-    hours = [_single_run_float(row, "elapsed_hours") for row in bench_rows]
-    throughputs = [_single_run_float(row, "throughput_mib_per_s") for row in bench_rows]
+    elapsed_secs = [_single_run_elapsed_sec(row) for row in throughput_rows]
+    hours = [_single_run_float(row, "elapsed_hours") for row in throughput_rows]
+    throughputs = [_single_run_float(row, "throughput_mib_per_s") for row in throughput_rows]
     target_sec = _kv_int(decision, "H6B2_TARGET_SEC")
     timeline_by_event = {str(row.get("event") or ""): row for row in timeline_rows}
     max_elapsed_sec = max([float(target_sec or 0), *elapsed_secs, 1.0])
@@ -8814,11 +8833,36 @@ def svg_f26_single_run_longrun_recovery(
     )
     throughput_points = [
         (
-            map_x(_single_run_float(row, "elapsed_sec") if allow_smoke else _single_run_float(row, "elapsed_hours")),
+            map_x(_single_run_elapsed_sec(row) if allow_smoke else _single_run_float(row, "elapsed_hours")),
             map_y(_single_run_float(row, "throughput_mib_per_s"), throughput_top, max_tp),
         )
-        for row in bench_rows
+        for row in throughput_rows
     ]
+    start_epoch = _single_run_start_epoch(timeline_rows)
+
+    def resource_elapsed(row: Dict[str, str]) -> Optional[float]:
+        if str(row.get("elapsed_sec", "")).strip():
+            return _single_run_float(row, "elapsed_sec")
+        sample_epoch = optional_float(row.get("sample_epoch"))
+        if sample_epoch is None or start_epoch is None:
+            return None
+        return sample_epoch - start_epoch
+
+    resource_series: List[Tuple[str, str, List[Tuple[float, float]]]] = []
+    for label, color, rows, key in (
+        ("已用页", "#2563eb", pool_rows, "used_pages"),
+        ("脏页", "#b91c1c", pool_rows, "dirty_pages"),
+        ("队列待处理", "#0f766e", mechanism_rows, "mpu_queue_pending"),
+    ):
+        points: List[Tuple[float, float]] = []
+        for row in rows:
+            elapsed = resource_elapsed(row)
+            if elapsed is None:
+                continue
+            points.append((event_axis_value(elapsed), _single_run_float(row, key)))
+        if points:
+            resource_series.append((label, color, points))
+    max_resource = max([1.0, *[value for _, _, points in resource_series for _, value in points]]) * 1.15
     recovery_events = [
         ("故障注入", "fault_inject_start", "#b91c1c"),
         ("恢复完成", "recover_done", "#0f766e"),
@@ -8860,21 +8904,28 @@ def svg_f26_single_run_longrun_recovery(
     for x, y in throughput_points:
         lines.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#111827"/>')
 
+    for tick_value in (0, max_resource / 2.0, max_resource):
+        y = map_y(tick_value, resource_top, max_resource)
+        lines.append(f'<text x="{plot_left - 10:.1f}" y="{y + 4:.1f}" text-anchor="end" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_svg_number(tick_value)}</text>')
+        lines.append(f'<line x1="{plot_left:.1f}" y1="{y:.1f}" x2="{plot_right:.1f}" y2="{y:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
+    legend_x = plot_left + 14.0
+    legend_y = resource_top + 20.0
+    for idx, (label, color, points) in enumerate(resource_series):
+        item_x = legend_x + idx * 150.0
+        lines.append(f'<line x1="{item_x:.1f}" y1="{legend_y:.1f}" x2="{item_x + 20.0:.1f}" y2="{legend_y:.1f}" stroke="{color}" stroke-width="2.2"/>')
+        lines.append(f'<text x="{item_x + 26.0:.1f}" y="{legend_y + 4.0:.1f}" font-size="12" font-family="{BODY_FONT_FAMILY}" fill="#0f172a">{svg_escape(label)}</text>')
+        mapped = [(map_x(x), map_y(value, resource_top, max_resource)) for x, value in points]
+        if len(mapped) >= 2:
+            lines.append(f'<polyline points="{polyline(mapped)}" fill="none" stroke="{color}" stroke-width="2.0"/>')
+        for x, y in mapped:
+            lines.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="{color}"/>')
+
     for idx, (elapsed_sec, label, color) in enumerate(((fault_sec, "故障注入", "#b91c1c"), (recovery_done_sec, "恢复完成", "#0f766e"))):
         x = map_x(event_axis_value(elapsed_sec))
         for panel_top in (throughput_top, resource_top, recovery_top):
             lines.append(f'<line x1="{x:.1f}" y1="{panel_top:.1f}" x2="{x:.1f}" y2="{panel_top + panel_h:.1f}" stroke="{color}" stroke-width="1.6" stroke-dasharray="6 4"/>')
         label_y = throughput_top + 16.0 + idx * 22.0
         lines.append(f'<text x="{x + 6:.1f}" y="{label_y:.1f}" font-size="13" font-family="{BODY_FONT_FAMILY}" fill="{color}">{svg_escape(label)}</text>')
-
-    pressure_text = decision.get("H6B2_PRESSURE_EVIDENCE_SUMMARY", "")
-    pressure_lines = wrap_svg_text(
-        f"故障前窗口 OK；恢复后窗口 OK；窗口 {decision.get('H6B2_PRESSURE_EVIDENCE_WINDOW_SEC', 'NA')} s；{pressure_text}",
-        plot_w - 30,
-        14.0,
-    )[:4]
-    for idx, text in enumerate(pressure_lines):
-        lines.append(f'<text x="{plot_left + 16:.1f}" y="{resource_top + 38 + idx * 24:.1f}" font-size="14" font-family="{BODY_FONT_FAMILY}">{svg_escape(text)}</text>')
 
     base_y = recovery_top + panel_h / 2.0
     lines.append(f'<line x1="{plot_left:.1f}" y1="{base_y:.1f}" x2="{plot_right:.1f}" y2="{base_y:.1f}" stroke="#94a3b8" stroke-width="2"/>')
@@ -8927,38 +8978,38 @@ def generate_f26_single_run_longrun_recovery(
 
     if missing_path.is_file():
         missing_path.unlink()
-    bench_rows = read_csv_rows(run_dir / "bench_timeseries.csv")
+    throughput_rows = read_csv_rows(run_dir / "real_time_throughput.csv")
+    pool_rows = read_csv_rows(run_dir / "pool_timeseries.csv")
+    mechanism_rows = read_csv_rows(run_dir / "mechanism_timeseries.csv")
     timeline_rows = read_csv_rows(run_dir / "fault_recovery_timeline.csv")
     write_csv(
         data_path,
         (
             "run_id",
-            "round",
-            "elapsed_sec",
+            "bucket_start_sec",
+            "bucket_end_sec",
+            "bucket_mid_sec",
             "elapsed_hours",
             "workload",
-            "read_mbps",
-            "write_mbps",
-            "read_iops",
-            "write_iops",
+            "completed_mib",
             "throughput_mib_per_s",
+            "source_round",
             "source_run",
         ),
         [
             (
                 row.get("run_id", decision.get("H6B2_RUN_ID", "")),
-                row.get("round", ""),
-                row.get("elapsed_sec", ""),
+                row.get("bucket_start_sec", ""),
+                row.get("bucket_end_sec", ""),
+                row.get("bucket_mid_sec", ""),
                 row.get("elapsed_hours", ""),
                 row.get("workload", decision.get("H6B2_BENCH_WORKLOAD", "")),
-                row.get("read_mbps", ""),
-                row.get("write_mbps", ""),
-                row.get("read_iops", ""),
-                row.get("write_iops", ""),
+                row.get("completed_mib", ""),
                 row.get("throughput_mib_per_s", ""),
+                row.get("source_round", ""),
                 relpath(run_dir),
             )
-            for row in bench_rows
+            for row in throughput_rows
         ],
     )
     write_csv(
@@ -8999,7 +9050,17 @@ def generate_f26_single_run_longrun_recovery(
         if figure_path.is_file():
             figure_path.unlink()
         return []
-    write_text(figure_path, svg_f26_single_run_longrun_recovery(bench_rows, timeline_rows, decision, allow_smoke=allow_smoke))
+    write_text(
+        figure_path,
+        svg_f26_single_run_longrun_recovery(
+            throughput_rows,
+            pool_rows,
+            mechanism_rows,
+            timeline_rows,
+            decision,
+            allow_smoke=allow_smoke,
+        ),
+    )
     return [bundle_relpath(output_dir, figure_path)]
 
 

@@ -24,8 +24,9 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         self.assertIn("old kill_worker fault injection", self.script)
 
     def test_single_run_recovery_artifacts_are_declared(self) -> None:
-        self.assertIn("BENCH_TIMESERIES_FILE", self.script)
-        self.assertIn("bench_timeseries.csv", self.script)
+        self.assertIn("REAL_TIME_THROUGHPUT_FILE", self.script)
+        self.assertIn("real_time_throughput.csv", self.script)
+        self.assertNotIn("bench_timeseries.csv", self.script)
         self.assertIn("FAULT_RECOVERY_TIMELINE_FILE", self.script)
         self.assertIn("fault_recovery_timeline.csv", self.script)
         self.assertIn("FAULT_RECOVERY_EVENTS_FILE", self.script)
@@ -53,10 +54,11 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         self.assertIn("H6B2_LOCAL_WAL_PATH", self.script)
         self.assertIn("H6B2_MANIFEST_JOURNAL_PATH", self.script)
 
-    def test_bench_timeseries_is_not_gated_by_tail_latency_samples(self) -> None:
-        self.assertIn("bench_timeseries_sample_count", self.script)
-        self.assertIn("timeseries_sample_count=", self.script)
-        self.assertIn('if [[ "${timeseries_sample_count}" -gt 0 ]]; then', self.script)
+    def test_real_time_throughput_is_not_round_completion_series(self) -> None:
+        self.assertIn("real_time_throughput_count", self.script)
+        self.assertIn("append_real_time_throughput_buckets", self.script)
+        self.assertIn("completed_mib,throughput_mib_per_s", self.script)
+        self.assertNotIn("timeseries_sample_file=", self.script)
 
     def test_single_session_target_requires_successful_round(self) -> None:
         self.assertIn('target_reached_without_successful_round', self.script)
@@ -66,7 +68,7 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         self.assertIn('LONGRUN_RECOVERY_EVIDENCE_MISSING_ITEMS', self.script)
         self.assertIn('longrun_recovery_missing=', self.script)
         self.assertIn('longrun_recovery_contract_incomplete', self.script)
-        self.assertIn('bench_timeseries', self.script)
+        self.assertIn('real_time_throughput', self.script)
 
     def test_pressure_windows_use_actual_fault_elapsed_time(self) -> None:
         self.assertIn("H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SEC", self.script)
@@ -86,7 +88,8 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
             "H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE",
             "H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER",
             "H6B2_POST_RECOVERY_ROUNDS",
-            "H6B2_BENCH_TIMESERIES_FILE",
+            "H6B2_REAL_TIME_THROUGHPUT_FILE",
+            "H6B2_REAL_TIME_THROUGHPUT_SAMPLE_COUNT",
             "H6B2_PRESSURE_EVIDENCE_BEFORE_FAULT_OK",
             "H6B2_PRESSURE_EVIDENCE_AFTER_RECOVERY_OK",
             "H6B2_PRESSURE_EVIDENCE_WINDOW_SEC",

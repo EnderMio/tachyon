@@ -48,11 +48,11 @@ def write_single_run_recovery_fixture(root: pathlib.Path, *, valid: bool = True)
         ),
         encoding="utf-8",
     )
-    (run_dir / "bench_timeseries.csv").write_text(
-        "run_id,round,sample_epoch,sample_utc,elapsed_sec,elapsed_hours,workload,read_mbps,write_mbps,read_iops,write_iops,throughput_mib_per_s,elapsed_seconds,source_log\n"
-        "h6b2_fixture,1,1777507200,2026-04-30T00:00:00Z,0,0.0,mixed,1,9,1,9,10,1,round_1.log\n"
-        "h6b2_fixture,2,1777528800,2026-04-30T06:00:00Z,21600,6.0,mixed,2,8,2,8,10,1,round_2.log\n"
-        "h6b2_fixture,3,1777550400,2026-04-30T12:00:00Z,43200,12.0,mixed,3,7,3,7,10,1,round_3.log\n",
+    (run_dir / "real_time_throughput.csv").write_text(
+        "run_id,bucket_start_sec,bucket_end_sec,bucket_mid_sec,elapsed_hours,workload,completed_mib,throughput_mib_per_s,source_round,source_log\n"
+        "h6b2_fixture,0,60,30,0.008333,mixed,600,10,1,round_1.log\n"
+        "h6b2_fixture,21600,21660,21630,6.008333,mixed,0,0,2,fault_window\n"
+        "h6b2_fixture,43140,43200,43170,11.991667,mixed,600,10,3,round_3.log\n",
         encoding="utf-8",
     )
     (run_dir / "pool_timeseries.csv").write_text(
@@ -83,11 +83,11 @@ def write_single_run_recovery_smoke_fixture(root: pathlib.Path) -> pathlib.Path:
     decision_text = decision_text.replace("H6B2_TARGET_SEC=43200", "H6B2_TARGET_SEC=300")
     decision_text = decision_text.replace("H6B2_FAULT_INJECT_AT_SEC=21600", "H6B2_FAULT_INJECT_AT_SEC=120")
     decision_path.write_text(decision_text, encoding="utf-8")
-    (run_dir / "bench_timeseries.csv").write_text(
-        "run_id,round,sample_epoch,sample_utc,elapsed_sec,elapsed_hours,workload,read_mbps,write_mbps,read_iops,write_iops,throughput_mib_per_s,elapsed_seconds,source_log\n"
-        "h6b2_fixture,1,1777507200,2026-04-30T00:00:00Z,0,0.0,mixed,1,9,1,9,10,1,round_1.log\n"
-        "h6b2_fixture,2,1777507320,2026-04-30T00:02:00Z,120,0.033333,mixed,2,8,2,8,10,1,round_2.log\n"
-        "h6b2_fixture,3,1777507500,2026-04-30T00:05:00Z,300,0.083333,mixed,3,7,3,7,10,1,round_3.log\n",
+    (run_dir / "real_time_throughput.csv").write_text(
+        "run_id,bucket_start_sec,bucket_end_sec,bucket_mid_sec,elapsed_hours,workload,completed_mib,throughput_mib_per_s,source_round,source_log\n"
+        "h6b2_fixture,0,60,30,0.008333,mixed,600,10,1,round_1.log\n"
+        "h6b2_fixture,120,128,124,0.034444,mixed,0,0,2,fault_window\n"
+        "h6b2_fixture,240,300,270,0.075000,mixed,600,10,3,round_3.log\n",
         encoding="utf-8",
     )
     (run_dir / "fault_recovery_timeline.csv").write_text(
@@ -161,6 +161,8 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn("12 小时", svg)
             self.assertIn("故障注入", svg)
             self.assertIn("恢复", svg)
+            self.assertIn("已用页", svg)
+            self.assertNotIn("故障前窗口 OK", svg)
 
     def test_parse_args_accepts_single_run_recovery_dir(self) -> None:
         args = bundle.parse_args(["--single-run-longrun-recovery-dir", "/tmp/h6b2-run"])
@@ -198,6 +200,7 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
             self.assertIn("5.0 分钟验证窗口", svg)
             self.assertIn("5m", svg)
+            self.assertIn("0</text>", svg)
             self.assertNotIn("12 小时高压窗口", svg)
 
     def test_t6_performance_evidence_uses_repeat30_w2_dropcache_thesis_suite(self) -> None:
