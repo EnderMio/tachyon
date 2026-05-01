@@ -291,6 +291,19 @@ target_link_libraries(test_pressure_evict_telemetry PRIVATE
 target_include_directories(test_pressure_evict_telemetry PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_pressure_evict_telemetry COMMAND test_pressure_evict_telemetry)
 
+add_executable(test_runtime_mechanism_telemetry
+    internal/test_runtime_mechanism_telemetry.cpp
+    internal/worker_test_support_globals.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/upload_telemetry.cpp
+)
+target_link_libraries(test_runtime_mechanism_telemetry PRIVATE
+    tachyon_core
+    aws-cpp-sdk-core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_runtime_mechanism_telemetry PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_runtime_mechanism_telemetry COMMAND test_runtime_mechanism_telemetry)
+
 add_executable(test_shim_pressure_outcome
     internal/test_shim_pressure_outcome.cpp
 )
