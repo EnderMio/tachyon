@@ -441,6 +441,41 @@ bool select_append_segment(const std::filesystem::path& wal_path,
     return true;
 }
 
+bool checked_add_u64(uint64_t lhs, uint64_t rhs, uint64_t* out) {
+    if (!out || lhs > std::numeric_limits<uint64_t>::max() - rhs) {
+        return false;
+    }
+    *out = lhs + rhs;
+    return true;
+}
+
+bool ranges_overlap(uint64_t lhs_start,
+                    uint64_t lhs_length,
+                    uint64_t rhs_start,
+                    uint64_t rhs_length) {
+    if (lhs_length == 0 || rhs_length == 0) {
+        return false;
+    }
+    uint64_t lhs_end = 0;
+    uint64_t rhs_end = 0;
+    if (!checked_add_u64(lhs_start, lhs_length, &lhs_end) ||
+        !checked_add_u64(rhs_start, rhs_length, &rhs_end)) {
+        return true;
+    }
+    return lhs_start < rhs_end && rhs_start < lhs_end;
+}
+
+bool ref_overlaps_segment(const DurableRangeRef& ref, const WalSegment& segment) {
+    uint64_t ref_start = 0;
+    if (!checked_add_u64(ref.wal_record_offset, ref.wal_payload_offset, &ref_start)) {
+        return true;
+    }
+    return ranges_overlap(ref_start,
+                          ref.wal_payload_length,
+                          segment.base_offset,
+                          segment.size_bytes);
+}
+
 bool encode_transaction_payload(const AppendRequest& request,
                                 std::vector<uint8_t>* out_payload,
                                 std::vector<uint64_t>* out_write_payload_offsets,
@@ -1074,6 +1109,73 @@ bool read_durable_range_ref(const std::filesystem::path& wal_path,
             *error = errno_message("failed to close local wal after durable range read");
         }
         return false;
+    }
+    return true;
+}
+
+bool prune_reclaimable_segments(const std::filesystem::path& wal_path,
+                                const std::vector<DurableRangeRef>& protected_refs,
+                                RetentionResult* out_result,
+                                std::string* error) {
+    if (error) {
+        error->clear();
+    }
+    if (out_result) {
+        *out_result = RetentionResult{};
+    }
+
+    std::vector<WalSegment> segments;
+    if (!enumerate_wal_segments(wal_path, &segments, error)) {
+        return false;
+    }
+    RetentionResult result{};
+    result.segments_examined = static_cast<uint64_t>(segments.size());
+    if (segments.empty()) {
+        if (out_result) {
+            *out_result = result;
+        }
+        return true;
+    }
+
+    const uint64_t active_base = segments.back().base_offset;
+    result.active_segment_base_offset = active_base;
+    std::error_code ec;
+    for (const WalSegment& segment : segments) {
+        if (segment.base_offset == active_base) {
+            continue;
+        }
+
+        bool protected_segment = false;
+        for (const DurableRangeRef& ref : protected_refs) {
+            if (ref_overlaps_segment(ref, segment)) {
+                protected_segment = true;
+                break;
+            }
+        }
+        if (protected_segment) {
+            continue;
+        }
+
+        std::filesystem::remove(segment.path, ec);
+        if (ec) {
+            if (error) {
+                *error = "failed to remove reclaimable local wal segment: " + ec.message();
+            }
+            return false;
+        }
+        result.segments_removed += 1;
+        if (result.bytes_removed <= std::numeric_limits<uint64_t>::max() - segment.size_bytes) {
+            result.bytes_removed += segment.size_bytes;
+        } else {
+            result.bytes_removed = std::numeric_limits<uint64_t>::max();
+        }
+    }
+
+    if (out_result) {
+        *out_result = result;
+    }
+    if (error) {
+        error->clear();
     }
     return true;
 }

@@ -70,6 +70,13 @@ struct ApplyResult {
     bool ignored_torn_tail{false};
 };
 
+struct RetentionResult {
+    uint64_t segments_examined{0};
+    uint64_t segments_removed{0};
+    uint64_t bytes_removed{0};
+    uint64_t active_segment_base_offset{0};
+};
+
 std::filesystem::path default_local_wal_path(const std::string& shm_name);
 
 bool append_transaction(const std::filesystem::path& wal_path,
@@ -91,6 +98,11 @@ bool read_durable_range_ref(const std::filesystem::path& wal_path,
                             const DurableRangeRef& ref,
                             std::vector<char>* out_bytes,
                             std::string* error);
+
+bool prune_reclaimable_segments(const std::filesystem::path& wal_path,
+                                const std::vector<DurableRangeRef>& protected_refs,
+                                RetentionResult* out_result,
+                                std::string* error);
 
 bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,
                                           const SuperBlock* sb,
