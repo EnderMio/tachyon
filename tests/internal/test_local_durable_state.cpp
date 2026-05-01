@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <istream>
 #include <iostream>
+#include <sstream>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -332,6 +333,72 @@ bool case_file_local_durable_stage_publishes_visible_overlay() {
                 visible_head.visible_extents.front().payload_offset,
             visible_head.visible_extents.front().payload->data() +
                 visible_head.visible_extents.front().payload_offset + 5) == "LOCAL";
+
+    g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
+    g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+    cleanup_catalog_files(journal_path);
+    return ok;
+}
+
+bool case_file_local_durable_stage_emits_runtime_mechanism_snapshot() {
+    ShmFixture fixture("file_stage_runtime_mechanism");
+    FileMeta* meta = nullptr;
+    Page* page = allocate_ready_page(fixture, &meta, nullptr);
+    std::memcpy(fixture.shm->get_ptr(page->data_offset), "OBSERVE", 7);
+    page->data_len = 7;
+    meta->file_size = 7;
+
+    const auto journal_path = make_unique_catalog_journal_path("file_stage_runtime_mechanism");
+    cleanup_catalog_files(journal_path);
+    tachyon::worker::ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationRegistry publication_registry;
+    publication_registry.journal_path = journal_path;
+    publication_registry.catalog = &catalog;
+
+    g_immutable_extent_catalog.store(&catalog, std::memory_order_release);
+    g_manifest_publication_registry.store(&publication_registry, std::memory_order_release);
+
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(*fixture.shm, fixture.sb, meta, &meta_offset)) {
+        g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
+        g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+        cleanup_catalog_files(journal_path);
+        return false;
+    }
+
+    tachyon::worker::LocalDurableStageResult result{};
+    std::string error;
+    std::ostringstream captured;
+    auto* old_cout = std::cout.rdbuf(captured.rdbuf());
+    const bool staged = tachyon::worker::stage_file_pages_locally_durable(
+        *fixture.shm,
+        fixture.sb,
+        meta,
+        meta_offset,
+        &result,
+        &error);
+    std::cout.rdbuf(old_cout);
+
+    const uint64_t visible_generation =
+        meta->local_visible_generation.load(std::memory_order_acquire);
+    const std::string log = captured.str();
+    const bool ok =
+        staged &&
+        error.empty() &&
+        result.staged_extent_count == 1 &&
+        result.staged_bytes == 7 &&
+        visible_generation == 1 &&
+        log.find("runtime_mechanism_v1") != std::string::npos &&
+        log.find("reason_tag=LOCAL_DURABLE_STAGE") != std::string::npos &&
+        log.find("result=published") != std::string::npos &&
+        log.find("mode=local_durable") != std::string::npos &&
+        log.find("local_durable_bytes=7") != std::string::npos &&
+        log.find("local_durable_extent_count=1") != std::string::npos &&
+        log.find("manifest_visible_generation=1") != std::string::npos &&
+        log.find("pool_total_pages=") != std::string::npos &&
+        log.find("pool_used_pages=") != std::string::npos &&
+        log.find("file_pending_remote_commit_pages=1") != std::string::npos &&
+        log.find("wal_allocated_bytes=0") != std::string::npos;
 
     g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
     g_manifest_publication_registry.store(nullptr, std::memory_order_release);
@@ -1221,6 +1288,11 @@ int main() {
     }
     if (!case_file_local_durable_stage_publishes_visible_overlay()) {
         std::cerr << "[FAIL] file local durable stage must publish a visible local overlay."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_file_local_durable_stage_emits_runtime_mechanism_snapshot()) {
+        std::cerr << "[FAIL] file local durable stage must emit runtime mechanism telemetry."
                   << std::endl;
         return 1;
     }

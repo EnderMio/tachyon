@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <utility>
 #include <vector>
 
 #include "core/config.hpp"
 #include "core/layout.hpp"
+#include "core/local_wal.hpp"
 #include "core/per_file_lock_tuning.hpp"
 #include "core/per_file_rwlock.hpp"
 #include "core/shm_manager.hpp"
@@ -16,6 +18,8 @@
 #include "worker/manifest_publication_runtime.hpp"
 #include "worker/page_cache_state.hpp"
 #include "worker/remote_closeout.hpp"
+#include "worker/runtime_mechanism_snapshot.hpp"
+#include "worker/runtime_mechanism_telemetry.hpp"
 #include "worker/shared_memory_owner.hpp"
 #include "worker/wal_reference_registry.hpp"
 
@@ -28,6 +32,59 @@ bool checked_range_end(uint64_t start, uint64_t length, uint64_t* out_end) {
     }
     *out_end = start + length;
     return true;
+}
+
+const char* configured_wal_retention_mode() {
+    const char* mode = std::getenv("TACHYON_LOCAL_WAL_RETENTION_MODE");
+    return mode ? mode : "";
+}
+
+void emit_local_durable_runtime_mechanism(SharedMemoryManager& shm,
+                                          const SuperBlock* sb,
+                                          FileMeta* meta,
+                                          uint32_t meta_offset,
+                                          const char* reason_tag,
+                                          const LocalDurableStageResult& result) {
+    RuntimeMechanismDurableSnapshot durable{};
+    durable.local_durable_bytes = result.staged_bytes;
+    durable.local_durable_extent_count = result.staged_extent_count;
+    if (meta) {
+        durable.manifest_visible_generation =
+            meta->local_visible_generation.load(std::memory_order_acquire);
+    }
+
+    tachyon::core::local_wal::SegmentStats wal_stats{};
+    std::string wal_stats_error;
+    if (tachyon::core::local_wal::read_segment_stats(
+            TachyonConfig::Get().local_wal_path,
+            &wal_stats,
+            &wal_stats_error)) {
+        durable.wal_segment_count = wal_stats.segment_count;
+        durable.wal_logical_bytes = wal_stats.logical_bytes;
+        durable.wal_allocated_bytes = wal_stats.allocated_bytes;
+        durable.wal_active_segment_base_offset = wal_stats.active_segment_base_offset;
+    } else if (!wal_stats_error.empty()) {
+        std::cerr << "[Worker] Local durable WAL stats failed"
+                  << " reason=" << (reason_tag ? reason_tag : "UNKNOWN")
+                  << " path=" << TachyonConfig::Get().local_wal_path
+                  << " detail=" << wal_stats_error
+                  << std::endl;
+    }
+
+    std::vector<tachyon::core::local_wal::DurableRangeRef> pending_refs;
+    global_wal_reference_registry().snapshot_pending_refs(&pending_refs);
+    durable.wal_pending_ref_count = pending_refs.size();
+    durable.wal_retention_mode = configured_wal_retention_mode();
+
+    const RuntimeMechanismSnapshot mechanism =
+        capture_runtime_mechanism_snapshot(shm, sb, meta, nullptr, nullptr);
+    emit_runtime_mechanism_v1(std::cout,
+                              reason_tag,
+                              "published",
+                              "local_durable",
+                              meta_offset,
+                              mechanism,
+                              durable);
 }
 
 bool snapshot_non_local_durable_spans(SharedMemoryManager& shm,
@@ -505,6 +562,13 @@ bool stage_file_pages_locally_durable(SharedMemoryManager& shm,
     }
     mark_pages_locally_durable(shm, sb, snapshot.dirty_pages);
     result.published_manifest = true;
+    emit_local_durable_runtime_mechanism(
+        shm,
+        sb,
+        meta,
+        meta_offset,
+        "LOCAL_DURABLE_STAGE",
+        result);
     if (out_result) {
         *out_result = result;
     }
@@ -603,6 +667,13 @@ bool publish_file_local_durable_resident_pages(SharedMemoryManager& shm,
     }
 
     result.published_manifest = true;
+    emit_local_durable_runtime_mechanism(
+        shm,
+        sb,
+        meta,
+        meta_offset,
+        "LOCAL_DURABLE_RESIDENT_PUBLISH",
+        result);
     if (out_result) {
         *out_result = result;
     }

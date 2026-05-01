@@ -12,6 +12,7 @@
 #include "core/layout.hpp"
 #include "core/local_wal.hpp"
 #include "worker/manifest_extent_source.hpp"
+#include "worker/runtime_mechanism_telemetry.hpp"
 #include "worker/wal_reference_registry.hpp"
 
 std::atomic<tachyon::worker::ImmutableExtentCatalog*> g_immutable_extent_catalog{nullptr};
@@ -48,6 +49,11 @@ void release_remote_closeout_generation_retention(uint32_t meta_offset, uint64_t
 bool bounded_wal_retention_enabled() {
     const char* mode = std::getenv("TACHYON_LOCAL_WAL_RETENTION_MODE");
     return mode && std::string(mode) == "bounded";
+}
+
+const char* configured_wal_retention_mode() {
+    const char* mode = std::getenv("TACHYON_LOCAL_WAL_RETENTION_MODE");
+    return mode ? mode : "";
 }
 
 void collect_wal_refs_from_staged_extents(
@@ -122,6 +128,36 @@ void run_bounded_wal_retention_maintenance(const char* trigger_tag) {
                   << std::endl;
         return;
     }
+    tachyon::core::local_wal::SegmentStats segment_stats{};
+    std::string stats_error;
+    if (!tachyon::core::local_wal::read_segment_stats(
+            TachyonConfig::Get().local_wal_path,
+            &segment_stats,
+            &stats_error)) {
+        std::cerr << "[Worker] Bounded WAL stats failed"
+                  << " trigger=" << (trigger_tag ? trigger_tag : "UNKNOWN")
+                  << " path=" << TachyonConfig::Get().local_wal_path
+                  << " detail=" << stats_error
+                  << std::endl;
+    }
+    RuntimeMechanismDurableSnapshot durable{};
+    durable.wal_retention_mode = configured_wal_retention_mode();
+    durable.wal_segment_count = segment_stats.segment_count;
+    durable.wal_logical_bytes = segment_stats.logical_bytes;
+    durable.wal_allocated_bytes = segment_stats.allocated_bytes;
+    durable.wal_segments_examined = result.segments_examined;
+    durable.wal_segments_removed = result.segments_removed;
+    durable.wal_bytes_removed = result.bytes_removed;
+    durable.wal_active_segment_base_offset = result.active_segment_base_offset;
+    durable.wal_protected_ref_count = protected_refs.size();
+    durable.wal_pending_ref_count = pending_refs.size();
+    emit_runtime_mechanism_v1(std::cout,
+                              trigger_tag,
+                              "ok",
+                              "wal_retention",
+                              TachyonConfig::NULL_OFFSET,
+                              RuntimeMechanismSnapshot{},
+                              durable);
     if (result.segments_removed > 0) {
         std::cout << "[Worker] Bounded WAL retention pruned"
                   << " trigger=" << (trigger_tag ? trigger_tag : "UNKNOWN")

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -1243,6 +1244,96 @@ bool case_bounded_retention_after_publish_prunes_obsolete_segment_and_keeps_pend
     return ok;
 }
 
+bool case_bounded_retention_emits_runtime_mechanism_snapshot() {
+    const auto journal_path = make_unique_catalog_journal_path("runtime_wal_telemetry");
+    const auto wal_path = make_unique_catalog_journal_path("runtime_wal_telemetry_wal");
+    cleanup_file(journal_path);
+    cleanup_wal_segments(wal_path);
+
+    setenv("TACHYON_PERSISTENCE_MODE", "shm_only", 1);
+    setenv("TACHYON_LOCAL_WAL_RETENTION_MODE", "bounded", 1);
+    setenv("TACHYON_LOCAL_WAL_SEGMENT_BYTES", "128", 1);
+    setenv("TACHYON_LOCAL_WAL_PATH", wal_path.c_str(), 1);
+    TachyonConfig::Reload();
+
+    tachyon::core::local_wal::DurableRangeRef obsolete_ref{};
+    tachyon::core::local_wal::DurableRangeRef pending_ref{};
+    tachyon::core::local_wal::DurableRangeRef current_ref{};
+    if (!append_wal_ref(wal_path, 21, 601, 0, 1, {'O', 'B', 'S', 'O'}, &obsolete_ref) ||
+        !append_wal_ref(wal_path, 22, 602, 0, 1, {'P', 'E', 'N', 'D'}, &pending_ref) ||
+        !append_wal_ref(wal_path, 23, 603, 0, 1, {'C', 'U', 'R', 'R'}, &current_ref)) {
+        cleanup_file(journal_path);
+        cleanup_wal_segments(wal_path);
+        return false;
+    }
+
+    std::string error;
+    if (!tachyon::worker::global_wal_reference_registry().reload_from_wal(wal_path, &error)) {
+        cleanup_file(journal_path);
+        cleanup_wal_segments(wal_path);
+        return false;
+    }
+    tachyon::worker::global_wal_reference_registry().mark_refs_published({obsolete_ref});
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationRegistry registry{};
+    registry.journal_path = journal_path;
+    registry.catalog = &catalog;
+
+    auto* old_catalog = g_immutable_extent_catalog.exchange(&catalog, std::memory_order_acq_rel);
+    auto* old_registry =
+        g_manifest_publication_registry.exchange(&registry, std::memory_order_acq_rel);
+
+    FileMeta meta{};
+    meta.id = current_ref.file_id;
+    std::strncpy(meta.filename, "/tachyon/runtime_wal_telemetry.dat", sizeof(meta.filename) - 1);
+    meta.file_size = current_ref.logical_length;
+    meta.local_visible_generation.store(0, std::memory_order_release);
+    meta.remote_committed_generation.store(0, std::memory_order_release);
+    meta.remote_closeout_reserved_generation.store(0, std::memory_order_release);
+
+    uint64_t extent_id = 0;
+    const bool aliased =
+        create_wal_alias(catalog,
+                         82,
+                         current_ref.logical_offset,
+                         current_ref.logical_length,
+                         current_ref.tx_id,
+                         current_ref.wal_record_offset,
+                         current_ref.wal_payload_offset,
+                         current_ref.write_epoch,
+                         &extent_id);
+
+    std::ostringstream captured;
+    auto* old_cout = std::cout.rdbuf(captured.rdbuf());
+    const bool published =
+        aliased && maybe_publish_manifest_generation(82, &meta, "RETENTION_TELEMETRY_TEST", &error);
+    std::cout.rdbuf(old_cout);
+
+    const std::string log = captured.str();
+    const bool ok =
+        published &&
+        error.empty() &&
+        extent_id != 0 &&
+        log.find("runtime_mechanism_v1") != std::string::npos &&
+        log.find("reason_tag=RETENTION_TELEMETRY_TEST") != std::string::npos &&
+        log.find("mode=wal_retention") != std::string::npos &&
+        log.find("wal_retention_mode=bounded") != std::string::npos &&
+        log.find("wal_segments_examined=3") != std::string::npos &&
+        log.find("wal_segments_removed=1") != std::string::npos &&
+        log.find("wal_segment_count=2") != std::string::npos &&
+        log.find("wal_allocated_bytes=216") != std::string::npos &&
+        log.find("wal_logical_bytes=324") != std::string::npos &&
+        log.find("wal_protected_ref_count=2") != std::string::npos &&
+        log.find("wal_pending_ref_count=1") != std::string::npos;
+
+    g_manifest_publication_registry.store(old_registry, std::memory_order_release);
+    g_immutable_extent_catalog.store(old_catalog, std::memory_order_release);
+    cleanup_file(journal_path);
+    cleanup_wal_segments(wal_path);
+    return ok;
+}
+
 }
 
 int main() {
@@ -1313,6 +1404,11 @@ int main() {
     }
     if (!case_bounded_retention_after_publish_prunes_obsolete_segment_and_keeps_pending()) {
         std::cerr << "[FAIL] bounded WAL retention should prune obsolete segments without deleting pending refs."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_bounded_retention_emits_runtime_mechanism_snapshot()) {
+        std::cerr << "[FAIL] bounded WAL retention should emit runtime mechanism telemetry."
                   << std::endl;
         return 1;
     }
