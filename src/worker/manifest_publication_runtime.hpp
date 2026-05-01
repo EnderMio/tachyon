@@ -67,6 +67,7 @@ bool maybe_publish_manifest_generation_for_file_size(uint32_t meta_offset,
                                                      uint64_t visible_file_size,
                                                      const char* reason_tag,
                                                      std::string* error);
+void run_bounded_wal_retention_maintenance(const char* trigger_tag);
 
 bool claim_remote_closeout_generation(uint32_t meta_offset,
                                       FileMeta* meta,

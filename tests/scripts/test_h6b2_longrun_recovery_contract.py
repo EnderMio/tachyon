@@ -50,9 +50,36 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
     def test_local_durable_paths_are_scoped_to_run_dir(self) -> None:
         self.assertIn('TACHYON_LOCAL_WAL_PATH="${TACHYON_LOCAL_WAL_PATH:-${RUN_DIR}/tachyon_local_wal.bin}"', self.script)
         self.assertIn('TACHYON_MANIFEST_JOURNAL_PATH="${TACHYON_MANIFEST_JOURNAL_PATH:-${RUN_DIR}/tachyon_manifest_journal.bin}"', self.script)
-        self.assertIn('export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH', self.script)
+        self.assertIn('export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH TACHYON_LOCAL_WAL_RETENTION_MODE', self.script)
         self.assertIn("H6B2_LOCAL_WAL_PATH", self.script)
         self.assertIn("H6B2_MANIFEST_JOURNAL_PATH", self.script)
+        self.assertIn('MANIFEST_PAYLOAD_STORE_PATH="${TACHYON_MANIFEST_JOURNAL_PATH}.payload"', self.script)
+
+    def test_longrun_defaults_to_core_managed_bounded_wal_retention(self) -> None:
+        self.assertNotIn("H6B2_LOCAL_WAL_SEGMENT_BYTES", self.script)
+        self.assertNotIn("TACHYON_LOCAL_WAL_SEGMENT_BYTES", self.script)
+        self.assertNotIn("bounded_wal_retention_requires_segment_bytes", self.script)
+        for snippet in (
+            'WAL_RETENTION_MODE="${H6B2_WAL_RETENTION_MODE:-bounded}"',
+            'TACHYON_LOCAL_WAL_RETENTION_MODE="${WAL_RETENTION_MODE}"',
+            'wal_retention_mode=${WAL_RETENTION_MODE}',
+        ):
+            self.assertIn(snippet, self.script)
+
+    def test_longrun_capacity_preflight_accounts_for_explicit_append_only_wal(self) -> None:
+        for snippet in (
+            'DURABLE_PREFLIGHT_HEADROOM_PCT="${H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT:-150}"',
+            'durable_store_required_bytes()',
+            'longrun_durable_store_preflight()',
+            "DURABLE_PREFLIGHT_REASON='SKIPPED_NON_LONGRUN'",
+            "DURABLE_PREFLIGHT_REASON='duration_bench_requires_explicit_durable_capacity'",
+            "log '__H6B2_DURABLE_PREFLIGHT_OK=0'",
+            "log '__H6B2_DURABLE_PREFLIGHT_REASON=insufficient_durable_store_space'",
+            'log "__H6B2_DURABLE_PREFLIGHT_REQUIRED_BYTES=${DURABLE_PREFLIGHT_REQUIRED_BYTES}"',
+            'log "__H6B2_DURABLE_PREFLIGHT_AVAILABLE_BYTES=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}"',
+            'log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=longrun_durable_store_preflight',
+        ):
+            self.assertIn(snippet, self.script)
 
     def test_real_time_throughput_is_not_round_completion_series(self) -> None:
         self.assertIn("real_time_throughput_count", self.script)
@@ -110,6 +137,13 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         self.assertIn("H6B2_DISK_PREFLIGHT_OK=${DISK_PREFLIGHT_OK}", self.script)
         self.assertIn("H6B2_DISK_PREFLIGHT_REQUIRED_KB=${DISK_PREFLIGHT_REQUIRED_KB}", self.script)
 
+    def test_benchmark_samples_preserve_actual_accepted_write_bytes(self) -> None:
+        self.assertIn("accepted_payload_bytes", self.script)
+        self.assertIn("logical_write_bytes", self.script)
+        self.assertIn("H6B2_ACCEPTED_PAYLOAD_BYTES", self.script)
+        self.assertIn("bench_accepted_payload_bytes", self.script)
+        self.assertIn('sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 20', self.script)
+
     def test_single_session_target_requires_successful_round_for_non_recovery_mode(self) -> None:
         self.assertIn('target_reached_without_successful_round', self.script)
         self.assertNotIn('if (( target_reached == 1 )); then\n      FINAL_SUCCESS_ROUND=1\n      break\n    fi', self.script)
@@ -137,6 +171,21 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
             "H6B2_FAULT_RECOVERY_WORKER_READY_COUNT",
             "H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SEC",
             "H6B2_FAULT_RECOVERY_TRIGGER_ELAPSED_SECS",
+            "H6B2_DURABLE_PREFLIGHT_OK",
+            "H6B2_DURABLE_PREFLIGHT_REASON",
+            "H6B2_DURABLE_PREFLIGHT_AVAILABLE_BYTES",
+            "H6B2_DURABLE_PREFLIGHT_REQUIRED_BYTES",
+            "H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES",
+            "H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT",
+            "H6B2_WAL_RETENTION_MODE",
+            "H6B2_WAL_BYTES",
+            "H6B2_WAL_LOGICAL_BYTES",
+            "H6B2_WAL_ALLOCATED_BYTES",
+            "H6B2_MANIFEST_JOURNAL_BYTES",
+            "H6B2_MANIFEST_PAYLOAD_BYTES",
+            "H6B2_ACCEPTED_PAYLOAD_BYTES",
+            "H6B2_MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO",
+            "H6B2_DURABLE_STORE_SUMMARY",
             "H6B2_FAULT_RECOVERY_TIMELINE_FILE",
             "H6B2_FAULT_RECOVERY_EVENT_FILE",
             "H6B2_FAULT_RECOVERY_RESULT",
@@ -179,6 +228,45 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         self.assertIn('export TACHYON_BP_WAIT_TIMEOUT_MS="${BP_WAIT_TIMEOUT_MS}"', self.script)
         self.assertIn('bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS}', self.script)
         self.assertIn("H6B2_BP_WAIT_TIMEOUT_MS=${BP_WAIT_TIMEOUT_MS}", self.script)
+
+    def test_bounded_wal_evidence_is_segment_aware(self) -> None:
+        for snippet in (
+            'TACHYON_LOCAL_WAL_RETENTION_MODE="${WAL_RETENTION_MODE}"',
+            "wal_segment_allocated_bytes()",
+            "wal_segment_logical_bytes()",
+            'WAL_ALLOCATED_BYTES="$(wal_segment_allocated_bytes "${TACHYON_LOCAL_WAL_PATH}")"',
+            'WAL_LOGICAL_BYTES="$(wal_segment_logical_bytes "${TACHYON_LOCAL_WAL_PATH}")"',
+            "wal_logical_bytes=${WAL_LOGICAL_BYTES}",
+            "wal_allocated_bytes=${WAL_ALLOCATED_BYTES}",
+            "H6B2_WAL_LOGICAL_BYTES=${WAL_LOGICAL_BYTES}",
+            "H6B2_WAL_ALLOCATED_BYTES=${WAL_ALLOCATED_BYTES}",
+        ):
+            self.assertIn(snippet, self.script)
+
+    def test_mechanism_sampling_accepts_runtime_mechanism_v1_events(self) -> None:
+        for snippet in (
+            "mechanism_contract_grep_pattern()",
+            "runtime_mechanism_v1",
+            "bench_q3_v1",
+            'grep -hE "$(mechanism_contract_grep_pattern)"',
+            'grep -E "$(mechanism_contract_grep_pattern)"',
+        ):
+            self.assertIn(snippet, self.script)
+
+    def test_mechanism_timeseries_carries_runtime_durable_fields(self) -> None:
+        for snippet in (
+            "local_durable_bytes",
+            "manifest_visible_generation",
+            "wal_logical_bytes",
+            "wal_allocated_bytes",
+            "wal_segments_removed",
+            "MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_BYTES",
+            "MECHANISM_TIMESERIES_MAX_WAL_ALLOCATED_BYTES",
+            "mechanism_timeseries_max_wal_segments_removed",
+            "kv_line_metric \"${mechanism_line}\" 'local_durable_bytes' '0'",
+            "kv_line_metric \"${mechanism_line}\" 'wal_allocated_bytes' '0'",
+        ):
+            self.assertIn(snippet, self.script)
 
 
 if __name__ == "__main__":

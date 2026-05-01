@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "worker/manifest_extent_source.hpp"
+
 namespace tachyon::worker {
 
 struct ImmutableExtentRecord {
@@ -21,6 +23,14 @@ struct ImmutableExtentRecord {
     uint64_t storage_length{0};
     uint64_t durable_payload_offset{0};
     uint64_t durable_payload_length{0};
+    ManifestExtentSource source{ManifestExtentSource::PAYLOAD_STORE};
+    uint64_t source_offset{0};
+    uint64_t source_length{0};
+    uint64_t wal_tx_id{0};
+    uint64_t wal_record_offset{0};
+    uint64_t wal_payload_offset{0};
+    uint64_t wal_payload_length{0};
+    uint32_t write_epoch{0};
 };
 
 struct ImmutableExtentView {
@@ -43,6 +53,14 @@ struct ImmutableExtentAliasRequest {
     uint64_t storage_length{0};
     uint64_t durable_payload_offset{0};
     uint64_t durable_payload_length{0};
+    ManifestExtentSource source{ManifestExtentSource::PAYLOAD_STORE};
+    uint64_t source_offset{0};
+    uint64_t source_length{0};
+    uint64_t wal_tx_id{0};
+    uint64_t wal_record_offset{0};
+    uint64_t wal_payload_offset{0};
+    uint64_t wal_payload_length{0};
+    uint32_t write_epoch{0};
     uint64_t payload_offset{0};
     std::shared_ptr<const std::vector<char>> payload;
 };

@@ -1410,6 +1410,8 @@ struct RecoverManifestRuntime {
 };
 
 bool initialize_recover_manifest_runtime(RecoverManifestRuntime& runtime,
+                                         SharedMemoryManager& shm,
+                                         const SuperBlock* sb,
                                          std::string* error) {
     tachyon::worker::manifest_journal::ManifestJournalRecoveryState recovery_state;
     const auto load_result = tachyon::worker::manifest_journal::load_manifest_recovery_state(
@@ -1421,6 +1423,39 @@ bool initialize_recover_manifest_runtime(RecoverManifestRuntime& runtime,
                      " status=" + std::to_string(static_cast<uint32_t>(load_result.status)) +
                      " detail=" + load_result.message;
         }
+        return false;
+    }
+
+    if (!tachyon::worker::manifest_journal::validate_manifest_recovery_wal_references(
+            recovery_state,
+            TachyonConfig::Get().local_wal_path,
+            [&shm, sb](uint32_t meta_offset, uint32_t* out_file_id, std::string* resolver_error) {
+                if (!out_file_id) {
+                    if (resolver_error) {
+                        *resolver_error = "file id output is null";
+                    }
+                    return false;
+                }
+                if (!sb || !is_valid_meta_offset(sb, meta_offset)) {
+                    if (resolver_error) {
+                        *resolver_error = "manifest meta offset is invalid";
+                    }
+                    return false;
+                }
+                FileMeta* meta = reinterpret_cast<FileMeta*>(shm.get_ptr(meta_offset));
+                if (!meta || !meta->is_valid) {
+                    if (resolver_error) {
+                        *resolver_error = "manifest meta offset does not resolve to a valid file";
+                    }
+                    return false;
+                }
+                *out_file_id = meta->id;
+                if (resolver_error) {
+                    resolver_error->clear();
+                }
+                return true;
+            },
+            error)) {
         return false;
     }
 
@@ -1911,7 +1946,7 @@ bool recover_orphans(SharedMemoryManager& shm,
     }
     RecoverManifestRuntime manifest_runtime(shm_name);
     std::string manifest_error;
-    if (!initialize_recover_manifest_runtime(manifest_runtime, &manifest_error)) {
+    if (!initialize_recover_manifest_runtime(manifest_runtime, shm, sb, &manifest_error)) {
         errno = EIO;
         std::cerr << "[Recover] Failed to initialize local durable runtime for recover-orphans: "
                   << manifest_error << std::endl;

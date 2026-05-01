@@ -21,6 +21,7 @@ def worker_keep(line: str) -> bool:
         line.startswith("[Config] Pool:")
         or "[Worker][Config]" in line
         or "bench_q3_v1" in line
+        or "runtime_mechanism_v1" in line
         or "wait_ms=" in line
         or "[Worker][PressureAuthority]" in line
         or "[Worker][Backpressure]" in line

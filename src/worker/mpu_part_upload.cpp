@@ -20,6 +20,7 @@
 
 #include "core/allocator.hpp"
 #include "core/config.hpp"
+#include "core/local_wal.hpp"
 #include "core/layout.hpp"
 #include "core/shm_manager.hpp"
 #include "worker/active_mpu_runtime.hpp"
@@ -495,11 +496,42 @@ bool materialize_visible_manifest_range(Aws::S3::S3Client& s3_client,
                 error,
                 out_failure);
         };
+    const tachyon::worker::WalRangeReader wal_reader =
+        [](const tachyon::worker::manifest_journal::ManifestReadSegment& segment,
+           size_t length,
+           char* dst,
+           std::string* error) {
+            tachyon::core::local_wal::DurableRangeRef ref{};
+            ref.tx_id = segment.wal_tx_id;
+            ref.wal_record_offset = segment.wal_record_offset;
+            ref.wal_payload_offset = segment.wal_payload_offset;
+            ref.wal_payload_length = static_cast<uint64_t>(length);
+            ref.logical_offset = segment.logical_offset;
+            ref.logical_length = static_cast<uint64_t>(length);
+            ref.write_epoch = segment.write_epoch;
+            std::vector<char> bytes;
+            if (!tachyon::core::local_wal::read_durable_range_ref(
+                    TachyonConfig::Get().local_wal_path,
+                    ref,
+                    &bytes,
+                    error)) {
+                return false;
+            }
+            if (bytes.size() != length) {
+                if (error) {
+                    *error = "MPU part WAL read length mismatch";
+                }
+                return false;
+            }
+            std::memcpy(dst, bytes.data(), length);
+            return true;
+        };
     const bool ok = tachyon::worker::materialize_visible_manifest_segments(
         plan.segments,
         range_start,
         range_size,
         persisted_base_reader,
+        wal_reader,
         &materialized,
         &local_error);
 

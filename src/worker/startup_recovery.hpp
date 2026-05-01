@@ -1,9 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
+#include <string>
+
+#include "worker/manifest_journal.hpp"
+
 class BackgroundTaskPool;
 class PageAllocator;
 class SharedMemoryManager;
+struct FileMeta;
 struct SuperBlock;
 
 struct StartupDirtyOrphanRecoveryStats {
@@ -33,3 +39,10 @@ StartupCleanCacheRecoveryStats recover_clean_file_cache_on_startup(
     SharedMemoryManager& shm,
     const SuperBlock* sb,
     PageAllocator& allocator);
+
+bool validate_recovered_manifest_wal_refs_against_shared_memory(
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    const tachyon::worker::manifest_journal::ManifestJournalRecoveryState& recovery_state,
+    const std::filesystem::path& wal_path,
+    std::string* error);

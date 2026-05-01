@@ -28,6 +28,7 @@ bool materialize_local_visible_overlay(
     uint64_t requested_offset,
     uint64_t requested_length,
     const PersistedBaseRangeReader& persisted_base_reader,
+    const WalRangeReader& wal_reader,
     std::vector<char>* out_bytes,
     std::string* error) {
     if (!out_bytes) {
@@ -89,6 +90,21 @@ bool materialize_local_visible_overlay(
             std::memcpy(out_bytes->data() + dst_offset,
                         segment.payload->data() + static_cast<size_t>(segment.payload_offset),
                         copy_len);
+        } else if (segment.source == manifest_journal::ManifestReadSource::WAL) {
+            if (!wal_reader) {
+                assign_error(error, "manifest materialization needs WAL reader");
+                out_bytes->clear();
+                return false;
+            }
+            if (segment.wal_payload_length < segment.logical_length) {
+                assign_error(error, "manifest materialization WAL payload length too small");
+                out_bytes->clear();
+                return false;
+            }
+            if (!wal_reader(segment, copy_len, out_bytes->data() + dst_offset, error)) {
+                out_bytes->clear();
+                return false;
+            }
         } else if (segment.source == manifest_journal::ManifestReadSource::PERSISTED_BASE) {
             if (!persisted_base_reader) {
                 assign_error(error, "manifest materialization needs persisted base reader");
@@ -125,7 +141,7 @@ bool materialize_local_visible_overlay(
     return true;
 }
 
-bool materialize_visible_manifest_segments(
+bool materialize_local_visible_overlay(
     const std::vector<manifest_journal::ManifestReadSegment>& segments,
     uint64_t requested_offset,
     uint64_t requested_length,
@@ -137,6 +153,42 @@ bool materialize_visible_manifest_segments(
         requested_offset,
         requested_length,
         persisted_base_reader,
+        nullptr,
+        out_bytes,
+        error);
+}
+
+bool materialize_visible_manifest_segments(
+    const std::vector<manifest_journal::ManifestReadSegment>& segments,
+    uint64_t requested_offset,
+    uint64_t requested_length,
+    const PersistedBaseRangeReader& persisted_base_reader,
+    const WalRangeReader& wal_reader,
+    std::vector<char>* out_bytes,
+    std::string* error) {
+    return materialize_local_visible_overlay(
+        segments,
+        requested_offset,
+        requested_length,
+        persisted_base_reader,
+        wal_reader,
+        out_bytes,
+        error);
+}
+
+bool materialize_visible_manifest_segments(
+    const std::vector<manifest_journal::ManifestReadSegment>& segments,
+    uint64_t requested_offset,
+    uint64_t requested_length,
+    const PersistedBaseRangeReader& persisted_base_reader,
+    std::vector<char>* out_bytes,
+    std::string* error) {
+    return materialize_visible_manifest_segments(
+        segments,
+        requested_offset,
+        requested_length,
+        persisted_base_reader,
+        nullptr,
         out_bytes,
         error);
 }

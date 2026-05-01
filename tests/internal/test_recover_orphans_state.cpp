@@ -284,6 +284,98 @@ bool case_recover_orphans_replays_local_wal_before_staging_shm_residue() {
            page->local_durable_epoch.load(std::memory_order_acquire) == 7;
 }
 
+bool write_wal_backed_visible_manifest_for_recover_test(
+    const std::filesystem::path& journal_path,
+    uint32_t meta_offset,
+    const tachyon::core::local_wal::DurableRangeRef& ref) {
+    cleanup_manifest_files(journal_path);
+
+    tachyon::worker::manifest_journal::ManifestStagedExtentRecord staged{};
+    staged.extent_id = 8001;
+    staged.logical_offset = ref.logical_offset;
+    staged.logical_length = ref.logical_length;
+    staged.storage_offset = ref.logical_offset;
+    staged.storage_length = ref.logical_length;
+    staged.durable_payload_offset = ref.wal_record_offset + ref.wal_payload_offset;
+    staged.durable_payload_length = ref.wal_payload_length;
+    staged.source = tachyon::worker::ManifestExtentSource::WAL;
+    staged.source_offset = ref.wal_record_offset + ref.wal_payload_offset;
+    staged.source_length = ref.wal_payload_length;
+    staged.wal_tx_id = ref.tx_id;
+    staged.wal_record_offset = ref.wal_record_offset;
+    staged.wal_payload_offset = ref.wal_payload_offset;
+    staged.wal_payload_length = ref.wal_payload_length;
+    staged.write_epoch = ref.write_epoch;
+
+    tachyon::worker::manifest_journal::ManifestPublishedGenerationRecord generation{};
+    generation.meta_offset = meta_offset;
+    generation.generation.generation = 1;
+    generation.visible_file_size = ref.logical_offset + ref.logical_length;
+    generation.visible_extent_ids = {staged.extent_id};
+    generation.staged_extent_records = {staged};
+
+    std::string error;
+    return tachyon::worker::manifest_journal::append_manifest_published_generation(
+        journal_path,
+        generation,
+        &error);
+}
+
+bool case_recover_orphans_rejects_wal_backed_manifest_when_wal_missing() {
+    ShmFixture fixture("recover_orphans_missing_wal_ref");
+    FileMeta* metas = first_meta(*fixture.shm, fixture.sb);
+    FileMeta* meta = metas;
+    meta->is_valid = true;
+    meta->id = 0;
+    meta->file_size = 4;
+    std::snprintf(meta->filename, sizeof(meta->filename), "/recover-orphans-missing-wal-ref");
+
+    const auto journal_path =
+        make_unique_manifest_journal_path("recover_orphans_missing_wal_ref");
+    const auto wal_path =
+        make_unique_local_wal_path("recover_orphans_missing_wal_ref");
+    cleanup_manifest_files(journal_path);
+    cleanup_file(wal_path);
+
+    tachyon::core::local_wal::AppendRequest request{};
+    request.file_id = meta->id;
+    request.tx_id = 31;
+    request.visible_file_size = 4;
+    request.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 0,
+        .write_epoch = 3,
+        .data = {'D', 'A', 'T', 'A'},
+    });
+    tachyon::core::local_wal::AppendResult append_result{};
+    std::string wal_error;
+    if (!tachyon::core::local_wal::append_transaction(
+            wal_path,
+            request,
+            &append_result,
+            &wal_error) ||
+        append_result.refs.size() != 1 ||
+        !write_wal_backed_visible_manifest_for_recover_test(
+            journal_path,
+            static_cast<uint32_t>(fixture.shm->get_offset(meta)),
+            append_result.refs.front())) {
+        cleanup_manifest_files(journal_path);
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    cleanup_file(wal_path);
+    setenv("TACHYON_MANIFEST_JOURNAL_PATH", journal_path.c_str(), 1);
+    setenv("TACHYON_LOCAL_WAL_PATH", wal_path.c_str(), 1);
+    const CommandResult result =
+        invoke_recover_command(fixture, {"tachyon_recover", "recover-orphans"});
+    unsetenv("TACHYON_LOCAL_WAL_PATH");
+    unsetenv("TACHYON_MANIFEST_JOURNAL_PATH");
+    cleanup_manifest_files(journal_path);
+
+    return result.exit_code != 0 &&
+           result.stdout_text.find("recover-orphans summary") == std::string::npos;
+}
+
 bool case_show_stats_json_exposes_foreground_and_background_completion_fields() {
     ShmFixture fixture("stats_json");
     FileMeta* meta = first_meta(*fixture.shm, fixture.sb);
@@ -525,6 +617,11 @@ int main() {
     if (!case_recover_orphans_replays_local_wal_before_staging_shm_residue()) {
         std::cerr << "[FAIL] recover-orphans must replay committed local WAL before trusting newer SHM residue."
                   << std::endl;
+        return 1;
+    }
+    if (!case_recover_orphans_rejects_wal_backed_manifest_when_wal_missing()) {
+        std::cerr << "[FAIL] recover-orphans must reject WAL-backed manifest heads when"
+                  << " the referenced WAL is missing." << std::endl;
         return 1;
     }
     if (!case_show_stats_json_exposes_foreground_and_background_completion_fields()) {

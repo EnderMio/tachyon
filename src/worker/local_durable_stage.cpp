@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <utility>
 #include <vector>
 
 #include "core/config.hpp"
 #include "core/layout.hpp"
+#include "core/local_wal.hpp"
 #include "core/per_file_lock_tuning.hpp"
 #include "core/per_file_rwlock.hpp"
 #include "core/shm_manager.hpp"
@@ -16,7 +18,10 @@
 #include "worker/manifest_publication_runtime.hpp"
 #include "worker/page_cache_state.hpp"
 #include "worker/remote_closeout.hpp"
+#include "worker/runtime_mechanism_snapshot.hpp"
+#include "worker/runtime_mechanism_telemetry.hpp"
 #include "worker/shared_memory_owner.hpp"
+#include "worker/wal_reference_registry.hpp"
 
 namespace tachyon::worker {
 namespace {
@@ -27,6 +32,59 @@ bool checked_range_end(uint64_t start, uint64_t length, uint64_t* out_end) {
     }
     *out_end = start + length;
     return true;
+}
+
+const char* configured_wal_retention_mode() {
+    const char* mode = std::getenv("TACHYON_LOCAL_WAL_RETENTION_MODE");
+    return mode ? mode : "";
+}
+
+void emit_local_durable_runtime_mechanism(SharedMemoryManager& shm,
+                                          const SuperBlock* sb,
+                                          FileMeta* meta,
+                                          uint32_t meta_offset,
+                                          const char* reason_tag,
+                                          const LocalDurableStageResult& result) {
+    RuntimeMechanismDurableSnapshot durable{};
+    durable.local_durable_bytes = result.staged_bytes;
+    durable.local_durable_extent_count = result.staged_extent_count;
+    if (meta) {
+        durable.manifest_visible_generation =
+            meta->local_visible_generation.load(std::memory_order_acquire);
+    }
+
+    tachyon::core::local_wal::SegmentStats wal_stats{};
+    std::string wal_stats_error;
+    if (tachyon::core::local_wal::read_segment_stats(
+            TachyonConfig::Get().local_wal_path,
+            &wal_stats,
+            &wal_stats_error)) {
+        durable.wal_segment_count = wal_stats.segment_count;
+        durable.wal_logical_bytes = wal_stats.logical_bytes;
+        durable.wal_allocated_bytes = wal_stats.allocated_bytes;
+        durable.wal_active_segment_base_offset = wal_stats.active_segment_base_offset;
+    } else if (!wal_stats_error.empty()) {
+        std::cerr << "[Worker] Local durable WAL stats failed"
+                  << " reason=" << (reason_tag ? reason_tag : "UNKNOWN")
+                  << " path=" << TachyonConfig::Get().local_wal_path
+                  << " detail=" << wal_stats_error
+                  << std::endl;
+    }
+
+    std::vector<tachyon::core::local_wal::DurableRangeRef> pending_refs;
+    global_wal_reference_registry().snapshot_pending_refs(&pending_refs);
+    durable.wal_pending_ref_count = pending_refs.size();
+    durable.wal_retention_mode = configured_wal_retention_mode();
+
+    const RuntimeMechanismSnapshot mechanism =
+        capture_runtime_mechanism_snapshot(shm, sb, meta, nullptr, nullptr);
+    emit_runtime_mechanism_v1(std::cout,
+                              reason_tag,
+                              "published",
+                              "local_durable",
+                              meta_offset,
+                              mechanism,
+                              durable);
 }
 
 bool snapshot_non_local_durable_spans(SharedMemoryManager& shm,
@@ -209,6 +267,10 @@ bool snapshot_local_durable_resident_spans(SharedMemoryManager& shm,
     out_snapshot->dirty_pages.clear();
     out_snapshot->meta_offset = meta_offset;
     out_snapshot->visible_file_size = meta->file_size;
+    std::string wal_ref_error;
+    const bool loaded_wal_refs = global_wal_reference_registry().reload_from_wal(
+        TachyonConfig::Get().local_wal_path,
+        &wal_ref_error);
     const uint64_t visible_file_size = out_snapshot->visible_file_size;
     if (meta->first_page_offset == TachyonConfig::NULL_OFFSET || visible_file_size == 0) {
         return true;
@@ -273,6 +335,18 @@ bool snapshot_local_durable_resident_spans(SharedMemoryManager& shm,
         span.file_offset = page->file_offset;
         span.write_epoch = page->write_epoch.load(std::memory_order_acquire);
         span.data.assign(page_data, page_data + visible_len);
+        if (loaded_wal_refs) {
+            tachyon::core::local_wal::DurableRangeRef ref{};
+            if (global_wal_reference_registry().lookup(
+                    meta->id,
+                    span.file_offset,
+                    static_cast<uint64_t>(visible_len),
+                    span.write_epoch,
+                    &ref)) {
+                span.has_wal_ref = true;
+                span.wal_ref = ref;
+            }
+        }
         out_snapshot->spans.push_back(std::move(span));
     }
 
@@ -352,7 +426,9 @@ bool stage_prepared_file_local_durable_extents(ImmutableExtentCatalog& catalog,
     }
     LocalDurableStageResult result{};
     std::vector<ImmutableExtentStageRequest> requests;
+    std::vector<ImmutableExtentAliasRequest> wal_alias_requests;
     requests.reserve(snapshot.spans.size());
+    wal_alias_requests.reserve(snapshot.spans.size());
     for (const PreparedFileLocalDurableSpan& span : snapshot.spans) {
         if (span.data.empty()) {
             if (error) {
@@ -368,12 +444,33 @@ bool stage_prepared_file_local_durable_extents(ImmutableExtentCatalog& catalog,
             return false;
         }
         (void)range_end;
-        requests.push_back(ImmutableExtentStageRequest{
-            .logical_offset = span.file_offset,
-            .storage_offset = span.file_offset,
-            .bytes = span.data.data(),
-            .length = span.data.size(),
-        });
+        if (span.has_wal_ref) {
+            wal_alias_requests.push_back(ImmutableExtentAliasRequest{
+                .logical_offset = span.file_offset,
+                .logical_length = static_cast<uint64_t>(span.data.size()),
+                .storage_offset = span.file_offset,
+                .storage_length = static_cast<uint64_t>(span.data.size()),
+                .durable_payload_offset = span.wal_ref.wal_record_offset + span.wal_ref.wal_payload_offset,
+                .durable_payload_length = span.wal_ref.wal_payload_length,
+                .source = ManifestExtentSource::WAL,
+                .source_offset = span.wal_ref.wal_record_offset + span.wal_ref.wal_payload_offset,
+                .source_length = span.wal_ref.wal_payload_length,
+                .wal_tx_id = span.wal_ref.tx_id,
+                .wal_record_offset = span.wal_ref.wal_record_offset,
+                .wal_payload_offset = span.wal_ref.wal_payload_offset,
+                .wal_payload_length = span.wal_ref.wal_payload_length,
+                .write_epoch = span.wal_ref.write_epoch,
+                .payload_offset = 0,
+                .payload = nullptr,
+            });
+        } else {
+            requests.push_back(ImmutableExtentStageRequest{
+                .logical_offset = span.file_offset,
+                .storage_offset = span.file_offset,
+                .bytes = span.data.data(),
+                .length = span.data.size(),
+            });
+        }
         result.staged_extent_count++;
         result.staged_bytes += span.data.size();
     }
@@ -381,7 +478,15 @@ bool stage_prepared_file_local_durable_extents(ImmutableExtentCatalog& catalog,
     if (!catalog.stage_extents_deferred_journal(snapshot.meta_offset, requests, &extent_ids, error)) {
         return false;
     }
-    if (extent_ids.size() != snapshot.spans.size()) {
+    std::vector<ImmutableExtentView> wal_aliases;
+    if (!catalog.create_extent_aliases(
+            snapshot.meta_offset,
+            wal_alias_requests,
+            &wal_aliases,
+            error)) {
+        return false;
+    }
+    if (extent_ids.size() + wal_aliases.size() != snapshot.spans.size()) {
         if (error) {
             *error = "local durable batch staged extent count mismatch";
         }
@@ -457,6 +562,13 @@ bool stage_file_pages_locally_durable(SharedMemoryManager& shm,
     }
     mark_pages_locally_durable(shm, sb, snapshot.dirty_pages);
     result.published_manifest = true;
+    emit_local_durable_runtime_mechanism(
+        shm,
+        sb,
+        meta,
+        meta_offset,
+        "LOCAL_DURABLE_STAGE",
+        result);
     if (out_result) {
         *out_result = result;
     }
@@ -555,6 +667,13 @@ bool publish_file_local_durable_resident_pages(SharedMemoryManager& shm,
     }
 
     result.published_manifest = true;
+    emit_local_durable_runtime_mechanism(
+        shm,
+        sb,
+        meta,
+        meta_offset,
+        "LOCAL_DURABLE_RESIDENT_PUBLISH",
+        result);
     if (out_result) {
         *out_result = result;
     }

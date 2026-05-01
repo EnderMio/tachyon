@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include "core/local_wal.hpp"
 #include "worker/manifest_journal.hpp"
 #include "worker/manifest_journal_format.hpp"
 
@@ -34,6 +35,15 @@ std::filesystem::path make_unique_journal_path(const char* case_name) {
     const auto tick = static_cast<unsigned long long>(
         std::filesystem::file_time_type::clock::now().time_since_epoch().count());
     return base / (std::string("tachyon_manifest_journal_") + case_name + "_" +
+                   std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
+}
+
+std::filesystem::path make_unique_wal_path(const char* case_name) {
+    const auto base = std::filesystem::temp_directory_path();
+    const auto pid = static_cast<unsigned long long>(::getpid());
+    const auto tick = static_cast<unsigned long long>(
+        std::filesystem::file_time_type::clock::now().time_since_epoch().count());
+    return base / (std::string("tachyon_manifest_journal_wal_") + case_name + "_" +
                    std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
 }
 
@@ -177,6 +187,260 @@ bool verify_clean_restart_chooses_last_durable_generation() {
            recovered.visible_extent_ids[1] == 1002 &&
            recovered.retired_extent_ids.size() == 1 &&
            recovered.retired_extent_ids[0] == 999;
+}
+
+bool verify_wal_staged_extent_round_trips_source_metadata() {
+    const auto journal_path = make_unique_journal_path("wal_source_round_trip");
+    cleanup_file(journal_path);
+
+    ManifestStagedExtentRecord staged{};
+    staged.extent_id = 7001;
+    staged.logical_offset = 8192;
+    staged.logical_length = 1024;
+    staged.storage_offset = 8192;
+    staged.storage_length = 1024;
+    staged.source = ManifestExtentSource::WAL;
+    staged.source_offset = 200;
+    staged.source_length = 1024;
+    staged.wal_tx_id = 55;
+    staged.wal_record_offset = 128;
+    staged.wal_payload_offset = 72;
+    staged.wal_payload_length = 1024;
+    staged.write_epoch = 9;
+
+    std::string error;
+    if (!append_manifest_staged_extent(journal_path, staged, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestPublishedGenerationRecord gen{};
+    gen.meta_offset = 31;
+    gen.generation.generation = 56;
+    gen.generation.parent_generation = 55;
+    gen.visible_file_size = 9216;
+    gen.visible_extent_ids = {7001};
+    if (!append_manifest_published_generation(journal_path, gen, &error)) {
+        cleanup_file(journal_path);
+        return false;
+    }
+
+    ManifestJournalRecoveryState recovered{};
+    const ManifestJournalLoadResult load_result =
+        load_manifest_recovery_state(journal_path, &recovered);
+    cleanup_file(journal_path);
+
+    const auto recovered_it = recovered.visible_heads_by_meta_offset.find(31);
+    if (load_result.status != ManifestJournalLoadStatus::OK ||
+        recovered_it == recovered.visible_heads_by_meta_offset.end() ||
+        recovered_it->second.visible_extents.size() != 1) {
+        return false;
+    }
+
+    const ManifestStagedExtentRecord& visible = recovered_it->second.visible_extents[0];
+    return visible.extent_id == 7001 &&
+           visible.source == ManifestExtentSource::WAL &&
+           visible.source_offset == 200 &&
+           visible.source_length == 1024 &&
+           visible.wal_tx_id == 55 &&
+           visible.wal_record_offset == 128 &&
+           visible.wal_payload_offset == 72 &&
+           visible.wal_payload_length == 1024 &&
+           visible.write_epoch == 9;
+}
+
+bool write_wal_backed_visible_manifest_for_test(
+    const std::filesystem::path& journal_path,
+    uint32_t meta_offset,
+    const tachyon::core::local_wal::DurableRangeRef& ref) {
+    cleanup_file(journal_path);
+
+    ManifestStagedExtentRecord staged{};
+    staged.extent_id = 7101;
+    staged.logical_offset = ref.logical_offset;
+    staged.logical_length = ref.logical_length;
+    staged.storage_offset = ref.logical_offset;
+    staged.storage_length = ref.logical_length;
+    staged.durable_payload_offset = ref.wal_record_offset + ref.wal_payload_offset;
+    staged.durable_payload_length = ref.wal_payload_length;
+    staged.source = ManifestExtentSource::WAL;
+    staged.source_offset = ref.wal_record_offset + ref.wal_payload_offset;
+    staged.source_length = ref.wal_payload_length;
+    staged.wal_tx_id = ref.tx_id;
+    staged.wal_record_offset = ref.wal_record_offset;
+    staged.wal_payload_offset = ref.wal_payload_offset;
+    staged.wal_payload_length = ref.wal_payload_length;
+    staged.write_epoch = ref.write_epoch;
+
+    ManifestPublishedGenerationRecord gen{};
+    gen.meta_offset = meta_offset;
+    gen.generation.generation = 1;
+    gen.visible_file_size = ref.logical_offset + ref.logical_length;
+    gen.visible_extent_ids = {staged.extent_id};
+    gen.staged_extent_records = {staged};
+
+    std::string error;
+    return append_manifest_published_generation(journal_path, gen, &error);
+}
+
+bool append_wal_ref_for_test(const std::filesystem::path& wal_path,
+                             uint32_t file_id,
+                             tachyon::core::local_wal::DurableRangeRef* out_ref) {
+    cleanup_file(wal_path);
+
+    tachyon::core::local_wal::AppendRequest request{};
+    request.file_id = file_id;
+    request.tx_id = 91;
+    request.visible_file_size = 132;
+    request.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 128,
+        .write_epoch = 7,
+        .data = {'W', 'A', 'L', '!'},
+    });
+
+    tachyon::core::local_wal::AppendResult append_result{};
+    std::string error;
+    if (!tachyon::core::local_wal::append_transaction(
+            wal_path,
+            request,
+            &append_result,
+            &error) ||
+        append_result.refs.size() != 1) {
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    if (out_ref) {
+        *out_ref = append_result.refs.front();
+    }
+    return true;
+}
+
+bool validate_recovered_wal_refs_for_test(
+    const ManifestJournalRecoveryState& recovered,
+    const std::filesystem::path& wal_path,
+    uint32_t expected_meta_offset,
+    uint32_t expected_file_id) {
+    std::string error;
+    return validate_manifest_recovery_wal_references(
+        recovered,
+        wal_path,
+        [expected_meta_offset, expected_file_id](uint32_t meta_offset,
+                                                 uint32_t* out_file_id,
+                                                 std::string* resolver_error) {
+            if (!out_file_id) {
+                if (resolver_error) {
+                    *resolver_error = "file id output is null";
+                }
+                return false;
+            }
+            if (meta_offset != expected_meta_offset) {
+                if (resolver_error) {
+                    *resolver_error = "unexpected meta offset";
+                }
+                return false;
+            }
+            *out_file_id = expected_file_id;
+            return true;
+        },
+        &error);
+}
+
+bool verify_wal_backed_recovery_validates_existing_wal_refs() {
+    const auto journal_path = make_unique_journal_path("wal_ref_validation_valid");
+    const auto wal_path = make_unique_wal_path("wal_ref_validation_valid");
+    const uint32_t meta_offset = 112;
+    const uint32_t file_id = 3;
+
+    tachyon::core::local_wal::DurableRangeRef ref{};
+    if (!append_wal_ref_for_test(wal_path, file_id, &ref) ||
+        !write_wal_backed_visible_manifest_for_test(journal_path, meta_offset, ref)) {
+        cleanup_file(journal_path);
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    ManifestJournalRecoveryState recovered{};
+    const ManifestJournalLoadResult load_result =
+        load_manifest_recovery_state(journal_path, &recovered);
+    const bool validated =
+        load_result.status == ManifestJournalLoadStatus::OK &&
+        validate_recovered_wal_refs_for_test(recovered, wal_path, meta_offset, file_id);
+    cleanup_file(journal_path);
+    cleanup_file(wal_path);
+    return validated;
+}
+
+bool corrupt_wal_payload_byte_for_test(
+    const std::filesystem::path& wal_path,
+    const tachyon::core::local_wal::DurableRangeRef& ref) {
+    const int fd = ::open(wal_path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+
+    char byte = 0;
+    const uint64_t corrupt_at = ref.wal_record_offset + ref.wal_payload_offset;
+    bool ok =
+        ::pread(fd, &byte, sizeof(byte), static_cast<off_t>(corrupt_at)) ==
+            static_cast<ssize_t>(sizeof(byte));
+    if (ok) {
+        byte = static_cast<char>(byte ^ 0x1);
+        ok = ::pwrite(fd, &byte, sizeof(byte), static_cast<off_t>(corrupt_at)) ==
+             static_cast<ssize_t>(sizeof(byte));
+    }
+    const bool close_ok = (::close(fd) == 0);
+    return ok && close_ok;
+}
+
+bool verify_wal_backed_recovery_rejects_missing_truncated_or_corrupt_wal_refs() {
+    const uint32_t meta_offset = 128;
+    const uint32_t file_id = 5;
+    for (const char* mode : {"missing", "truncated", "corrupt"}) {
+        const auto journal_path = make_unique_journal_path(mode);
+        const auto wal_path = make_unique_wal_path(mode);
+
+        tachyon::core::local_wal::DurableRangeRef ref{};
+        if (!append_wal_ref_for_test(wal_path, file_id, &ref) ||
+            !write_wal_backed_visible_manifest_for_test(journal_path, meta_offset, ref)) {
+            cleanup_file(journal_path);
+            cleanup_file(wal_path);
+            return false;
+        }
+
+        const std::string mode_name(mode);
+        if (mode_name == "missing") {
+            cleanup_file(wal_path);
+        } else if (mode_name == "truncated") {
+            std::error_code ec;
+            std::filesystem::resize_file(
+                wal_path,
+                ref.wal_record_offset + ref.wal_payload_offset + 2,
+                ec);
+            if (ec) {
+                cleanup_file(journal_path);
+                cleanup_file(wal_path);
+                return false;
+            }
+        } else if (!corrupt_wal_payload_byte_for_test(wal_path, ref)) {
+            cleanup_file(journal_path);
+            cleanup_file(wal_path);
+            return false;
+        }
+
+        ManifestJournalRecoveryState recovered{};
+        const ManifestJournalLoadResult load_result =
+            load_manifest_recovery_state(journal_path, &recovered);
+        const bool rejected =
+            load_result.status == ManifestJournalLoadStatus::OK &&
+            !validate_recovered_wal_refs_for_test(recovered, wal_path, meta_offset, file_id);
+        cleanup_file(journal_path);
+        cleanup_file(wal_path);
+        if (!rejected) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool verify_torn_tail_keeps_previous_head_visible() {
@@ -496,6 +760,22 @@ int main() {
 
     if (!verify_clean_restart_chooses_last_durable_generation()) {
         std::cerr << "[FAIL] Expected restart recovery to select last durable generation." << std::endl;
+        return 1;
+    }
+
+    if (!verify_wal_staged_extent_round_trips_source_metadata()) {
+        std::cerr << "[FAIL] Expected WAL-backed staged extent metadata to round-trip." << std::endl;
+        return 1;
+    }
+
+    if (!verify_wal_backed_recovery_validates_existing_wal_refs()) {
+        std::cerr << "[FAIL] Expected WAL-backed manifest recovery to validate existing WAL refs." << std::endl;
+        return 1;
+    }
+
+    if (!verify_wal_backed_recovery_rejects_missing_truncated_or_corrupt_wal_refs()) {
+        std::cerr << "[FAIL] Expected WAL-backed manifest recovery to reject missing, truncated,"
+                  << " or corrupt WAL refs." << std::endl;
         return 1;
     }
 

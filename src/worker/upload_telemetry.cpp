@@ -23,7 +23,7 @@ void emit_bench_q3_v1(std::ostream& os,
                       uint32_t meta_offset,
                       bool finalize_upload,
                       const BenchQ3UploadCounters& counters,
-                      const BenchQ3MechanismSnapshot& mechanism,
+                      const RuntimeMechanismSnapshot& mechanism,
                       uint64_t logical_file_bytes,
                       uint64_t upload_bytes) {
     os << "bench_q3_v1"

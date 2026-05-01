@@ -263,6 +263,24 @@ int tachyon_worker_main() {
                 return 1;
             }
 
+            std::string manifest_wal_validation_error;
+            if (!validate_recovered_manifest_wal_refs_against_shared_memory(
+                    shm,
+                    sb,
+                    manifest_recovery_state,
+                    config.local_wal_path,
+                    &manifest_wal_validation_error)) {
+                std::cerr << "[Worker] Crash recovery manifest WAL validation failed; refusing READY transition."
+                          << " manifest_path=" << manifest_journal_path
+                          << " wal_path=" << config.local_wal_path
+                          << " detail=" << manifest_wal_validation_error << std::endl;
+                sb->last_error.store(static_cast<uint32_t>(TachyonError::WORKER_CRASHED),
+                                     std::memory_order_release);
+                sb->state.store(SharedMemoryState::CORRUPTED, std::memory_order_release);
+                Aws::ShutdownAPI(options);
+                return 1;
+            }
+
             std::cout << "[Worker] Crash recovery manifest journal: path=" << manifest_journal_path
                       << " has_visible_generation="
                       << (manifest_recovery_state.has_visible_generation ? 1 : 0)

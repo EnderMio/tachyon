@@ -35,6 +35,7 @@ class CompactH6B2LogTest(unittest.TestCase):
                 '[Worker][PressureAuthority] event=terminal_open source=adaptive_emergency_finalize owner=WORKER phase=TERMINAL terminal_outcome=OPEN episode_id=28',
                 '[Worker][Backpressure] event=notify_open source=adaptive_emergency_finalize used_pages=74 high_pages=216 low_pages=178 wakeup_seq=41 notify_open_total=28 gate_state=OPEN',
                 'bench_q3_v1 result=success backpressure_gate_state=THROTTLED backpressure_enter_throttled_total=41 backpressure_exit_throttled_total=40',
+                'runtime_mechanism_v1 reason_tag=LOCAL_DURABLE_STAGE result=published mode=local_durable wal_allocated_bytes=1048576 wal_segments_removed=2 wal_bytes_removed=2097152 backpressure_gate_state=OPEN',
                 '[Recover] wait_ms=12',
                 'random noise line that should disappear',
                 'terminate called after throwing an instance of std::runtime_error',
@@ -46,6 +47,7 @@ class CompactH6B2LogTest(unittest.TestCase):
         self.assertIn('[Worker][PressureAuthority] event=terminal_open', output)
         self.assertIn('[Worker][Backpressure] event=notify_open', output)
         self.assertIn('bench_q3_v1 result=success', output)
+        self.assertIn('runtime_mechanism_v1 reason_tag=LOCAL_DURABLE_STAGE', output)
         self.assertIn('wait_ms=12', output)
         self.assertIn('terminate called after throwing an instance', output)
         self.assertNotIn('lt2_read_miss_v1 stage=handler_start', output)

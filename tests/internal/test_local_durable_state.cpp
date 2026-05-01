@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <istream>
 #include <iostream>
+#include <sstream>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -16,6 +17,7 @@
 
 #include "core/allocator.hpp"
 #include "core/config.hpp"
+#include "core/local_wal.hpp"
 #include "core/layout.hpp"
 #include "core/per_file_rwlock.hpp"
 #include "core/shm_manager.hpp"
@@ -49,6 +51,21 @@ void cleanup_catalog_files(const std::filesystem::path& journal_path) {
     std::error_code ec;
     std::filesystem::remove(journal_path, ec);
     std::filesystem::remove(payload_store_path_for_journal(journal_path), ec);
+}
+
+std::filesystem::path make_unique_wal_path(const char* case_name) {
+    const auto base = std::filesystem::temp_directory_path();
+    const auto pid = static_cast<unsigned long long>(::getpid());
+    const auto tick = static_cast<unsigned long long>(
+        std::filesystem::file_time_type::clock::now().time_since_epoch().count());
+    return base / (std::string("tachyon_local_durable_state_wal_") + case_name + "_" +
+                   std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
+}
+
+uint64_t file_size_or_zero(const std::filesystem::path& path) {
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size(path, ec);
+    return ec ? 0 : size;
 }
 
 struct ShmFixture {
@@ -130,19 +147,6 @@ std::string view_bytes(const tachyon::worker::ImmutableExtentView& view) {
         return {};
     }
     return std::string(view.payload->data() + begin, view.payload->data() + begin + length);
-}
-
-std::string visible_extent_bytes(
-    const tachyon::worker::manifest_journal::ManifestVisibleExtent& extent) {
-    if (!extent.payload) {
-        return {};
-    }
-    const size_t begin = static_cast<size_t>(extent.payload_offset);
-    const size_t length = static_cast<size_t>(extent.extent.logical_length);
-    if (begin > extent.payload->size() || begin + length > extent.payload->size()) {
-        return {};
-    }
-    return std::string(extent.payload->data() + begin, extent.payload->data() + begin + length);
 }
 
 bool case_local_durable_predicate_is_distinct_from_remote_commit() {
@@ -336,6 +340,72 @@ bool case_file_local_durable_stage_publishes_visible_overlay() {
     return ok;
 }
 
+bool case_file_local_durable_stage_emits_runtime_mechanism_snapshot() {
+    ShmFixture fixture("file_stage_runtime_mechanism");
+    FileMeta* meta = nullptr;
+    Page* page = allocate_ready_page(fixture, &meta, nullptr);
+    std::memcpy(fixture.shm->get_ptr(page->data_offset), "OBSERVE", 7);
+    page->data_len = 7;
+    meta->file_size = 7;
+
+    const auto journal_path = make_unique_catalog_journal_path("file_stage_runtime_mechanism");
+    cleanup_catalog_files(journal_path);
+    tachyon::worker::ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationRegistry publication_registry;
+    publication_registry.journal_path = journal_path;
+    publication_registry.catalog = &catalog;
+
+    g_immutable_extent_catalog.store(&catalog, std::memory_order_release);
+    g_manifest_publication_registry.store(&publication_registry, std::memory_order_release);
+
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    if (!resolve_meta_offset(*fixture.shm, fixture.sb, meta, &meta_offset)) {
+        g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
+        g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+        cleanup_catalog_files(journal_path);
+        return false;
+    }
+
+    tachyon::worker::LocalDurableStageResult result{};
+    std::string error;
+    std::ostringstream captured;
+    auto* old_cout = std::cout.rdbuf(captured.rdbuf());
+    const bool staged = tachyon::worker::stage_file_pages_locally_durable(
+        *fixture.shm,
+        fixture.sb,
+        meta,
+        meta_offset,
+        &result,
+        &error);
+    std::cout.rdbuf(old_cout);
+
+    const uint64_t visible_generation =
+        meta->local_visible_generation.load(std::memory_order_acquire);
+    const std::string log = captured.str();
+    const bool ok =
+        staged &&
+        error.empty() &&
+        result.staged_extent_count == 1 &&
+        result.staged_bytes == 7 &&
+        visible_generation == 1 &&
+        log.find("runtime_mechanism_v1") != std::string::npos &&
+        log.find("reason_tag=LOCAL_DURABLE_STAGE") != std::string::npos &&
+        log.find("result=published") != std::string::npos &&
+        log.find("mode=local_durable") != std::string::npos &&
+        log.find("local_durable_bytes=7") != std::string::npos &&
+        log.find("local_durable_extent_count=1") != std::string::npos &&
+        log.find("manifest_visible_generation=1") != std::string::npos &&
+        log.find("pool_total_pages=") != std::string::npos &&
+        log.find("pool_used_pages=") != std::string::npos &&
+        log.find("file_pending_remote_commit_pages=1") != std::string::npos &&
+        log.find("wal_allocated_bytes=0") != std::string::npos;
+
+    g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
+    g_manifest_publication_registry.store(nullptr, std::memory_order_release);
+    cleanup_catalog_files(journal_path);
+    return ok;
+}
+
 bool case_local_durable_resident_publish_publishes_wal_durable_bytes() {
     ShmFixture fixture("resident_publish_wal_durable");
     FileMeta* meta = nullptr;
@@ -348,7 +418,34 @@ bool case_local_durable_resident_publish_publishes_wal_durable_bytes() {
     meta->file_size = 4;
 
     const auto journal_path = make_unique_catalog_journal_path("resident_publish_wal_durable");
+    const auto wal_path = make_unique_wal_path("resident_publish_wal_durable");
     cleanup_catalog_files(journal_path);
+    cleanup_catalog_files(wal_path);
+    std::string wal_error;
+    tachyon::core::local_wal::AppendResult wal_append_result{};
+    if (!tachyon::core::local_wal::append_transaction(
+            wal_path,
+            tachyon::core::local_wal::AppendRequest{
+                .file_id = meta->id,
+                .tx_id = 91,
+                .visible_file_size = 4,
+                .writes = {
+                    tachyon::core::local_wal::WriteRange{
+                        .file_offset = 0,
+                        .write_epoch = 23,
+                        .data = {'W', 'A', 'L', '!'},
+                    },
+                },
+            },
+            &wal_append_result,
+            &wal_error)) {
+        cleanup_catalog_files(journal_path);
+        cleanup_catalog_files(wal_path);
+        return false;
+    }
+    setenv("TACHYON_LOCAL_WAL_PATH", wal_path.c_str(), 1);
+    TachyonConfig::Reload();
+
     tachyon::worker::ImmutableExtentCatalog catalog(journal_path);
     ManifestPublicationRegistry publication_registry;
     publication_registry.journal_path = journal_path;
@@ -394,7 +491,12 @@ bool case_local_durable_resident_publish_publishes_wal_durable_bytes() {
         visible_head.has_visible_generation &&
         visible_head.visible_file_size == 4 &&
         visible_head.visible_extents.size() == 1 &&
-        visible_extent_bytes(visible_head.visible_extents.front()) == "WAL!" &&
+        visible_head.visible_extents.front().source ==
+            tachyon::worker::ManifestExtentSource::WAL &&
+        !visible_head.visible_extents.front().payload &&
+        visible_head.visible_extents.front().wal_tx_id == 91 &&
+        visible_head.visible_extents.front().wal_payload_length == 4 &&
+        file_size_or_zero(payload_store_path_for_journal(journal_path)) == 0 &&
         meta->local_visible_generation.load(std::memory_order_acquire) ==
             visible_head.generation.generation &&
         meta->remote_committed_generation.load(std::memory_order_acquire) == 0 &&
@@ -404,6 +506,7 @@ bool case_local_durable_resident_publish_publishes_wal_durable_bytes() {
     g_immutable_extent_catalog.store(nullptr, std::memory_order_release);
     g_manifest_publication_registry.store(nullptr, std::memory_order_release);
     cleanup_catalog_files(journal_path);
+    cleanup_catalog_files(wal_path);
     return ok;
 }
 
@@ -1185,6 +1288,11 @@ int main() {
     }
     if (!case_file_local_durable_stage_publishes_visible_overlay()) {
         std::cerr << "[FAIL] file local durable stage must publish a visible local overlay."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_file_local_durable_stage_emits_runtime_mechanism_snapshot()) {
+        std::cerr << "[FAIL] file local durable stage must emit runtime mechanism telemetry."
                   << std::endl;
         return 1;
     }

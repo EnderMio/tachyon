@@ -9,10 +9,14 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/local_wal.hpp"
 #include "core/layout.hpp"
 #include "worker/immutable_extent_catalog.hpp"
+#include "worker/manifest_extent_source.hpp"
 
 namespace tachyon::worker::manifest_journal {
+
+using tachyon::worker::ManifestExtentSource;
 
 enum class ManifestJournalLoadStatus : uint8_t {
     OK = 0,
@@ -28,6 +32,14 @@ struct ManifestStagedExtentRecord {
     uint64_t storage_length{0};
     uint64_t durable_payload_offset{0};
     uint64_t durable_payload_length{0};
+    ManifestExtentSource source{ManifestExtentSource::PAYLOAD_STORE};
+    uint64_t source_offset{0};
+    uint64_t source_length{0};
+    uint64_t wal_tx_id{0};
+    uint64_t wal_record_offset{0};
+    uint64_t wal_payload_offset{0};
+    uint64_t wal_payload_length{0};
+    uint32_t write_epoch{0};
 };
 
 struct ManifestPublishedGenerationRecord {
@@ -69,6 +81,14 @@ struct ManifestVisibleExtent {
     PublishedExtentRecord extent{};
     uint64_t durable_payload_offset{0};
     uint64_t durable_payload_length{0};
+    ManifestExtentSource source{ManifestExtentSource::PAYLOAD_STORE};
+    uint64_t source_offset{0};
+    uint64_t source_length{0};
+    uint64_t wal_tx_id{0};
+    uint64_t wal_record_offset{0};
+    uint64_t wal_payload_offset{0};
+    uint64_t wal_payload_length{0};
+    uint32_t write_epoch{0};
     uint64_t payload_offset{0};
     std::shared_ptr<const std::vector<char>> payload;
 };
@@ -86,6 +106,8 @@ enum class ManifestReadSource : uint8_t {
     EXTENT = 0,
     PERSISTED_BASE = 1,
     ZERO_FILL = 2,
+    PAYLOAD_STORE = EXTENT,
+    WAL = 3,
 };
 
 struct ManifestReadSegment {
@@ -93,6 +115,14 @@ struct ManifestReadSegment {
     uint64_t logical_offset{0};
     uint64_t logical_length{0};
     PublishedExtentRecord extent{};
+    ManifestExtentSource extent_source{ManifestExtentSource::PAYLOAD_STORE};
+    uint64_t source_offset{0};
+    uint64_t source_length{0};
+    uint64_t wal_tx_id{0};
+    uint64_t wal_record_offset{0};
+    uint64_t wal_payload_offset{0};
+    uint64_t wal_payload_length{0};
+    uint32_t write_epoch{0};
     uint64_t payload_offset{0};
     std::shared_ptr<const std::vector<char>> payload;
 };
@@ -107,6 +137,9 @@ using ManifestBudgetValidator = std::function<bool(const ManifestStageBudgetRese
 using ManifestJournalAppender = std::function<bool(const std::filesystem::path&,
                                                    const ManifestPublishedGenerationRecord&,
                                                    std::string*)>;
+using ManifestRecoveryFileIdResolver = std::function<bool(uint32_t meta_offset,
+                                                          uint32_t* out_file_id,
+                                                          std::string* error)>;
 
 class ManifestPublicationState {
 public:
@@ -133,6 +166,8 @@ public:
                                            std::string* error = nullptr);
     void release_remote_closeout_generation(uint64_t generation);
     ManifestReaderPinAccounting reader_pin_accounting() const;
+    void collect_retained_wal_refs(
+        std::vector<tachyon::core::local_wal::DurableRangeRef>* out_refs) const;
 
     bool publish(uint32_t meta_offset,
                  const ManifestGenerationId& generation,
@@ -187,5 +222,10 @@ bool append_manifest_published_generation(const std::filesystem::path& journal_p
 
 ManifestJournalLoadResult load_manifest_recovery_state(const std::filesystem::path& journal_path,
                                                        ManifestJournalRecoveryState* out_state);
+
+bool validate_manifest_recovery_wal_references(const ManifestJournalRecoveryState& recovery_state,
+                                               const std::filesystem::path& wal_path,
+                                               const ManifestRecoveryFileIdResolver& file_id_resolver,
+                                               std::string* error);
 
 }

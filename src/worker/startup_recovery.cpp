@@ -77,6 +77,48 @@ bool enqueue_startup_remote_closeout_if_needed(SharedMemoryManager& shm,
 
 }  // namespace
 
+bool validate_recovered_manifest_wal_refs_against_shared_memory(
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    const tachyon::worker::manifest_journal::ManifestJournalRecoveryState& recovery_state,
+    const std::filesystem::path& wal_path,
+    std::string* error) {
+    if (error) {
+        error->clear();
+    }
+    if (!sb) {
+        if (error) {
+            *error = "shared memory superblock unavailable";
+        }
+        return false;
+    }
+
+    return tachyon::worker::manifest_journal::validate_manifest_recovery_wal_references(
+        recovery_state,
+        wal_path,
+        [&shm, sb](uint32_t meta_offset, uint32_t* out_file_id, std::string* resolver_error) {
+            if (!out_file_id) {
+                if (resolver_error) {
+                    *resolver_error = "file id output is null";
+                }
+                return false;
+            }
+            FileMeta* meta = meta_from_offset(shm, sb, meta_offset);
+            if (!meta || !meta->is_valid) {
+                if (resolver_error) {
+                    *resolver_error = "manifest meta offset does not resolve to a valid file";
+                }
+                return false;
+            }
+            *out_file_id = meta->id;
+            if (resolver_error) {
+                resolver_error->clear();
+            }
+            return true;
+        },
+        error);
+}
+
 StartupDirtyOrphanRecoveryStats recover_dirty_orphan_files_on_startup(
     SharedMemoryManager& shm,
     const SuperBlock* sb,

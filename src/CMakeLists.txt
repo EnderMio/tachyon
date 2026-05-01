@@ -77,11 +77,14 @@ add_executable(
     worker/mpu_part_upload.cpp
     worker/pressure_authority.cpp
     worker/remote_closeout.cpp
+    worker/runtime_mechanism_snapshot.cpp
+    worker/runtime_mechanism_telemetry.cpp
     worker/s3_read_miss.cpp
     worker/shared_memory_owner.cpp
     worker/startup_recovery.cpp
     worker/upload_pipeline.cpp
     worker/upload_telemetry.cpp
+    worker/wal_reference_registry.cpp
     worker/worker_file_locking.cpp
     worker/worker_main.cpp
     worker/worker_runtime_tuning.cpp
@@ -105,6 +108,8 @@ add_executable(
     worker/immutable_extent_catalog.cpp
     worker/manifest_publication_runtime.cpp
     worker/manifest_journal.cpp
+    worker/runtime_mechanism_telemetry.cpp
+    worker/wal_reference_registry.cpp
     core/config.cpp
 )
 

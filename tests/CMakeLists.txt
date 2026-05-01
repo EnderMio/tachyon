@@ -232,6 +232,17 @@ target_link_libraries(test_local_wal_recover PRIVATE
 target_include_directories(test_local_wal_recover PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_local_wal_recover COMMAND test_local_wal_recover)
 
+add_executable(test_wal_reference_registry
+    internal/test_wal_reference_registry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
+)
+target_link_libraries(test_wal_reference_registry PRIVATE
+    tachyon_core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_wal_reference_registry PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_wal_reference_registry COMMAND test_wal_reference_registry)
+
 add_executable(test_active_mpu_policy
     internal/test_active_mpu_policy.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/active_mpu_policy.cpp
@@ -279,7 +290,10 @@ add_executable(test_pressure_evict_telemetry
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/pressure_authority.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_snapshot.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_telemetry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
 )
 target_link_libraries(test_pressure_evict_telemetry PRIVATE
@@ -289,6 +303,19 @@ target_link_libraries(test_pressure_evict_telemetry PRIVATE
 )
 target_include_directories(test_pressure_evict_telemetry PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_pressure_evict_telemetry COMMAND test_pressure_evict_telemetry)
+
+add_executable(test_runtime_mechanism_telemetry
+    internal/test_runtime_mechanism_telemetry.cpp
+    internal/worker_test_support_globals.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_telemetry.cpp
+)
+target_link_libraries(test_runtime_mechanism_telemetry PRIVATE
+    tachyon_core
+    aws-cpp-sdk-core
+    ${CMAKE_DL_LIBS}
+)
+target_include_directories(test_runtime_mechanism_telemetry PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_runtime_mechanism_telemetry COMMAND test_runtime_mechanism_telemetry)
 
 add_executable(test_shim_pressure_outcome
     internal/test_shim_pressure_outcome.cpp
@@ -329,6 +356,8 @@ add_executable(test_manifest_publish
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_telemetry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
 )
 target_link_libraries(test_manifest_publish PRIVATE
     tachyon_core
@@ -343,6 +372,8 @@ add_executable(test_remote_closeout_state
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_telemetry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
 )
 target_link_libraries(test_remote_closeout_state PRIVATE
     tachyon_core
@@ -366,6 +397,7 @@ add_test(NAME test_overlay_read_visibility COMMAND test_overlay_read_visibility)
 
 add_executable(test_local_durable_state
     internal/test_local_durable_state.cpp
+    internal/worker_test_support_globals.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/local_durable_stage.cpp
@@ -373,7 +405,11 @@ add_executable(test_local_durable_state
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_snapshot.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_telemetry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
 )
 target_link_libraries(test_local_durable_state PRIVATE
     tachyon_core
@@ -412,6 +448,7 @@ add_test(NAME test_closeout_policy COMMAND test_closeout_policy)
 
 add_executable(test_closeout_dispatch_local_durable
     internal/test_closeout_dispatch_local_durable.cpp
+    internal/worker_test_support_globals.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/closeout_dispatch.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/closeout_policy.cpp
@@ -421,7 +458,11 @@ add_executable(test_closeout_dispatch_local_durable
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_snapshot.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_telemetry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
 )
 target_link_libraries(test_closeout_dispatch_local_durable PRIVATE
     tachyon_core
@@ -447,9 +488,12 @@ add_executable(test_upload_pipeline_local_durable_schedule
     ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/page_stream.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/pressure_authority.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_snapshot.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_telemetry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/upload_pipeline.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/upload_telemetry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/worker_file_locking.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
 )
@@ -477,8 +521,11 @@ add_executable(test_publish_intent_routing
     ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/page_stream.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/pressure_authority.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_snapshot.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_telemetry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/upload_telemetry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/worker_file_locking.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
     internal/worker_test_support_globals.cpp
@@ -493,14 +540,19 @@ add_test(NAME test_publish_intent_routing COMMAND test_publish_intent_routing)
 
 add_executable(test_startup_recovery_local_durable
     internal/test_startup_recovery_local_durable.cpp
+    internal/worker_test_support_globals.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/background_task_pool.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/local_durable_stage.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/page_cache_state.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_snapshot.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_telemetry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/startup_recovery.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
 )
 target_link_libraries(test_startup_recovery_local_durable PRIVATE
     tachyon_core
@@ -515,6 +567,8 @@ add_executable(test_recover_orphans_state
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/runtime_mechanism_telemetry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
 )
 target_link_libraries(test_recover_orphans_state PRIVATE
     tachyon_core

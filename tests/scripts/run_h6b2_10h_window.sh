@@ -179,6 +179,9 @@ if [[ -z "${MIN_FREE_GIB}" ]]; then
   MIN_FREE_GIB=0
 fi
 SHM_PREFLIGHT_HEADROOM_PCT="${H6B2_SHM_PREFLIGHT_HEADROOM_PCT:-125}"
+DURABLE_PREFLIGHT_HEADROOM_PCT="${H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT:-150}"
+WAL_RETENTION_MODE="${H6B2_WAL_RETENTION_MODE:-bounded}"
+DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE="${H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES:-}"
 BUILD_DIR_RAW="${TACHYON_BUILD_DIR:-./build}"
 BUILD_DIR="$(resolve_path "${BUILD_DIR_RAW}")"
 RECOVER_BIN="${BUILD_DIR}/src/tachyon_recover"
@@ -199,6 +202,14 @@ RUN_ID="${H6B2_RUN_ID:-h6b2_${RUN_TS}_$$_${RANDOM}}"
 
 if [[ -n "${SINGLE_SESSION_BENCH_DURATION_SEC}" ]] && ! [[ "${SINGLE_SESSION_BENCH_DURATION_SEC}" =~ ^[1-9][0-9]*$ ]]; then
   echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_DURATION_SEC must be a positive integer when set (got '${SINGLE_SESSION_BENCH_DURATION_SEC}')." >&2
+  exit 2
+fi
+if ! [[ "${SINGLE_SESSION_BENCH_TOTAL_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_TOTAL_BYTES must be a positive integer (got '${SINGLE_SESSION_BENCH_TOTAL_BYTES}')." >&2
+  exit 2
+fi
+if [[ -n "${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}" ]] && ! [[ "${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_SINGLE_SESSION_BENCH_IO_SIZE_BYTES must be a positive integer when set (got '${SINGLE_SESSION_BENCH_IO_SIZE_BYTES}')." >&2
   exit 2
 fi
 if [[ -n "${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES}" ]] && ! [[ "${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
@@ -229,7 +240,9 @@ mkdir -p "${RUN_DIR}"
 ln -sfn "${RUN_DIR}" "${LOG_ROOT}/latest"
 TACHYON_LOCAL_WAL_PATH="${TACHYON_LOCAL_WAL_PATH:-${RUN_DIR}/tachyon_local_wal.bin}"
 TACHYON_MANIFEST_JOURNAL_PATH="${TACHYON_MANIFEST_JOURNAL_PATH:-${RUN_DIR}/tachyon_manifest_journal.bin}"
-export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH
+MANIFEST_PAYLOAD_STORE_PATH="${TACHYON_MANIFEST_JOURNAL_PATH}.payload"
+TACHYON_LOCAL_WAL_RETENTION_MODE="${WAL_RETENTION_MODE}"
+export TACHYON_LOCAL_WAL_PATH TACHYON_MANIFEST_JOURNAL_PATH TACHYON_LOCAL_WAL_RETENTION_MODE
 
 STDOUT_LOG="${RUN_DIR}/stdout.log"
 STDERR_LOG="${RUN_DIR}/stderr.log"
@@ -279,11 +292,15 @@ touch "${STDOUT_LOG}" "${STDERR_LOG}" "${TRACE_LOG}" "${HEARTBEAT_LOG}" \
   "${POOL_TIMESERIES_LOG}"
 printf '%s\n' 'round,sample_epoch,sample_utc,source,write_p95_us,write_p99_us,read_p95_us,read_p99_us,fsync_p95_us,fsync_p99_us' > "${TAIL_LATENCY_TIMESERIES_FILE}"
 printf '%s\n' 'run_id,bucket_start_sec,bucket_end_sec,bucket_mid_sec,elapsed_hours,workload,completed_mib,throughput_mib_per_s,source_round,source_log' > "${REAL_TIME_THROUGHPUT_FILE}"
-printf '%s\n' 'round,sample_epoch,sample_utc,source,event_read_miss_total,range_get_requests,range_get_bytes,range_get_avg_bytes,mpu_queue_depth_samples,mpu_queue_depth_sum,mpu_queue_depth_peak,backpressure_gate_state,file_pending_remote_commit_pages,file_pinned_pages,mpu_queue_pending,mpu_queue_inflight,mpu_queue_pending_peak,mpu_queue_inflight_peak,mpu_queue_depth_nonzero_samples,mpu_queue_depth_ge_2_samples,mpu_queue_depth_ge_4_samples,backpressure_high_pages,backpressure_low_pages,backpressure_notify_open_total,backpressure_enter_throttled_total,backpressure_exit_throttled_total,backpressure_wait_wakeup_total,backpressure_wait_timeout_total,event_write_total,event_fsync_total,event_close_total,upload_part_requests,write_amplification,emergency_finalize_total,read_miss_pool_pending,read_miss_pool_inflight,read_miss_pool_pending_peak,read_miss_pool_inflight_peak,dispatcher_fsync_wait_pending_ms_max,dispatcher_fsync_total_ms_max,dispatcher_file_close_wait_pending_ms_max,dispatcher_file_close_total_ms_max,dispatcher_eviction_pressure_ms_max,reason_tag,dirty_write_amplification,remote_closeout_queue_observed,remote_closeout_queue_pending,remote_closeout_queue_inflight,remote_closeout_queue_pending_peak,remote_closeout_queue_inflight_peak,remote_closeout_queue_depth_samples,remote_closeout_queue_depth_sum,remote_closeout_queue_depth_nonzero_samples,remote_closeout_queue_depth_ge_2_samples,remote_closeout_queue_depth_ge_4_samples,remote_closeout_queue_depth_peak' > "${MECHANISM_TIMESERIES_FILE}"
+printf '%s\n' 'round,sample_epoch,sample_utc,source,event_read_miss_total,range_get_requests,range_get_bytes,range_get_avg_bytes,mpu_queue_depth_samples,mpu_queue_depth_sum,mpu_queue_depth_peak,backpressure_gate_state,file_pending_remote_commit_pages,file_pinned_pages,mpu_queue_pending,mpu_queue_inflight,mpu_queue_pending_peak,mpu_queue_inflight_peak,mpu_queue_depth_nonzero_samples,mpu_queue_depth_ge_2_samples,mpu_queue_depth_ge_4_samples,backpressure_high_pages,backpressure_low_pages,backpressure_notify_open_total,backpressure_enter_throttled_total,backpressure_exit_throttled_total,backpressure_wait_wakeup_total,backpressure_wait_timeout_total,event_write_total,event_fsync_total,event_close_total,upload_part_requests,write_amplification,emergency_finalize_total,read_miss_pool_pending,read_miss_pool_inflight,read_miss_pool_pending_peak,read_miss_pool_inflight_peak,dispatcher_fsync_wait_pending_ms_max,dispatcher_fsync_total_ms_max,dispatcher_file_close_wait_pending_ms_max,dispatcher_file_close_total_ms_max,dispatcher_eviction_pressure_ms_max,reason_tag,dirty_write_amplification,remote_closeout_queue_observed,remote_closeout_queue_pending,remote_closeout_queue_inflight,remote_closeout_queue_pending_peak,remote_closeout_queue_inflight_peak,remote_closeout_queue_depth_samples,remote_closeout_queue_depth_sum,remote_closeout_queue_depth_nonzero_samples,remote_closeout_queue_depth_ge_2_samples,remote_closeout_queue_depth_ge_4_samples,remote_closeout_queue_depth_peak,local_durable_bytes,local_durable_extent_count,manifest_visible_generation,manifest_retained_wal_ref_count,wal_segment_count,wal_logical_bytes,wal_allocated_bytes,wal_segments_examined,wal_segments_removed,wal_bytes_removed,wal_active_segment_base_offset,wal_protected_ref_count,wal_pending_ref_count' > "${MECHANISM_TIMESERIES_FILE}"
 printf '%s\n' 'sample_epoch,sample_utc,pool_sample_epoch,pool_sample_utc,mechanism_round,mechanism_sample_epoch,mechanism_sample_utc,mechanism_reason_tag,guard_enabled,inputs_ready,free_pages,mpu_queue_pending,write_amplification,dirty_write_amplification,upload_part_requests_delta,emergency_finalize_total_delta,range_get_requests_delta,worker_backpressure_enter_delta,worker_backpressure_timeout_delta,bench_backpressure_enter_delta,bench_backpressure_timeout_delta,abnormal_sample,consecutive_abnormal_samples,triggered,reason' > "${RUNTIME_GUARD_TIMESERIES_FILE}"
 printf '%s\n' 'run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail' > "${FAULT_RECOVERY_TIMELINE_FILE}"
 : > "${FAULT_RECOVERY_EVENTS_FILE}"
 echo "$$" > "${PID_FILE}"
+
+mechanism_contract_grep_pattern() {
+  printf '%s\n' 'bench_q3_v1|runtime_mechanism_v1'
+}
 
 HEARTBEAT_INTERVAL_SEC="${H6B2_HEARTBEAT_INTERVAL_SEC:-5}"
 WATCHDOG_ENABLE="${H6B2_WATCHDOG_ENABLE:-1}"
@@ -341,6 +358,19 @@ FINAL_RECOMMENDATION='UNSET'
 ACTIVE_SINGLE_SESSION_SHM_NAME=''
 SINGLE_SESSION_SHM_CLEANUP_DONE=0
 HEARTBEAT_PID='UNSET'
+DURABLE_PREFLIGHT_OK=0
+DURABLE_PREFLIGHT_REASON='not_run'
+DURABLE_PREFLIGHT_AVAILABLE_BYTES=0
+DURABLE_PREFLIGHT_REQUIRED_BYTES=0
+DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=0
+WAL_BYTES=0
+WAL_LOGICAL_BYTES=0
+WAL_ALLOCATED_BYTES=0
+MANIFEST_JOURNAL_BYTES=0
+MANIFEST_PAYLOAD_BYTES=0
+ACCEPTED_PAYLOAD_BYTES=0
+MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO='0.000000'
+DURABLE_STORE_SUMMARY='not_evaluated'
 RUNTIME_GUARD_ENABLED=0
 RUNTIME_GUARD_PID='UNSET'
 RUNTIME_GUARD_SAMPLE_COUNT=0
@@ -403,6 +433,11 @@ fi
 
 if ! [[ "${TARGET_SEC}" =~ ^[1-9][0-9]*$ ]]; then
   echo "[H6B2] ERROR: H6B2_TARGET_SEC must be a positive integer (got '${TARGET_SEC}')." >&2
+  exit 2
+fi
+
+if [[ "${WAL_RETENTION_MODE}" != 'append_only' && "${WAL_RETENTION_MODE}" != 'bounded' ]]; then
+  echo "[H6B2] ERROR: H6B2_WAL_RETENTION_MODE must be append_only or bounded (got '${WAL_RETENTION_MODE}')." >&2
   exit 2
 fi
 
@@ -474,6 +509,16 @@ if ! [[ "${PRESSURE_EVIDENCE_WINDOW_SEC}" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
+if ! [[ "${DURABLE_PREFLIGHT_HEADROOM_PCT}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT must be a positive integer (got '${DURABLE_PREFLIGHT_HEADROOM_PCT}')." >&2
+  exit 2
+fi
+
+if [[ -n "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE}" ]] && ! [[ "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE}" =~ ^[0-9]+$ ]]; then
+  echo "[H6B2] ERROR: H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES must be an unsigned integer when set (got '${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE}')." >&2
+  exit 2
+fi
+
 if [[ "${RUN_PURPOSE}" != "terminal_long_window" && "${RUN_PURPOSE}" != "preflight_precheck" ]]; then
   echo "[H6B2] ERROR: unsupported H6B2_RUN_PURPOSE='${RUN_PURPOSE}' (allowed: terminal_long_window|preflight_precheck)." >&2
   exit 2
@@ -537,6 +582,293 @@ normalize_uint_token() {
     printf '%s
 ' "${value}"
   fi
+}
+
+round_up_div_u64() {
+  local numerator="$1"
+  local denominator="$2"
+  awk -v n="${numerator}" -v d="${denominator}" 'BEGIN {
+    if (n !~ /^[0-9]+$/ || d !~ /^[1-9][0-9]*$/) {
+      print 0;
+      exit;
+    }
+    printf "%.0f\n", int((n + d - 1) / d);
+  }'
+}
+
+mul_u64() {
+  local left="$1"
+  local right="$2"
+  awk -v l="${left}" -v r="${right}" 'BEGIN {
+    if (l !~ /^[0-9]+$/ || r !~ /^[0-9]+$/) {
+      print 0;
+      exit;
+    }
+    printf "%.0f\n", l * r;
+  }'
+}
+
+file_size_bytes() {
+  local path="$1"
+  if [[ ! -e "${path}" ]]; then
+    printf '%s\n' '0'
+    return 0
+  fi
+  stat -c '%s' "${path}" 2>/dev/null || printf '%s\n' '0'
+}
+
+wal_segment_allocated_bytes() {
+  local wal_path="$1"
+  local parent prefix total size
+  total=0
+  if [[ -e "${wal_path}" ]]; then
+    size="$(file_size_bytes "${wal_path}")"
+    if [[ "${size}" =~ ^[0-9]+$ ]]; then
+      total=$((total + size))
+    fi
+  fi
+
+  parent="$(dirname "${wal_path}")"
+  prefix="$(basename "${wal_path}").seg."
+  if [[ -d "${parent}" ]]; then
+    while IFS= read -r segment_path; do
+      [[ -n "${segment_path}" ]] || continue
+      size="$(file_size_bytes "${segment_path}")"
+      if [[ "${size}" =~ ^[0-9]+$ ]]; then
+        total=$((total + size))
+      fi
+    done < <(find "${parent}" -maxdepth 1 -type f -name "${prefix}*" 2>/dev/null | sort)
+  fi
+  printf '%s\n' "${total}"
+}
+
+wal_segment_logical_bytes() {
+  local wal_path="$1"
+  python3 - "${wal_path}" <<'PY'
+import pathlib
+import re
+import sys
+
+wal_path = pathlib.Path(sys.argv[1])
+parent = wal_path.parent if str(wal_path.parent) else pathlib.Path(".")
+prefix = wal_path.name + ".seg."
+segments = []
+if wal_path.exists():
+    try:
+        segments.append((0, wal_path.stat().st_size))
+    except OSError:
+        pass
+if parent.exists():
+    pattern = re.compile(r"^" + re.escape(prefix) + r"([1-9][0-9]*)$")
+    for child in parent.iterdir():
+        match = pattern.match(child.name)
+        if not match:
+            continue
+        try:
+            segments.append((int(match.group(1)), child.stat().st_size))
+        except OSError:
+            continue
+logical = 0
+for base, size in segments:
+    logical = max(logical, base + size)
+print(logical)
+PY
+}
+
+df_available_bytes_for_path() {
+  local path="$1"
+  local existing_path
+  existing_path="${path}"
+  while [[ ! -e "${existing_path}" ]]; do
+    local parent
+    parent="$(dirname "${existing_path}")"
+    if [[ "${parent}" == "${existing_path}" ]]; then
+      break
+    fi
+    existing_path="${parent}"
+  done
+  df -Pk "${existing_path}" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%.0f\n", $4 * 1024 }'
+}
+
+bench_expected_write_bytes_per_round() {
+  local io_size block_count op_count read_pct steady_write_ops prefill_bytes steady_write_bytes total_write_bytes
+
+  case "${SINGLE_SESSION_BENCH_WORKLOAD}" in
+    sequential|w2_small_random_seek)
+      printf '%s\n' "${SINGLE_SESSION_BENCH_TOTAL_BYTES}"
+      return 0
+      ;;
+    random64k)
+      io_size="${SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-65536}"
+      block_count="$(round_up_div_u64 "${SINGLE_SESSION_BENCH_TOTAL_BYTES}" "${io_size}")"
+      op_count="$((SINGLE_SESSION_BENCH_TOTAL_BYTES / io_size))"
+      if (( op_count < 1 )); then
+        op_count=1
+      fi
+      prefill_bytes="$(mul_u64 "${block_count}" "${io_size}")"
+      steady_write_ops="$(((op_count + 1) / 2))"
+      steady_write_bytes="$(mul_u64 "${steady_write_ops}" "${io_size}")"
+      printf '%s\n' "$((prefill_bytes + steady_write_bytes))"
+      return 0
+      ;;
+    mixed)
+      io_size="${SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-65536}"
+      block_count="$(round_up_div_u64 "${SINGLE_SESSION_BENCH_TOTAL_BYTES}" "${io_size}")"
+      prefill_bytes="$(mul_u64 "${block_count}" "${io_size}")"
+      if [[ -n "${SINGLE_SESSION_BENCH_DURATION_SEC}" ]]; then
+        total_write_bytes="${SINGLE_SESSION_BENCH_TOTAL_BYTES}"
+      else
+        op_count="$((SINGLE_SESSION_BENCH_TOTAL_BYTES / io_size))"
+        if (( op_count < 1 )); then
+          op_count=1
+        fi
+        read_pct="${SINGLE_SESSION_BENCH_MIXED_READ_PCT:-25}"
+        if ! [[ "${read_pct}" =~ ^[0-9]+$ ]]; then
+          read_pct=25
+        fi
+        if (( read_pct > 100 )); then
+          read_pct=100
+        fi
+        steady_write_ops="$(((op_count * (100 - read_pct) + 99) / 100))"
+        steady_write_bytes="$(mul_u64 "${steady_write_ops}" "${io_size}")"
+        total_write_bytes="$((prefill_bytes + steady_write_bytes))"
+      fi
+      printf '%s\n' "${total_write_bytes}"
+      return 0
+      ;;
+    *)
+      printf '%s\n' "${SINGLE_SESSION_BENCH_TOTAL_BYTES}"
+      return 0
+      ;;
+  esac
+}
+
+durable_store_expected_accepted_bytes() {
+  if [[ -n "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE}" ]]; then
+    printf '%s\n' "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES_OVERRIDE}"
+    return 0
+  fi
+
+  if [[ "${SINGLE_SESSION_BENCH_ENABLE}" != '1' ]]; then
+    printf '%s\n' '0'
+    return 0
+  fi
+
+  if [[ -n "${SINGLE_SESSION_BENCH_DURATION_SEC}" && "${WAL_RETENTION_MODE}" == 'append_only' ]]; then
+    printf '%s\n' 'UNKNOWN'
+    return 0
+  fi
+
+  local per_round loop_interval estimated_rounds
+  per_round="$(bench_expected_write_bytes_per_round)"
+  loop_interval="${SINGLE_SESSION_LOOP_INTERVAL_SEC:-1}"
+  if ! [[ "${loop_interval}" =~ ^[1-9][0-9]*$ ]]; then
+    loop_interval=1
+  fi
+  estimated_rounds=$(((TARGET_SEC + loop_interval - 1) / loop_interval + 1))
+  if (( estimated_rounds < 1 )); then
+    estimated_rounds=1
+  fi
+  mul_u64 "${per_round}" "${estimated_rounds}"
+}
+
+durable_store_required_bytes() {
+  local expected_bytes="$1"
+  local headroom_pct="$2"
+  if [[ "${WAL_RETENTION_MODE}" == 'bounded' ]]; then
+    printf '%s\n' '0'
+    return 0
+  fi
+  awk -v expected="${expected_bytes}" -v pct="${headroom_pct}" 'BEGIN {
+    if (expected !~ /^[0-9]+$/ || pct !~ /^[1-9][0-9]*$/) {
+      print 0;
+      exit;
+    }
+    printf "%.0f\n", int((expected * pct + 99) / 100);
+  }'
+}
+
+longrun_durable_store_preflight() {
+  if [[ "${EXEC_MODEL}" != 'single_session_soak' || "${RUN_PURPOSE}" != 'terminal_long_window' ]]; then
+    DURABLE_PREFLIGHT_OK=1
+    DURABLE_PREFLIGHT_REASON='SKIPPED_NON_LONGRUN'
+    DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=0
+    DURABLE_PREFLIGHT_REQUIRED_BYTES=0
+    DURABLE_PREFLIGHT_AVAILABLE_BYTES="$(df_available_bytes_for_path "${RUN_DIR}")"
+    if [[ -z "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" ]] || ! [[ "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" =~ ^[0-9]+$ ]]; then
+      DURABLE_PREFLIGHT_AVAILABLE_BYTES=0
+    fi
+    log '__H6B2_DURABLE_PREFLIGHT_OK=1'
+    log '__H6B2_DURABLE_PREFLIGHT_REASON=SKIPPED_NON_LONGRUN'
+    return 0
+  fi
+
+  DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES="$(durable_store_expected_accepted_bytes)"
+  if [[ "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}" == 'UNKNOWN' ]]; then
+    DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=0
+    DURABLE_PREFLIGHT_REQUIRED_BYTES=0
+    DURABLE_PREFLIGHT_AVAILABLE_BYTES="$(df_available_bytes_for_path "${RUN_DIR}")"
+    if [[ -z "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" ]] || ! [[ "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" =~ ^[0-9]+$ ]]; then
+      DURABLE_PREFLIGHT_AVAILABLE_BYTES=0
+    fi
+    DURABLE_PREFLIGHT_OK=0
+    DURABLE_PREFLIGHT_REASON='duration_bench_requires_explicit_durable_capacity'
+    log '__H6B2_DURABLE_PREFLIGHT_OK=0'
+    log "__H6B2_DURABLE_PREFLIGHT_REASON=${DURABLE_PREFLIGHT_REASON}"
+    log '__SKIP_STEP=longrun_durable_store_preflight'
+    return 1
+  fi
+  DURABLE_PREFLIGHT_REQUIRED_BYTES="$(durable_store_required_bytes "${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}" "${DURABLE_PREFLIGHT_HEADROOM_PCT}")"
+  DURABLE_PREFLIGHT_AVAILABLE_BYTES="$(df_available_bytes_for_path "${RUN_DIR}")"
+  if [[ -z "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" ]] || ! [[ "${DURABLE_PREFLIGHT_AVAILABLE_BYTES}" =~ ^[0-9]+$ ]]; then
+    DURABLE_PREFLIGHT_AVAILABLE_BYTES=0
+    DURABLE_PREFLIGHT_OK=0
+    DURABLE_PREFLIGHT_REASON='durable_store_df_unavailable'
+    log '__H6B2_DURABLE_PREFLIGHT_OK=0'
+    log "__H6B2_DURABLE_PREFLIGHT_REASON=${DURABLE_PREFLIGHT_REASON}"
+    return 1
+  fi
+
+  log "__H6B2_DURABLE_PREFLIGHT_WAL_RETENTION_MODE=${WAL_RETENTION_MODE}"
+  log "__H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}"
+  log "__H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT=${DURABLE_PREFLIGHT_HEADROOM_PCT}"
+  log "__H6B2_DURABLE_PREFLIGHT_REQUIRED_BYTES=${DURABLE_PREFLIGHT_REQUIRED_BYTES}"
+  log "__H6B2_DURABLE_PREFLIGHT_AVAILABLE_BYTES=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}"
+
+  if [[ "${WAL_RETENTION_MODE}" == 'append_only' ]] && (( DURABLE_PREFLIGHT_AVAILABLE_BYTES < DURABLE_PREFLIGHT_REQUIRED_BYTES )); then
+    DURABLE_PREFLIGHT_OK=0
+    DURABLE_PREFLIGHT_REASON='insufficient_durable_store_space'
+    ENOSPC_BLOCKED_ENV_HIT=1
+    log '__H6B2_DURABLE_PREFLIGHT_OK=0'
+    log '__H6B2_DURABLE_PREFLIGHT_REASON=insufficient_durable_store_space'
+    log "__ENOSPC_CLASSIFIED_AS_BLOCKED_ENV case=longrun_durable_store_preflight available_bytes=${DURABLE_PREFLIGHT_AVAILABLE_BYTES} required_bytes=${DURABLE_PREFLIGHT_REQUIRED_BYTES} expected_accepted_bytes=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES} headroom_pct=${DURABLE_PREFLIGHT_HEADROOM_PCT}"
+    return 1
+  fi
+
+  DURABLE_PREFLIGHT_OK=1
+  DURABLE_PREFLIGHT_REASON='OK'
+  log '__H6B2_DURABLE_PREFLIGHT_OK=1'
+  log '__H6B2_DURABLE_PREFLIGHT_REASON=OK'
+  return 0
+}
+
+record_durable_store_evidence() {
+  WAL_ALLOCATED_BYTES="$(wal_segment_allocated_bytes "${TACHYON_LOCAL_WAL_PATH}")"
+  WAL_LOGICAL_BYTES="$(wal_segment_logical_bytes "${TACHYON_LOCAL_WAL_PATH}")"
+  WAL_BYTES="${WAL_ALLOCATED_BYTES}"
+  MANIFEST_JOURNAL_BYTES="$(file_size_bytes "${TACHYON_MANIFEST_JOURNAL_PATH}")"
+  MANIFEST_PAYLOAD_BYTES="$(file_size_bytes "${MANIFEST_PAYLOAD_STORE_PATH}")"
+  if [[ -z "${ACCEPTED_PAYLOAD_BYTES}" ]] || ! [[ "${ACCEPTED_PAYLOAD_BYTES}" =~ ^[0-9]+$ ]]; then
+    ACCEPTED_PAYLOAD_BYTES=0
+  fi
+  MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO="$(awk -v payload="${MANIFEST_PAYLOAD_BYTES}" -v accepted="${ACCEPTED_PAYLOAD_BYTES}" 'BEGIN {
+    if (accepted <= 0) {
+      printf "0.000000";
+    } else {
+      printf "%.6f", payload / accepted;
+    }
+  }')"
+  DURABLE_STORE_SUMMARY="wal_bytes=${WAL_BYTES};wal_logical_bytes=${WAL_LOGICAL_BYTES};wal_allocated_bytes=${WAL_ALLOCATED_BYTES};manifest_journal_bytes=${MANIFEST_JOURNAL_BYTES};manifest_payload_bytes=${MANIFEST_PAYLOAD_BYTES};accepted_payload_bytes=${ACCEPTED_PAYLOAD_BYTES};manifest_payload_to_accepted_ratio=${MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO};wal_retention_mode=${WAL_RETENTION_MODE};preflight_ok=${DURABLE_PREFLIGHT_OK};preflight_required_bytes=${DURABLE_PREFLIGHT_REQUIRED_BYTES};preflight_available_bytes=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}"
 }
 
 is_plain_float_token() {
@@ -1280,6 +1612,13 @@ DISK_PREFLIGHT_REQUIRED_KB=${DISK_PREFLIGHT_REQUIRED_KB}
 DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB=${DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB}
 DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB=${DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB}
 DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB=${DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB}
+DURABLE_PREFLIGHT_OK=${DURABLE_PREFLIGHT_OK}
+DURABLE_PREFLIGHT_REASON=${DURABLE_PREFLIGHT_REASON}
+DURABLE_PREFLIGHT_AVAILABLE_BYTES=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}
+DURABLE_PREFLIGHT_REQUIRED_BYTES=${DURABLE_PREFLIGHT_REQUIRED_BYTES}
+DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}
+DURABLE_PREFLIGHT_HEADROOM_PCT=${DURABLE_PREFLIGHT_HEADROOM_PCT}
+WAL_RETENTION_MODE=${WAL_RETENTION_MODE}
 FAULT_INJECTION_MODE=${FAULT_INJECT_MODE}
 FAULT_INJECTION_STATUS_FILE=${FAULT_INJECTION_STATUS_FILE}
 FAULT_INJECTION_RESULT=${FAULT_INJECTION_RESULT}
@@ -1728,9 +2067,22 @@ record_mechanism_timeseries_summary() {
   MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_WAIT_PENDING_MS="$(awk -F ',' 'NR > 1 && $41 ~ /^[0-9]+$/ { if ($41 > max_value) { max_value = $41 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
   MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_TOTAL_MS="$(awk -F ',' 'NR > 1 && $42 ~ /^[0-9]+$/ { if ($42 > max_value) { max_value = $42 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
   MECHANISM_TIMESERIES_MAX_DISPATCHER_EVICTION_PRESSURE_MS="$(awk -F ',' 'NR > 1 && $43 ~ /^[0-9]+$/ { if ($43 > max_value) { max_value = $43 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_BYTES="$(awk -F ',' 'NR > 1 && $57 ~ /^[0-9]+$/ { if ($57 > max_value) { max_value = $57 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_EXTENT_COUNT="$(awk -F ',' 'NR > 1 && $58 ~ /^[0-9]+$/ { if ($58 > max_value) { max_value = $58 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_MANIFEST_VISIBLE_GENERATION="$(awk -F ',' 'NR > 1 && $59 ~ /^[0-9]+$/ { if ($59 > max_value) { max_value = $59 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_MANIFEST_RETAINED_WAL_REF_COUNT="$(awk -F ',' 'NR > 1 && $60 ~ /^[0-9]+$/ { if ($60 > max_value) { max_value = $60 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_SEGMENT_COUNT="$(awk -F ',' 'NR > 1 && $61 ~ /^[0-9]+$/ { if ($61 > max_value) { max_value = $61 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_LOGICAL_BYTES="$(awk -F ',' 'NR > 1 && $62 ~ /^[0-9]+$/ { if ($62 > max_value) { max_value = $62 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_ALLOCATED_BYTES="$(awk -F ',' 'NR > 1 && $63 ~ /^[0-9]+$/ { if ($63 > max_value) { max_value = $63 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_EXAMINED="$(awk -F ',' 'NR > 1 && $64 ~ /^[0-9]+$/ { if ($64 > max_value) { max_value = $64 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_REMOVED="$(awk -F ',' 'NR > 1 && $65 ~ /^[0-9]+$/ { if ($65 > max_value) { max_value = $65 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_BYTES_REMOVED="$(awk -F ',' 'NR > 1 && $66 ~ /^[0-9]+$/ { if ($66 > max_value) { max_value = $66 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_ACTIVE_SEGMENT_BASE_OFFSET="$(awk -F ',' 'NR > 1 && $67 ~ /^[0-9]+$/ { if ($67 > max_value) { max_value = $67 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_PROTECTED_REF_COUNT="$(awk -F ',' 'NR > 1 && $68 ~ /^[0-9]+$/ { if ($68 > max_value) { max_value = $68 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
+  MECHANISM_TIMESERIES_MAX_WAL_PENDING_REF_COUNT="$(awk -F ',' 'NR > 1 && $69 ~ /^[0-9]+$/ { if ($69 > max_value) { max_value = $69 } } END { print max_value + 0 }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
   MECHANISM_TIMESERIES_LAST_GATE_STATE="$(awk -F ',' 'NR > 1 { last_gate_state = $12 } END { if (last_gate_state == "") { last_gate_state = "NA" } print last_gate_state }' "${MECHANISM_TIMESERIES_FILE}" 2>/dev/null)"
 
-  printf 'MECHANISM_TIMESERIES path=%s samples=%s max_event_read_miss_total=%s max_range_get_requests=%s max_range_get_bytes=%s max_range_get_avg_bytes=%s max_mpu_queue_depth_samples=%s max_mpu_queue_depth_sum=%s max_mpu_queue_depth_peak=%s max_file_pending_remote_commit_pages=%s max_file_pinned_pages=%s max_mpu_queue_pending=%s max_mpu_queue_inflight=%s max_mpu_queue_pending_peak=%s max_mpu_queue_inflight_peak=%s max_mpu_queue_depth_nonzero_samples=%s max_mpu_queue_depth_ge_2_samples=%s max_mpu_queue_depth_ge_4_samples=%s max_backpressure_notify_open_total=%s max_backpressure_enter_throttled_total=%s max_backpressure_exit_throttled_total=%s max_backpressure_wait_wakeup_total=%s max_backpressure_wait_timeout_total=%s max_upload_part_requests=%s max_write_amplification=%s max_dirty_write_amplification=%s max_emergency_finalize_total=%s max_read_miss_pool_pending=%s max_read_miss_pool_inflight=%s max_read_miss_pool_pending_peak=%s max_read_miss_pool_inflight_peak=%s max_dispatcher_fsync_wait_pending_ms=%s max_dispatcher_fsync_total_ms=%s max_dispatcher_file_close_wait_pending_ms=%s max_dispatcher_file_close_total_ms=%s max_dispatcher_eviction_pressure_ms=%s last_gate_state=%s last_source=%s\n' \
+  printf 'MECHANISM_TIMESERIES path=%s samples=%s max_event_read_miss_total=%s max_range_get_requests=%s max_range_get_bytes=%s max_range_get_avg_bytes=%s max_mpu_queue_depth_samples=%s max_mpu_queue_depth_sum=%s max_mpu_queue_depth_peak=%s max_file_pending_remote_commit_pages=%s max_file_pinned_pages=%s max_mpu_queue_pending=%s max_mpu_queue_inflight=%s max_mpu_queue_pending_peak=%s max_mpu_queue_inflight_peak=%s max_mpu_queue_depth_nonzero_samples=%s max_mpu_queue_depth_ge_2_samples=%s max_mpu_queue_depth_ge_4_samples=%s max_backpressure_notify_open_total=%s max_backpressure_enter_throttled_total=%s max_backpressure_exit_throttled_total=%s max_backpressure_wait_wakeup_total=%s max_backpressure_wait_timeout_total=%s max_upload_part_requests=%s max_write_amplification=%s max_dirty_write_amplification=%s max_emergency_finalize_total=%s max_read_miss_pool_pending=%s max_read_miss_pool_inflight=%s max_read_miss_pool_pending_peak=%s max_read_miss_pool_inflight_peak=%s max_dispatcher_fsync_wait_pending_ms=%s max_dispatcher_fsync_total_ms=%s max_dispatcher_file_close_wait_pending_ms=%s max_dispatcher_file_close_total_ms=%s max_dispatcher_eviction_pressure_ms=%s max_local_durable_bytes=%s max_local_durable_extent_count=%s max_manifest_visible_generation=%s max_manifest_retained_wal_ref_count=%s max_wal_segment_count=%s max_wal_logical_bytes=%s max_wal_allocated_bytes=%s max_wal_segments_examined=%s max_wal_segments_removed=%s max_wal_bytes_removed=%s max_wal_active_segment_base_offset=%s max_wal_protected_ref_count=%s max_wal_pending_ref_count=%s last_gate_state=%s last_source=%s\n' \
     "${MECHANISM_TIMESERIES_FILE}" "${MECHANISM_TIMESERIES_SAMPLE_COUNT}" \
     "${MECHANISM_TIMESERIES_MAX_EVENT_READ_MISS_TOTAL}" "${MECHANISM_TIMESERIES_MAX_RANGE_GET_REQUESTS}" \
     "${MECHANISM_TIMESERIES_MAX_RANGE_GET_BYTES}" "${MECHANISM_TIMESERIES_MAX_RANGE_GET_AVG_BYTES}" \
@@ -1749,6 +2101,13 @@ record_mechanism_timeseries_summary() {
     "${MECHANISM_TIMESERIES_MAX_DISPATCHER_FSYNC_WAIT_PENDING_MS}" "${MECHANISM_TIMESERIES_MAX_DISPATCHER_FSYNC_TOTAL_MS}" \
     "${MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_WAIT_PENDING_MS}" "${MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_TOTAL_MS}" \
     "${MECHANISM_TIMESERIES_MAX_DISPATCHER_EVICTION_PRESSURE_MS}" \
+    "${MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_BYTES}" "${MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_EXTENT_COUNT}" \
+    "${MECHANISM_TIMESERIES_MAX_MANIFEST_VISIBLE_GENERATION}" "${MECHANISM_TIMESERIES_MAX_MANIFEST_RETAINED_WAL_REF_COUNT}" \
+    "${MECHANISM_TIMESERIES_MAX_WAL_SEGMENT_COUNT}" "${MECHANISM_TIMESERIES_MAX_WAL_LOGICAL_BYTES}" \
+    "${MECHANISM_TIMESERIES_MAX_WAL_ALLOCATED_BYTES}" "${MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_EXAMINED}" \
+    "${MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_REMOVED}" "${MECHANISM_TIMESERIES_MAX_WAL_BYTES_REMOVED}" \
+    "${MECHANISM_TIMESERIES_MAX_WAL_ACTIVE_SEGMENT_BASE_OFFSET}" "${MECHANISM_TIMESERIES_MAX_WAL_PROTECTED_REF_COUNT}" \
+    "${MECHANISM_TIMESERIES_MAX_WAL_PENDING_REF_COUNT}" \
     "${MECHANISM_TIMESERIES_LAST_GATE_STATE}" \
     "${LAST_MECHANISM_SAMPLE_SOURCE:-none}" >> "${SUMMARY_LOG}"
   log "mechanism_timeseries_summary path=${MECHANISM_TIMESERIES_FILE} samples=${MECHANISM_TIMESERIES_SAMPLE_COUNT}"
@@ -2747,6 +3106,7 @@ collect_benchmark_samples() {
       mixed_read_verify_mismatches = "0";
       mixed_read_verify_sample_stride = "0";
       mixed_read_verify_expected_tag_bytes = "0";
+      accepted_payload_bytes = "0";
       for (i = 1; i <= NF; i++) {
         split($i, kv, "=");
         key = kv[1];
@@ -2770,9 +3130,10 @@ collect_benchmark_samples() {
         else if (key == "mixed_read_verify_mismatches") mixed_read_verify_mismatches = val;
         else if (key == "mixed_read_verify_sample_stride") mixed_read_verify_sample_stride = val;
         else if (key == "mixed_read_verify_expected_tag_bytes") mixed_read_verify_expected_tag_bytes = val;
+        else if (key == "accepted_payload_bytes" || key == "logical_write_bytes") accepted_payload_bytes = val;
       }
       if (read_mbps != "" && write_mbps != "" && read_iops != "" && write_iops != "") {
-        print read_mbps " " write_mbps " " read_iops " " write_iops " " write_p95_us " " write_p99_us " " read_p95_us " " read_p99_us " " fsync_p95_us " " fsync_p99_us " " seq_read_ops " " rand_read_ops " " hot_write_ops " " cold_write_ops " " mixed_read_verify_ok " " mixed_read_verify_samples " " mixed_read_verify_mismatches " " mixed_read_verify_sample_stride " " mixed_read_verify_expected_tag_bytes;
+        print read_mbps " " write_mbps " " read_iops " " write_iops " " write_p95_us " " write_p99_us " " read_p95_us " " read_p99_us " " fsync_p95_us " " fsync_p99_us " " seq_read_ops " " rand_read_ops " " hot_write_ops " " cold_write_ops " " mixed_read_verify_ok " " mixed_read_verify_samples " " mixed_read_verify_mismatches " " mixed_read_verify_sample_stride " " mixed_read_verify_expected_tag_bytes " " accepted_payload_bytes;
       }
     }
   ' "${stats_file}" "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
@@ -3170,6 +3531,10 @@ append_mechanism_timeseries_row_from_line() {
   local remote_closeout_queue_depth_samples remote_closeout_queue_depth_sum
   local remote_closeout_queue_depth_nonzero_samples remote_closeout_queue_depth_ge_2_samples
   local remote_closeout_queue_depth_ge_4_samples remote_closeout_queue_depth_peak
+  local local_durable_bytes local_durable_extent_count manifest_visible_generation
+  local manifest_retained_wal_ref_count wal_segment_count wal_logical_bytes wal_allocated_bytes
+  local wal_segments_examined wal_segments_removed wal_bytes_removed wal_active_segment_base_offset
+  local wal_protected_ref_count wal_pending_ref_count
   local -a mechanism_fields
 
   if [[ -z "${mechanism_line}" ]] || [[ -z "${source_tag}" ]]; then
@@ -3228,6 +3593,19 @@ append_mechanism_timeseries_row_from_line() {
   remote_closeout_queue_depth_ge_2_samples="$(kv_line_metric "${mechanism_line}" 'remote_closeout_queue_depth_ge_2_samples' '0')"
   remote_closeout_queue_depth_ge_4_samples="$(kv_line_metric "${mechanism_line}" 'remote_closeout_queue_depth_ge_4_samples' '0')"
   remote_closeout_queue_depth_peak="$(kv_line_metric "${mechanism_line}" 'remote_closeout_queue_depth_peak' '0')"
+  local_durable_bytes="$(kv_line_metric "${mechanism_line}" 'local_durable_bytes' '0')"
+  local_durable_extent_count="$(kv_line_metric "${mechanism_line}" 'local_durable_extent_count' '0')"
+  manifest_visible_generation="$(kv_line_metric "${mechanism_line}" 'manifest_visible_generation' '0')"
+  manifest_retained_wal_ref_count="$(kv_line_metric "${mechanism_line}" 'manifest_retained_wal_ref_count' '0')"
+  wal_segment_count="$(kv_line_metric "${mechanism_line}" 'wal_segment_count' '0')"
+  wal_logical_bytes="$(kv_line_metric "${mechanism_line}" 'wal_logical_bytes' '0')"
+  wal_allocated_bytes="$(kv_line_metric "${mechanism_line}" 'wal_allocated_bytes' '0')"
+  wal_segments_examined="$(kv_line_metric "${mechanism_line}" 'wal_segments_examined' '0')"
+  wal_segments_removed="$(kv_line_metric "${mechanism_line}" 'wal_segments_removed' '0')"
+  wal_bytes_removed="$(kv_line_metric "${mechanism_line}" 'wal_bytes_removed' '0')"
+  wal_active_segment_base_offset="$(kv_line_metric "${mechanism_line}" 'wal_active_segment_base_offset' '0')"
+  wal_protected_ref_count="$(kv_line_metric "${mechanism_line}" 'wal_protected_ref_count' '0')"
+  wal_pending_ref_count="$(kv_line_metric "${mechanism_line}" 'wal_pending_ref_count' '0')"
 
   if [[ "${range_get_requests}" =~ ^[0-9]+$ ]] && (( range_get_requests > 0 )) && [[ "${range_get_bytes}" =~ ^[0-9]+$ ]]; then
     range_get_avg_bytes="$(awk -v total_bytes="${range_get_bytes}" -v request_count="${range_get_requests}" 'BEGIN { printf "%.3f", total_bytes / request_count }')"
@@ -3258,6 +3636,11 @@ append_mechanism_timeseries_row_from_line() {
     "${remote_closeout_queue_depth_samples}" "${remote_closeout_queue_depth_sum}"
     "${remote_closeout_queue_depth_nonzero_samples}" "${remote_closeout_queue_depth_ge_2_samples}"
     "${remote_closeout_queue_depth_ge_4_samples}" "${remote_closeout_queue_depth_peak}"
+    "${local_durable_bytes}" "${local_durable_extent_count}" "${manifest_visible_generation}"
+    "${manifest_retained_wal_ref_count}" "${wal_segment_count}" "${wal_logical_bytes}"
+    "${wal_allocated_bytes}" "${wal_segments_examined}" "${wal_segments_removed}"
+    "${wal_bytes_removed}" "${wal_active_segment_base_offset}" "${wal_protected_ref_count}"
+    "${wal_pending_ref_count}"
   )
   printf '%s\n' "$(IFS=,; printf '%s' "${mechanism_fields[*]}")" >> "${MECHANISM_TIMESERIES_FILE}"
 }
@@ -3285,7 +3668,7 @@ append_runtime_guard_live_mechanism_sample() {
 
   : > "${RUNTIME_GUARD_MECHANISM_SAMPLE_FILE}"
   if (( total_lines >= start_line )); then
-    sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null | grep 'bench_q3_v1' >> "${RUNTIME_GUARD_MECHANISM_SAMPLE_FILE}" || true
+    sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null | grep -E "$(mechanism_contract_grep_pattern)" >> "${RUNTIME_GUARD_MECHANISM_SAMPLE_FILE}" || true
   fi
   RUNTIME_GUARD_MECHANISM_WORKER_LOG_LAST_LINE="${total_lines}"
 
@@ -3318,7 +3701,7 @@ collect_mechanism_samples() {
   shopt -u nullglob
 
   if [[ "${#round_case_logs[@]}" -gt 0 ]]; then
-    grep -h 'bench_q3_v1' "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
+    grep -hE "$(mechanism_contract_grep_pattern)" "${round_case_logs[@]}" 2>/dev/null >> "${sample_file}" || true
   fi
 
   sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
@@ -3339,7 +3722,7 @@ collect_mechanism_samples() {
 
         : > "${sample_file}"
         if (( total_lines >= start_line )); then
-          sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null | grep 'bench_q3_v1' >> "${sample_file}" || true
+          sed -n "${start_line},${total_lines}p" "${worker_log}" 2>/dev/null | grep -E "$(mechanism_contract_grep_pattern)" >> "${sample_file}" || true
         fi
 
         sample_count="$(wc -l < "${sample_file}" | tr -d ' ')"
@@ -3547,11 +3930,11 @@ run_single_session_benchmark() {
   read_iops="$(awk -v ops="${read_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
   write_iops="$(awk -v ops="${write_ops}" -v e="${elapsed_seconds}" 'BEGIN{if (e <= 0) { printf "0.000000" } else { printf "%.6f", ops / e }}')"
 
-  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s seq_read_ops=%s rand_read_ops=%s hot_write_ops=%s cold_write_ops=%s mixed_read_verify_ok=%s mixed_read_verify_samples=%s mixed_read_verify_mismatches=%s mixed_read_verify_sample_stride=%s mixed_read_verify_expected_tag_bytes=%s\n' \
+  printf 'bench_v1 source=single_session_bench workload=%s read_mbps=%s write_mbps=%s read_iops=%s write_iops=%s write_p95_us=%s write_p99_us=%s read_p95_us=%s read_p99_us=%s fsync_p95_us=%s fsync_p99_us=%s throughput_mib_per_s=%s transfer_bytes=%s elapsed_seconds=%s seq_read_ops=%s rand_read_ops=%s hot_write_ops=%s cold_write_ops=%s mixed_read_verify_ok=%s mixed_read_verify_samples=%s mixed_read_verify_mismatches=%s mixed_read_verify_sample_stride=%s mixed_read_verify_expected_tag_bytes=%s accepted_payload_bytes=%s logical_write_bytes=%s\n' \
     "${SINGLE_SESSION_BENCH_WORKLOAD}" "${read_mbps}" "${write_mbps}" "${read_iops}" "${write_iops}" \
     "${write_p95_us}" "${write_p99_us}" "${read_p95_us}" "${read_p99_us}" "${fsync_p95_us}" "${fsync_p99_us}" \
     "${throughput_mib}" "${transfer_bytes}" "${elapsed_seconds}" "${seq_read_ops}" "${rand_read_ops}" "${hot_write_ops}" "${cold_write_ops}" \
-    "${mixed_read_verify_ok}" "${mixed_read_verify_samples}" "${mixed_read_verify_mismatches}" "${mixed_read_verify_sample_stride}" "${mixed_read_verify_expected_tag_bytes}" \
+    "${mixed_read_verify_ok}" "${mixed_read_verify_samples}" "${mixed_read_verify_mismatches}" "${mixed_read_verify_sample_stride}" "${mixed_read_verify_expected_tag_bytes}" "${logical_write_bytes}" "${logical_write_bytes}" \
     >> "${bench_log}"
 
   log "round=${ROUND} single_session_bench source=single_session_bench count=1 throughput_mib_per_s=${throughput_mib} read_mbps=${read_mbps} write_mbps=${write_mbps} read_iops=${read_iops} write_iops=${write_iops} write_p99_us=${write_p99_us} read_p99_us=${read_p99_us} fsync_p99_us=${fsync_p99_us}"
@@ -4067,6 +4450,7 @@ finalize_and_exit() {
   local wait_p50 wait_p95 wait_p99 wait_p999 lock_timeout_rate_ppm
   local bench_read_mbps bench_write_mbps bench_read_iops bench_write_iops
   local bench_seq_read_ops_total bench_rand_read_ops_total bench_hot_write_ops_total bench_cold_write_ops_total
+  local bench_accepted_payload_bytes
   local bench_mixed_split_summary bench_mixed_read_verify_ok_total bench_mixed_read_verify_samples_total
   local bench_mixed_read_verify_mismatches_total bench_mixed_read_verify_sample_stride_max
   local bench_mixed_read_verify_expected_tag_bytes_max bench_correctness_summary bench_correctness_status
@@ -4124,6 +4508,9 @@ finalize_and_exit() {
   bench_mixed_read_verify_mismatches_total="$(sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 17)"
   bench_mixed_read_verify_sample_stride_max="$(max_from_bench_samples "${BENCH_SAMPLES_FILE}" 18)"
   bench_mixed_read_verify_expected_tag_bytes_max="$(max_from_bench_samples "${BENCH_SAMPLES_FILE}" 19)"
+  bench_accepted_payload_bytes="$(sum_from_bench_samples "${BENCH_SAMPLES_FILE}" 20)"
+  ACCEPTED_PAYLOAD_BYTES="${bench_accepted_payload_bytes}"
+  record_durable_store_evidence
   bench_mixed_split_summary="seq_read_ops_total=${bench_seq_read_ops_total};rand_read_ops_total=${bench_rand_read_ops_total};hot_write_ops_total=${bench_hot_write_ops_total};cold_write_ops_total=${bench_cold_write_ops_total}"
   bench_correctness_status='insufficient_evidence'
   if (( bench_mixed_read_verify_mismatches_total > 0 )); then
@@ -4417,6 +4804,22 @@ H6B2_DISK_PREFLIGHT_REQUIRED_KB=${DISK_PREFLIGHT_REQUIRED_KB}
 H6B2_DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB=${DISK_PREFLIGHT_LOG_ROOT_AVAILABLE_KB}
 H6B2_DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB=${DISK_PREFLIGHT_LOCAL_WAL_AVAILABLE_KB}
 H6B2_DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB=${DISK_PREFLIGHT_MANIFEST_AVAILABLE_KB}
+H6B2_MANIFEST_PAYLOAD_STORE_PATH=${MANIFEST_PAYLOAD_STORE_PATH}
+H6B2_DURABLE_PREFLIGHT_OK=${DURABLE_PREFLIGHT_OK}
+H6B2_DURABLE_PREFLIGHT_REASON=${DURABLE_PREFLIGHT_REASON}
+H6B2_DURABLE_PREFLIGHT_AVAILABLE_BYTES=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}
+H6B2_DURABLE_PREFLIGHT_REQUIRED_BYTES=${DURABLE_PREFLIGHT_REQUIRED_BYTES}
+H6B2_DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}
+H6B2_DURABLE_PREFLIGHT_HEADROOM_PCT=${DURABLE_PREFLIGHT_HEADROOM_PCT}
+H6B2_WAL_RETENTION_MODE=${WAL_RETENTION_MODE}
+H6B2_WAL_BYTES=${WAL_BYTES}
+H6B2_WAL_LOGICAL_BYTES=${WAL_LOGICAL_BYTES}
+H6B2_WAL_ALLOCATED_BYTES=${WAL_ALLOCATED_BYTES}
+H6B2_MANIFEST_JOURNAL_BYTES=${MANIFEST_JOURNAL_BYTES}
+H6B2_MANIFEST_PAYLOAD_BYTES=${MANIFEST_PAYLOAD_BYTES}
+H6B2_ACCEPTED_PAYLOAD_BYTES=${ACCEPTED_PAYLOAD_BYTES}
+H6B2_MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO=${MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO}
+H6B2_DURABLE_STORE_SUMMARY=${DURABLE_STORE_SUMMARY}
 H6B2_LONGRUN_RECOVERY_ENABLED=${LONGRUN_RECOVERY_ENABLE}
 H6B2_FAULT_INJECT_AT_SEC=${FAULT_INJECT_AT_SEC}
 H6B2_FAULT_INJECT_AT_SECS=${FAULT_INJECT_SCHEDULE_CSV}
@@ -4607,6 +5010,22 @@ file_close_precheck_fail_total_count=${FILE_CLOSE_PRECHECK_FAIL_TOTAL_COUNT}
 file_close_precheck_fail_unresolved_count=${FILE_CLOSE_PRECHECK_FAIL_COUNT}
 local_wal_path=${TACHYON_LOCAL_WAL_PATH}
 manifest_journal_path=${TACHYON_MANIFEST_JOURNAL_PATH}
+manifest_payload_store_path=${MANIFEST_PAYLOAD_STORE_PATH}
+durable_preflight_ok=${DURABLE_PREFLIGHT_OK}
+durable_preflight_reason=${DURABLE_PREFLIGHT_REASON}
+durable_preflight_available_bytes=${DURABLE_PREFLIGHT_AVAILABLE_BYTES}
+durable_preflight_required_bytes=${DURABLE_PREFLIGHT_REQUIRED_BYTES}
+durable_preflight_expected_accepted_bytes=${DURABLE_PREFLIGHT_EXPECTED_ACCEPTED_BYTES}
+durable_preflight_headroom_pct=${DURABLE_PREFLIGHT_HEADROOM_PCT}
+wal_retention_mode=${WAL_RETENTION_MODE}
+wal_bytes=${WAL_BYTES}
+wal_logical_bytes=${WAL_LOGICAL_BYTES}
+wal_allocated_bytes=${WAL_ALLOCATED_BYTES}
+manifest_journal_bytes=${MANIFEST_JOURNAL_BYTES}
+manifest_payload_bytes=${MANIFEST_PAYLOAD_BYTES}
+accepted_payload_bytes=${ACCEPTED_PAYLOAD_BYTES}
+manifest_payload_to_accepted_ratio=${MANIFEST_PAYLOAD_TO_ACCEPTED_RATIO}
+durable_store_summary=${DURABLE_STORE_SUMMARY}
 bench_sample_count=${bench_count}
 bench_sample_source=${bench_source}
 real_time_throughput_file=${REAL_TIME_THROUGHPUT_FILE}
@@ -4733,6 +5152,19 @@ mechanism_timeseries_max_dispatcher_fsync_total_ms=${MECHANISM_TIMESERIES_MAX_DI
 mechanism_timeseries_max_dispatcher_file_close_wait_pending_ms=${MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_WAIT_PENDING_MS}
 mechanism_timeseries_max_dispatcher_file_close_total_ms=${MECHANISM_TIMESERIES_MAX_DISPATCHER_FILE_CLOSE_TOTAL_MS}
 mechanism_timeseries_max_dispatcher_eviction_pressure_ms=${MECHANISM_TIMESERIES_MAX_DISPATCHER_EVICTION_PRESSURE_MS}
+mechanism_timeseries_max_local_durable_bytes=${MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_BYTES}
+mechanism_timeseries_max_local_durable_extent_count=${MECHANISM_TIMESERIES_MAX_LOCAL_DURABLE_EXTENT_COUNT}
+mechanism_timeseries_max_manifest_visible_generation=${MECHANISM_TIMESERIES_MAX_MANIFEST_VISIBLE_GENERATION}
+mechanism_timeseries_max_manifest_retained_wal_ref_count=${MECHANISM_TIMESERIES_MAX_MANIFEST_RETAINED_WAL_REF_COUNT}
+mechanism_timeseries_max_wal_segment_count=${MECHANISM_TIMESERIES_MAX_WAL_SEGMENT_COUNT}
+mechanism_timeseries_max_wal_logical_bytes=${MECHANISM_TIMESERIES_MAX_WAL_LOGICAL_BYTES}
+mechanism_timeseries_max_wal_allocated_bytes=${MECHANISM_TIMESERIES_MAX_WAL_ALLOCATED_BYTES}
+mechanism_timeseries_max_wal_segments_examined=${MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_EXAMINED}
+mechanism_timeseries_max_wal_segments_removed=${MECHANISM_TIMESERIES_MAX_WAL_SEGMENTS_REMOVED}
+mechanism_timeseries_max_wal_bytes_removed=${MECHANISM_TIMESERIES_MAX_WAL_BYTES_REMOVED}
+mechanism_timeseries_max_wal_active_segment_base_offset=${MECHANISM_TIMESERIES_MAX_WAL_ACTIVE_SEGMENT_BASE_OFFSET}
+mechanism_timeseries_max_wal_protected_ref_count=${MECHANISM_TIMESERIES_MAX_WAL_PROTECTED_REF_COUNT}
+mechanism_timeseries_max_wal_pending_ref_count=${MECHANISM_TIMESERIES_MAX_WAL_PENDING_REF_COUNT}
 mechanism_timeseries_last_gate_state=${MECHANISM_TIMESERIES_LAST_GATE_STATE}
 mechanism_dirty_pinned_summary=${mechanism_dirty_pinned_summary}
 mechanism_queue_backpressure_summary=${mechanism_queue_backpressure_summary}
@@ -4745,6 +5177,7 @@ EOF_DECISION
 
   printf 'BENCH_MIXED_SPLIT summary=%s\n' "${bench_mixed_split_summary}" >> "${SUMMARY_LOG}"
   printf 'BENCH_CORRECTNESS summary=%s\n' "${bench_correctness_summary}" >> "${SUMMARY_LOG}"
+  printf 'DURABLE_STORE summary=%s\n' "${DURABLE_STORE_SUMMARY}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_DIRTY_PINNED summary=%s\n' "${mechanism_dirty_pinned_summary}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_QUEUE_BACKPRESSURE summary=%s\n' "${mechanism_queue_backpressure_summary}" >> "${SUMMARY_LOG}"
   printf 'MECHANISM_CONSISTENCY summary=%s\n' "${mechanism_consistency_summary}" >> "${SUMMARY_LOG}"
@@ -5000,6 +5433,17 @@ if [[ "${guard_rc}" -ne 0 ]]; then
 fi
 
 write_status 'RUNNING' 'initialized'
+
+if ! longrun_durable_store_preflight; then
+  LAST_CASE='longrun_durable_store_preflight'
+  LAST_LOG="${TRACE_LOG}"
+  LAST_CLASS='BLOCKED_ENV'
+  LAST_RC=77
+  write_status 'RUNNING' 'durable_store_preflight_failed'
+  finalize_and_exit 'BLOCKED_ENV'
+  exit 77
+fi
+write_status 'RUNNING' 'durable_store_preflight_ok'
 
 if [[ "${EXEC_MODEL}" == 'short_matrix_loop' ]]; then
   write_pool_timeseries_shm_name "${TACHYON_SHM_NAME:-UNSET}"
