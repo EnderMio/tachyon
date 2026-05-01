@@ -807,12 +807,17 @@ def remove_non_main_paper_figures(output_dir: pathlib.Path) -> None:
             path.unlink()
 
 
-def remove_excluded_paper_figures(output_dir: pathlib.Path) -> None:
+def remove_excluded_paper_figures(
+    output_dir: pathlib.Path,
+    *,
+    keep_auxiliary_figures: bool = WRITE_AUXILIARY_PAPER_FIGURES,
+) -> None:
     for relative_path in EXCLUDED_PAPER_FIGURE_SET:
         path = output_dir / relative_path
         if path.is_file():
             path.unlink()
-    remove_non_main_paper_figures(output_dir)
+    if not keep_auxiliary_figures:
+        remove_non_main_paper_figures(output_dir)
 
 
 def should_write_paper_figure(relative_path: str, *, write_auxiliary_figures: bool = True) -> bool:
@@ -8741,6 +8746,8 @@ def svg_f26_single_run_longrun_recovery(
     bench_rows: Sequence[Dict[str, str]],
     timeline_rows: Sequence[Dict[str, str]],
     decision: Dict[str, str],
+    *,
+    allow_smoke: bool = False,
 ) -> str:
     width = 1220
     height = 700
@@ -8755,13 +8762,40 @@ def svg_f26_single_run_longrun_recovery(
     throughput_top = top
     resource_top = throughput_top + panel_h + panel_gap
     recovery_top = resource_top + panel_h + panel_gap
+    elapsed_secs = [_single_run_float(row, "elapsed_sec") for row in bench_rows]
     hours = [_single_run_float(row, "elapsed_hours") for row in bench_rows]
     throughputs = [_single_run_float(row, "throughput_mib_per_s") for row in bench_rows]
+    target_sec = _kv_int(decision, "H6B2_TARGET_SEC")
+    timeline_by_event = {str(row.get("event") or ""): row for row in timeline_rows}
+    max_elapsed_sec = max([float(target_sec or 0), *elapsed_secs, 1.0])
     max_hour = max([12.0, *hours])
+    if allow_smoke:
+        x_domain = max_elapsed_sec
+        window_label = f"{max_elapsed_sec / 60.0:.1f} 分钟验证窗口"
+        tick_values = [x_domain * (idx / 5.0) for idx in range(6)]
+
+        def format_x_tick(value: float) -> str:
+            minutes = value / 60.0
+            if abs(minutes - round(minutes)) < 0.05:
+                return f"{int(round(minutes))}m"
+            return f"{minutes:.1f}m"
+
+        def event_axis_value(elapsed_sec: float) -> float:
+            return elapsed_sec
+    else:
+        x_domain = max_hour
+        window_label = "12 小时高压窗口"
+        tick_values = [0.0, 3.0, 6.0, 9.0, 12.0]
+
+        def format_x_tick(value: float) -> str:
+            return f"{int(value)}h"
+
+        def event_axis_value(elapsed_sec: float) -> float:
+            return elapsed_sec / 3600.0
     max_tp = max([1.0, *throughputs]) * 1.15
 
-    def map_x(hour: float) -> float:
-        return plot_left + (hour / max_hour) * plot_w
+    def map_x(value: float) -> float:
+        return plot_left + (value / x_domain) * plot_w
 
     def map_y(value: float, panel_top: float, y_max: float) -> float:
         return panel_top + panel_h - (value / y_max) * panel_h
@@ -8769,15 +8803,22 @@ def svg_f26_single_run_longrun_recovery(
     def polyline(points: Sequence[Tuple[float, float]]) -> str:
         return " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
 
-    fault_sec = _kv_int(decision, "H6B2_FAULT_INJECT_AT_SEC") or 21600
-    fault_hour = fault_sec / 3600.0
+    fault_sec = (
+        optional_float(timeline_by_event.get("fault_inject_start", {}).get("elapsed_sec"))
+        or float(_kv_int(decision, "H6B2_FAULT_INJECT_AT_SEC") or 21600)
+    )
     recovery_duration = optional_float(decision.get("H6B2_FAULT_RECOVERY_DURATION_SEC")) or 0.0
-    recovery_done_hour = fault_hour + recovery_duration / 3600.0
+    recovery_done_sec = (
+        optional_float(timeline_by_event.get("recover_done", {}).get("elapsed_sec"))
+        or fault_sec + recovery_duration
+    )
     throughput_points = [
-        (map_x(_single_run_float(row, "elapsed_hours")), map_y(_single_run_float(row, "throughput_mib_per_s"), throughput_top, max_tp))
+        (
+            map_x(_single_run_float(row, "elapsed_sec") if allow_smoke else _single_run_float(row, "elapsed_hours")),
+            map_y(_single_run_float(row, "throughput_mib_per_s"), throughput_top, max_tp),
+        )
         for row in bench_rows
     ]
-    timeline_by_event = {str(row.get("event") or ""): row for row in timeline_rows}
     recovery_events = [
         ("故障注入", "fault_inject_start", "#b91c1c"),
         ("恢复完成", "recover_done", "#0f766e"),
@@ -8792,7 +8833,7 @@ def svg_f26_single_run_longrun_recovery(
         lines,
         width,
         "单次连续长稳态与恢复",
-        subtitle=f"12 小时高压窗口；恢复耗时 {format_svg_number(recovery_duration)} s；来源 {pathlib.Path(decision.get('H6B2_RUN_ID', 'run')).name}",
+        subtitle=f"{window_label}；恢复耗时 {format_svg_number(recovery_duration)} s；来源 {pathlib.Path(decision.get('H6B2_RUN_ID', 'run')).name}",
     )
 
     for panel_top, title in (
@@ -8803,12 +8844,12 @@ def svg_f26_single_run_longrun_recovery(
         lines.append(f'<text x="{plot_left:.1f}" y="{panel_top - 18:.1f}" font-size="16" font-family="{BODY_FONT_FAMILY}" font-weight="600">{svg_escape(title)}</text>')
         lines.append(f'<line x1="{plot_left:.1f}" y1="{panel_top + panel_h:.1f}" x2="{plot_right:.1f}" y2="{panel_top + panel_h:.1f}" stroke="#334155" stroke-width="1.4"/>')
         lines.append(f'<line x1="{plot_left:.1f}" y1="{panel_top:.1f}" x2="{plot_left:.1f}" y2="{panel_top + panel_h:.1f}" stroke="#334155" stroke-width="1.4"/>')
-        for tick in (0, 3, 6, 9, 12):
-            if tick > max_hour:
+        for tick in tick_values:
+            if tick > x_domain:
                 continue
             x = map_x(float(tick))
             lines.append(f'<line x1="{x:.1f}" y1="{panel_top + panel_h:.1f}" x2="{x:.1f}" y2="{panel_top + panel_h + 6:.1f}" stroke="#64748b" stroke-width="1"/>')
-            lines.append(f'<text x="{x:.1f}" y="{panel_top + panel_h + 23:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{tick}h</text>')
+            lines.append(f'<text x="{x:.1f}" y="{panel_top + panel_h + 23:.1f}" text-anchor="middle" font-size="12" font-family="{BODY_FONT_FAMILY}">{format_x_tick(float(tick))}</text>')
 
     for tick_value in (0, max_tp / 2.0, max_tp):
         y = map_y(tick_value, throughput_top, max_tp)
@@ -8819,11 +8860,12 @@ def svg_f26_single_run_longrun_recovery(
     for x, y in throughput_points:
         lines.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#111827"/>')
 
-    for hour, label, color in ((fault_hour, "故障注入", "#b91c1c"), (recovery_done_hour, "恢复完成", "#0f766e")):
-        x = map_x(hour)
+    for idx, (elapsed_sec, label, color) in enumerate(((fault_sec, "故障注入", "#b91c1c"), (recovery_done_sec, "恢复完成", "#0f766e"))):
+        x = map_x(event_axis_value(elapsed_sec))
         for panel_top in (throughput_top, resource_top, recovery_top):
             lines.append(f'<line x1="{x:.1f}" y1="{panel_top:.1f}" x2="{x:.1f}" y2="{panel_top + panel_h:.1f}" stroke="{color}" stroke-width="1.6" stroke-dasharray="6 4"/>')
-        lines.append(f'<text x="{x + 6:.1f}" y="{throughput_top + 16:.1f}" font-size="13" font-family="{BODY_FONT_FAMILY}" fill="{color}">{svg_escape(label)}</text>')
+        label_y = throughput_top + 16.0 + idx * 22.0
+        lines.append(f'<text x="{x + 6:.1f}" y="{label_y:.1f}" font-size="13" font-family="{BODY_FONT_FAMILY}" fill="{color}">{svg_escape(label)}</text>')
 
     pressure_text = decision.get("H6B2_PRESSURE_EVIDENCE_SUMMARY", "")
     pressure_lines = wrap_svg_text(
@@ -8836,14 +8878,16 @@ def svg_f26_single_run_longrun_recovery(
 
     base_y = recovery_top + panel_h / 2.0
     lines.append(f'<line x1="{plot_left:.1f}" y1="{base_y:.1f}" x2="{plot_right:.1f}" y2="{base_y:.1f}" stroke="#94a3b8" stroke-width="2"/>')
-    for label, event, color in recovery_events:
+    event_label_offsets = (-36.0, 34.0, -60.0)
+    for idx, (label, event, color) in enumerate(recovery_events):
         row = timeline_by_event.get(event)
         if row is None:
             continue
-        hour = _single_run_float(row, "elapsed_sec") / 3600.0
-        x = map_x(hour)
+        elapsed_sec = _single_run_float(row, "elapsed_sec")
+        x = map_x(event_axis_value(elapsed_sec))
         lines.append(f'<circle cx="{x:.1f}" cy="{base_y:.1f}" r="7" fill="{color}"/>')
-        lines.append(f'<text x="{x:.1f}" y="{base_y - 18:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}" fill="{color}">{svg_escape(label)}</text>')
+        label_y = base_y + event_label_offsets[idx % len(event_label_offsets)]
+        lines.append(f'<text x="{x:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="13" font-family="{BODY_FONT_FAMILY}" fill="{color}">{svg_escape(label)}</text>')
     owner_note = (
         f"owner session {decision.get('H6B2_FAULT_RECOVERY_OWNER_SESSION_BEFORE', 'NA')} -> "
         f"{decision.get('H6B2_FAULT_RECOVERY_OWNER_SESSION_AFTER', 'NA')}；"
@@ -8955,7 +8999,7 @@ def generate_f26_single_run_longrun_recovery(
         if figure_path.is_file():
             figure_path.unlink()
         return []
-    write_text(figure_path, svg_f26_single_run_longrun_recovery(bench_rows, timeline_rows, decision))
+    write_text(figure_path, svg_f26_single_run_longrun_recovery(bench_rows, timeline_rows, decision, allow_smoke=allow_smoke))
     return [bundle_relpath(output_dir, figure_path)]
 
 
@@ -11131,6 +11175,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Explicit H6B2 run dir for F26 single-run longrun recovery evidence.",
     )
+    parser.add_argument(
+        "--allow-single-run-recovery-smoke",
+        action="store_true",
+        help="Allow a short H6B2 single-run recovery smoke run and render it on its actual time axis.",
+    )
     return parser.parse_args(argv)
 
 
@@ -11487,6 +11536,7 @@ def main() -> int:
         figure_paths.extend(generate_f26_single_run_longrun_recovery(
             output_dir,
             single_run_longrun_recovery_dir,
+            allow_smoke=getattr(args, "allow_single_run_recovery_smoke", False),
             write_auxiliary_figures=write_auxiliary_figures,
         ))
         runtime_context.setdefault("sources", {})["single_run_longrun_recovery_dir"] = relpath(single_run_longrun_recovery_dir)

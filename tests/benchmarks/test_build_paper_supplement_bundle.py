@@ -76,6 +76,30 @@ def write_single_run_recovery_fixture(root: pathlib.Path, *, valid: bool = True)
     return run_dir
 
 
+def write_single_run_recovery_smoke_fixture(root: pathlib.Path) -> pathlib.Path:
+    run_dir = write_single_run_recovery_fixture(root, valid=True)
+    decision_path = run_dir / "decision.out"
+    decision_text = decision_path.read_text(encoding="utf-8")
+    decision_text = decision_text.replace("H6B2_TARGET_SEC=43200", "H6B2_TARGET_SEC=300")
+    decision_text = decision_text.replace("H6B2_FAULT_INJECT_AT_SEC=21600", "H6B2_FAULT_INJECT_AT_SEC=120")
+    decision_path.write_text(decision_text, encoding="utf-8")
+    (run_dir / "bench_timeseries.csv").write_text(
+        "run_id,round,sample_epoch,sample_utc,elapsed_sec,elapsed_hours,workload,read_mbps,write_mbps,read_iops,write_iops,throughput_mib_per_s,elapsed_seconds,source_log\n"
+        "h6b2_fixture,1,1777507200,2026-04-30T00:00:00Z,0,0.0,mixed,1,9,1,9,10,1,round_1.log\n"
+        "h6b2_fixture,2,1777507320,2026-04-30T00:02:00Z,120,0.033333,mixed,2,8,2,8,10,1,round_2.log\n"
+        "h6b2_fixture,3,1777507500,2026-04-30T00:05:00Z,300,0.083333,mixed,3,7,3,7,10,1,round_3.log\n",
+        encoding="utf-8",
+    )
+    (run_dir / "fault_recovery_timeline.csv").write_text(
+        "run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail\n"
+        "h6b2_fixture,fault_inject_start,fault,1777507320,2026-04-30T00:02:00Z,120,,0,123,101,kill_worker\n"
+        "h6b2_fixture,recover_done,recover,1777507328,2026-04-30T00:02:08Z,128,8,8,123,101,recover-orphans\n"
+        "h6b2_fixture,worker_ready_after_recovery,restart,1777507330,2026-04-30T00:02:10Z,130,2,10,456,102,READY\n",
+        encoding="utf-8",
+    )
+    return run_dir
+
+
 class PaperSupplementBundleFigureTest(unittest.TestCase):
     def test_default_thesis_dir_uses_repeat30_w2_dropcache_macro_suite(self) -> None:
         self.assertEqual(bundle.DEFAULT_THESIS_DIR.name, "paper_t3_thesis_r30_w2_dropcache_20260429_perf_r2")
@@ -142,6 +166,39 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         args = bundle.parse_args(["--single-run-longrun-recovery-dir", "/tmp/h6b2-run"])
 
         self.assertEqual(args.single_run_longrun_recovery_dir, pathlib.Path("/tmp/h6b2-run"))
+
+    def test_parse_args_accepts_single_run_recovery_smoke_flag(self) -> None:
+        args = bundle.parse_args(["--allow-single-run-recovery-smoke"])
+
+        self.assertTrue(args.allow_single_run_recovery_smoke)
+
+    def test_remove_excluded_figures_keeps_auxiliary_figures_when_requested(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            aux_path = root / "figures/f26_single_run_longrun_recovery.svg"
+            excluded_path = root / "figures/f26_applicability_map.svg"
+            aux_path.parent.mkdir(parents=True)
+            aux_path.write_text("<svg></svg>\n", encoding="utf-8")
+            excluded_path.write_text("<svg></svg>\n", encoding="utf-8")
+
+            bundle.remove_excluded_paper_figures(root, keep_auxiliary_figures=True)
+
+            self.assertTrue(aux_path.is_file())
+            self.assertFalse(excluded_path.exists())
+
+    def test_single_run_recovery_smoke_uses_actual_window_in_svg(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_smoke_fixture(root)
+            output_dir = root / "bundle"
+
+            produced = bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir, allow_smoke=True)
+
+            self.assertEqual(produced, ["figures/f26_single_run_longrun_recovery.svg"])
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            self.assertIn("5.0 分钟验证窗口", svg)
+            self.assertIn("5m", svg)
+            self.assertNotIn("12 小时高压窗口", svg)
 
     def test_t6_performance_evidence_uses_repeat30_w2_dropcache_thesis_suite(self) -> None:
         rows = bundle.build_t6_rows(pathlib.Path("/missing-ke6"), pathlib.Path("/missing-fluctuation"))
