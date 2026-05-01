@@ -98,13 +98,16 @@ void release_read_miss_manifest_pin(uint32_t meta_offset, uint64_t pin_token) {
         return;
     }
 
-    std::lock_guard<std::mutex> guard(publication_registry->mutex);
-    const auto it = publication_registry->states_by_meta_offset.find(meta_offset);
-    if (it == publication_registry->states_by_meta_offset.end() || !it->second) {
-        return;
-    }
+    {
+        std::lock_guard<std::mutex> guard(publication_registry->mutex);
+        const auto it = publication_registry->states_by_meta_offset.find(meta_offset);
+        if (it == publication_registry->states_by_meta_offset.end() || !it->second) {
+            return;
+        }
 
-    it->second->unpin_visible_generation(pin_token, nullptr);
+        it->second->unpin_visible_generation(pin_token, nullptr);
+    }
+    run_bounded_wal_retention_maintenance("READ_MISS_UNPIN");
 }
 
 namespace {

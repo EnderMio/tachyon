@@ -1,12 +1,18 @@
 #include "worker/manifest_publication_runtime.hpp"
 
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <ostream>
+#include <string>
+#include <vector>
 
 #include "core/config.hpp"
 #include "core/file_crc32.hpp"
 #include "core/layout.hpp"
+#include "core/local_wal.hpp"
+#include "worker/manifest_extent_source.hpp"
+#include "worker/wal_reference_registry.hpp"
 
 std::atomic<tachyon::worker::ImmutableExtentCatalog*> g_immutable_extent_catalog{nullptr};
 std::atomic<ManifestPublicationRegistry*> g_manifest_publication_registry{nullptr};
@@ -39,7 +45,94 @@ void release_remote_closeout_generation_retention(uint32_t meta_offset, uint64_t
     state_it->second->release_remote_closeout_generation(generation);
 }
 
+bool bounded_wal_retention_enabled() {
+    const char* mode = std::getenv("TACHYON_LOCAL_WAL_RETENTION_MODE");
+    return mode && std::string(mode) == "bounded";
+}
+
+void collect_wal_refs_from_staged_extents(
+    const std::vector<tachyon::worker::ImmutableExtentView>& staged_extents,
+    uint32_t file_id,
+    std::vector<tachyon::core::local_wal::DurableRangeRef>* out_refs) {
+    if (!out_refs) {
+        return;
+    }
+    for (const auto& staged : staged_extents) {
+        if (tachyon::worker::normalize_manifest_extent_source(staged.record.source) !=
+                tachyon::worker::ManifestExtentSource::WAL ||
+            staged.record.wal_payload_length == 0) {
+            continue;
+        }
+        out_refs->push_back(tachyon::core::local_wal::DurableRangeRef{
+            .file_id = file_id,
+            .tx_id = staged.record.wal_tx_id,
+            .wal_record_offset = staged.record.wal_record_offset,
+            .wal_payload_offset = staged.record.wal_payload_offset,
+            .wal_payload_length = staged.record.wal_payload_length,
+            .logical_offset = staged.record.logical_offset,
+            .logical_length = staged.record.logical_length,
+            .write_epoch = staged.record.write_epoch,
+        });
+    }
+}
+
 }  // namespace
+
+void run_bounded_wal_retention_maintenance(const char* trigger_tag) {
+    if (!bounded_wal_retention_enabled()) {
+        return;
+    }
+
+    auto* publication_registry = g_manifest_publication_registry.load(std::memory_order_acquire);
+    if (!publication_registry) {
+        return;
+    }
+
+    std::vector<tachyon::core::local_wal::DurableRangeRef> protected_refs;
+    {
+        std::lock_guard<std::mutex> guard(publication_registry->mutex);
+        for (const auto& entry : publication_registry->states_by_meta_offset) {
+            if (!entry.second) {
+                continue;
+            }
+            std::vector<tachyon::core::local_wal::DurableRangeRef> retained_refs;
+            entry.second->collect_retained_wal_refs(&retained_refs);
+            protected_refs.insert(
+                protected_refs.end(),
+                retained_refs.begin(),
+                retained_refs.end());
+        }
+    }
+
+    std::vector<tachyon::core::local_wal::DurableRangeRef> pending_refs;
+    tachyon::worker::global_wal_reference_registry().snapshot_pending_refs(&pending_refs);
+    protected_refs.insert(protected_refs.end(), pending_refs.begin(), pending_refs.end());
+
+    tachyon::core::local_wal::RetentionResult result{};
+    std::string prune_error;
+    if (!tachyon::core::local_wal::prune_reclaimable_segments(
+            TachyonConfig::Get().local_wal_path,
+            protected_refs,
+            &result,
+            &prune_error)) {
+        std::cerr << "[Worker] Bounded WAL retention failed"
+                  << " trigger=" << (trigger_tag ? trigger_tag : "UNKNOWN")
+                  << " path=" << TachyonConfig::Get().local_wal_path
+                  << " detail=" << prune_error
+                  << std::endl;
+        return;
+    }
+    if (result.segments_removed > 0) {
+        std::cout << "[Worker] Bounded WAL retention pruned"
+                  << " trigger=" << (trigger_tag ? trigger_tag : "UNKNOWN")
+                  << " segments_examined=" << result.segments_examined
+                  << " segments_removed=" << result.segments_removed
+                  << " bytes_removed=" << result.bytes_removed
+                  << " active_segment_base_offset=" << result.active_segment_base_offset
+                  << " protected_ref_count=" << protected_refs.size()
+                  << std::endl;
+    }
+}
 
 void hydrate_file_local_visible_state_from_recovered_manifest(
     FileMeta* meta,
@@ -155,6 +248,8 @@ bool maybe_publish_manifest_generation_for_file_size(uint32_t meta_offset,
     }
 
     const auto staged_extents = extent_catalog->snapshot_staged_extents(meta_offset);
+    std::vector<tachyon::core::local_wal::DurableRangeRef> published_wal_refs;
+    collect_wal_refs_from_staged_extents(staged_extents, meta->id, &published_wal_refs);
     tachyon::worker::manifest_journal::ManifestVisibleHead published_visible_head;
     {
         std::lock_guard<std::mutex> guard(publication_registry->mutex);
@@ -231,6 +326,10 @@ bool maybe_publish_manifest_generation_for_file_size(uint32_t meta_offset,
     }
 
     hydrate_file_local_visible_state_from_visible_head(meta, published_visible_head);
+    if (!published_wal_refs.empty()) {
+        tachyon::worker::global_wal_reference_registry().mark_refs_published(published_wal_refs);
+    }
+    run_bounded_wal_retention_maintenance(reason_tag);
     std::cout << "[Worker] Manifest publish committed"
               << " reason=" << (reason_tag ? reason_tag : "UNKNOWN")
               << " file=" << meta->filename
@@ -370,6 +469,7 @@ bool cancel_remote_closeout_generation_claim(uint32_t meta_offset,
 
     meta->remote_closeout_reserved_generation.store(0, std::memory_order_release);
     release_remote_closeout_generation_retention(meta_offset, claimed_generation);
+    run_bounded_wal_retention_maintenance("REMOTE_CLOSEOUT_CANCEL");
     return true;
 }
 
@@ -406,6 +506,8 @@ bool complete_remote_closeout_generation(uint32_t meta_offset,
     }
     meta->remote_closeout_reserved_generation.store(0, std::memory_order_release);
     release_remote_closeout_generation_retention(meta_offset, claimed_generation);
+    run_bounded_wal_retention_maintenance(
+        success ? "REMOTE_CLOSEOUT_COMPLETE" : "REMOTE_CLOSEOUT_FAILED");
     return true;
 }
 

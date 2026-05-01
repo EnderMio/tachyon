@@ -330,6 +330,7 @@ add_executable(test_manifest_publish
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
 )
 target_link_libraries(test_manifest_publish PRIVATE
     tachyon_core
@@ -344,6 +345,7 @@ add_executable(test_remote_closeout_state
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
 )
 target_link_libraries(test_remote_closeout_state PRIVATE
     tachyon_core
@@ -453,6 +455,7 @@ add_executable(test_upload_pipeline_local_durable_schedule
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/upload_pipeline.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/upload_telemetry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/worker_file_locking.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
 )
@@ -482,6 +485,7 @@ add_executable(test_publish_intent_routing
     ${CMAKE_SOURCE_DIR}/src/worker/pressure_authority.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/shared_memory_owner.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/upload_telemetry.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/worker_file_locking.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/worker_runtime_tuning.cpp
     internal/worker_test_support_globals.cpp
@@ -519,6 +523,7 @@ add_executable(test_recover_orphans_state
     ${CMAKE_SOURCE_DIR}/src/worker/immutable_extent_catalog.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_publication_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/worker/manifest_journal.cpp
+    ${CMAKE_SOURCE_DIR}/src/worker/wal_reference_registry.cpp
 )
 target_link_libraries(test_recover_orphans_state PRIVATE
     tachyon_core

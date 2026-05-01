@@ -11,10 +11,12 @@
 
 #include <unistd.h>
 
+#include "core/config.hpp"
 #include "core/local_wal.hpp"
 #include "core/layout.hpp"
 #include "worker/manifest_publication_runtime.hpp"
 #include "worker/manifest_journal.hpp"
+#include "worker/wal_reference_registry.hpp"
 
 namespace {
 
@@ -36,6 +38,60 @@ void cleanup_file(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
     std::filesystem::remove(std::filesystem::path(path.string() + ".payload"), ec);
+}
+
+void cleanup_wal_segments(const std::filesystem::path& wal_path) {
+    std::error_code ec;
+    std::filesystem::remove(wal_path, ec);
+    const auto parent = wal_path.parent_path().empty()
+                            ? std::filesystem::path(".")
+                            : wal_path.parent_path();
+    if (!std::filesystem::exists(parent, ec)) {
+        return;
+    }
+    const std::string prefix = wal_path.filename().string() + ".seg.";
+    for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
+        if (ec) {
+            return;
+        }
+        if (entry.path().filename().string().rfind(prefix, 0) == 0) {
+            std::filesystem::remove(entry.path(), ec);
+        }
+    }
+}
+
+bool append_wal_ref(const std::filesystem::path& wal_path,
+                    uint32_t file_id,
+                    uint64_t tx_id,
+                    uint64_t logical_offset,
+                    uint32_t write_epoch,
+                    const std::vector<char>& data,
+                    tachyon::core::local_wal::DurableRangeRef* out_ref) {
+    tachyon::core::local_wal::AppendResult append_result{};
+    std::string error;
+    const bool ok = tachyon::core::local_wal::append_transaction(
+        wal_path,
+        tachyon::core::local_wal::AppendRequest{
+            .file_id = file_id,
+            .tx_id = tx_id,
+            .visible_file_size = logical_offset + static_cast<uint64_t>(data.size()),
+            .writes = {
+                tachyon::core::local_wal::WriteRange{
+                    .file_offset = logical_offset,
+                    .write_epoch = write_epoch,
+                    .data = data,
+                },
+            },
+        },
+        &append_result,
+        &error);
+    if (!ok || append_result.refs.size() != 1) {
+        return false;
+    }
+    if (out_ref) {
+        *out_ref = append_result.refs.front();
+    }
+    return true;
 }
 
 bool stage_literal(ImmutableExtentCatalog& catalog,
@@ -1077,6 +1133,116 @@ bool case_collect_retained_wal_refs_includes_current_and_pinned_generations() {
            v2_retained_after_unpin;
 }
 
+bool case_bounded_retention_after_publish_prunes_obsolete_segment_and_keeps_pending() {
+    const auto journal_path = make_unique_catalog_journal_path("runtime_wal_retention");
+    const auto wal_path = make_unique_catalog_journal_path("runtime_wal_retention_wal");
+    cleanup_file(journal_path);
+    cleanup_wal_segments(wal_path);
+
+    setenv("TACHYON_PERSISTENCE_MODE", "shm_only", 1);
+    setenv("TACHYON_LOCAL_WAL_RETENTION_MODE", "bounded", 1);
+    setenv("TACHYON_LOCAL_WAL_SEGMENT_BYTES", "128", 1);
+    setenv("TACHYON_LOCAL_WAL_PATH", wal_path.c_str(), 1);
+    TachyonConfig::Reload();
+
+    tachyon::core::local_wal::DurableRangeRef obsolete_ref{};
+    tachyon::core::local_wal::DurableRangeRef pending_ref{};
+    tachyon::core::local_wal::DurableRangeRef current_ref{};
+    if (!append_wal_ref(wal_path, 11, 501, 0, 1, {'O', 'L', 'D', '!'}, &obsolete_ref) ||
+        !append_wal_ref(wal_path, 12, 502, 0, 1, {'P', 'E', 'N', 'D'}, &pending_ref) ||
+        !append_wal_ref(wal_path, 13, 503, 0, 1, {'N', 'E', 'W', '!'}, &current_ref)) {
+        cleanup_file(journal_path);
+        cleanup_wal_segments(wal_path);
+        return false;
+    }
+    if (obsolete_ref.wal_record_offset == pending_ref.wal_record_offset ||
+        pending_ref.wal_record_offset == current_ref.wal_record_offset) {
+        cleanup_file(journal_path);
+        cleanup_wal_segments(wal_path);
+        return false;
+    }
+
+    std::string error;
+    if (!tachyon::worker::global_wal_reference_registry().reload_from_wal(wal_path, &error)) {
+        cleanup_file(journal_path);
+        cleanup_wal_segments(wal_path);
+        return false;
+    }
+    tachyon::worker::global_wal_reference_registry().mark_refs_published({obsolete_ref});
+
+    ImmutableExtentCatalog catalog(journal_path);
+    ManifestPublicationRegistry registry{};
+    registry.journal_path = journal_path;
+    registry.catalog = &catalog;
+
+    auto* old_catalog = g_immutable_extent_catalog.exchange(&catalog, std::memory_order_acq_rel);
+    auto* old_registry =
+        g_manifest_publication_registry.exchange(&registry, std::memory_order_acq_rel);
+
+    FileMeta meta{};
+    meta.id = current_ref.file_id;
+    std::strncpy(meta.filename, "/tachyon/runtime_wal_retention.dat", sizeof(meta.filename) - 1);
+    meta.file_size = current_ref.logical_length;
+    meta.local_visible_generation.store(0, std::memory_order_release);
+    meta.remote_committed_generation.store(0, std::memory_order_release);
+    meta.remote_closeout_reserved_generation.store(0, std::memory_order_release);
+
+    uint64_t extent_id = 0;
+    const bool aliased =
+        create_wal_alias(catalog,
+                         81,
+                         current_ref.logical_offset,
+                         current_ref.logical_length,
+                         current_ref.tx_id,
+                         current_ref.wal_record_offset,
+                         current_ref.wal_payload_offset,
+                         current_ref.write_epoch,
+                         &extent_id);
+    const bool published =
+        aliased && maybe_publish_manifest_generation(81, &meta, "RETENTION_TEST", &error);
+
+    std::vector<char> obsolete_bytes;
+    std::vector<char> pending_bytes;
+    std::vector<char> current_bytes;
+    std::string obsolete_read_error;
+    std::string pending_read_error;
+    std::string current_read_error;
+    const bool obsolete_still_readable =
+        tachyon::core::local_wal::read_durable_range_ref(
+            wal_path,
+            obsolete_ref,
+            &obsolete_bytes,
+            &obsolete_read_error);
+    const bool pending_still_readable =
+        tachyon::core::local_wal::read_durable_range_ref(
+            wal_path,
+            pending_ref,
+            &pending_bytes,
+            &pending_read_error);
+    const bool current_still_readable =
+        tachyon::core::local_wal::read_durable_range_ref(
+            wal_path,
+            current_ref,
+            &current_bytes,
+            &current_read_error);
+
+    const bool ok =
+        published &&
+        error.empty() &&
+        extent_id != 0 &&
+        !obsolete_still_readable &&
+        pending_still_readable &&
+        current_still_readable &&
+        std::string(pending_bytes.begin(), pending_bytes.end()) == "PEND" &&
+        std::string(current_bytes.begin(), current_bytes.end()) == "NEW!";
+
+    g_manifest_publication_registry.store(old_registry, std::memory_order_release);
+    g_immutable_extent_catalog.store(old_catalog, std::memory_order_release);
+    cleanup_file(journal_path);
+    cleanup_wal_segments(wal_path);
+    return ok;
+}
+
 }
 
 int main() {
@@ -1142,6 +1308,11 @@ int main() {
     }
     if (!case_collect_retained_wal_refs_includes_current_and_pinned_generations()) {
         std::cerr << "[FAIL] retained manifest WAL refs should include current and pinned generations."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_bounded_retention_after_publish_prunes_obsolete_segment_and_keeps_pending()) {
+        std::cerr << "[FAIL] bounded WAL retention should prune obsolete segments without deleting pending refs."
                   << std::endl;
         return 1;
     }

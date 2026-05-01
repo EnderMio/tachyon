@@ -106,6 +106,7 @@ add_executable(
     worker/immutable_extent_catalog.cpp
     worker/manifest_publication_runtime.cpp
     worker/manifest_journal.cpp
+    worker/wal_reference_registry.cpp
     core/config.cpp
 )
 
