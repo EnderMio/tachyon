@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -94,6 +95,22 @@ bool checked_total_size(size_t current, size_t add, size_t* out) {
     *out = current + add;
     return true;
 }
+
+struct WalSegment {
+    uint64_t base_offset{0};
+    std::filesystem::path path;
+    uint64_t size_bytes{0};
+};
+
+LoadResult corrupted_result(const std::string& message);
+LoadResult io_error_result(const std::string& message);
+bool decode_transaction_payload(const std::vector<uint8_t>& payload,
+                                CommittedTransaction* out_tx,
+                                std::string* error);
+bool decode_durable_refs_from_payload(uint64_t record_offset,
+                                      const std::vector<uint8_t>& payload,
+                                      std::vector<DurableRangeRef>* out_refs,
+                                      std::string* error);
 
 uint32_t page_desc_area_start(const SuperBlock* sb) {
     return sb->file_index_offset + sb->file_index_capacity * sizeof(uint32_t);
@@ -245,6 +262,185 @@ std::string sanitize_shm_name(std::string value) {
     return value;
 }
 
+std::filesystem::path wal_segment_path(const std::filesystem::path& wal_path,
+                                       uint64_t base_offset) {
+    if (base_offset == 0) {
+        return wal_path;
+    }
+    return std::filesystem::path(wal_path.string() + ".seg." + std::to_string(base_offset));
+}
+
+bool parse_wal_segment_base(const std::string& filename,
+                            const std::string& prefix,
+                            uint64_t* out_base) {
+    if (!out_base || filename.rfind(prefix, 0) != 0) {
+        return false;
+    }
+    const std::string raw_base = filename.substr(prefix.size());
+    if (raw_base.empty()) {
+        return false;
+    }
+    for (const char ch : raw_base) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long value = std::strtoull(raw_base.c_str(), &end, 10);
+    if (errno != 0 || !end || *end != '\0' || value == 0) {
+        return false;
+    }
+    *out_base = static_cast<uint64_t>(value);
+    return true;
+}
+
+bool enumerate_wal_segments(const std::filesystem::path& wal_path,
+                            std::vector<WalSegment>* out_segments,
+                            std::string* error) {
+    if (!out_segments) {
+        if (error) {
+            *error = "local wal segment output is null";
+        }
+        return false;
+    }
+    out_segments->clear();
+
+    std::error_code ec;
+    if (std::filesystem::exists(wal_path, ec)) {
+        const uint64_t size = std::filesystem::file_size(wal_path, ec);
+        if (ec) {
+            if (error) {
+                *error = "failed to stat local wal segment: " + ec.message();
+            }
+            return false;
+        }
+        out_segments->push_back(WalSegment{
+            .base_offset = 0,
+            .path = wal_path,
+            .size_bytes = size,
+        });
+    } else if (ec) {
+        if (error) {
+            *error = "failed to check local wal segment existence: " + ec.message();
+        }
+        return false;
+    }
+
+    const auto parent = wal_path.parent_path().empty()
+                            ? std::filesystem::path(".")
+                            : wal_path.parent_path();
+    if (std::filesystem::exists(parent, ec)) {
+        const std::string prefix = wal_path.filename().string() + ".seg.";
+        for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
+            if (ec) {
+                if (error) {
+                    *error = "failed to enumerate local wal segments: " + ec.message();
+                }
+                return false;
+            }
+            uint64_t base_offset = 0;
+            if (!parse_wal_segment_base(entry.path().filename().string(), prefix, &base_offset)) {
+                continue;
+            }
+            const uint64_t size = std::filesystem::file_size(entry.path(), ec);
+            if (ec) {
+                if (error) {
+                    *error = "failed to stat local wal segment: " + ec.message();
+                }
+                return false;
+            }
+            out_segments->push_back(WalSegment{
+                .base_offset = base_offset,
+                .path = entry.path(),
+                .size_bytes = size,
+            });
+        }
+    } else if (ec) {
+        if (error) {
+            *error = "failed to check local wal segment directory: " + ec.message();
+        }
+        return false;
+    }
+
+    std::sort(out_segments->begin(),
+              out_segments->end(),
+              [](const WalSegment& lhs, const WalSegment& rhs) {
+                  return lhs.base_offset < rhs.base_offset;
+              });
+    if (error) {
+        error->clear();
+    }
+    return true;
+}
+
+uint64_t configured_wal_segment_bytes() {
+    const char* raw = std::getenv("TACHYON_LOCAL_WAL_SEGMENT_BYTES");
+    if (!raw || raw[0] == '\0') {
+        return 0;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long value = std::strtoull(raw, &end, 10);
+    if (errno != 0 || !end || *end != '\0' ||
+        value <= static_cast<unsigned long long>(sizeof(FileHeader))) {
+        return 0;
+    }
+    return static_cast<uint64_t>(value);
+}
+
+bool select_append_segment(const std::filesystem::path& wal_path,
+                           uint64_t record_bytes,
+                           WalSegment* out_segment,
+                           std::string* error) {
+    if (!out_segment) {
+        if (error) {
+            *error = "local wal append segment output is null";
+        }
+        return false;
+    }
+
+    std::vector<WalSegment> segments;
+    if (!enumerate_wal_segments(wal_path, &segments, error)) {
+        return false;
+    }
+
+    WalSegment active{};
+    if (segments.empty()) {
+        active.base_offset = 0;
+        active.path = wal_path;
+        active.size_bytes = 0;
+    } else {
+        active = segments.back();
+    }
+
+    const uint64_t effective_size =
+        active.size_bytes == 0 ? static_cast<uint64_t>(sizeof(FileHeader)) : active.size_bytes;
+    const uint64_t segment_limit = configured_wal_segment_bytes();
+    if (segment_limit > 0 &&
+        active.size_bytes > sizeof(FileHeader) &&
+        effective_size <= std::numeric_limits<uint64_t>::max() - record_bytes &&
+        effective_size + record_bytes > segment_limit) {
+        const uint64_t next_base = active.base_offset + effective_size;
+        *out_segment = WalSegment{
+            .base_offset = next_base,
+            .path = wal_segment_path(wal_path, next_base),
+            .size_bytes = 0,
+        };
+        if (error) {
+            error->clear();
+        }
+        return true;
+    }
+
+    *out_segment = active;
+    if (error) {
+        error->clear();
+    }
+    return true;
+}
+
 bool encode_transaction_payload(const AppendRequest& request,
                                 std::vector<uint8_t>* out_payload,
                                 std::vector<uint64_t>* out_write_payload_offsets,
@@ -319,6 +515,151 @@ bool encode_transaction_payload(const AppendRequest& request,
         append_raw_bytes(out_payload, write.data.data(), write.data.size());
     }
     return true;
+}
+
+LoadResult scan_wal_segment(const WalSegment& segment,
+                            ReplayState* out_state,
+                            std::vector<DurableRangeRef>* out_refs) {
+    const int fd = ::open(segment.path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return io_error_result(errno_message("failed to open local wal segment for read"));
+    }
+
+    LoadResult result{};
+    bool ok = true;
+    do {
+        struct stat st {};
+        if (::fstat(fd, &st) != 0) {
+            result = io_error_result(errno_message("failed to stat local wal segment for read"));
+            ok = false;
+            break;
+        }
+        if (st.st_size == 0) {
+            break;
+        }
+
+        FileHeader file_header{};
+        if (!read_exact(fd, &file_header, sizeof(file_header))) {
+            result = corrupted_result("local wal file header truncated");
+            ok = false;
+            break;
+        }
+        if (file_header.magic != kFileMagic || file_header.version != kFileVersion ||
+            file_header.header_bytes != sizeof(FileHeader)) {
+            result = corrupted_result("local wal file header invalid");
+            ok = false;
+            break;
+        }
+
+        while (true) {
+            const off_t physical_record_offset = ::lseek(fd, 0, SEEK_CUR);
+            if (physical_record_offset < 0) {
+                result = io_error_result(errno_message("failed to query local wal segment offset"));
+                ok = false;
+                break;
+            }
+
+            RecordHeader record_header{};
+            const ssize_t header_rc = ::read(fd, &record_header, sizeof(record_header));
+            if (header_rc == 0) {
+                break;
+            }
+            if (header_rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                result = io_error_result(errno_message("failed to read local wal record header"));
+                ok = false;
+                break;
+            }
+            if (static_cast<size_t>(header_rc) != sizeof(record_header)) {
+                result.ignored_torn_tail = true;
+                break;
+            }
+            if (record_header.magic != kRecordMagic ||
+                record_header.version != kFileVersion ||
+                record_header.type != kCommittedTxRecordType) {
+                result = corrupted_result("local wal record header invalid");
+                ok = false;
+                break;
+            }
+
+            std::vector<uint8_t> payload(record_header.payload_bytes);
+            if (!read_exact(fd, payload.data(), payload.size())) {
+                result.ignored_torn_tail = true;
+                break;
+            }
+
+            RecordFooter footer{};
+            if (!read_exact(fd, &footer, sizeof(footer))) {
+                result.ignored_torn_tail = true;
+                break;
+            }
+            const uint32_t expected_record_bytes =
+                static_cast<uint32_t>(sizeof(record_header) + payload.size() + sizeof(footer));
+            if (footer.magic != kFooterMagic || footer.record_bytes != expected_record_bytes) {
+                result = corrupted_result("local wal footer invalid");
+                ok = false;
+                break;
+            }
+            if (record_header.payload_checksum != payload_checksum(payload)) {
+                result = corrupted_result("local wal payload checksum mismatch");
+                ok = false;
+                break;
+            }
+
+            const uint64_t logical_record_offset =
+                segment.base_offset + static_cast<uint64_t>(physical_record_offset);
+            if (out_state) {
+                CommittedTransaction tx{};
+                std::string decode_error;
+                if (!decode_transaction_payload(payload, &tx, &decode_error)) {
+                    result = corrupted_result(decode_error);
+                    ok = false;
+                    break;
+                }
+                out_state->transactions.push_back(std::move(tx));
+            }
+            if (out_refs) {
+                std::string decode_error;
+                if (!decode_durable_refs_from_payload(
+                        logical_record_offset,
+                        payload,
+                        out_refs,
+                        &decode_error)) {
+                    result = corrupted_result(decode_error);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    } while (false);
+
+    const int close_rc = ::close(fd);
+    if (ok && close_rc != 0) {
+        return io_error_result(errno_message("failed to close local wal segment after read"));
+    }
+    return result;
+}
+
+LoadResult scan_wal_segments(const std::filesystem::path& wal_path,
+                             ReplayState* out_state,
+                             std::vector<DurableRangeRef>* out_refs) {
+    std::vector<WalSegment> segments;
+    std::string enumerate_error;
+    if (!enumerate_wal_segments(wal_path, &segments, &enumerate_error)) {
+        return io_error_result(enumerate_error);
+    }
+
+    LoadResult aggregate{};
+    for (const WalSegment& segment : segments) {
+        const LoadResult result = scan_wal_segment(segment, out_state, out_refs);
+        if (result.status != LoadStatus::OK) {
+            return result;
+        }
+        aggregate.ignored_torn_tail = aggregate.ignored_torn_tail || result.ignored_torn_tail;
+    }
+    return aggregate;
 }
 
 LoadResult corrupted_result(const std::string& message) {
@@ -503,7 +844,25 @@ bool append_transaction(const std::filesystem::path& wal_path,
         return false;
     }
 
-    const int fd = ::open(wal_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    const size_t record_bytes =
+        sizeof(RecordHeader) + payload.size() + sizeof(RecordFooter);
+    if (record_bytes > std::numeric_limits<uint32_t>::max()) {
+        if (error) {
+            *error = "local wal record bytes exceed uint32 range";
+        }
+        return false;
+    }
+
+    WalSegment append_segment{};
+    if (!select_append_segment(
+            wal_path,
+            static_cast<uint64_t>(record_bytes),
+            &append_segment,
+            error)) {
+        return false;
+    }
+
+    const int fd = ::open(append_segment.path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
     if (fd < 0) {
         if (error) {
             *error = errno_message("failed to open local wal");
@@ -539,13 +898,15 @@ bool append_transaction(const std::filesystem::path& wal_path,
             break;
         }
 
-        const off_t record_offset = ::lseek(fd, 0, SEEK_END);
-        if (record_offset < 0) {
+        const off_t physical_record_offset = ::lseek(fd, 0, SEEK_END);
+        if (physical_record_offset < 0) {
             if (error) {
                 *error = errno_message("failed to query local wal end offset");
             }
             break;
         }
+        const uint64_t logical_record_offset =
+            append_segment.base_offset + static_cast<uint64_t>(physical_record_offset);
 
         const RecordHeader record_header{
             .magic = kRecordMagic,
@@ -553,17 +914,9 @@ bool append_transaction(const std::filesystem::path& wal_path,
             .type = kCommittedTxRecordType,
             .payload_bytes = static_cast<uint32_t>(payload.size()),
             .payload_checksum = payload_checksum(payload),
-            .sequence = static_cast<uint64_t>(record_offset),
+            .sequence = logical_record_offset,
         };
 
-        const size_t record_bytes =
-            sizeof(record_header) + payload.size() + sizeof(RecordFooter);
-        if (record_bytes > std::numeric_limits<uint32_t>::max()) {
-            if (error) {
-                *error = "local wal record bytes exceed uint32 range";
-            }
-            break;
-        }
         const RecordFooter record_footer{
             .magic = kFooterMagic,
             .record_bytes = static_cast<uint32_t>(record_bytes),
@@ -585,7 +938,7 @@ bool append_transaction(const std::filesystem::path& wal_path,
             break;
         }
         if (out_result) {
-            out_result->wal_record_offset = static_cast<uint64_t>(record_offset);
+            out_result->wal_record_offset = logical_record_offset;
             out_result->refs.clear();
             out_result->refs.reserve(request.writes.size());
             for (size_t i = 0; i < request.writes.size(); ++i) {
@@ -593,7 +946,7 @@ bool append_transaction(const std::filesystem::path& wal_path,
                 out_result->refs.push_back(DurableRangeRef{
                     .file_id = request.file_id,
                     .tx_id = request.tx_id,
-                    .wal_record_offset = static_cast<uint64_t>(record_offset),
+                    .wal_record_offset = logical_record_offset,
                     .wal_payload_offset =
                         static_cast<uint64_t>(sizeof(RecordHeader)) + write_payload_offsets[i],
                     .wal_payload_length = static_cast<uint64_t>(write.data.size()),
@@ -625,114 +978,7 @@ LoadResult load_replay_state(const std::filesystem::path& wal_path,
         *out_state = ReplayState{};
     }
 
-    std::error_code ec;
-    if (!std::filesystem::exists(wal_path, ec)) {
-        return LoadResult{};
-    }
-    if (ec) {
-        return io_error_result("failed to check local wal existence: " + ec.message());
-    }
-
-    const int fd = ::open(wal_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return io_error_result(errno_message("failed to open local wal for read"));
-    }
-
-    LoadResult result{};
-    bool ok = true;
-
-    do {
-        struct stat st {};
-        if (::fstat(fd, &st) != 0) {
-            result = io_error_result(errno_message("failed to stat local wal for read"));
-            ok = false;
-            break;
-        }
-        if (st.st_size == 0) {
-            break;
-        }
-
-        FileHeader file_header{};
-        if (!read_exact(fd, &file_header, sizeof(file_header))) {
-            result = corrupted_result("local wal file header truncated");
-            ok = false;
-            break;
-        }
-        if (file_header.magic != kFileMagic || file_header.version != kFileVersion ||
-            file_header.header_bytes != sizeof(FileHeader)) {
-            result = corrupted_result("local wal file header invalid");
-            ok = false;
-            break;
-        }
-
-        while (true) {
-            RecordHeader record_header{};
-            const ssize_t header_rc = ::read(fd, &record_header, sizeof(record_header));
-            if (header_rc == 0) {
-                break;
-            }
-            if (header_rc < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                result = io_error_result(errno_message("failed to read local wal record header"));
-                ok = false;
-                break;
-            }
-            if (static_cast<size_t>(header_rc) != sizeof(record_header)) {
-                result.ignored_torn_tail = true;
-                break;
-            }
-            if (record_header.magic != kRecordMagic ||
-                record_header.version != kFileVersion ||
-                record_header.type != kCommittedTxRecordType) {
-                result = corrupted_result("local wal record header invalid");
-                ok = false;
-                break;
-            }
-
-            std::vector<uint8_t> payload(record_header.payload_bytes);
-            if (!read_exact(fd, payload.data(), payload.size())) {
-                result.ignored_torn_tail = true;
-                break;
-            }
-
-            RecordFooter footer{};
-            if (!read_exact(fd, &footer, sizeof(footer))) {
-                result.ignored_torn_tail = true;
-                break;
-            }
-            const uint32_t expected_record_bytes =
-                static_cast<uint32_t>(sizeof(record_header) + payload.size() + sizeof(footer));
-            if (footer.magic != kFooterMagic || footer.record_bytes != expected_record_bytes) {
-                result = corrupted_result("local wal footer invalid");
-                ok = false;
-                break;
-            }
-            if (record_header.payload_checksum != payload_checksum(payload)) {
-                result = corrupted_result("local wal payload checksum mismatch");
-                ok = false;
-                break;
-            }
-
-            CommittedTransaction tx{};
-            std::string decode_error;
-            if (!decode_transaction_payload(payload, &tx, &decode_error)) {
-                result = corrupted_result(decode_error);
-                ok = false;
-                break;
-            }
-            if (out_state) {
-                out_state->transactions.push_back(std::move(tx));
-            }
-        }
-    } while (false);
-
-    const int close_rc = ::close(fd);
-    if (ok && close_rc != 0) {
-        return io_error_result(errno_message("failed to close local wal after read"));
-    }
-    return result;
+    return scan_wal_segments(wal_path, out_state, nullptr);
 }
 
 LoadResult load_durable_range_refs(const std::filesystem::path& wal_path,
@@ -741,121 +987,7 @@ LoadResult load_durable_range_refs(const std::filesystem::path& wal_path,
         out_refs->clear();
     }
 
-    std::error_code ec;
-    if (!std::filesystem::exists(wal_path, ec)) {
-        return LoadResult{};
-    }
-    if (ec) {
-        return io_error_result("failed to check local wal existence: " + ec.message());
-    }
-
-    const int fd = ::open(wal_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return io_error_result(errno_message("failed to open local wal for ref read"));
-    }
-
-    LoadResult result{};
-    bool ok = true;
-
-    do {
-        struct stat st {};
-        if (::fstat(fd, &st) != 0) {
-            result = io_error_result(errno_message("failed to stat local wal for ref read"));
-            ok = false;
-            break;
-        }
-        if (st.st_size == 0) {
-            break;
-        }
-
-        FileHeader file_header{};
-        if (!read_exact(fd, &file_header, sizeof(file_header))) {
-            result = corrupted_result("local wal file header truncated");
-            ok = false;
-            break;
-        }
-        if (file_header.magic != kFileMagic || file_header.version != kFileVersion ||
-            file_header.header_bytes != sizeof(FileHeader)) {
-            result = corrupted_result("local wal file header invalid");
-            ok = false;
-            break;
-        }
-
-        while (true) {
-            const off_t record_offset = ::lseek(fd, 0, SEEK_CUR);
-            if (record_offset < 0) {
-                result = io_error_result(errno_message("failed to query local wal ref offset"));
-                ok = false;
-                break;
-            }
-
-            RecordHeader record_header{};
-            const ssize_t header_rc = ::read(fd, &record_header, sizeof(record_header));
-            if (header_rc == 0) {
-                break;
-            }
-            if (header_rc < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                result = io_error_result(errno_message("failed to read local wal ref record header"));
-                ok = false;
-                break;
-            }
-            if (static_cast<size_t>(header_rc) != sizeof(record_header)) {
-                result.ignored_torn_tail = true;
-                break;
-            }
-            if (record_header.magic != kRecordMagic ||
-                record_header.version != kFileVersion ||
-                record_header.type != kCommittedTxRecordType) {
-                result = corrupted_result("local wal record header invalid");
-                ok = false;
-                break;
-            }
-
-            std::vector<uint8_t> payload(record_header.payload_bytes);
-            if (!read_exact(fd, payload.data(), payload.size())) {
-                result.ignored_torn_tail = true;
-                break;
-            }
-
-            RecordFooter footer{};
-            if (!read_exact(fd, &footer, sizeof(footer))) {
-                result.ignored_torn_tail = true;
-                break;
-            }
-            const uint32_t expected_record_bytes =
-                static_cast<uint32_t>(sizeof(record_header) + payload.size() + sizeof(footer));
-            if (footer.magic != kFooterMagic || footer.record_bytes != expected_record_bytes) {
-                result = corrupted_result("local wal footer invalid");
-                ok = false;
-                break;
-            }
-            if (record_header.payload_checksum != payload_checksum(payload)) {
-                result = corrupted_result("local wal payload checksum mismatch");
-                ok = false;
-                break;
-            }
-
-            std::string decode_error;
-            if (!decode_durable_refs_from_payload(
-                    static_cast<uint64_t>(record_offset),
-                    payload,
-                    out_refs,
-                    &decode_error)) {
-                result = corrupted_result(decode_error);
-                ok = false;
-                break;
-            }
-        }
-    } while (false);
-
-    const int close_rc = ::close(fd);
-    if (ok && close_rc != 0) {
-        return io_error_result(errno_message("failed to close local wal after ref read"));
-    }
-    return result;
+    return scan_wal_segments(wal_path, nullptr, out_refs);
 }
 
 bool read_durable_range_ref(const std::filesystem::path& wal_path,
@@ -891,7 +1023,31 @@ bool read_durable_range_ref(const std::filesystem::path& wal_path,
     }
     absolute_offset = ref.wal_record_offset + ref.wal_payload_offset;
 
-    const int fd = ::open(wal_path.c_str(), O_RDONLY | O_CLOEXEC);
+    std::vector<WalSegment> segments;
+    if (!enumerate_wal_segments(wal_path, &segments, error)) {
+        return false;
+    }
+    const WalSegment* selected_segment = nullptr;
+    for (const WalSegment& segment : segments) {
+        if (absolute_offset >= segment.base_offset &&
+            absolute_offset < segment.base_offset + segment.size_bytes) {
+            selected_segment = &segment;
+            break;
+        }
+    }
+    if (!selected_segment ||
+        absolute_offset - selected_segment->base_offset >
+            std::numeric_limits<uint64_t>::max() - ref.wal_payload_length ||
+        absolute_offset - selected_segment->base_offset + ref.wal_payload_length >
+            selected_segment->size_bytes) {
+        if (error) {
+            *error = "local wal durable range segment not found";
+        }
+        return false;
+    }
+    const uint64_t physical_offset = absolute_offset - selected_segment->base_offset;
+
+    const int fd = ::open(selected_segment->path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (error) {
             *error = errno_message("failed to open local wal for durable range read");
@@ -901,7 +1057,7 @@ bool read_durable_range_ref(const std::filesystem::path& wal_path,
 
     out_bytes->assign(static_cast<size_t>(ref.wal_payload_length), 0);
     const bool ok = read_exact_at(fd,
-                                  absolute_offset,
+                                  physical_offset,
                                   out_bytes->data(),
                                   out_bytes->size());
     const int close_rc = ::close(fd);

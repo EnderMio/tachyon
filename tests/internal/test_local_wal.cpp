@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <cstdlib>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -24,6 +25,49 @@ void cleanup_file(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }
+
+void cleanup_wal_files(const std::filesystem::path& path) {
+    cleanup_file(path);
+    const auto parent = path.parent_path();
+    if (parent.empty()) {
+        return;
+    }
+    const std::string prefix = path.filename().string() + ".seg.";
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
+        if (ec) {
+            return;
+        }
+        const std::string name = entry.path().filename().string();
+        if (name.rfind(prefix, 0) == 0) {
+            std::filesystem::remove(entry.path(), ec);
+            ec.clear();
+        }
+    }
+}
+
+struct ScopedEnvVar {
+    explicit ScopedEnvVar(const char* key, const char* value) : key_(key) {
+        const char* existing = std::getenv(key_);
+        if (existing) {
+            had_existing_ = true;
+            old_value_ = existing;
+        }
+        ::setenv(key_, value, 1);
+    }
+
+    ~ScopedEnvVar() {
+        if (had_existing_) {
+            ::setenv(key_, old_value_.c_str(), 1);
+        } else {
+            ::unsetenv(key_);
+        }
+    }
+
+    const char* key_;
+    bool had_existing_{false};
+    std::string old_value_;
+};
 
 bool case_committed_transaction_survives_reload() {
     const auto wal_path = make_unique_wal_path("committed_reload");
@@ -211,6 +255,82 @@ bool case_read_durable_range_ref_reads_payload_bytes() {
            std::string(bytes.begin(), bytes.end()) == "READ";
 }
 
+bool case_segmented_wal_preserves_logical_refs() {
+    ScopedEnvVar segment_limit("TACHYON_LOCAL_WAL_SEGMENT_BYTES", "160");
+    const auto wal_path = make_unique_wal_path("segmented_refs");
+    cleanup_wal_files(wal_path);
+
+    std::string error;
+    tachyon::core::local_wal::AppendRequest first{};
+    first.file_id = 10;
+    first.tx_id = 101;
+    first.visible_file_size = 32;
+    first.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 0,
+        .write_epoch = 1,
+        .data = std::vector<char>(32, 'A'),
+    });
+
+    tachyon::core::local_wal::AppendRequest second{};
+    second.file_id = 10;
+    second.tx_id = 102;
+    second.visible_file_size = 64;
+    second.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 32,
+        .write_epoch = 2,
+        .data = std::vector<char>(32, 'B'),
+    });
+
+    tachyon::core::local_wal::AppendResult first_append{};
+    tachyon::core::local_wal::AppendResult second_append{};
+    if (!tachyon::core::local_wal::append_transaction(wal_path, first, &first_append, &error) ||
+        !tachyon::core::local_wal::append_transaction(wal_path, second, &second_append, &error) ||
+        first_append.refs.size() != 1 ||
+        second_append.refs.size() != 1 ||
+        second_append.refs[0].wal_record_offset <= first_append.refs[0].wal_record_offset) {
+        cleanup_wal_files(wal_path);
+        return false;
+    }
+
+    const std::filesystem::path second_segment_path =
+        wal_path.string() + ".seg." + std::to_string(second_append.refs[0].wal_record_offset - 16);
+    if (!std::filesystem::exists(second_segment_path)) {
+        cleanup_wal_files(wal_path);
+        return false;
+    }
+
+    tachyon::core::local_wal::ReplayState state{};
+    const auto replay_load = tachyon::core::local_wal::load_replay_state(wal_path, &state);
+    std::vector<tachyon::core::local_wal::DurableRangeRef> loaded_refs;
+    const auto ref_load = tachyon::core::local_wal::load_durable_range_refs(wal_path, &loaded_refs);
+    std::vector<char> first_bytes;
+    std::vector<char> second_bytes;
+    const bool read_first = tachyon::core::local_wal::read_durable_range_ref(
+        wal_path,
+        first_append.refs[0],
+        &first_bytes,
+        &error);
+    const bool read_second = tachyon::core::local_wal::read_durable_range_ref(
+        wal_path,
+        second_append.refs[0],
+        &second_bytes,
+        &error);
+    cleanup_wal_files(wal_path);
+
+    return replay_load.status == tachyon::core::local_wal::LoadStatus::OK &&
+           ref_load.status == tachyon::core::local_wal::LoadStatus::OK &&
+           state.transactions.size() == 2 &&
+           state.transactions[0].tx_id == 101 &&
+           state.transactions[1].tx_id == 102 &&
+           loaded_refs.size() == 2 &&
+           loaded_refs[0].wal_record_offset == first_append.refs[0].wal_record_offset &&
+           loaded_refs[1].wal_record_offset == second_append.refs[0].wal_record_offset &&
+           read_first &&
+           read_second &&
+           std::string(first_bytes.begin(), first_bytes.end()) == std::string(32, 'A') &&
+           std::string(second_bytes.begin(), second_bytes.end()) == std::string(32, 'B');
+}
+
 bool case_torn_tail_is_ignored() {
     const auto wal_path = make_unique_wal_path("torn_tail");
     cleanup_file(wal_path);
@@ -263,6 +383,10 @@ int main() {
     }
     if (!case_read_durable_range_ref_reads_payload_bytes()) {
         std::cerr << "[FAIL] local WAL durable ref did not read payload bytes." << std::endl;
+        return 1;
+    }
+    if (!case_segmented_wal_preserves_logical_refs()) {
+        std::cerr << "[FAIL] segmented local WAL did not preserve logical refs." << std::endl;
         return 1;
     }
     if (!case_torn_tail_is_ignored()) {
