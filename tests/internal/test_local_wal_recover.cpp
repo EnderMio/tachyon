@@ -125,11 +125,87 @@ bool case_replay_rehydrates_local_durable_page() {
            std::string(page_data, page_data + 5) == "HELLO";
 }
 
+bool case_replay_does_not_roll_back_newer_resident_page() {
+    const auto wal_path = make_unique_wal_path("preserve_newer_resident");
+    cleanup_file(wal_path);
+
+    ShmFixture fixture("preserve_newer_resident");
+
+    const uint32_t page_offset = fixture.allocator->allocate();
+    if (page_offset == TachyonConfig::NULL_OFFSET) {
+        cleanup_file(wal_path);
+        return false;
+    }
+    fixture.meta->first_page_offset = page_offset;
+    fixture.meta->last_page_offset = page_offset;
+    fixture.meta->file_size = 5;
+
+    Page* page = reinterpret_cast<Page*>(fixture.shm->get_ptr(page_offset));
+    page->state.store(PageState::READY, std::memory_order_release);
+    page->file_offset = 0;
+    page->data_len = 5;
+    page->write_epoch.store(9, std::memory_order_release);
+    page->local_durable_epoch.store(7, std::memory_order_release);
+    page->local_durable_dirty_start.store(0, std::memory_order_release);
+    page->local_durable_dirty_end.store(5, std::memory_order_release);
+    std::memcpy(fixture.shm->get_ptr(page->data_offset), "NEWER", 5);
+
+    tachyon::core::local_wal::AppendRequest request{};
+    request.file_id = fixture.meta->id;
+    request.tx_id = 18;
+    request.visible_file_size = 5;
+    request.writes.push_back(tachyon::core::local_wal::WriteRange{
+        .file_offset = 0,
+        .write_epoch = 7,
+        .data = {'O', 'L', 'D', 'E', 'R'},
+    });
+
+    std::string error;
+    if (!tachyon::core::local_wal::append_transaction(wal_path, request, &error)) {
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    tachyon::core::local_wal::ReplayState state{};
+    const auto load = tachyon::core::local_wal::load_replay_state(wal_path, &state);
+    if (load.status != tachyon::core::local_wal::LoadStatus::OK) {
+        cleanup_file(wal_path);
+        return false;
+    }
+
+    auto* metas = first_meta(*fixture.shm, fixture.sb);
+    const bool replay_ok = tachyon::core::local_wal::replay_transactions_to_shared_memory(
+        *fixture.shm,
+        fixture.sb,
+        metas,
+        *fixture.allocator,
+        state,
+        &error);
+    cleanup_file(wal_path);
+    if (!replay_ok) {
+        return false;
+    }
+
+    const char* page_data = static_cast<const char*>(fixture.shm->get_ptr(page->data_offset));
+    return fixture.meta->file_size == 5 &&
+           fixture.meta->first_page_offset == page_offset &&
+           page->state.load(std::memory_order_acquire) == PageState::READY &&
+           page->write_epoch.load(std::memory_order_acquire) == 9 &&
+           page->local_durable_epoch.load(std::memory_order_acquire) == 7 &&
+           page->local_durable_dirty_start.load(std::memory_order_acquire) == 0 &&
+           page->local_durable_dirty_end.load(std::memory_order_acquire) == 5 &&
+           std::string(page_data, page_data + 5) == "NEWER";
+}
+
 }  // namespace
 
 int main() {
     if (!case_replay_rehydrates_local_durable_page()) {
         std::cerr << "[FAIL] local WAL replay did not reconstruct the durable page state." << std::endl;
+        return 1;
+    }
+    if (!case_replay_does_not_roll_back_newer_resident_page()) {
+        std::cerr << "[FAIL] local WAL replay rolled back a newer resident page version." << std::endl;
         return 1;
     }
 

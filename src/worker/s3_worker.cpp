@@ -517,6 +517,32 @@ int tachyon_worker_main() {
                 return 1;
             }
 
+            const StartupReadMissRecoveryStats read_miss_recovery =
+                recover_stale_read_miss_pages_on_startup(
+                    shm,
+                    sb,
+                    [&](uint32_t page_offset, uint32_t meta_offset, Page* page) {
+                        (void)page;
+                        handle_read_miss(
+                            s3_client,
+                            shm,
+                            config.s3_bucket,
+                            page_offset,
+                            meta_offset,
+                            allocator,
+                            nullptr,
+                            false);
+                        Page* recovered_page = reinterpret_cast<Page*>(shm.get_ptr(page_offset));
+                        return recovered_page &&
+                               recovered_page->state.load(std::memory_order_acquire) == PageState::READY;
+                    });
+            std::cout << "[Worker] Crash recovery stale read-miss sweep: scanned_files="
+                      << read_miss_recovery.scanned_files
+                      << " fetching_pages=" << read_miss_recovery.fetching_pages
+                      << " recovered_pages=" << read_miss_recovery.recovered_pages
+                      << " failed_pages=" << read_miss_recovery.failed_pages
+                      << std::endl;
+
             const StartupCleanCacheRecoveryStats clean_cache_recovery =
                 recover_clean_file_cache_on_startup(shm, sb, allocator);
             std::cout << "[Worker] Crash recovery clean cache sweep: reclaimable_clean_files="
@@ -531,18 +557,13 @@ int tachyon_worker_main() {
                       << clean_cache_recovery.blocked_clean_pinned_resident_pages
                       << std::endl;
             if (clean_cache_recovery.blocked_clean_pinned_files > 0) {
-                std::cerr << "[Worker] Crash recovery clean cache sweep blocked; refusing READY transition."
+                std::cerr << "[Worker] Crash recovery clean cache sweep left pinned pages resident."
                           << " blocked_clean_pinned_files="
                           << clean_cache_recovery.blocked_clean_pinned_files
                           << " blocked_clean_pinned_pages="
                           << clean_cache_recovery.blocked_clean_pinned_pages
                           << " blocked_clean_pinned_resident_pages="
                           << clean_cache_recovery.blocked_clean_pinned_resident_pages << std::endl;
-                sb->last_error.store(static_cast<uint32_t>(TachyonError::WORKER_CRASHED),
-                                     std::memory_order_release);
-                sb->state.store(SharedMemoryState::CORRUPTED, std::memory_order_release);
-                Aws::ShutdownAPI(options);
-                return 1;
             }
         }
 

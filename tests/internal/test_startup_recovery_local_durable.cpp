@@ -294,7 +294,7 @@ bool case_startup_recovery_replays_local_wal_before_trusting_shm_residue() {
            g_enqueued_remote_closeouts.load(std::memory_order_acquire) == 0;
 }
 
-bool case_startup_clean_cache_reclaims_remote_only_tail() {
+bool case_startup_clean_cache_preserves_local_durable_remote_tail() {
     Fixture fixture("remote_tail_clean_cache");
     FileMeta* meta = create_single_page_file(
         fixture,
@@ -317,11 +317,85 @@ bool case_startup_clean_cache_reclaims_remote_only_tail() {
             fixture.sb,
             *fixture.allocator);
 
-    return stats.reclaimable_clean_files == 1 &&
-           stats.reclaimed_files == 1 &&
-           stats.reclaimed_pages == 1 &&
-           meta->first_page_offset == TachyonConfig::NULL_OFFSET &&
-           meta->last_page_offset == TachyonConfig::NULL_OFFSET;
+    return stats.reclaimable_clean_files == 0 &&
+           stats.reclaimed_files == 0 &&
+           stats.reclaimed_pages == 0 &&
+           meta->first_page_offset == original_page_offset &&
+           meta->last_page_offset == original_page_offset;
+}
+
+bool case_startup_clean_cache_preserves_stale_fetching_read_miss() {
+    Fixture fixture("stale_fetching_clean_cache");
+    FileMeta* meta = create_single_page_file(
+        fixture,
+        "/tachyon/recovery_stale_fetching_clean_cache.dat",
+        13,
+        13,
+        13);
+    if (!meta) {
+        return false;
+    }
+
+    const uint32_t original_page_offset = meta->first_page_offset;
+    Page* page = reinterpret_cast<Page*>(fixture.shm.get_ptr(original_page_offset));
+    page->state.store(PageState::FETCHING, std::memory_order_release);
+    page->data_len = 0;
+    page->pin_count.store(0, std::memory_order_release);
+
+    const bool reclaimed = try_reclaim_clean_file_cache(
+        fixture.shm,
+        fixture.sb,
+        *fixture.allocator,
+        meta);
+
+    return !reclaimed &&
+           meta->first_page_offset == original_page_offset &&
+           page->state.load(std::memory_order_acquire) == PageState::FETCHING;
+}
+
+bool case_startup_recovery_completes_stale_fetching_read_miss() {
+    Fixture fixture("stale_fetching_read_miss");
+    FileMeta* meta = create_single_page_file(
+        fixture,
+        "/tachyon/recovery_stale_fetching_read_miss.dat",
+        17,
+        17,
+        17);
+    if (!meta) {
+        return false;
+    }
+
+    const uint32_t meta_offset = static_cast<uint32_t>(fixture.shm.get_offset(meta));
+    const uint32_t page_offset = meta->first_page_offset;
+    Page* page = reinterpret_cast<Page*>(fixture.shm.get_ptr(page_offset));
+    page->state.store(PageState::FETCHING, std::memory_order_release);
+    page->data_len = 0;
+    page->pin_count.store(1, std::memory_order_release);
+
+    const StartupReadMissRecoveryStats stats = recover_stale_read_miss_pages_on_startup(
+        fixture.shm,
+        fixture.sb,
+        [&](uint32_t observed_page_offset, uint32_t observed_meta_offset, Page* observed_page) {
+            if (observed_page_offset != page_offset ||
+                observed_meta_offset != meta_offset ||
+                observed_page != page ||
+                observed_page->state.load(std::memory_order_acquire) != PageState::FETCHING) {
+                return false;
+            }
+            std::memcpy(fixture.shm.get_ptr(observed_page->data_offset), "OK", 2);
+            observed_page->data_len = 2;
+            observed_page->state.store(PageState::READY, std::memory_order_release);
+            return true;
+        });
+
+    const char* page_data = static_cast<const char*>(fixture.shm.get_ptr(page->data_offset));
+    return stats.scanned_files == 1 &&
+           stats.fetching_pages == 1 &&
+           stats.recovered_pages == 1 &&
+           stats.failed_pages == 0 &&
+           std::string(page_data, page_data + 2) == "OK" &&
+           page->state.load(std::memory_order_acquire) == PageState::READY &&
+           page->pin_count.load(std::memory_order_acquire) == 1;
 }
 
 }  // namespace
@@ -348,9 +422,19 @@ int main() {
                   << std::endl;
         return 1;
     }
-    if (!case_startup_clean_cache_reclaims_remote_only_tail()) {
-        std::cerr << "[FAIL] startup clean-cache recovery should reclaim resident pages that are"
-                  << " already local durable and only carry remote commit tail." << std::endl;
+    if (!case_startup_clean_cache_preserves_local_durable_remote_tail()) {
+        std::cerr << "[FAIL] startup clean-cache recovery must not reclaim resident pages that are"
+                  << " only local durable and still carry remote commit tail." << std::endl;
+        return 1;
+    }
+    if (!case_startup_clean_cache_preserves_stale_fetching_read_miss()) {
+        std::cerr << "[FAIL] startup clean-cache recovery must not reclaim stale FETCHING"
+                  << " read-miss pages before a replacement worker can complete them." << std::endl;
+        return 1;
+    }
+    if (!case_startup_recovery_completes_stale_fetching_read_miss()) {
+        std::cerr << "[FAIL] startup recovery must complete stale FETCHING read-miss pages"
+                  << " so surviving shim waiters can continue after worker takeover." << std::endl;
         return 1;
     }
 

@@ -650,6 +650,39 @@ bool file_has_pinned_pages(SharedMemoryManager& shm, const SuperBlock* sb, const
     return false;
 }
 
+bool file_has_remote_commit_debt_pages(SharedMemoryManager& shm,
+                                       const SuperBlock* sb,
+                                       const FileMeta* meta) {
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > sb->total_pages + 1) {
+            std::cerr << "[Recover] CRITICAL: Page chain loop detected while scanning remote commit debt."
+                      << std::endl;
+            std::abort();
+        }
+
+        if (!is_valid_page_offset(sb, current)) {
+            std::cerr << "[Recover] CRITICAL: Invalid page offset while scanning remote commit debt: "
+                      << current << std::endl;
+            std::abort();
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        const uint32_t local_durable_epoch =
+            page->local_durable_epoch.load(std::memory_order_acquire);
+        const uint32_t committed_epoch = page->committed_epoch.load(std::memory_order_acquire);
+        if (local_durable_epoch != committed_epoch) {
+            return true;
+        }
+
+        current = page->next_offset;
+    }
+
+    return false;
+}
+
 void mark_file_pages_locally_durable(SharedMemoryManager& shm, const SuperBlock* sb, FileMeta* meta) {
     uint32_t current = meta->first_page_offset;
     size_t hop_count = 0;
@@ -683,7 +716,9 @@ bool try_reclaim_clean_file_cache(SharedMemoryManager& shm,
     if (!allocator || !meta || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
         return false;
     }
-    if (file_has_non_local_durable_pages(shm, sb, meta) || file_has_pinned_pages(shm, sb, meta)) {
+    if (file_has_non_local_durable_pages(shm, sb, meta) ||
+        file_has_remote_commit_debt_pages(shm, sb, meta) ||
+        file_has_pinned_pages(shm, sb, meta)) {
         return false;
     }
 
@@ -1660,6 +1695,160 @@ bool collect_recover_non_local_durable_spans(SharedMemoryManager& shm,
     return true;
 }
 
+bool collect_recover_local_durable_resident_spans(SharedMemoryManager& shm,
+                                                  const SuperBlock* sb,
+                                                  FileMeta* meta,
+                                                  std::vector<RecoverResidentPageSpan>* out_spans,
+                                                  std::string* error) {
+    if (!sb || !meta || !out_spans) {
+        if (error) {
+            *error = "invalid arguments for recover local durable resident collection";
+        }
+        return false;
+    }
+
+    out_spans->clear();
+    if (meta->first_page_offset == TachyonConfig::NULL_OFFSET || meta->file_size == 0) {
+        return true;
+    }
+
+    const uint64_t page_size = static_cast<uint64_t>(sb->page_size);
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > static_cast<size_t>(sb->total_pages) + 1) {
+            if (error) {
+                *error = "page chain loop detected while collecting recover resident manifest spans";
+            }
+            return false;
+        }
+        if (!is_valid_page_offset(sb, current)) {
+            if (error) {
+                *error = "invalid page offset while collecting recover resident manifest spans";
+            }
+            return false;
+        }
+
+        Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+        current = page->next_offset;
+
+        if (page->state.load(std::memory_order_acquire) != PageState::READY ||
+            recover_page_has_non_local_durable_writes(page) ||
+            page->file_offset >= meta->file_size) {
+            continue;
+        }
+
+        const uint64_t visible_end =
+            std::min<uint64_t>(meta->file_size, page->file_offset + page_size);
+        if (visible_end <= page->file_offset) {
+            continue;
+        }
+        const uint64_t visible_len64 = visible_end - page->file_offset;
+        if (visible_len64 == 0 ||
+            visible_len64 > static_cast<uint64_t>(UINT32_MAX) ||
+            visible_len64 > page->data_len) {
+            continue;
+        }
+
+        out_spans->push_back(RecoverResidentPageSpan{
+            .page_offset = static_cast<uint32_t>(shm.get_offset(page)),
+            .file_offset = page->file_offset,
+            .page_dirty_start = 0,
+            .data_len = static_cast<uint32_t>(visible_len64),
+            .write_epoch = page->write_epoch.load(std::memory_order_acquire),
+            .data = static_cast<const char*>(shm.get_ptr(page->data_offset)),
+        });
+    }
+
+    std::sort(
+        out_spans->begin(),
+        out_spans->end(),
+        [](const RecoverResidentPageSpan& lhs, const RecoverResidentPageSpan& rhs) {
+            return lhs.file_offset < rhs.file_offset;
+        });
+    return true;
+}
+
+bool stage_recover_spans_to_manifest_catalog(
+    tachyon::worker::ImmutableExtentCatalog& catalog,
+    uint32_t meta_offset,
+    const std::vector<RecoverResidentPageSpan>& spans,
+    std::string* error) {
+    std::vector<tachyon::worker::ImmutableExtentStageRequest> requests;
+    requests.reserve(spans.size());
+    for (const RecoverResidentPageSpan& span : spans) {
+        if (!span.data || span.data_len == 0) {
+            continue;
+        }
+        requests.push_back(tachyon::worker::ImmutableExtentStageRequest{
+            .logical_offset = span.file_offset,
+            .storage_offset = span.file_offset,
+            .bytes = span.data + span.page_dirty_start,
+            .length = span.data_len,
+            .write_epoch = span.write_epoch,
+        });
+    }
+    if (requests.empty()) {
+        if (error) {
+            error->clear();
+        }
+        return true;
+    }
+
+    std::vector<uint64_t> extent_ids;
+    return catalog.stage_extents(meta_offset, requests, &extent_ids, error);
+}
+
+bool publish_recover_local_durable_resident_manifest(SharedMemoryManager& shm,
+                                                     const SuperBlock* sb,
+                                                     uint32_t meta_offset,
+                                                     FileMeta* meta,
+                                                     const char* reason_tag,
+                                                     std::string* error) {
+    auto* extent_catalog = g_immutable_extent_catalog.load(std::memory_order_acquire);
+    if (!extent_catalog) {
+        if (error) {
+            *error = "immutable extent catalog unavailable for recover resident publish";
+        }
+        return false;
+    }
+
+    std::vector<RecoverResidentPageSpan> spans;
+    if (!collect_recover_local_durable_resident_spans(shm, sb, meta, &spans, error)) {
+        return false;
+    }
+    if (spans.empty()) {
+        if (error) {
+            error->clear();
+        }
+        return true;
+    }
+
+    if (!stage_recover_spans_to_manifest_catalog(
+            *extent_catalog,
+            meta_offset,
+            spans,
+            error)) {
+        return false;
+    }
+
+    std::string publish_error;
+    if (!maybe_publish_manifest_generation(
+            meta_offset,
+            meta,
+            reason_tag,
+            &publish_error)) {
+        if (error) {
+            *error = publish_error;
+        }
+        return false;
+    }
+    if (error) {
+        error->clear();
+    }
+    return true;
+}
+
 void mark_recover_pages_locally_durable(SharedMemoryManager& shm,
                                         const SuperBlock* sb,
                                         const std::vector<RecoverDirtyPageCommitInfo>& dirty_pages) {
@@ -1718,18 +1907,14 @@ bool stage_orphan_file_to_local_durable(SharedMemoryManager& shm,
 
     std::vector<RecoverDirtyPageCommitInfo> dirty_pages;
     dirty_pages.reserve(spans.size());
+    if (!stage_recover_spans_to_manifest_catalog(
+            *extent_catalog,
+            meta_offset,
+            spans,
+            error)) {
+        return false;
+    }
     for (const RecoverResidentPageSpan& span : spans) {
-        uint64_t extent_id = 0;
-        if (!extent_catalog->stage_extent(
-                meta_offset,
-                span.file_offset,
-                span.file_offset,
-                span.data + span.page_dirty_start,
-                span.data_len,
-                &extent_id,
-                error)) {
-            return false;
-        }
         dirty_pages.push_back(RecoverDirtyPageCommitInfo{
             .page_offset = span.page_offset,
             .write_epoch = span.write_epoch,
@@ -1844,6 +2029,19 @@ bool recover_orphan_file_to_local_durable(SharedMemoryManager& shm,
     }
     const bool file_needs_local_durable = file_has_non_local_durable_pages(shm, sb, meta);
     if (!file_needs_local_durable) {
+        std::string publish_error;
+        if (!publish_recover_local_durable_resident_manifest(
+                shm,
+                sb,
+                meta_offset,
+                meta,
+                "RECOVER_ORPHANS_LOCAL_DURABLE_RESIDENT",
+                &publish_error)) {
+            errno = EIO;
+            std::cerr << "[Recover] Failed to publish resident local-durable manifest: "
+                      << filename << " detail=" << publish_error << std::endl;
+            return false;
+        }
         return true;
     }
     if (!verify_file_crc32_before_upload(shm, sb, meta, "RECOVER_ORPHAN_PRECHECK")) {
@@ -1910,6 +2108,19 @@ bool recover_orphan_file_to_local_durable(SharedMemoryManager& shm,
         errno = EIO;
         std::cerr << "[Recover] Local durable stage completed but file still has non-local-durable pages: "
                   << filename << std::endl;
+        return false;
+    }
+    std::string publish_error;
+    if (!publish_recover_local_durable_resident_manifest(
+            shm,
+            sb,
+            meta_offset,
+            meta,
+            "RECOVER_ORPHANS_LOCAL_DURABLE_RESIDENT",
+            &publish_error)) {
+        errno = EIO;
+        std::cerr << "[Recover] Failed to publish resident local-durable manifest: "
+                  << filename << " detail=" << publish_error << std::endl;
         return false;
     }
 

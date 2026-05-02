@@ -1290,6 +1290,12 @@ bool replay_transactions_to_shared_memory(SharedMemoryManager& shm,
                 return false;
             }
 
+            const uint32_t resident_write_epoch =
+                page->write_epoch.load(std::memory_order_acquire);
+            if (resident_write_epoch > write.write_epoch) {
+                continue;
+            }
+
             char* data_ptr = static_cast<char*>(shm.get_ptr(page->data_offset));
             std::memcpy(data_ptr + offset_in_page, write.data.data(), write.data.size());
             page->state.store(PageState::READY, std::memory_order_release);

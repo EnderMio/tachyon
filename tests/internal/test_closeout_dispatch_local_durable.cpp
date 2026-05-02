@@ -20,6 +20,7 @@
 #include "core/config.hpp"
 #include "core/file_registry.hpp"
 #include "core/layout.hpp"
+#include "core/local_wal.hpp"
 #include "core/per_file_rwlock.hpp"
 #include "core/shm_manager.hpp"
 #include "worker/active_mpu_runtime.hpp"
@@ -68,6 +69,20 @@ void cleanup_catalog_files(const std::filesystem::path& journal_path) {
     std::error_code ec;
     std::filesystem::remove(journal_path, ec);
     std::filesystem::remove(std::filesystem::path(journal_path.string() + ".payload"), ec);
+}
+
+std::filesystem::path make_unique_wal_path(const char* case_name) {
+    const auto base = std::filesystem::temp_directory_path();
+    const auto pid = static_cast<unsigned long long>(::getpid());
+    const auto tick = static_cast<unsigned long long>(
+        std::filesystem::file_time_type::clock::now().time_since_epoch().count());
+    return base / (std::string("tachyon_closeout_dispatch_local_wal_") + case_name + "_" +
+                   std::to_string(pid) + "_" + std::to_string(tick) + ".bin");
+}
+
+void cleanup_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 std::string unique_shm_name(const char* suffix) {
@@ -316,6 +331,97 @@ bool case_explicit_remote_commit_request_enqueues_remote_closeout() {
            !file_has_non_local_durable_pages(fixture.shm, fixture.sb, meta);
 }
 
+bool case_explicit_remote_commit_publishes_wal_durable_tip_after_prior_generation_committed() {
+    Fixture fixture("explicit_remote_commit_wal_tip");
+    uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
+    FileMeta* meta =
+        create_single_page_file(fixture, "/tachyon/explicit_remote_commit_wal_tip.dat", "OLD!", &meta_offset);
+    if (!meta || meta_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+
+    WorkerCloseoutContext ctx = make_closeout_context(fixture);
+    handle_file_close_event(ctx, meta_offset, 21);
+    const uint64_t old_generation =
+        meta->local_visible_generation.load(std::memory_order_acquire);
+    if (old_generation == 0) {
+        return false;
+    }
+
+    Page* page = reinterpret_cast<Page*>(fixture.shm.get_ptr(meta->first_page_offset));
+    const uint32_t old_epoch = page->local_durable_epoch.load(std::memory_order_acquire);
+    meta->remote_committed_generation.store(old_generation, std::memory_order_release);
+    meta->remote_closeout_reserved_generation.store(0, std::memory_order_release);
+    page->committed_epoch.store(old_epoch, std::memory_order_release);
+
+    const auto wal_path = make_unique_wal_path("explicit_remote_commit_wal_tip");
+    cleanup_file(wal_path);
+    setenv("TACHYON_LOCAL_WAL_PATH", wal_path.c_str(), 1);
+    TachyonConfig::Reload();
+
+    const uint32_t new_epoch = old_epoch + 1;
+    std::memcpy(fixture.shm.get_ptr(page->data_offset), "NEW!", 4);
+    page->write_epoch.store(new_epoch, std::memory_order_release);
+    page->local_durable_epoch.store(new_epoch, std::memory_order_release);
+
+    std::string wal_error;
+    tachyon::core::local_wal::AppendResult append_result{};
+    const bool wal_ok = tachyon::core::local_wal::append_transaction(
+        wal_path,
+        tachyon::core::local_wal::AppendRequest{
+            .file_id = meta->id,
+            .tx_id = 42,
+            .visible_file_size = 4,
+            .writes = {
+                tachyon::core::local_wal::WriteRange{
+                    .file_offset = 0,
+                    .write_epoch = new_epoch,
+                    .data = {'N', 'E', 'W', '!'},
+                },
+            },
+        },
+        &append_result,
+        &wal_error);
+    if (!wal_ok || append_result.refs.size() != 1) {
+        unsetenv("TACHYON_LOCAL_WAL_PATH");
+        cleanup_file(wal_path);
+        TachyonConfig::Reload();
+        return false;
+    }
+
+    g_remote_closeout_enqueues.store(0, std::memory_order_release);
+    const bool committed = handle_remote_commit_request_event(ctx, meta_offset);
+    fixture.remote_closeout_pool.wait_for_file(meta_offset);
+
+    tachyon::worker::manifest_journal::ManifestVisibleHead visible_head;
+    {
+        std::lock_guard<std::mutex> guard(fixture.publication_registry.mutex);
+        auto* publication_state =
+            ensure_manifest_publication_state_locked(&fixture.publication_registry, meta_offset);
+        if (publication_state) {
+            visible_head = publication_state->visible_head();
+        }
+    }
+
+    unsetenv("TACHYON_LOCAL_WAL_PATH");
+    cleanup_file(wal_path);
+    TachyonConfig::Reload();
+
+    return committed &&
+           g_remote_closeout_enqueues.load(std::memory_order_acquire) == 1 &&
+           visible_head.has_visible_generation &&
+           visible_head.generation.generation > old_generation &&
+           visible_head.visible_extents.size() == 1 &&
+           visible_head.visible_extents.front().source ==
+               tachyon::worker::ManifestExtentSource::WAL &&
+           visible_head.visible_extents.front().write_epoch == new_epoch &&
+           visible_head.visible_extents.front().wal_tx_id == 42 &&
+           meta->local_visible_generation.load(std::memory_order_acquire) ==
+               visible_head.generation.generation &&
+           meta->remote_closeout_reserved_generation.load(std::memory_order_acquire) ==
+               visible_head.generation.generation;
+}
+
 bool case_background_local_durable_stage_does_not_auto_enqueue_remote_closeout() {
     Fixture fixture("background_local_durable_auto_remote");
     uint32_t meta_offset = TachyonConfig::NULL_OFFSET;
@@ -495,6 +601,11 @@ int main() {
     if (!case_explicit_remote_commit_request_enqueues_remote_closeout()) {
         std::cerr << "[FAIL] explicit remote commit request should enqueue remote closeout."
                   << std::endl;
+        return 1;
+    }
+    if (!case_explicit_remote_commit_publishes_wal_durable_tip_after_prior_generation_committed()) {
+        std::cerr << "[FAIL] explicit remote commit must publish WAL-durable bytes accepted after"
+                  << " the prior visible generation was already committed." << std::endl;
         return 1;
     }
     if (!case_background_local_durable_stage_does_not_auto_enqueue_remote_closeout()) {

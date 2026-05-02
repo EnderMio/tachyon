@@ -1,9 +1,11 @@
 #include "worker/closeout_dispatch.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -26,6 +28,113 @@ extern std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_wait_pending_ms_ma
 extern std::atomic<uint64_t> g_bench_q3_dispatcher_file_close_total_ms_max;
 
 namespace {
+
+bool visible_head_covers_range_at_epoch(
+    const tachyon::worker::manifest_journal::ManifestVisibleHead& visible_head,
+    uint64_t range_start,
+    uint64_t range_end,
+    uint32_t write_epoch) {
+    uint64_t cursor = range_start;
+    while (cursor < range_end) {
+        const tachyon::worker::manifest_journal::ManifestVisibleExtent* covering = nullptr;
+        uint64_t covering_end = cursor;
+        for (const auto& extent : visible_head.visible_extents) {
+            const uint64_t extent_start = extent.extent.logical_offset;
+            if (extent.extent.logical_length == 0 ||
+                extent_start > cursor ||
+                extent.write_epoch != write_epoch ||
+                extent.extent.logical_length >
+                    std::numeric_limits<uint64_t>::max() - extent_start) {
+                continue;
+            }
+            const uint64_t extent_end = extent_start + extent.extent.logical_length;
+            if (cursor >= extent_end) {
+                continue;
+            }
+            if (!covering || extent_end > covering_end) {
+                covering = &extent;
+                covering_end = extent_end;
+            }
+        }
+        if (!covering) {
+            return false;
+        }
+        cursor = std::min(range_end, covering_end);
+    }
+    return true;
+}
+
+bool file_local_visible_manifest_matches_resident_pages(WorkerCloseoutContext& ctx,
+                                                        FileMeta* meta,
+                                                        uint32_t meta_offset) {
+    if (!meta) {
+        return false;
+    }
+    if (meta->file_size == 0 || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+        return true;
+    }
+
+    auto* publication_registry = g_manifest_publication_registry.load(std::memory_order_acquire);
+    if (!publication_registry) {
+        return false;
+    }
+
+    tachyon::worker::manifest_journal::ManifestVisibleHead visible_head;
+    {
+        std::lock_guard<std::mutex> guard(publication_registry->mutex);
+        auto* publication_state =
+            ensure_manifest_publication_state_locked(publication_registry, meta_offset);
+        if (!publication_state) {
+            return false;
+        }
+        visible_head = publication_state->visible_head();
+    }
+    hydrate_file_local_visible_state_from_visible_head(meta, visible_head);
+
+    if (!visible_head.has_visible_generation ||
+        visible_head.visible_file_size != meta->file_size) {
+        return false;
+    }
+
+    const uint64_t page_size = static_cast<uint64_t>(TachyonConfig::Get().page_size);
+    uint32_t current = meta->first_page_offset;
+    size_t hop_count = 0;
+    while (current != TachyonConfig::NULL_OFFSET) {
+        if (++hop_count > static_cast<size_t>(ctx.sb->total_pages) + 1 ||
+            !is_valid_page_offset(ctx.sb, current)) {
+            return false;
+        }
+
+        Page* page = reinterpret_cast<Page*>(ctx.shm.get_ptr(current));
+        current = page->next_offset;
+        if (page->state.load(std::memory_order_acquire) != PageState::READY) {
+            return false;
+        }
+        if (page_has_non_local_durable_writes(page)) {
+            return false;
+        }
+        if (page->file_offset >= meta->file_size) {
+            continue;
+        }
+        const uint64_t visible_end =
+            std::min<uint64_t>(meta->file_size, page->file_offset + page_size);
+        if (visible_end <= page->file_offset) {
+            continue;
+        }
+        const uint64_t visible_len = visible_end - page->file_offset;
+        if (visible_len > page->data_len) {
+            return false;
+        }
+        if (!visible_head_covers_range_at_epoch(
+                visible_head,
+                page->file_offset,
+                visible_end,
+                page->write_epoch.load(std::memory_order_acquire))) {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool ensure_file_local_durable_ready(WorkerCloseoutContext& ctx,
                                      FileMeta* meta,
@@ -136,6 +245,25 @@ bool ensure_file_local_visible_manifest_ready(WorkerCloseoutContext& ctx,
     return true;
 }
 
+bool ensure_file_local_visible_manifest_current(WorkerCloseoutContext& ctx,
+                                                FileMeta* meta,
+                                                uint32_t meta_offset,
+                                                const char* reason_tag,
+                                                int* out_errno) {
+    if (file_local_visible_manifest_matches_resident_pages(ctx, meta, meta_offset)) {
+        if (out_errno) {
+            *out_errno = 0;
+        }
+        return true;
+    }
+    return ensure_file_local_visible_manifest_ready(
+        ctx,
+        meta,
+        meta_offset,
+        reason_tag,
+        out_errno);
+}
+
 }  // namespace
 
 void acknowledge_sync_request(FileMeta* meta, uint32_t req_seq, int ack_errno) {
@@ -222,6 +350,22 @@ void handle_fsync_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, uint32
         }
     } else if (success) {
         sync_errno = 0;
+    }
+
+    if (success &&
+        meta->file_size > 0 &&
+        meta->first_page_offset != TachyonConfig::NULL_OFFSET) {
+        const auto sync_begin = std::chrono::steady_clock::now();
+        success = ensure_file_local_visible_manifest_current(
+            ctx,
+            meta,
+            meta_offset,
+            "FSYNC",
+            &sync_errno);
+        sync_upload_ms += elapsed_wait_ms(sync_begin);
+        if (!success) {
+            sync_errno = (errno != 0) ? errno : EIO;
+        }
     }
 
     if (success) {
@@ -322,25 +466,24 @@ void handle_file_close_event(WorkerCloseoutContext& ctx, uint32_t meta_offset, u
             std::cout << "[Upload][FILE_CLOSE] Local durable state already ready"
                       << " file=" << meta->filename
                       << std::endl;
-            if (meta->local_visible_generation.load(std::memory_order_acquire) == 0) {
-                const auto sync_begin = std::chrono::steady_clock::now();
-                int closeout_errno = 0;
-                if (!ensure_file_local_visible_manifest_ready(
-                        ctx,
-                        meta,
-                        meta_offset,
-                        "FILE_CLOSE",
-                        &closeout_errno)) {
-                    const int publish_errno = closeout_errno != 0 ? closeout_errno : ((errno != 0) ? errno : EIO);
-                    std::cerr << "[Upload][FILE_CLOSE] Local visible manifest publish failed."
-                              << " errno=" << publish_errno
-                              << std::endl;
-                    acknowledge_sync_request(meta, req_seq, publish_errno);
-                    return;
-                }
-                sync_upload_ms = elapsed_wait_ms(sync_begin);
-            }
         }
+
+        const auto sync_begin = std::chrono::steady_clock::now();
+        int closeout_errno = 0;
+        if (!ensure_file_local_visible_manifest_current(
+                ctx,
+                meta,
+                meta_offset,
+                "FILE_CLOSE",
+                &closeout_errno)) {
+            const int publish_errno = closeout_errno != 0 ? closeout_errno : ((errno != 0) ? errno : EIO);
+            std::cerr << "[Upload][FILE_CLOSE] Local visible manifest publish failed."
+                      << " errno=" << publish_errno
+                      << std::endl;
+            acknowledge_sync_request(meta, req_seq, publish_errno);
+            return;
+        }
+        sync_upload_ms += elapsed_wait_ms(sync_begin);
 
         std::cout << "[Upload][FILE_CLOSE] Close timing"
                   << " wait_pending_ms=" << wait_pending_ms
@@ -419,10 +562,9 @@ bool handle_remote_commit_request_event(WorkerCloseoutContext& ctx, uint32_t met
         }
     }
 
-    if (has_cached_pages &&
-        meta->local_visible_generation.load(std::memory_order_acquire) == 0) {
+    if (has_cached_pages) {
         int publish_errno = 0;
-        if (!ensure_file_local_visible_manifest_ready(
+        if (!ensure_file_local_visible_manifest_current(
                 ctx,
                 meta,
                 meta_offset,

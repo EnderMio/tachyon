@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 
 #include "worker/manifest_journal.hpp"
@@ -10,6 +11,7 @@ class BackgroundTaskPool;
 class PageAllocator;
 class SharedMemoryManager;
 struct FileMeta;
+struct Page;
 struct SuperBlock;
 
 struct StartupDirtyOrphanRecoveryStats {
@@ -29,6 +31,17 @@ struct StartupCleanCacheRecoveryStats {
     uint32_t blocked_clean_pinned_resident_pages = 0;
 };
 
+struct StartupReadMissRecoveryStats {
+    uint32_t scanned_files = 0;
+    uint32_t fetching_pages = 0;
+    uint32_t recovered_pages = 0;
+    uint32_t failed_pages = 0;
+};
+
+using StartupReadMissRecoveryFn = std::function<bool(uint32_t page_offset,
+                                                     uint32_t meta_offset,
+                                                     Page* page)>;
+
 StartupDirtyOrphanRecoveryStats recover_dirty_orphan_files_on_startup(
     SharedMemoryManager& shm,
     const SuperBlock* sb,
@@ -39,6 +52,11 @@ StartupCleanCacheRecoveryStats recover_clean_file_cache_on_startup(
     SharedMemoryManager& shm,
     const SuperBlock* sb,
     PageAllocator& allocator);
+
+StartupReadMissRecoveryStats recover_stale_read_miss_pages_on_startup(
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    const StartupReadMissRecoveryFn& recover_page);
 
 bool validate_recovered_manifest_wal_refs_against_shared_memory(
     SharedMemoryManager& shm,

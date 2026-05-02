@@ -1,6 +1,7 @@
 #include "worker/startup_recovery.hpp"
 
 #include <cerrno>
+#include <cstdlib>
 #include <iostream>
 
 #include "core/allocator.hpp"
@@ -266,6 +267,9 @@ StartupCleanCacheRecoveryStats recover_clean_file_cache_on_startup(
         if (file_has_non_local_durable_pages(shm, sb, meta)) {
             continue;
         }
+        if (file_has_remote_commit_debt_pages(shm, sb, meta)) {
+            continue;
+        }
 
         const uint32_t resident_pages = count_file_resident_pages(shm, sb, meta);
         if (resident_pages == 0) {
@@ -289,6 +293,73 @@ StartupCleanCacheRecoveryStats recover_clean_file_cache_on_startup(
         if (try_reclaim_clean_file_cache(shm, sb, allocator, meta)) {
             stats.reclaimed_files++;
             stats.reclaimed_pages += resident_pages;
+        }
+    }
+
+    return stats;
+}
+
+StartupReadMissRecoveryStats recover_stale_read_miss_pages_on_startup(
+    SharedMemoryManager& shm,
+    const SuperBlock* sb,
+    const StartupReadMissRecoveryFn& recover_page) {
+    StartupReadMissRecoveryStats stats;
+    if (!sb || !recover_page) {
+        return stats;
+    }
+
+    auto* metas = reinterpret_cast<FileMeta*>(static_cast<char*>(shm.get_base()) + sb->meta_area_offset);
+    for (uint32_t i = 0; i < sb->max_files; ++i) {
+        FileMeta* meta = &metas[i];
+        if (!meta->is_valid || meta->first_page_offset == TachyonConfig::NULL_OFFSET) {
+            continue;
+        }
+        stats.scanned_files++;
+
+        const uint32_t meta_offset = static_cast<uint32_t>(shm.get_offset(meta));
+        uint32_t current = meta->first_page_offset;
+        size_t hop_count = 0;
+        while (current != TachyonConfig::NULL_OFFSET) {
+            if (++hop_count > sb->total_pages + 1) {
+                std::cerr << "[Worker] CRITICAL: Page chain loop detected during stale read-miss recovery."
+                          << std::endl;
+#ifndef NDEBUG
+                std::abort();
+#endif
+                stats.failed_pages++;
+                break;
+            }
+            if (!is_valid_page_offset(sb, current)) {
+                std::cerr << "[Worker] CRITICAL: Invalid page offset during stale read-miss recovery: "
+                          << current << std::endl;
+#ifndef NDEBUG
+                std::abort();
+#endif
+                stats.failed_pages++;
+                break;
+            }
+
+            Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
+            const uint32_t next = page->next_offset;
+            if (page->state.load(std::memory_order_acquire) == PageState::FETCHING) {
+                stats.fetching_pages++;
+                const bool recovered = recover_page(current, meta_offset, page) &&
+                    page->state.load(std::memory_order_acquire) == PageState::READY;
+                if (recovered) {
+                    stats.recovered_pages++;
+                } else {
+                    PageState expected = PageState::FETCHING;
+                    if (page->state.compare_exchange_strong(
+                            expected,
+                            PageState::ALLOCATED,
+                            std::memory_order_acq_rel,
+                            std::memory_order_acquire)) {
+                        page->data_len = 0;
+                    }
+                    stats.failed_pages++;
+                }
+            }
+            current = next;
         }
     }
 

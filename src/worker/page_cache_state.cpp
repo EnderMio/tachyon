@@ -28,7 +28,7 @@ bool page_is_locally_clean(const Page* page) {
 }
 
 bool page_is_local_visible_clean(const Page* page) {
-    return page_is_locally_clean(page);
+    return page_is_locally_clean(page) && !page_has_remote_commit_debt(page);
 }
 
 uint64_t logical_bytes_for_page(const FileMeta* meta, const Page* page, size_t page_size) {
@@ -281,7 +281,8 @@ bool try_reclaim_clean_file_cache(SharedMemoryManager& shm,
         }
 
         Page* page = reinterpret_cast<Page*>(shm.get_ptr(current));
-        if (!page_is_local_visible_clean(page) ||
+        if (page->state.load(std::memory_order_acquire) != PageState::READY ||
+            !page_is_local_visible_clean(page) ||
             page->pin_count.load(std::memory_order_acquire) != 0) {
             return false;
         }

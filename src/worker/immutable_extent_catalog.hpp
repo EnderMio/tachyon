@@ -44,6 +44,7 @@ struct ImmutableExtentStageRequest {
     uint64_t storage_offset{0};
     const char* bytes{nullptr};
     size_t length{0};
+    uint32_t write_epoch{0};
 };
 
 struct ImmutableExtentAliasRequest {

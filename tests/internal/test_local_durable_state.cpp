@@ -243,8 +243,8 @@ bool case_remote_commit_cannot_clean_beyond_local_durable_epoch() {
            page_has_non_local_durable_writes(page);
 }
 
-bool case_local_durable_pages_are_reclaimable_as_clean_cache() {
-    ShmFixture fixture("reclaim_clean_after_local_durable");
+bool case_local_durable_remote_debt_pages_are_not_reclaimable_as_clean_cache() {
+    ShmFixture fixture("preserve_local_durable_remote_debt");
     FileMeta* meta = nullptr;
     Page* page = allocate_ready_page(fixture, &meta, nullptr);
     page->write_epoch.store(9, std::memory_order_release);
@@ -259,9 +259,33 @@ bool case_local_durable_pages_are_reclaimable_as_clean_cache() {
 
     const bool reclaimed =
         try_reclaim_clean_file_cache(*fixture.shm, fixture.sb, *fixture.allocator, meta);
+    return !reclaimed &&
+           meta->first_page_offset == original_page_offset &&
+           meta->last_page_offset == original_page_offset &&
+           file_has_remote_commit_tail_pages(*fixture.shm, fixture.sb, meta) &&
+           !file_has_non_local_durable_pages(*fixture.shm, fixture.sb, meta);
+}
+
+bool case_remote_committed_pages_are_reclaimable_as_clean_cache() {
+    ShmFixture fixture("reclaim_clean_after_remote_commit");
+    FileMeta* meta = nullptr;
+    Page* page = allocate_ready_page(fixture, &meta, nullptr);
+    page->write_epoch.store(9, std::memory_order_release);
+    page->local_durable_epoch.store(9, std::memory_order_release);
+    page->committed_epoch.store(9, std::memory_order_release);
+    page->pin_count.store(0, std::memory_order_release);
+
+    const uint32_t original_page_offset = meta->first_page_offset;
+    if (original_page_offset == TachyonConfig::NULL_OFFSET) {
+        return false;
+    }
+
+    const bool reclaimed =
+        try_reclaim_clean_file_cache(*fixture.shm, fixture.sb, *fixture.allocator, meta);
     return reclaimed &&
            meta->first_page_offset == TachyonConfig::NULL_OFFSET &&
            meta->last_page_offset == TachyonConfig::NULL_OFFSET &&
+           !file_has_remote_commit_tail_pages(*fixture.shm, fixture.sb, meta) &&
            !file_has_non_local_durable_pages(*fixture.shm, fixture.sb, meta);
 }
 
@@ -1281,8 +1305,13 @@ int main() {
                   << std::endl;
         return 1;
     }
-    if (!case_local_durable_pages_are_reclaimable_as_clean_cache()) {
-        std::cerr << "[FAIL] locally durable pages should already be reclaimable as clean cache."
+    if (!case_local_durable_remote_debt_pages_are_not_reclaimable_as_clean_cache()) {
+        std::cerr << "[FAIL] local durable pages with remote debt must not be reclaimed as clean cache."
+                  << std::endl;
+        return 1;
+    }
+    if (!case_remote_committed_pages_are_reclaimable_as_clean_cache()) {
+        std::cerr << "[FAIL] remote committed pages should be reclaimable as clean cache."
                   << std::endl;
         return 1;
     }

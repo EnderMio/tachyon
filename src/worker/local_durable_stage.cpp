@@ -469,6 +469,7 @@ bool stage_prepared_file_local_durable_extents(ImmutableExtentCatalog& catalog,
                 .storage_offset = span.file_offset,
                 .bytes = span.data.data(),
                 .length = span.data.size(),
+                .write_epoch = span.write_epoch,
             });
         }
         result.staged_extent_count++;

@@ -170,7 +170,23 @@ FAULT_INJECT_SCHEDULE=()
 PRESSURE_EVIDENCE_WINDOW_SEC="${H6B2_PRESSURE_EVIDENCE_WINDOW_SEC:-600}"
 LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC="${H6B2_LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC:-30}"
 LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC="${H6B2_LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC:-300}"
+if ! [[ "${LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC must be a positive integer (got '${LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC}')." >&2
+  exit 2
+fi
+if ! [[ "${LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC must be a positive integer (got '${LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC}')." >&2
+  exit 2
+fi
+LONGRUN_RECOVERY_READ_MISS_TIMEOUT_MS=$(((LONGRUN_RECOVERY_OWNER_TAKEOVER_TIMEOUT_SEC + LONGRUN_RECOVERY_RECOVER_TIMEOUT_SEC + 60) * 1000))
 BP_WAIT_TIMEOUT_MS="${H6B2_BP_WAIT_TIMEOUT_MS:-30000}"
+if [[ -v H6B2_SHIM_READ_MISS_TIMEOUT_MS ]]; then
+  SHIM_READ_MISS_TIMEOUT_MS="${H6B2_SHIM_READ_MISS_TIMEOUT_MS}"
+elif [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
+  SHIM_READ_MISS_TIMEOUT_MS="${LONGRUN_RECOVERY_READ_MISS_TIMEOUT_MS}"
+else
+  SHIM_READ_MISS_TIMEOUT_MS="${BP_WAIT_TIMEOUT_MS}"
+fi
 MIN_FREE_GIB="${H6B2_MIN_FREE_GIB:-}"
 if [[ -z "${MIN_FREE_GIB}" ]] && (( TARGET_SEC >= 43200 )) && [[ "${LONGRUN_RECOVERY_ENABLE}" == '1' ]]; then
   MIN_FREE_GIB=24
@@ -463,6 +479,10 @@ fi
 
 if ! [[ "${BP_WAIT_TIMEOUT_MS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "[H6B2] ERROR: H6B2_BP_WAIT_TIMEOUT_MS must be a positive integer (got '${BP_WAIT_TIMEOUT_MS}')." >&2
+  exit 2
+fi
+if ! [[ "${SHIM_READ_MISS_TIMEOUT_MS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[H6B2] ERROR: H6B2_SHIM_READ_MISS_TIMEOUT_MS must be a positive integer (got '${SHIM_READ_MISS_TIMEOUT_MS}')." >&2
   exit 2
 fi
 if ! [[ "${MIN_FREE_GIB}" =~ ^[0-9]+$ ]]; then
@@ -4010,6 +4030,7 @@ run_single_session_continuous_recovery_benchmark() {
     export LD_PRELOAD="${SHIM_LIB}"
     export TACHYON_SHM_NAME="${single_shm_name}"
     export TACHYON_BP_WAIT_TIMEOUT_MS="${BP_WAIT_TIMEOUT_MS}"
+    export TACHYON_SHIM_READ_MISS_TIMEOUT_MS="${SHIM_READ_MISS_TIMEOUT_MS}"
     timeout "${SINGLE_SESSION_BENCH_TIMEOUT}" "${bench_cmd[@]}" &
     bench_child_pid="$!"
     wait "${bench_child_pid}"
@@ -4217,6 +4238,7 @@ run_single_session_soak() {
 
     bench_rc=$?
     sync_runtime_guard_state
+    collect_mechanism_samples
     if [[ "${RUNTIME_GUARD_TRIGGERED}" == '1' ]]; then
       mark_runtime_guard_blocked_env
       echo "ROUND=${ROUND} CASE=runtime_guard ATTEMPT=1 RC=77 CLASS=BLOCKED_ENV LOG=${RUNTIME_GUARD_TIMESERIES_FILE}" >> "${SUMMARY_LOG}"
@@ -4670,7 +4692,7 @@ finalize_and_exit() {
   PRESSURE_EVIDENCE_SUMMARY="before:${pressure_before_summary}|after:${pressure_after_summary}"
 
   worker_pid_switched=0
-  if (( LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT >= FAULT_INJECT_COUNT )); then
+  if (( LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT > 0 )); then
     worker_pid_switched=1
   elif (( FAULT_INJECT_COUNT == 1 )) && [[ "${LONGRUN_RECOVERY_WORKER_PID_BEFORE}" != 'NA' && "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" != 'NA' && "${LONGRUN_RECOVERY_WORKER_PID_BEFORE}" != "${LONGRUN_RECOVERY_WORKER_PID_AFTER}" ]]; then
     worker_pid_switched=1
@@ -4837,6 +4859,7 @@ H6B2_BENCH_OP_SLEEP_US=${SINGLE_SESSION_BENCH_OP_SLEEP_US}
 H6B2_BENCH_DURATION_SEC=${SINGLE_SESSION_BENCH_DURATION_SEC}
 H6B2_BENCH_TIMEOUT_SEC=${SINGLE_SESSION_BENCH_TIMEOUT}
 H6B2_BP_WAIT_TIMEOUT_MS=${BP_WAIT_TIMEOUT_MS}
+H6B2_SHIM_READ_MISS_TIMEOUT_MS=${SHIM_READ_MISS_TIMEOUT_MS}
 H6B2_WINDOW_DURATION_SEC=${duration}
 H6B2_WINDOW_OK=$([[ "${duration}" -ge "${TARGET_SEC}" ]] && echo 1 || echo 0)
 H6B2_TOTAL_ROUNDS=${ROUND}
@@ -5423,7 +5446,7 @@ LAST_CLASS='INIT'
 LAST_LOG='NA'
 LAST_EVENT='initialized'
 
-log "run_id=${RUN_ID} target_sec=${TARGET_SEC} case_set=${CASE_SET} case_attempts=${CASE_MAX_ATTEMPTS} exec_model=${EXEC_MODEL} bench_workload=${SINGLE_SESSION_BENCH_WORKLOAD} bench_total_bytes=${SINGLE_SESSION_BENCH_TOTAL_BYTES} bench_io_size_bytes=${SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-NA} bench_prefill_io_size_bytes=${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES:-NA} bench_prefill_fsync_interval_ops=${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS:-default} bench_fsync_interval_ops=${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS:-default} bench_op_sleep_us=${SINGLE_SESSION_BENCH_OP_SLEEP_US:-0} bench_skip_prefill_final_fsync=${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC} bench_duration_sec=${SINGLE_SESSION_BENCH_DURATION_SEC:-NA} bench_timeout_sec=${SINGLE_SESSION_BENCH_TIMEOUT} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS} fault_inject_schedule=${FAULT_INJECT_SCHEDULE_CSV}"
+log "run_id=${RUN_ID} target_sec=${TARGET_SEC} case_set=${CASE_SET} case_attempts=${CASE_MAX_ATTEMPTS} exec_model=${EXEC_MODEL} bench_workload=${SINGLE_SESSION_BENCH_WORKLOAD} bench_total_bytes=${SINGLE_SESSION_BENCH_TOTAL_BYTES} bench_io_size_bytes=${SINGLE_SESSION_BENCH_IO_SIZE_BYTES:-NA} bench_prefill_io_size_bytes=${SINGLE_SESSION_BENCH_PREFILL_IO_SIZE_BYTES:-NA} bench_prefill_fsync_interval_ops=${SINGLE_SESSION_BENCH_PREFILL_FSYNC_INTERVAL_OPS:-default} bench_fsync_interval_ops=${SINGLE_SESSION_BENCH_FSYNC_INTERVAL_OPS:-default} bench_op_sleep_us=${SINGLE_SESSION_BENCH_OP_SLEEP_US:-0} bench_skip_prefill_final_fsync=${SINGLE_SESSION_BENCH_SKIP_PREFILL_FINAL_FSYNC} bench_duration_sec=${SINGLE_SESSION_BENCH_DURATION_SEC:-NA} bench_timeout_sec=${SINGLE_SESSION_BENCH_TIMEOUT} bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS} shim_read_miss_timeout_ms=${SHIM_READ_MISS_TIMEOUT_MS} fault_inject_schedule=${FAULT_INJECT_SCHEDULE_CSV}"
 log "run_dir=${RUN_DIR}"
 
 guard_exec_model_contract

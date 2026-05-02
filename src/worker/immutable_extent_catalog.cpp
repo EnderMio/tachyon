@@ -387,6 +387,7 @@ bool ImmutableExtentCatalog::stage_extents_impl(
         uint64_t logical_offset{0};
         uint64_t storage_offset{0};
         uint64_t logical_end{0};
+        uint32_t write_epoch{0};
         std::shared_ptr<std::vector<char>> payload;
         uint64_t durable_storage_offset{0};
         uint64_t staged_extent_id{0};
@@ -422,6 +423,7 @@ bool ImmutableExtentCatalog::stage_extents_impl(
             .logical_offset = request.logical_offset,
             .storage_offset = request.storage_offset,
             .logical_end = logical_end,
+            .write_epoch = request.write_epoch,
             .payload = std::move(staged_payload),
         });
     }
@@ -489,6 +491,7 @@ bool ImmutableExtentCatalog::stage_extents_impl(
             staged.record.source = ManifestExtentSource::PAYLOAD_STORE;
             staged.record.source_offset = staged.record.durable_payload_offset;
             staged.record.source_length = staged.record.durable_payload_length;
+            staged.record.write_epoch = pending_extent.write_epoch;
             staged.payload_offset = 0;
             staged.payload = pending_extent.payload;
 
@@ -616,6 +619,7 @@ bool ImmutableExtentCatalog::stage_extents_impl(
         staged.record.source = ManifestExtentSource::PAYLOAD_STORE;
         staged.record.source_offset = staged.record.durable_payload_offset;
         staged.record.source_length = staged.record.durable_payload_length;
+        staged.record.write_epoch = pending_extent.write_epoch;
         staged.payload_offset = 0;
         staged.payload = pending_extent.payload;
         next_normalized.push_back(staged);

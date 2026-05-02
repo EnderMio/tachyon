@@ -229,6 +229,23 @@ class H6B2LongrunRecoveryContractTest(unittest.TestCase):
         self.assertIn('bp_wait_timeout_ms=${BP_WAIT_TIMEOUT_MS}', self.script)
         self.assertIn("H6B2_BP_WAIT_TIMEOUT_MS=${BP_WAIT_TIMEOUT_MS}", self.script)
 
+    def test_continuous_recovery_exports_read_miss_wait_timeout(self) -> None:
+        self.assertIn("LONGRUN_RECOVERY_READ_MISS_TIMEOUT_MS", self.script)
+        self.assertIn('SHIM_READ_MISS_TIMEOUT_MS="${H6B2_SHIM_READ_MISS_TIMEOUT_MS}"', self.script)
+        self.assertIn('SHIM_READ_MISS_TIMEOUT_MS="${LONGRUN_RECOVERY_READ_MISS_TIMEOUT_MS}"', self.script)
+        self.assertIn('SHIM_READ_MISS_TIMEOUT_MS="${BP_WAIT_TIMEOUT_MS}"', self.script)
+        self.assertIn("H6B2_SHIM_READ_MISS_TIMEOUT_MS must be a positive integer", self.script)
+        self.assertIn('export TACHYON_SHIM_READ_MISS_TIMEOUT_MS="${SHIM_READ_MISS_TIMEOUT_MS}"', self.script)
+        self.assertIn("H6B2_SHIM_READ_MISS_TIMEOUT_MS=${SHIM_READ_MISS_TIMEOUT_MS}", self.script)
+
+    def test_continuous_recovery_failure_path_collects_mechanism_evidence(self) -> None:
+        failure_branch = self.script[self.script.index('bench_rc=$?'):self.script.index('FAIL_ROUNDS=1')]
+        self.assertIn("collect_mechanism_samples", failure_branch)
+
+    def test_worker_pid_switched_decision_reports_observed_takeover(self) -> None:
+        self.assertIn("if (( LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT > 0 )); then", self.script)
+        self.assertIn("if (( LONGRUN_RECOVERY_WORKER_PID_SWITCHED_COUNT < FAULT_INJECT_COUNT )); then", self.script)
+
     def test_bounded_wal_evidence_is_segment_aware(self) -> None:
         for snippet in (
             'TACHYON_LOCAL_WAL_RETENTION_MODE="${WAL_RETENTION_MODE}"',

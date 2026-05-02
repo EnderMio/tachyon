@@ -281,7 +281,9 @@ bool case_recover_orphans_replays_local_wal_before_staging_shm_residue() {
     return result.exit_code == 0 &&
            std::string(page_data, page_data + 5) == "HELLO" &&
            page->write_epoch.load(std::memory_order_acquire) == 7 &&
-           page->local_durable_epoch.load(std::memory_order_acquire) == 7;
+           page->local_durable_epoch.load(std::memory_order_acquire) == 7 &&
+           meta->local_visible_generation.load(std::memory_order_acquire) > 0 &&
+           meta->remote_committed_generation.load(std::memory_order_acquire) == 0;
 }
 
 bool write_wal_backed_visible_manifest_for_recover_test(
