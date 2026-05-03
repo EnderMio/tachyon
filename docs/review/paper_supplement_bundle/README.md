@@ -5,6 +5,7 @@
 子目录：
 - `tables/`：T1、T2、T3、T4、T5、T6
 - `figures/`：只保留论文正文 Figure Slots 的 6 张 SVG
+- `figures/`：另保留 1 张显式长稳态恢复证据图
 - `data/`：D2/D4 等直接可引用表
 - `indexes/`：原始产物与证据路径索引
 
@@ -19,14 +20,14 @@
 - F4 `$R_T$` 重复实验数据仍保留在 `data/`，其中远端上传与本地释放解耦结果已吸收进 Fig. 6。
 - F5 扫描数据仍覆盖 工作集规模、同步频率、后端波动、阶段长度 4 条真实轴；对应低信息趋势图暂不放入论文主图。
 - X8 联合扫描仍保留在 `data/`，工作集与同步频率边界已吸收进 Fig. 6。
-- `figures/` 只保留正文 Figure Slots 的 6 张 SVG；附录、面板源和低信息图只保留数据表与索引以便审计。
+- `figures/` 保留正文 Figure Slots 的 6 张 SVG；显式长稳态恢复证据图单独保留，附录、面板源和低信息图只保留数据表与索引以便审计。
 - 现有图项按论文可读性与证据密度筛选，不再追求旧编号清单的逐项覆盖。
 
 已生成图：
 - `figures/f1_system_architecture.svg`
 - `figures/f2_write_confirmation_lifecycle.svg`
+- `figures/f26_single_run_longrun_recovery.svg`
 - `figures/f4_api_k_vector.svg`
 - `figures/f4_residual_breakdown.svg`
 - `figures/f4_thesis_elapsed.svg`
 - `figures/f6_boundary_decoupling.svg`
-

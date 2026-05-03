@@ -146,6 +146,23 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
 
             self.assertEqual(bundle.discover_benchmark_run_dirs(root, ()), [])
 
+    def test_display_figure_filter_keeps_explicit_f26_evidence_without_readding_low_value_auxiliary_figures(self) -> None:
+        paths = bundle.filter_display_figure_paths(
+            [
+                "figures/f1_system_architecture.svg",
+                "figures/f26_single_run_longrun_recovery.svg",
+                "figures/f4_rt_gate_closure.svg",
+            ]
+        )
+
+        self.assertEqual(
+            paths,
+            [
+                "figures/f1_system_architecture.svg",
+                "figures/f26_single_run_longrun_recovery.svg",
+            ],
+        )
+
     def test_single_run_recovery_dir_requires_explicit_source(self) -> None:
         with mock.patch.dict("os.environ", {"H6B2_LONGRUN_RECOVERY_RUN_DIR": ""}, clear=False):
             self.assertIsNone(bundle.resolve_single_run_longrun_recovery_dir(None))
@@ -184,6 +201,38 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertNotIn("owner session retained=101", svg)
             self.assertIn("页池容量", svg)
             self.assertNotIn("故障前窗口 OK", svg)
+
+    def test_single_run_recovery_explicit_evidence_figure_is_not_auxiliary_gated(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            output_dir = root / "bundle"
+
+            produced = bundle.generate_f26_single_run_longrun_recovery(
+                output_dir,
+                run_dir,
+                write_auxiliary_figures=False,
+            )
+
+            self.assertEqual(produced, ["figures/f26_single_run_longrun_recovery.svg"])
+            self.assertTrue((output_dir / "figures/f26_single_run_longrun_recovery.svg").is_file())
+
+    def test_single_run_recovery_exports_caption_explaining_frontend_backend_decoupling(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            output_dir = root / "bundle"
+
+            bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            caption = (output_dir / "data/F26_single_run_longrun_recovery_caption.csv").read_text(encoding="utf-8")
+            self.assertIn("后台进程终止", caption)
+            self.assertIn("服务重新就绪", caption)
+            self.assertIn("前后台解耦", caption)
+            self.assertIn("共享内存页池", caption)
+            self.assertIn("本地缓冲", caption)
+            self.assertIn("重建可见清单", caption)
+            self.assertIn("切换服务会话", caption)
 
     def test_single_run_recovery_svg_renders_multiple_fault_recovery_cycles(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
@@ -339,9 +388,13 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn('data-role="global-capacity-panel"', svg)
             self.assertEqual(svg.count('data-role="recovery-inset"'), 3)
             self.assertEqual(svg.count("吞吐量（MiB/秒）"), 1)
-            self.assertEqual(svg.count(">恢复</text>"), 3)
-            self.assertIn("-60 秒", svg)
-            self.assertIn("+90 秒", svg)
+            self.assertEqual(svg.count("服务重新就绪"), 3)
+            self.assertEqual(svg.count('data-role="worker-ready-line"'), 3)
+            self.assertNotIn(">恢复</text>", svg)
+            self.assertIn("-10 秒", svg)
+            self.assertIn("+80 秒", svg)
+            self.assertNotIn("-60 秒", svg)
+            self.assertNotIn("+90 秒", svg)
             self.assertIn("相对时间（秒）", svg)
             self.assertIn('data-role="fault-marker-triangle"', svg)
             self.assertNotIn("后台活动", svg)
@@ -388,9 +441,11 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn("已用容量（页）", svg)
             self.assertIn("相对时间（秒）", svg)
             self.assertEqual(svg.count('data-role="raw-capacity-line"'), 3)
-            self.assertIn("-60 秒", svg)
+            self.assertIn("-10 秒", svg)
             self.assertIn("0 秒", svg)
-            self.assertIn("+90 秒", svg)
+            self.assertIn("+80 秒", svg)
+            self.assertNotIn("-60 秒", svg)
+            self.assertNotIn("+90 秒", svg)
             self.assertEqual(svg.count("吞吐量（MiB/秒）"), 1)
             self.assertEqual(svg.count("已用容量（页）"), 1)
             self.assertNotIn("raw 1s throughput", svg)
@@ -408,6 +463,49 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertNotIn("MiB/s", svg)
             self.assertNotIn(">throughput<", svg)
             self.assertNotIn(">used_pages<", svg)
+
+    def test_single_run_recovery_inset_marks_worker_kill_and_ready_not_recover_done(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            decision_path = run_dir / "decision.out"
+            decision_text = decision_path.read_text(encoding="utf-8")
+            decision_text += "\n".join(
+                [
+                    "H6B2_FAULT_INJECT_AT_SECS=10800,21600,32400",
+                    "H6B2_FAULT_INJECTION_COUNT=3",
+                    "H6B2_FAULT_RECOVERY_DURATION_SECS=55,56,55",
+                    "",
+                ]
+            )
+            decision_path.write_text(decision_text, encoding="utf-8")
+            (run_dir / "fault_recovery_timeline.csv").write_text(
+                "run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail\n"
+                "h6b2_fixture,fault_inject_start,fault,1777518000,2026-04-30T03:00:00Z,10800,,0,123,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777518049,2026-04-30T03:00:49Z,10849,49,49,123,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777518055,2026-04-30T03:00:55Z,10855,6,55,456,101,READY\n"
+                "h6b2_fixture,fault_inject_start,fault,1777528800,2026-04-30T06:00:00Z,21600,10745,0,456,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777528849,2026-04-30T06:00:49Z,21649,49,49,456,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777528856,2026-04-30T06:00:56Z,21656,7,56,789,101,READY\n"
+                "h6b2_fixture,fault_inject_start,fault,1777539600,2026-04-30T09:00:00Z,32400,10744,0,789,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777539648,2026-04-30T09:00:48Z,32448,48,48,789,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777539655,2026-04-30T09:00:55Z,32455,7,55,987,101,READY\n",
+                encoding="utf-8",
+            )
+            write_three_fault_pool_timeseries_fixture(run_dir)
+            output_dir = root / "bundle"
+
+            bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            self.assertIn("后台进程终止", svg)
+            self.assertEqual(svg.count("服务重新就绪"), 3)
+            self.assertNotIn("recover-orphans", svg)
+            self.assertNotIn(">恢复</text>", svg)
+            self.assertIn("-10 秒", svg)
+            self.assertIn("+80 秒", svg)
+            self.assertNotIn("-60 秒", svg)
+            self.assertNotIn("+90 秒", svg)
 
     def test_single_run_recovery_12h_svg_uses_monochrome_academic_layout(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
@@ -1433,6 +1531,7 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
                 root,
                 [
                     "figures/f1_system_architecture.svg",
+                    "figures/f26_single_run_longrun_recovery.svg",
                     "figures/f4_rt_gate_closure.svg",
                     "figures/x8_workingset_sync_heatmap.svg",
                 ],
@@ -1444,9 +1543,11 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
         self.assertIn("论文主图候选", readme)
         self.assertIn("CFITSIO 轨迹重放", readme)
         self.assertIn("图像转换流水线", readme)
-        self.assertIn("只保留论文正文 Figure Slots 的 6 张 SVG", readme)
+        self.assertIn("正文 Figure Slots 的 6 张 SVG", readme)
+        self.assertIn("显式长稳态恢复证据图", readme)
         self.assertIn("附录、面板源和低信息图只保留数据表与索引", readme)
         self.assertIn("figures/f1_system_architecture.svg", readme)
+        self.assertIn("figures/f26_single_run_longrun_recovery.svg", readme)
         self.assertNotIn("figures/f4_rt_gate_closure.svg", readme)
         self.assertNotIn("figures/x8_workingset_sync_heatmap.svg", readme)
         self.assertNotIn("F6-F26", readme)

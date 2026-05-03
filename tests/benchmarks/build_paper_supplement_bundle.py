@@ -168,6 +168,10 @@ MAIN_PAPER_FIGURES: Sequence[str] = (
     "figures/f6_boundary_decoupling.svg",
 )
 MAIN_PAPER_FIGURE_SET = set(MAIN_PAPER_FIGURES)
+EXPLICIT_EVIDENCE_FIGURES: Sequence[str] = (
+    "figures/f26_single_run_longrun_recovery.svg",
+)
+EXPLICIT_EVIDENCE_FIGURE_SET = set(EXPLICIT_EVIDENCE_FIGURES)
 WRITE_AUXILIARY_PAPER_FIGURES = os.environ.get("TACHYON_PAPER_AUX_FIGURES", "").strip() == "1"
 EXCLUDED_PAPER_FIGURES: Sequence[str] = (
     "figures/f2_write_path_sequence.svg",
@@ -797,13 +801,26 @@ def filter_paper_figure_paths(paths: Sequence[Any], output_dir: pathlib.Path = D
     return filtered
 
 
+def filter_display_figure_paths(paths: Sequence[Any], output_dir: pathlib.Path = DEFAULT_OUTPUT_DIR) -> List[str]:
+    filtered: List[str] = []
+    seen: set[str] = set()
+    allowed = MAIN_PAPER_FIGURE_SET | EXPLICIT_EVIDENCE_FIGURE_SET
+    for path in paths:
+        relative_path = output_relative_reference(output_dir, path)
+        if relative_path not in allowed or relative_path in seen:
+            continue
+        filtered.append(relative_path)
+        seen.add(relative_path)
+    return filtered
+
+
 def remove_non_main_paper_figures(output_dir: pathlib.Path) -> None:
     figures_dir = output_dir / "figures"
     if not figures_dir.is_dir():
         return
     for path in figures_dir.glob("*.svg"):
         relative_path = bundle_relpath(output_dir, path)
-        if relative_path not in MAIN_PAPER_FIGURE_SET:
+        if relative_path not in MAIN_PAPER_FIGURE_SET | EXPLICIT_EVIDENCE_FIGURE_SET:
             path.unlink()
 
 
@@ -8851,6 +8868,7 @@ def svg_f26_single_run_longrun_recovery(
         timeline_events_by_name[str(row.get("event") or "")].append(row)
     fault_event_rows = timeline_events_by_name.get("fault_inject_start", [])
     recover_event_rows = timeline_events_by_name.get("recover_done", [])
+    ready_event_rows = timeline_events_by_name.get("worker_ready_after_recovery", [])
     fault_injection_count = max(
         _kv_int(decision, "H6B2_FAULT_INJECTION_COUNT") or 0,
         len(fault_event_rows),
@@ -8990,6 +9008,7 @@ def svg_f26_single_run_longrun_recovery(
             fault_events.append((float(fault_sec), f"故障 {idx}" if len(fault_times_from_decision) > 1 else "故障"))
     fault_events.sort()
     recover_secs = sorted(_single_run_float(row, "elapsed_sec") for row in recover_event_rows)
+    ready_secs = sorted(_single_run_float(row, "elapsed_sec") for row in ready_event_rows)
 
     def recovered_sec_for_fault(index: int, fault_sec: float) -> float:
         if index < len(recover_secs):
@@ -8998,13 +9017,18 @@ def svg_f26_single_run_longrun_recovery(
             return fault_sec + recovery_duration_values[index]
         return fault_sec + recovery_duration
 
+    def ready_sec_for_fault(index: int, fault_sec: float) -> float:
+        if index < len(ready_secs):
+            return ready_secs[index]
+        return recovered_sec_for_fault(index, fault_sec)
+
     inset_fault_events = fault_events[:3] if fault_events else []
     if not inset_fault_events:
         inset_fault_events = [(max_elapsed_sec / 2.0, "故障")]
     inset_count = len(inset_fault_events)
     inset_w = (plot_w - inset_gap * max(0, inset_count - 1)) / float(inset_count)
-    inset_window_before = 60.0
-    inset_window_after = 90.0
+    inset_window_before = 10.0
+    inset_window_after = 80.0
     inset_raw_windows: List[List[Tuple[float, float]]] = []
     inset_capacity_windows: List[List[Tuple[float, float]]] = []
     for fault_sec, _label in inset_fault_events:
@@ -9154,8 +9178,8 @@ def svg_f26_single_run_longrun_recovery(
     for inset_idx, ((fault_sec, _label), raw_points, capacity_points) in enumerate(zip(inset_fault_events, inset_raw_windows, inset_capacity_windows)):
         inset_left = plot_left + inset_idx * (inset_w + inset_gap)
         inset_right = inset_left + inset_w
-        recovered_sec = recovered_sec_for_fault(inset_idx, fault_sec)
-        recovered_relative = recovered_sec - fault_sec
+        ready_sec = ready_sec_for_fault(inset_idx, fault_sec)
+        ready_relative = ready_sec - fault_sec
         lines.append('<g data-role="recovery-inset">')
         if inset_idx == 0:
             label_x = max(18.0, inset_left - 34.0)
@@ -9186,7 +9210,7 @@ def svg_f26_single_run_longrun_recovery(
                 lines.append(f'<line x1="{inset_right:.1f}" y1="{y:.1f}" x2="{inset_right + 5.0:.1f}" y2="{y:.1f}" stroke="dimgray" stroke-width="0.8"/>')
                 if inset_idx == inset_count - 1:
                     lines.append(f'<text x="{inset_right + 8.0:.1f}" y="{y + 4.0:.1f}" font-size="10.5" font-family="{figure_font}" fill="dimgray">{format_svg_number(tick_value)}</text>')
-        for relative_sec, tick_label in ((-60.0, "-60 秒"), (0.0, "0 秒"), (90.0, "+90 秒")):
+        for relative_sec, tick_label in ((-10.0, "-10 秒"), (0.0, "0 秒"), (80.0, "+80 秒")):
             x = map_inset_x(relative_sec, inset_left, inset_w)
             lines.append(f'<line x1="{x:.1f}" y1="{inset_top + inset_h:.1f}" x2="{x:.1f}" y2="{inset_top + inset_h + 5.0:.1f}" stroke="black" stroke-width="0.9"/>')
             lines.append(f'<text x="{x:.1f}" y="{inset_top + inset_h + 21.0:.1f}" text-anchor="middle" font-size="11.5" font-family="{figure_font}">{tick_label}</text>')
@@ -9219,14 +9243,14 @@ def svg_f26_single_run_longrun_recovery(
             lines.append(f'<line data-role="raw-capacity-line" x1="{x - 1.0:.1f}" y1="{y:.1f}" x2="{x + 1.0:.1f}" y2="{y:.1f}" stroke="dimgray" stroke-width="1.4"/>')
         fault_x = map_inset_x(0.0, inset_left, inset_w)
         lines.append(f'<line x1="{fault_x:.1f}" y1="{inset_top:.1f}" x2="{fault_x:.1f}" y2="{inset_top + inset_h:.1f}" stroke="black" stroke-width="1.0" stroke-dasharray="5 4"/>')
-        lines.append(f'<text x="{min(inset_right - 18.0, fault_x + 5.0):.1f}" y="{inset_top + 15.0:.1f}" font-size="11.5" font-family="{figure_font}" fill="black">故障</text>')
-        if -inset_window_before <= recovered_relative <= inset_window_after:
-            recovered_x = map_inset_x(recovered_relative, inset_left, inset_w)
-            recovered_label_x = min(inset_right - 4.0, recovered_x + 5.0)
-            lines.append(f'<line x1="{recovered_x:.1f}" y1="{inset_top:.1f}" x2="{recovered_x:.1f}" y2="{inset_top + inset_h:.1f}" stroke="dimgray" stroke-width="1.0" stroke-dasharray="5 4"/>')
-            lines.append(f'<text x="{recovered_label_x:.1f}" y="{inset_top + 31.0:.1f}" font-size="11.5" font-family="{figure_font}" fill="black">恢复</text>')
+        lines.append(f'<text x="{min(inset_right - 18.0, fault_x + 5.0):.1f}" y="{inset_top + 15.0:.1f}" font-size="11.5" font-family="{figure_font}" fill="black">后台进程终止</text>')
+        if -inset_window_before <= ready_relative <= inset_window_after:
+            ready_x = map_inset_x(ready_relative, inset_left, inset_w)
+            ready_label_x = min(inset_right - 4.0, ready_x + 5.0)
+            lines.append(f'<line data-role="worker-ready-line" x1="{ready_x:.1f}" y1="{inset_top:.1f}" x2="{ready_x:.1f}" y2="{inset_top + inset_h:.1f}" stroke="dimgray" stroke-width="1.0" stroke-dasharray="5 4"/>')
+            lines.append(f'<text x="{ready_label_x:.1f}" y="{inset_top + 31.0:.1f}" font-size="11.5" font-family="{figure_font}" fill="black">服务重新就绪</text>')
         else:
-            lines.append(f'<text x="{inset_right - 4.0:.1f}" y="{inset_top + 31.0:.1f}" text-anchor="end" font-size="11.5" font-family="{figure_font}" fill="black">恢复</text>')
+            lines.append(f'<text x="{inset_right - 4.0:.1f}" y="{inset_top + 31.0:.1f}" text-anchor="end" font-size="11.5" font-family="{figure_font}" fill="black">服务重新就绪</text>')
         lines.append("</g>")
     lines.append(f'<text x="{(plot_left + plot_right) / 2.0:.1f}" y="{height - 8.0:.1f}" text-anchor="middle" font-size="14" font-family="{figure_font}" font-weight="700">相对时间（秒）</text>')
     lines.append("</svg>")
@@ -9246,6 +9270,7 @@ def generate_f26_single_run_longrun_recovery(
     missing_path = output_dir / "data/F26_single_run_longrun_recovery_missing.csv"
     data_path = output_dir / "data/F26_single_run_longrun_recovery.csv"
     timeline_path = output_dir / "data/F26_single_run_longrun_recovery_timeline.csv"
+    caption_path = output_dir / "data/F26_single_run_longrun_recovery_caption.csv"
     figure_path = output_dir / "figures/f26_single_run_longrun_recovery.svg"
 
     if not valid:
@@ -9255,6 +9280,7 @@ def generate_f26_single_run_longrun_recovery(
             (
                 "data/F26_single_run_longrun_recovery.csv",
                 "data/F26_single_run_longrun_recovery_timeline.csv",
+                "data/F26_single_run_longrun_recovery_caption.csv",
                 "figures/f26_single_run_longrun_recovery.svg",
             ),
         )
@@ -9330,10 +9356,20 @@ def generate_f26_single_run_longrun_recovery(
             for row in timeline_rows
         ],
     )
-    if not write_auxiliary_figures:
-        if figure_path.is_file():
-            figure_path.unlink()
-        return []
+    write_csv(
+        caption_path,
+        ("item", "text"),
+        (
+            (
+                "caption",
+                "单次 12 小时连续长稳态与故障恢复时序。上方宏观视图展示吞吐趋势与共享页池容量包络；下方局部窗口以故障注入时刻为 0 秒，黑色虚线表示后台进程终止，灰色虚线表示服务重新就绪。",
+            ),
+            (
+                "interpretation",
+                "0 秒至吞吐量归零前的维持阶段体现前后台解耦：后台进程终止后，前台应用仍可将写入暂存到共享内存页池与本地缓冲。吞吐量归零对应重建可见清单与切换服务会话的阶段性阻塞；服务重新就绪后，前台吞吐恢复。",
+            ),
+        ),
+    )
     write_text(
         figure_path,
         svg_f26_single_run_longrun_recovery(
@@ -9354,6 +9390,7 @@ def single_run_longrun_recovery_data_paths(output_dir: pathlib.Path) -> List[str
         for relative_path in (
             "data/F26_single_run_longrun_recovery.csv",
             "data/F26_single_run_longrun_recovery_timeline.csv",
+            "data/F26_single_run_longrun_recovery_caption.csv",
             "data/F26_single_run_longrun_recovery_missing.csv",
         )
         if (output_dir / relative_path).is_file()
@@ -11478,11 +11515,17 @@ def build_readme(output_dir: pathlib.Path,
             "- F4 `$R_T$` 重复实验数据仍保留在 `data/`，其中远端上传与本地释放解耦结果已吸收进 Fig. 6。",
             f"- F5 扫描数据仍覆盖 {'、'.join(f5_axes)} {len(f5_axes)} 条真实轴；对应低信息趋势图暂不放入论文主图。",
             "- X8 联合扫描仍保留在 `data/`，工作集与同步频率边界已吸收进 Fig. 6。",
-            "- `figures/` 只保留正文 Figure Slots 的 6 张 SVG；附录、面板源和低信息图只保留数据表与索引以便审计。",
+            "- `figures/` 保留正文 Figure Slots 的 6 张 SVG；显式长稳态恢复证据图单独保留，附录、面板源和低信息图只保留数据表与索引以便审计。",
         ]
     )
     limit_lines.append("- 现有图项按论文可读性与证据密度筛选，不再追求旧编号清单的逐项覆盖。")
-    display_figure_paths = [normalize_bundle_reference(output_dir, path) for path in filter_paper_figure_paths(figure_paths, output_dir)]
+    display_figure_paths = [normalize_bundle_reference(output_dir, path) for path in filter_display_figure_paths(figure_paths, output_dir)]
+    explicit_evidence_count = sum(1 for path in display_figure_paths if path in EXPLICIT_EVIDENCE_FIGURE_SET)
+    explicit_evidence_line = (
+        f"- `figures/`：另保留 {explicit_evidence_count} 张显式长稳态恢复证据图"
+        if explicit_evidence_count
+        else "- `figures/`：无额外显式长稳态恢复证据图"
+    )
     text = "\n".join(
         [
             "# Tachyon 论文补件主包",
@@ -11492,6 +11535,7 @@ def build_readme(output_dir: pathlib.Path,
             "子目录：",
             table_line,
             "- `figures/`：只保留论文正文 Figure Slots 的 6 张 SVG",
+            explicit_evidence_line,
             "- `data/`：D2/D4 等直接可引用表",
             "- `indexes/`：原始产物与证据路径索引",
             "",
@@ -11965,7 +12009,7 @@ def main() -> int:
         runtime_context,
     )
     write_figure_curation_decision(output_dir)
-    figure_paths = filter_paper_figure_paths(figure_paths)
+    figure_paths = filter_display_figure_paths(figure_paths)
     remove_excluded_paper_figures(output_dir)
     postprocess_bundle_svgs_for_print(output_dir, figure_paths)
     include_existing_figure_paths(output_dir, figure_paths)

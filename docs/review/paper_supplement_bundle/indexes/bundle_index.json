@@ -12,6 +12,7 @@
   "figures": [
     "figures/f1_system_architecture.svg",
     "figures/f2_write_confirmation_lifecycle.svg",
+    "figures/f26_single_run_longrun_recovery.svg",
     "figures/f4_api_k_vector.svg",
     "figures/f4_residual_breakdown.svg",
     "figures/f4_thesis_elapsed.svg",
@@ -33,6 +34,9 @@
     "data/F23_workingset_offset_heatmap.csv",
     "data/F24_object_request_mix.csv",
     "data/F25_recovery_stage_durations.csv",
+    "data/F26_single_run_longrun_recovery.csv",
+    "data/F26_single_run_longrun_recovery_caption.csv",
+    "data/F26_single_run_longrun_recovery_timeline.csv",
     "data/F4_api_call_vector.csv",
     "data/F4_api_k_distribution.csv",
     "data/F4_api_k_vector.csv",
@@ -120,7 +124,8 @@
       "runtime_mixed_run_dir": "tests/benchmarks/runs/runtime_telemetry_smoke_thesis_triplet_v1",
       "runtime_pipeline_transform_run_dir": "tests/benchmarks/runs/runtime_telemetry_smoke_realworld",
       "runtime_recovery_dir": ".tachyon-validation/recovery_smokes/paper_d2_t4_recovery_20260422_r1",
-      "runtime_ke6_dir": ".tachyon-validation/ke6_smokes/paper_d2_t4_ke6_20260422_r13"
+      "runtime_ke6_dir": ".tachyon-validation/ke6_smokes/paper_d2_t4_ke6_20260422_r13",
+      "single_run_longrun_recovery_dir": "tmp/h6b2_12h_multifault_wal_replay_fix/h6b2_12h_multifault_wal_replay_fix_20260502_165941"
     },
     "f4_rt_closure": "tests/benchmarks/runs/rt-closure-mu-evict-clean-var-10x-20260427",
     "supplement_archives": [
