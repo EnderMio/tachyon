@@ -9006,6 +9006,7 @@ def svg_f26_single_run_longrun_recovery(
     inset_window_before = 60.0
     inset_window_after = 90.0
     inset_raw_windows: List[List[Tuple[float, float]]] = []
+    inset_capacity_windows: List[List[Tuple[float, float]]] = []
     for fault_sec, _label in inset_fault_events:
         window_points = [
             (elapsed_sec - fault_sec, value)
@@ -9014,6 +9015,14 @@ def svg_f26_single_run_longrun_recovery(
         ]
         window_points.sort()
         inset_raw_windows.append(window_points)
+        capacity_points = [
+            (elapsed_sec - fault_sec, value)
+            for elapsed_sec, value in used_page_plot_samples
+            if fault_sec - inset_window_before <= elapsed_sec <= fault_sec + inset_window_after
+        ]
+        capacity_points.sort()
+        inset_capacity_windows.append(capacity_points)
+    has_inset_capacity = any(inset_capacity_windows)
     max_inset_tp = max(
         [
             1.0,
@@ -9031,6 +9040,9 @@ def svg_f26_single_run_longrun_recovery(
 
     def map_inset_y(value: float, top_y: float) -> float:
         return top_y + inset_h - (value / max_inset_tp) * inset_h
+
+    def map_inset_capacity_y(value: float, top_y: float) -> float:
+        return top_y + inset_h - ((value - resource_y_min) / (resource_y_max - resource_y_min)) * inset_h
 
     def map_resource_y(value: float) -> float:
         return resource_top + panel_h - ((value - resource_y_min) / (resource_y_max - resource_y_min)) * panel_h
@@ -9050,8 +9062,8 @@ def svg_f26_single_run_longrun_recovery(
     )
 
     for panel_top, title, role in (
-        (throughput_top, "吞吐量", "global-throughput-panel"),
-        (resource_top, "共享页池容量", "global-capacity-panel"),
+        (throughput_top, "吞吐量 / Event Rate", "global-throughput-panel"),
+        (resource_top, "共享页池容量 / Page Pool Capacity", "global-capacity-panel"),
     ):
         lines.append(f'<g data-role="{role}">')
         lines.append(f'<text x="{plot_left:.1f}" y="{panel_top - 18:.1f}" font-size="18" font-family="{figure_font}" font-weight="700">{svg_escape(title)}</text>')
@@ -9076,7 +9088,7 @@ def svg_f26_single_run_longrun_recovery(
     throughput_mapped = [(map_x(x), map_y(value, throughput_top, max_tp)) for x, value in throughput_mean_points]
     if len(throughput_mapped) >= 2:
         lines.append(f'<polyline points="{polyline(throughput_mapped)}" fill="none" stroke="black" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>')
-    lines.append(f'<text x="{plot_right:.1f}" y="{throughput_top - 18.0:.1f}" text-anchor="end" font-size="14" font-family="{figure_font}" fill="dimgray">{aggregation_label} moving average</text>')
+    lines.append(f'<text x="{plot_right:.1f}" y="{throughput_top - 18.0:.1f}" text-anchor="end" font-size="14" font-family="{figure_font}" fill="dimgray">Event Rate (Trend), {aggregation_label} moving average</text>')
 
     for tick_value in (resource_y_min, (resource_y_min + resource_y_max) / 2.0, resource_y_max):
         y = map_resource_y(tick_value)
@@ -9107,7 +9119,7 @@ def svg_f26_single_run_longrun_recovery(
     used_page_mean_mapped = [(map_x(x), map_resource_y(value)) for x, value in used_page_mean_points]
     if len(used_page_mean_mapped) >= 2:
         lines.append(f'<polyline points="{polyline(used_page_mean_mapped)}" fill="none" stroke="black" stroke-width="2.4" stroke-linejoin="round"/>')
-    lines.append(f'<text x="{plot_left + 12.0:.1f}" y="{resource_top + 22.0:.1f}" font-size="13" font-family="{figure_font}" fill="black">已用页 / Used pages local scale + {aggregation_label} min-max envelope</text>')
+    lines.append(f'<text x="{plot_left + 12.0:.1f}" y="{resource_top + 22.0:.1f}" font-size="13" font-family="{figure_font}" fill="black">已用页 / Page Pool Capacity, observed local scale + {aggregation_label} min-max envelope</text>')
     lines.append(
         f'<text data-role="capacity-observed-summary" x="{plot_left + 12.0:.1f}" y="{resource_top + 40.0:.1f}" '
         f'font-size="13" font-family="{figure_font}" fill="black">'
@@ -9139,20 +9151,42 @@ def svg_f26_single_run_longrun_recovery(
         f'<text x="{plot_left:.1f}" y="{inset_title_y:.1f}" font-size="18" '
         f'font-family="{figure_font}" font-weight="700">Transient recovery windows</text>'
     )
-    for inset_idx, ((fault_sec, _label), raw_points) in enumerate(zip(inset_fault_events, inset_raw_windows)):
+    for inset_idx, ((fault_sec, _label), raw_points, capacity_points) in enumerate(zip(inset_fault_events, inset_raw_windows, inset_capacity_windows)):
         inset_left = plot_left + inset_idx * (inset_w + inset_gap)
         inset_right = inset_left + inset_w
         recovered_sec = recovered_sec_for_fault(inset_idx, fault_sec)
         recovered_relative = recovered_sec - fault_sec
         lines.append('<g data-role="recovery-inset">')
+        if inset_idx == 0:
+            label_x = max(18.0, inset_left - 34.0)
+            label_y = inset_top + inset_h / 2.0
+            lines.append(
+                f'<text x="{label_x:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="11.5" '
+                f'font-family="{figure_font}" fill="dimgray" transform="rotate(-90 {label_x:.1f} {label_y:.1f})">Event Rate (MiB/s)</text>'
+            )
+        if has_inset_capacity and inset_idx == inset_count - 1:
+            label_x = min(width - 18.0, inset_right + 38.0)
+            label_y = inset_top + inset_h / 2.0
+            lines.append(
+                f'<text x="{label_x:.1f}" y="{label_y:.1f}" text-anchor="middle" font-size="11.5" '
+                f'font-family="{figure_font}" fill="dimgray" transform="rotate(90 {label_x:.1f} {label_y:.1f})">Used Capacity (Pages)</text>'
+            )
         lines.append(f'<text x="{inset_left:.1f}" y="{inset_top - 12.0:.1f}" font-size="14" font-family="{figure_font}" font-weight="700">Window {inset_idx + 1}</text>')
         lines.append(f'<line x1="{inset_left:.1f}" y1="{inset_top + inset_h:.1f}" x2="{inset_right:.1f}" y2="{inset_top + inset_h:.1f}" stroke="black" stroke-width="1.4"/>')
         lines.append(f'<line x1="{inset_left:.1f}" y1="{inset_top:.1f}" x2="{inset_left:.1f}" y2="{inset_top + inset_h:.1f}" stroke="black" stroke-width="1.4"/>')
+        if has_inset_capacity:
+            lines.append(f'<line x1="{inset_right:.1f}" y1="{inset_top:.1f}" x2="{inset_right:.1f}" y2="{inset_top + inset_h:.1f}" stroke="dimgray" stroke-width="1.0"/>')
         for tick_value in (0.0, max_inset_tp):
             y = map_inset_y(tick_value, inset_top)
             lines.append(f'<text x="{inset_left - 7.0:.1f}" y="{y + 4.0:.1f}" text-anchor="end" font-size="10.5" font-family="{figure_font}">{format_svg_number(tick_value)}</text>')
             lines.append(f'<line x1="{inset_left:.1f}" y1="{y:.1f}" x2="{inset_right:.1f}" y2="{y:.1f}" stroke="gainsboro" stroke-width="0.8"/>')
-        for relative_sec, tick_label in ((-60.0, "t=-60s"), (0.0, "0"), (90.0, "t=+90s")):
+        if has_inset_capacity:
+            for tick_value in (resource_y_min, resource_y_max):
+                y = map_inset_capacity_y(tick_value, inset_top)
+                lines.append(f'<line x1="{inset_right:.1f}" y1="{y:.1f}" x2="{inset_right + 5.0:.1f}" y2="{y:.1f}" stroke="dimgray" stroke-width="0.8"/>')
+                if inset_idx == inset_count - 1:
+                    lines.append(f'<text x="{inset_right + 8.0:.1f}" y="{y + 4.0:.1f}" font-size="10.5" font-family="{figure_font}" fill="dimgray">{format_svg_number(tick_value)}</text>')
+        for relative_sec, tick_label in ((-60.0, "-60s"), (0.0, "0s"), (90.0, "+90s")):
             x = map_inset_x(relative_sec, inset_left, inset_w)
             lines.append(f'<line x1="{x:.1f}" y1="{inset_top + inset_h:.1f}" x2="{x:.1f}" y2="{inset_top + inset_h + 5.0:.1f}" stroke="black" stroke-width="0.9"/>')
             lines.append(f'<text x="{x:.1f}" y="{inset_top + inset_h + 21.0:.1f}" text-anchor="middle" font-size="11.5" font-family="{figure_font}">{tick_label}</text>')
@@ -9169,6 +9203,20 @@ def svg_f26_single_run_longrun_recovery(
         elif len(raw_mapped) == 1:
             x, y = raw_mapped[0]
             lines.append(f'<line data-role="raw-throughput-line" x1="{x - 1.0:.1f}" y1="{y:.1f}" x2="{x + 1.0:.1f}" y2="{y:.1f}" stroke="black" stroke-width="1.7"/>')
+        capacity_mapped = [
+            (map_inset_x(relative_sec, inset_left, inset_w), map_inset_capacity_y(value, inset_top))
+            for relative_sec, value in capacity_points
+            if -inset_window_before <= relative_sec <= inset_window_after
+        ]
+        if len(capacity_mapped) >= 2:
+            lines.append(
+                f'<polyline data-role="raw-capacity-line" points="{polyline(capacity_mapped)}" '
+                f'fill="none" stroke="dimgray" stroke-width="1.4" stroke-linejoin="round" '
+                f'stroke-linecap="round" stroke-dasharray="4 3"/>'
+            )
+        elif len(capacity_mapped) == 1:
+            x, y = capacity_mapped[0]
+            lines.append(f'<line data-role="raw-capacity-line" x1="{x - 1.0:.1f}" y1="{y:.1f}" x2="{x + 1.0:.1f}" y2="{y:.1f}" stroke="dimgray" stroke-width="1.4"/>')
         fault_x = map_inset_x(0.0, inset_left, inset_w)
         lines.append(f'<line x1="{fault_x:.1f}" y1="{inset_top:.1f}" x2="{fault_x:.1f}" y2="{inset_top + inset_h:.1f}" stroke="black" stroke-width="1.0" stroke-dasharray="5 4"/>')
         lines.append(f'<text x="{min(inset_right - 18.0, fault_x + 5.0):.1f}" y="{inset_top + 15.0:.1f}" font-size="11.5" font-family="{figure_font}" fill="black">Fault</text>')
@@ -9179,9 +9227,8 @@ def svg_f26_single_run_longrun_recovery(
             lines.append(f'<text x="{recovered_label_x:.1f}" y="{inset_top + 31.0:.1f}" font-size="11.5" font-family="{figure_font}" fill="black">Recovered</text>')
         else:
             lines.append(f'<text x="{inset_right - 4.0:.1f}" y="{inset_top + 31.0:.1f}" text-anchor="end" font-size="11.5" font-family="{figure_font}" fill="black">Recovered</text>')
-        lines.append(f'<text x="{inset_right:.1f}" y="{inset_top - 12.0:.1f}" text-anchor="end" font-size="11.5" font-family="{figure_font}" fill="dimgray">raw 1s throughput</text>')
         lines.append("</g>")
-    lines.append(f'<text x="{(plot_left + plot_right) / 2.0:.1f}" y="{height - 8.0:.1f}" text-anchor="middle" font-size="14" font-family="{figure_font}" font-weight="700">Relative time around fault (s)</text>')
+    lines.append(f'<text x="{(plot_left + plot_right) / 2.0:.1f}" y="{height - 8.0:.1f}" text-anchor="middle" font-size="14" font-family="{figure_font}" font-weight="700">Relative Time (s)</text>')
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 

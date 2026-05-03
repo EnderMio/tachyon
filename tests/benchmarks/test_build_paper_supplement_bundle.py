@@ -103,6 +103,22 @@ def write_single_run_recovery_smoke_fixture(root: pathlib.Path) -> pathlib.Path:
     return run_dir
 
 
+def write_three_fault_pool_timeseries_fixture(run_dir: pathlib.Path) -> None:
+    (run_dir / "pool_timeseries.csv").write_text(
+        "sample_epoch,sample_utc,sample_rc,shm_name,state,state_code,ring_has_data,total_pages,used_pages,free_pages,dirty_pages,pinned_pages,dirty_orphan_files,backpressure_gate_state,backpressure_gate_state_code,backpressure_high_pages,backpressure_low_pages,sample_error,abnormal_state,anomaly\n"
+        "1777517940,2026-04-30T02:59:00Z,0,tachyon,READY,3,1,255,7,248,3,0,0,OPEN,1,216,178,0,0,none\n"
+        "1777518000,2026-04-30T03:00:00Z,0,tachyon,READY,3,1,255,9,246,4,0,0,OPEN,1,216,178,0,0,none\n"
+        "1777518090,2026-04-30T03:01:30Z,0,tachyon,READY,3,1,255,8,247,3,0,0,OPEN,1,216,178,0,0,none\n"
+        "1777528740,2026-04-30T05:59:00Z,0,tachyon,READY,3,1,255,7,248,3,0,0,OPEN,1,216,178,0,0,none\n"
+        "1777528800,2026-04-30T06:00:00Z,0,tachyon,READY,3,1,255,9,246,4,0,0,OPEN,1,216,178,0,0,none\n"
+        "1777528890,2026-04-30T06:01:30Z,0,tachyon,READY,3,1,255,8,247,3,0,0,OPEN,1,216,178,0,0,none\n"
+        "1777539540,2026-04-30T08:59:00Z,0,tachyon,READY,3,1,255,7,248,3,0,0,OPEN,1,216,178,0,0,none\n"
+        "1777539600,2026-04-30T09:00:00Z,0,tachyon,READY,3,1,255,9,246,4,0,0,OPEN,1,216,178,0,0,none\n"
+        "1777539690,2026-04-30T09:01:30Z,0,tachyon,READY,3,1,255,8,247,3,0,0,OPEN,1,216,178,0,0,none\n",
+        encoding="utf-8",
+    )
+
+
 class PaperSupplementBundleFigureTest(unittest.TestCase):
     def test_default_thesis_dir_uses_repeat30_w2_dropcache_macro_suite(self) -> None:
         self.assertEqual(bundle.DEFAULT_THESIS_DIR.name, "paper_t3_thesis_r30_w2_dropcache_20260429_perf_r2")
@@ -241,7 +257,8 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
             self.assertIn("60s moving average", svg)
             self.assertIn("60s min-max envelope", svg)
-            self.assertIn("raw 1s throughput", svg)
+            self.assertIn("Event Rate (MiB/s)", svg)
+            self.assertIn('data-role="raw-throughput-line"', svg)
             self.assertNotIn("60s activity rate", svg)
             self.assertIn("fill-opacity=", svg)
             self.assertLessEqual(svg.count("<circle "), 3)
@@ -263,7 +280,7 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
 
             svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
-            self.assertIn("Used pages local scale", svg)
+            self.assertIn("Page Pool Capacity, observed local scale", svg)
             self.assertIn('data-role="capacity-observed-summary"', svg)
             self.assertIn("mean 8.00 pages", svg)
             self.assertIn("range 8.00-8.00 pages", svg)
@@ -312,6 +329,7 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
                 "h6b2_fixture,worker_ready_after_recovery,restart,1777539656,2026-04-30T09:00:56Z,32456,1,56,987,101,READY\n",
                 encoding="utf-8",
             )
+            write_three_fault_pool_timeseries_fixture(run_dir)
             output_dir = root / "bundle"
 
             bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
@@ -320,14 +338,65 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn('data-role="global-throughput-panel"', svg)
             self.assertIn('data-role="global-capacity-panel"', svg)
             self.assertEqual(svg.count('data-role="recovery-inset"'), 3)
-            self.assertEqual(svg.count("raw 1s throughput"), 3)
+            self.assertEqual(svg.count("Event Rate (MiB/s)"), 1)
             self.assertEqual(svg.count("Recovered"), 3)
-            self.assertIn("t=-60s", svg)
-            self.assertIn("t=+90s", svg)
+            self.assertIn("-60s", svg)
+            self.assertIn("+90s", svg)
+            self.assertIn("Relative Time (s)", svg)
             self.assertIn('data-role="fault-marker-triangle"', svg)
             self.assertNotIn("后台活动", svg)
             self.assertNotIn("READY #", svg)
             self.assertNotIn("恢复完成", svg)
+
+    def test_single_run_recovery_svg_uses_academic_labels_and_nonduplicated_inset_axis_labels(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            decision_path = run_dir / "decision.out"
+            decision_text = decision_path.read_text(encoding="utf-8")
+            decision_text += "\n".join(
+                [
+                    "H6B2_FAULT_INJECT_AT_SECS=10800,21600,32400",
+                    "H6B2_FAULT_INJECTION_COUNT=3",
+                    "H6B2_FAULT_RECOVERY_DURATION_SECS=55,56,55",
+                    "",
+                ]
+            )
+            decision_path.write_text(decision_text, encoding="utf-8")
+            (run_dir / "fault_recovery_timeline.csv").write_text(
+                "run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail\n"
+                "h6b2_fixture,fault_inject_start,fault,1777518000,2026-04-30T03:00:00Z,10800,,0,123,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777518055,2026-04-30T03:00:55Z,10855,55,55,123,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777518056,2026-04-30T03:00:56Z,10856,1,56,456,101,READY\n"
+                "h6b2_fixture,fault_inject_start,fault,1777528800,2026-04-30T06:00:00Z,21600,10744,0,456,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777528856,2026-04-30T06:00:56Z,21656,56,56,456,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777528857,2026-04-30T06:00:57Z,21657,1,57,789,101,READY\n"
+                "h6b2_fixture,fault_inject_start,fault,1777539600,2026-04-30T09:00:00Z,32400,10743,0,789,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777539655,2026-04-30T09:00:55Z,32455,55,55,789,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777539656,2026-04-30T09:00:56Z,32456,1,56,987,101,READY\n",
+                encoding="utf-8",
+            )
+            write_three_fault_pool_timeseries_fixture(run_dir)
+            output_dir = root / "bundle"
+
+            bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            self.assertIn("Event Rate (Trend)", svg)
+            self.assertIn("Page Pool Capacity", svg)
+            self.assertIn("Event Rate (MiB/s)", svg)
+            self.assertIn("Used Capacity (Pages)", svg)
+            self.assertIn("Relative Time (s)", svg)
+            self.assertEqual(svg.count('data-role="raw-capacity-line"'), 3)
+            self.assertIn("-60s", svg)
+            self.assertIn("0s", svg)
+            self.assertIn("+90s", svg)
+            self.assertEqual(svg.count("Event Rate (MiB/s)"), 1)
+            self.assertEqual(svg.count("Used Capacity (Pages)"), 1)
+            self.assertNotIn("raw 1s throughput", svg)
+            self.assertNotIn("Time Window (s)", svg)
+            self.assertNotIn(">throughput<", svg)
+            self.assertNotIn(">used_pages<", svg)
 
     def test_single_run_recovery_12h_svg_uses_monochrome_academic_layout(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
@@ -401,7 +470,7 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIsNotNone(title)
             title_tag = svg[svg.rfind("<text", 0, title.start()) : title.end()]
             title_y = float(re.search(r'y="([0-9.]+)"', title_tag).group(1))
-            relative_time_label = re.search(r'Relative time around fault \(s\)</text>', svg)
+            relative_time_label = re.search(r'Relative Time \(s\)</text>', svg)
             self.assertIsNotNone(relative_time_label)
             relative_time_tag = svg[svg.rfind("<text", 0, relative_time_label.start()) : relative_time_label.end()]
             relative_time_y = float(re.search(r'y="([0-9.]+)"', relative_time_tag).group(1))
