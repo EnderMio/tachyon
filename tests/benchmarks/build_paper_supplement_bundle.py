@@ -895,6 +895,12 @@ def format_svg_number(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
+def format_svg_signed_number(value: float) -> str:
+    if abs(value) < 1e-9:
+        return "0"
+    return format_svg_number(value)
+
+
 def estimate_svg_text_width(text: Any, font_size: float) -> float:
     content = str(text)
     if not content:
@@ -8951,7 +8957,19 @@ def svg_f26_single_run_longrun_recovery(
         if elapsed is None:
             continue
         used_page_samples.append((elapsed, _single_run_float(row, "used_pages")))
-    used_page_envelope = aggregate_window_stats(used_page_samples)
+    positive_used_page_samples = [(elapsed, value) for elapsed, value in used_page_samples if value > 0.0]
+    used_page_plot_samples = positive_used_page_samples or used_page_samples
+    used_page_observed_values = [value for _elapsed, value in used_page_plot_samples] or [0.0]
+    used_page_observed_min = min(used_page_observed_values)
+    used_page_observed_max = max(used_page_observed_values)
+    used_page_observed_mean = fmean(used_page_observed_values)
+    used_page_spread = used_page_observed_max - used_page_observed_min
+    used_page_padding = max(1.0, abs(used_page_observed_max) * 0.10) if used_page_spread <= 0 else max(0.5, used_page_spread * 0.15)
+    resource_y_min = max(0.0, used_page_observed_min - used_page_padding)
+    resource_y_max = used_page_observed_max + used_page_padding
+    if resource_y_max <= resource_y_min:
+        resource_y_max = resource_y_min + 1.0
+    used_page_envelope = aggregate_window_stats(used_page_plot_samples)
     used_page_mean_points = [
         (event_axis_value(mid_sec), mean_value)
         for mid_sec, _min_value, mean_value, _max_value in used_page_envelope
@@ -8959,14 +8977,6 @@ def svg_f26_single_run_longrun_recovery(
     ]
     high_watermark = common_positive_float(pool_rows, "backpressure_high_pages")
     low_watermark = common_positive_float(pool_rows, "backpressure_low_pages")
-    max_resource = max(
-        [
-            1.0,
-            *((max_value for _mid_sec, _min_value, _mean_value, max_value in used_page_envelope)),
-            high_watermark or 0.0,
-            low_watermark or 0.0,
-        ]
-    ) * 1.18
     fault_times_from_decision = _kv_int_list(decision, "H6B2_FAULT_INJECT_AT_SECS")
     if not fault_event_rows and not fault_times_from_decision:
         fallback_fault = _kv_int(decision, "H6B2_FAULT_INJECT_AT_SEC")
@@ -9022,6 +9032,9 @@ def svg_f26_single_run_longrun_recovery(
     def map_inset_y(value: float, top_y: float) -> float:
         return top_y + inset_h - (value / max_inset_tp) * inset_h
 
+    def map_resource_y(value: float) -> float:
+        return resource_top + panel_h - ((value - resource_y_min) / (resource_y_max - resource_y_min)) * panel_h
+
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="white"/>',
@@ -9065,29 +9078,24 @@ def svg_f26_single_run_longrun_recovery(
         lines.append(f'<polyline points="{polyline(throughput_mapped)}" fill="none" stroke="black" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>')
     lines.append(f'<text x="{plot_right:.1f}" y="{throughput_top - 18.0:.1f}" text-anchor="end" font-size="14" font-family="{figure_font}" fill="dimgray">{aggregation_label} moving average</text>')
 
-    for tick_value in (0, max_resource / 2.0, max_resource):
-        y = map_y(tick_value, resource_top, max_resource)
+    for tick_value in (resource_y_min, (resource_y_min + resource_y_max) / 2.0, resource_y_max):
+        y = map_resource_y(tick_value)
         lines.append(f'<text x="{plot_left - 12:.1f}" y="{y + 5:.1f}" text-anchor="end" font-size="14" font-family="{figure_font}">{format_svg_number(tick_value)}</text>')
         lines.append(f'<line x1="{plot_left:.1f}" y1="{y:.1f}" x2="{plot_right:.1f}" y2="{y:.1f}" stroke="gainsboro" stroke-width="1"/>')
-    for label, value, stroke in (
-        ("HWM", high_watermark, "black"),
-        ("LWM", low_watermark, "dimgray"),
-    ):
-        if value is None or value > max_resource:
-            continue
-        y = map_y(value, resource_top, max_resource)
-        lines.append(f'<line x1="{plot_left:.1f}" y1="{y:.1f}" x2="{plot_right:.1f}" y2="{y:.1f}" stroke="{stroke}" stroke-width="1.8" stroke-dasharray="7 5"/>')
-        label_y = max(resource_top + 18.0, min(resource_top + panel_h - 10.0, y - 8.0))
-        lines.append(f'<rect x="{plot_right + 10.0:.1f}" y="{label_y - 15.0:.1f}" width="62" height="20" fill="white" stroke="none"/>')
-        lines.append(f'<text x="{plot_right + 14.0:.1f}" y="{label_y:.1f}" font-size="13" font-family="{figure_font}" fill="black">{svg_escape(label)} {format_svg_number(value)}</text>')
+    if low_watermark is not None and high_watermark is not None:
+        lines.append(
+            f'<text x="{plot_right:.1f}" y="{resource_top - 18.0:.1f}" text-anchor="end" '
+            f'font-size="13" font-family="{figure_font}" fill="dimgray">'
+            f'Watermarks: LWM {format_svg_number(low_watermark)} / HWM {format_svg_number(high_watermark)} pages</text>'
+        )
     if len(used_page_envelope) >= 2:
         upper_points = [
-            (map_x(event_axis_value(mid_sec)), map_y(max_value, resource_top, max_resource))
+            (map_x(event_axis_value(mid_sec)), map_resource_y(max_value))
             for mid_sec, _min_value, _mean_value, max_value in used_page_envelope
             if 0.0 <= event_axis_value(mid_sec) <= x_domain
         ]
         lower_points = [
-            (map_x(event_axis_value(mid_sec)), map_y(min_value, resource_top, max_resource))
+            (map_x(event_axis_value(mid_sec)), map_resource_y(min_value))
             for mid_sec, min_value, _mean_value, _max_value in reversed(used_page_envelope)
             if 0.0 <= event_axis_value(mid_sec) <= x_domain
         ]
@@ -9096,10 +9104,15 @@ def svg_f26_single_run_longrun_recovery(
                 f'<polygon points="{polygon([*upper_points, *lower_points])}" fill="lightgray" '
                 f'fill-opacity="0.62" stroke="none"/>'
             )
-    used_page_mean_mapped = [(map_x(x), map_y(value, resource_top, max_resource)) for x, value in used_page_mean_points]
+    used_page_mean_mapped = [(map_x(x), map_resource_y(value)) for x, value in used_page_mean_points]
     if len(used_page_mean_mapped) >= 2:
         lines.append(f'<polyline points="{polyline(used_page_mean_mapped)}" fill="none" stroke="black" stroke-width="2.4" stroke-linejoin="round"/>')
-    lines.append(f'<text x="{plot_left + 12.0:.1f}" y="{resource_top + 22.0:.1f}" font-size="13" font-family="{figure_font}" fill="black">已用页均值 + {aggregation_label} min-max envelope</text>')
+    lines.append(f'<text x="{plot_left + 12.0:.1f}" y="{resource_top + 22.0:.1f}" font-size="13" font-family="{figure_font}" fill="black">已用页 / Used pages local scale + {aggregation_label} min-max envelope</text>')
+    lines.append(
+        f'<text data-role="capacity-observed-summary" x="{plot_left + 12.0:.1f}" y="{resource_top + 40.0:.1f}" '
+        f'font-size="13" font-family="{figure_font}" fill="black">'
+        f'mean {used_page_observed_mean:.2f} pages; range {used_page_observed_min:.2f}-{used_page_observed_max:.2f} pages</text>'
+    )
 
     for idx, (elapsed_sec, label) in enumerate(fault_events):
         x = map_x(event_axis_value(elapsed_sec))

@@ -246,6 +246,31 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn("fill-opacity=", svg)
             self.assertLessEqual(svg.count("<circle "), 3)
 
+    def test_single_run_recovery_capacity_panel_uses_observed_page_scale_not_watermark_scale(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            (run_dir / "pool_timeseries.csv").write_text(
+                "sample_epoch,sample_utc,sample_rc,shm_name,state,state_code,ring_has_data,total_pages,used_pages,free_pages,dirty_pages,pinned_pages,dirty_orphan_files,backpressure_gate_state,backpressure_gate_state_code,backpressure_high_pages,backpressure_low_pages,sample_error,abnormal_state,anomaly\n"
+                "1777507200,2026-04-30T00:00:00Z,0,tachyon,READY,2,0,255,0,255,0,0,0,DISABLED,0,255,255,0,0,none\n"
+                "1777507205,2026-04-30T00:00:05Z,0,tachyon,READY,2,1,255,8,247,3,0,0,OPEN,0,216,178,0,0,none\n"
+                "1777507265,2026-04-30T00:01:05Z,0,tachyon,READY,2,1,255,8,247,4,0,0,OPEN,0,216,178,0,0,none\n"
+                "1777550400,2026-04-30T12:00:00Z,0,tachyon,READY,2,1,255,8,247,2,0,0,OPEN,0,216,178,0,0,none\n",
+                encoding="utf-8",
+            )
+            output_dir = root / "bundle"
+
+            bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            self.assertIn("Used pages local scale", svg)
+            self.assertIn('data-role="capacity-observed-summary"', svg)
+            self.assertIn("mean 8.00 pages", svg)
+            self.assertIn("range 8.00-8.00 pages", svg)
+            self.assertIn("Watermarks: LWM 178.0 / HWM 216.0 pages", svg)
+            self.assertNotIn(">127.4</text>", svg)
+            self.assertNotIn(">254.9</text>", svg)
+
     def test_single_run_recovery_svg_uses_global_local_recovery_inset_array(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
             root = pathlib.Path(tmp)
