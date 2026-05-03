@@ -162,10 +162,10 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertTrue((output_dir / "data/F26_single_run_longrun_recovery_timeline.csv").is_file())
             svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
             self.assertIn("12 小时", svg)
-            self.assertIn("故障注入", svg)
-            self.assertIn("恢复", svg)
-            self.assertIn("worker PID 123 -&gt; 456", svg)
-            self.assertIn("owner session retained=101", svg)
+            self.assertIn("Fault", svg)
+            self.assertIn("最大恢复耗时", svg)
+            self.assertNotIn("worker PID 123 -&gt; 456", svg)
+            self.assertNotIn("owner session retained=101", svg)
             self.assertIn("已用页", svg)
             self.assertNotIn("故障前窗口 OK", svg)
 
@@ -209,8 +209,9 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertEqual(produced, ["figures/f26_single_run_longrun_recovery.svg"])
             svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
             self.assertIn("fault injections=3", svg)
-            self.assertIn("故障注入 #3", svg)
-            self.assertEqual(svg.count("<circle "), 9)
+            self.assertIn("Fault 3", svg)
+            self.assertNotIn("恢复 #3", svg)
+            self.assertEqual(svg.count("<circle "), 3)
 
     def test_single_run_recovery_resource_panel_shows_watermarks_and_gate_activity(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
@@ -221,9 +222,9 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
 
             svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
-            self.assertIn("页池局部水位与门控活动", svg)
-            self.assertIn("High watermark", svg)
-            self.assertIn("Low watermark", svg)
+            self.assertIn("共享页池容量", svg)
+            self.assertIn("HWM", svg)
+            self.assertIn("LWM", svg)
             self.assertIn("背压活动", svg)
             self.assertIn("后台排空", svg)
 
@@ -241,6 +242,61 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertIn("60s activity rate", svg)
             self.assertIn("fill-opacity=", svg)
             self.assertLessEqual(svg.count("<circle "), 3)
+
+    def test_single_run_recovery_12h_svg_uses_monochrome_academic_layout(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            decision_path = run_dir / "decision.out"
+            decision_text = decision_path.read_text(encoding="utf-8")
+            decision_text += "\n".join(
+                [
+                    "H6B2_FAULT_INJECT_AT_SECS=10800,21600,32400",
+                    "H6B2_FAULT_INJECTION_COUNT=3",
+                    "H6B2_FAULT_RECOVERY_DURATION_SECS=55,56,55",
+                    "",
+                ]
+            )
+            decision_path.write_text(decision_text, encoding="utf-8")
+            (run_dir / "fault_recovery_timeline.csv").write_text(
+                "run_id,event,phase,event_epoch,event_utc,elapsed_sec,duration_since_prev_sec,recovery_elapsed_sec,worker_pid,owner_session,detail\n"
+                "h6b2_fixture,fault_inject_start,fault,1777518000,2026-04-30T03:00:00Z,10800,,0,123,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777518055,2026-04-30T03:00:55Z,10855,55,55,123,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777518056,2026-04-30T03:00:56Z,10856,1,56,456,101,READY\n"
+                "h6b2_fixture,fault_inject_start,fault,1777528800,2026-04-30T06:00:00Z,21600,10744,0,456,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777528856,2026-04-30T06:00:56Z,21656,56,56,456,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777528857,2026-04-30T06:00:57Z,21657,1,57,789,101,READY\n"
+                "h6b2_fixture,fault_inject_start,fault,1777539600,2026-04-30T09:00:00Z,32400,10743,0,789,101,kill_worker\n"
+                "h6b2_fixture,recover_done,recover,1777539655,2026-04-30T09:00:55Z,32455,55,55,789,101,recover-orphans\n"
+                "h6b2_fixture,worker_ready_after_recovery,restart,1777539656,2026-04-30T09:00:56Z,32456,1,56,987,101,READY\n",
+                encoding="utf-8",
+            )
+            output_dir = root / "bundle"
+
+            bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            self.assertIn("0h", svg)
+            self.assertIn("2h", svg)
+            self.assertIn("12h", svg)
+            self.assertNotIn("10000", svg)
+            self.assertNotIn("来源", svg)
+            self.assertNotRegex(svg, r"#[0-9a-fA-F]{6}")
+            self.assertIn('stroke-dasharray="7 5"', svg)
+            self.assertEqual(svg.count("Fault 1"), 1)
+            self.assertEqual(svg.count("Fault 2"), 1)
+            self.assertEqual(svg.count("Fault 3"), 1)
+            self.assertNotIn("恢复 #", svg)
+            self.assertIn("Times New Roman", svg)
+            self.assertIn("SimSun", svg)
+            self.assertIn('stroke-width="3.2"', svg)
+            self.assertNotIn("High watermark", svg)
+            self.assertNotIn("Low watermark", svg)
+            self.assertIn("HWM", svg)
+            self.assertIn("LWM", svg)
+            self.assertLessEqual(svg.count("<circle "), 3)
+            self.assertNotIn('y="78.0"', svg)
+            self.assertIn('data-role="fault-label-bg"', svg)
 
     def test_parse_args_accepts_single_run_recovery_dir(self) -> None:
         args = bundle.parse_args(["--single-run-longrun-recovery-dir", "/tmp/h6b2-run"])
