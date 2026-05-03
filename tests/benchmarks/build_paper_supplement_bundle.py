@@ -8821,13 +8821,13 @@ def svg_f26_single_run_longrun_recovery(
     *,
     allow_smoke: bool = False,
 ) -> str:
-    width = 1280
-    height = 760
-    margin_l = 104
-    margin_r = 86
-    top = 126
-    panel_gap = 60
-    panel_h = 138
+    width = 1200
+    height = 662
+    margin_l = 64
+    margin_r = 104
+    top = 94
+    panel_gap = 54
+    panel_h = 132
     plot_w = width - margin_l - margin_r
     plot_left = margin_l
     plot_right = plot_left + plot_w
@@ -9068,11 +9068,11 @@ def svg_f26_single_run_longrun_recovery(
         '<rect width="100%" height="100%" fill="white"/>',
     ]
     lines.append(
-        f'<text x="{width / 2:.1f}" y="42" text-anchor="middle" font-size="30" '
+        f'<text x="{width / 2:.1f}" y="24" text-anchor="middle" font-size="30" '
         f'font-family="{figure_font}" font-weight="700">单次连续长稳态与恢复</text>'
     )
     lines.append(
-        f'<text x="{width / 2:.1f}" y="72" text-anchor="middle" font-size="16" '
+        f'<text x="{width / 2:.1f}" y="52" text-anchor="middle" font-size="16" '
         f'font-family="{figure_font}" fill="black">'
         f'{svg_escape(f"{window_label}; fault injections={fault_injection_count}; 最大恢复耗时 {format_svg_number(recovery_duration)} s")}</text>'
     )

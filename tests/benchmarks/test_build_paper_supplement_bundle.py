@@ -298,6 +298,35 @@ class PaperSupplementBundleFigureTest(unittest.TestCase):
             self.assertNotIn('y="78.0"', svg)
             self.assertIn('data-role="fault-label-bg"', svg)
 
+    def test_single_run_recovery_12h_svg_trims_outer_canvas_whitespace(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = write_single_run_recovery_fixture(root, valid=True)
+            output_dir = root / "bundle"
+
+            bundle.generate_f26_single_run_longrun_recovery(output_dir, run_dir)
+
+            svg = (output_dir / "figures/f26_single_run_longrun_recovery.svg").read_text(encoding="utf-8")
+            svg_open = re.search(r'<svg [^>]*width="(?P<width>[0-9]+)" height="(?P<height>[0-9]+)"', svg)
+            self.assertIsNotNone(svg_open)
+            width = int(svg_open.group("width"))
+            height = int(svg_open.group("height"))
+            title = re.search(r'单次连续长稳态与恢复</text>', svg)
+            self.assertIsNotNone(title)
+            title_tag = svg[svg.rfind("<text", 0, title.start()) : title.end()]
+            title_y = float(re.search(r'y="([0-9.]+)"', title_tag).group(1))
+            time_label = re.search(r'Time \(Hours\)</text>', svg)
+            self.assertIsNotNone(time_label)
+            time_tag = svg[svg.rfind("<text", 0, time_label.start()) : time_label.end()]
+            time_y = float(re.search(r'y="([0-9.]+)"', time_tag).group(1))
+            left_ticks = [float(value) for value in re.findall(r'<text x="([0-9.]+)" y="[0-9.]+" text-anchor="end"', svg)]
+            right_labels = [float(value) for value in re.findall(r'<text x="([0-9.]+)" y="[0-9.]+" font-size="13"[^>]*>(?:HWM|LWM)', svg)]
+
+            self.assertLessEqual(title_y, 24.0)
+            self.assertLessEqual(height - time_y, 12.0)
+            self.assertLessEqual(min(left_ticks), 52.0)
+            self.assertTrue(all(x <= width - 4 for x in right_labels))
+
     def test_parse_args_accepts_single_run_recovery_dir(self) -> None:
         args = bundle.parse_args(["--single-run-longrun-recovery-dir", "/tmp/h6b2-run"])
 
