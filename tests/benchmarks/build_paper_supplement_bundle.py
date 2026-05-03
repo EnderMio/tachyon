@@ -453,8 +453,8 @@ BACKEND_COLOR_MAP = {
     "shm_only": "#6b7280",
     "tachyon": "#111827",
 }
-TITLE_FONT_FAMILY = "Noto Serif CJK SC, KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif"
-BODY_FONT_FAMILY = "Noto Serif CJK SC, Noto Sans CJK SC, STSong, Songti SC, SimSun, serif"
+TITLE_FONT_FAMILY = "Times New Roman, SimSun, Songti SC, STSong, Noto Serif CJK SC, serif"
+BODY_FONT_FAMILY = "Times New Roman, SimSun, Songti SC, STSong, Noto Serif CJK SC, serif"
 FIGURE_TITLE_FONT_SIZE = 28
 FIGURE_TITLE_Y_COMPACT = 42
 FIGURE_SUBTITLE_Y_COMPACT = 72
@@ -1082,6 +1082,16 @@ def force_svg_text_black(svg_text: str) -> str:
     return re.sub(r'<text\b[^>]*>', replace, svg_text)
 
 
+def ensure_svg_text_font_family(svg_text: str, font_family: str = BODY_FONT_FAMILY) -> str:
+    def replace(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        if re.search(r'\bfont-family="[^"]*"', tag):
+            return re.sub(r'\bfont-family="[^"]*"', f'font-family="{font_family}"', tag, count=1)
+        return tag[:-1] + f' font-family="{font_family}">'
+
+    return re.sub(r'<text\b[^>]*>', replace, svg_text)
+
+
 def remove_svg_opacity(svg_text: str) -> str:
     return re.sub(r'\s(?:opacity|fill-opacity|stroke-opacity)="[^"]*"', "", svg_text)
 
@@ -1303,6 +1313,7 @@ def compact_svg_canvas(svg_text: str, *, padding: float = 18.0) -> str:
 def postprocess_svg_for_print(svg_text: str) -> str:
     svg_text = black_white_svg(svg_text)
     svg_text = enlarge_svg_fonts(svg_text)
+    svg_text = ensure_svg_text_font_family(svg_text)
     svg_text = force_svg_text_black(svg_text)
     svg_text = force_svg_strokes_black(svg_text)
     svg_text = remove_svg_opacity(svg_text)
@@ -1313,6 +1324,7 @@ def postprocess_svg_for_print(svg_text: str) -> str:
 
 def postprocess_svg_for_presentation(svg_text: str) -> str:
     svg_text = enlarge_svg_fonts(svg_text)
+    svg_text = ensure_svg_text_font_family(svg_text)
     svg_text = force_svg_text_black(svg_text)
     svg_text = compact_svg_canvas(svg_text)
     return svg_text

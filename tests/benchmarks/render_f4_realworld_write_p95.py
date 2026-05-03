@@ -13,8 +13,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "docs/review/paper_supplement_bundle"
 DEFAULT_RUN = REPO_ROOT / "tests/benchmarks/runs/paper_current_f4_realworld_write_p95"
 
-TITLE_FONT_FAMILY = "KaiTi, STKaiti, Kaiti SC, KaiTi_GB2312, serif"
-BODY_FONT_FAMILY = "STSong, Songti SC, SimSun, Noto Serif CJK SC, serif"
+TITLE_FONT_FAMILY = "Times New Roman, SimSun, Songti SC, STSong, Noto Serif CJK SC, serif"
+BODY_FONT_FAMILY = "Times New Roman, SimSun, Songti SC, STSong, Noto Serif CJK SC, serif"
 BACKENDS = ("native_posix", "shm_only", "tachyon")
 BACKEND_COLORS = {
     "native_posix": "#5b8ff9",

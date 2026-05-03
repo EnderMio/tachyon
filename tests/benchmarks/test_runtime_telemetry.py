@@ -113,9 +113,19 @@ class RuntimeCompletionContractTest(unittest.TestCase):
         self.assertRegex(rendered, r'<rect\b[^>]*width="220"[^>]*stroke="#000000"')
         self.assertNotRegex(rendered, r'<rect\b[^>]*width="220"[^>]*fill="#000000"')
 
-    def test_svg_font_family_prefers_installed_cjk_font_for_print_rendering(self) -> None:
-        self.assertTrue(build_paper_supplement_bundle.BODY_FONT_FAMILY.startswith("Noto Serif CJK SC"))
-        self.assertTrue(build_paper_supplement_bundle.TITLE_FONT_FAMILY.startswith("Noto Serif CJK SC"))
+    def test_svg_font_family_prefers_times_new_roman_for_ascii_glyphs(self) -> None:
+        self.assertTrue(build_paper_supplement_bundle.BODY_FONT_FAMILY.startswith("Times New Roman"))
+        self.assertTrue(build_paper_supplement_bundle.TITLE_FONT_FAMILY.startswith("Times New Roman"))
+        self.assertIn("SimSun", build_paper_supplement_bundle.BODY_FONT_FAMILY)
+        self.assertIn("SimSun", build_paper_supplement_bundle.TITLE_FONT_FAMILY)
+
+        rendered = build_paper_supplement_bundle.postprocess_svg_for_print(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160" viewBox="0 0 300 160">'
+            '<text x="40" y="70" font-size="12">ASCII 123, test；中文</text>'
+            '</svg>'
+        )
+
+        self.assertRegex(rendered, r'<text\b[^>]*font-family="Times New Roman, SimSun')
 
     def test_bundle_postprocess_preserves_ppt_overlay_color(self) -> None:
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp_dir:
