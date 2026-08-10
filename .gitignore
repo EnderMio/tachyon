@@ -54,6 +54,7 @@ docs/slides
 .worktrees/
 .superpowers/
 .sisyphus/
+AGENTS.md
 .tachyon-validation/
 .deps/
 .localstack-volume/
