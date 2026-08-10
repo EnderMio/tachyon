@@ -12,6 +12,8 @@ Tachyon accelerates unmodified scientific applications by intercepting a targete
 
 The front-end microbenchmarks and the end-to-end application benchmark answer different questions. The first isolates the local virtual return path; the second includes the complete Tachyon path and its background-system boundaries.
 
+The results below correspond to the evaluation reported in my B.Eng. thesis at BUPT.
+
 ### Front-end fast path
 
 | Operation | Native POSIX | Local virtual path (`shm_only`) |
@@ -19,7 +21,7 @@ The front-end microbenchmarks and the end-to-end application benchmark answer di
 | `open` | 1.001 μs | **0.127 μs** |
 | `write` | 0.716 μs | **0.403 μs** |
 
-These warm interface microbenchmarks measure the front-end return path for logical 4 KiB operations. They exclude object-store writeback and other full-system residual costs. See the [API cost vector](docs/review/paper_supplement_bundle/data/F4_api_k_vector.csv) and [measurement methodology](docs/review/PERFORMANCE_MEASUREMENT_THEORY.md).
+These warm interface microbenchmarks measure the front-end return path under the `logical_4k` warmup configuration. They exclude object-store writeback and other full-system residual costs. See the [API cost vector](docs/review/paper_supplement_bundle/data/F4_api_k_vector.csv) and [measurement methodology](docs/review/PERFORMANCE_MEASUREMENT_THEORY.md).
 
 ### End-to-end FITS pipeline
 
